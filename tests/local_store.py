@@ -13,6 +13,12 @@ from botocore.config import Config
 binary = Path(os.environ.get("CUTIE_BIN", "target/release/cutie-storage")).resolve()
 
 
+def new_client(endpoint, secret):
+    return boto3.client("s3", region_name="us-east-1", endpoint_url=endpoint,
+                        aws_access_key_id="test", aws_secret_access_key=secret,
+                        config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
+
+
 @contextmanager
 def start(folder, executable=binary, *, secret=None):
     secret = secret or secrets.token_hex(32)
@@ -21,9 +27,7 @@ def start(folder, executable=binary, *, secret=None):
     proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE)
     try:
         address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]
-        client = boto3.client("s3", region_name="us-east-1", endpoint_url="http://" + address,
-                              aws_access_key_id="test", aws_secret_access_key=secret,
-                              config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
+        client = new_client("http://" + address, secret)
         token = base64.b64encode(f"test:{secret}".encode()).decode()
         console = Request(f"http://{address}/_cutie/", headers={"Authorization": "Basic " + token})
         yield client, proc, console

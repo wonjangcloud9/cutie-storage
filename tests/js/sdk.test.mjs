@@ -189,6 +189,41 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.equal((await s3.listMultipartUploads({ Bucket, Prefix })).Uploads?.length ?? 0, 0);
   });
 
+  await t.test("conditional PUT and multipart completion compete for a single key", async () => {
+    const obj = { Bucket, Key: "mixed-race.bin" };
+    const { UploadId } = await s3.createMultipartUpload({
+      ...obj, ChecksumAlgorithm: "CRC32", Metadata: { writer: "multipart" },
+    });
+    const session = { ...obj, UploadId };
+    const { ETag, ChecksumCRC32 } = await s3.uploadPart({
+      ...session, PartNumber: 1, Body: Buffer.from("multipart"),
+    });
+    const Parts = [{ PartNumber: 1, ETag, ChecksumCRC32 }];
+    const results = await Promise.allSettled([
+      s3.putObject({ ...obj, Body: "single", Metadata: { writer: "single" }, IfNoneMatch: "*" }),
+      s3.completeMultipartUpload({ ...session, MultipartUpload: { Parts }, IfNoneMatch: "*" }),
+    ]);
+    const successes = results.filter(r => r.status === "fulfilled");
+    assert.equal(successes.length, 1);
+    const failure = results.find(r => r.status === "rejected").reason;
+    assert.equal(failure.$metadata.httpStatusCode, 412);
+    assert.equal(failure.name, "PreconditionFailed");
+    const singleWon = results[0].status === "fulfilled";
+    if (singleWon) {
+      assert.equal((await s3.listParts(session)).Parts[0].ETag, ETag);
+      await s3.abortMultipartUpload(session);
+    } else {
+      await assert.rejects(s3.listParts(session), { name: "NoSuchUpload" });
+    }
+    const current = await s3.getObject({ ...obj, ChecksumMode: "ENABLED" });
+    const writer = singleWon ? "single" : "multipart";
+    assert.equal(await current.Body.transformToString(), writer);
+    assert.equal(current.Metadata.writer, writer);
+    assert.equal(current.ETag, successes[0].value.ETag);
+    assert.equal(current.ChecksumCRC32, successes[0].value.ChecksumCRC32);
+    await s3.deleteObject(obj);
+  });
+
   await t.test("multipart completion and cancellation", async () => {
     const obj = { Bucket, Key: "multi.bin" };
     const { UploadId } = await s3.createMultipartUpload({ ...obj, ChecksumAlgorithm: "CRC32" });
