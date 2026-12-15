@@ -225,10 +225,36 @@ with tempfile.TemporaryDirectory() as folder:
         stub.add_response("decrypt", {"Plaintext": key}, {
             "KeyId": "alias/cutie", "CiphertextBlob": b"wrapped",
             "EncryptionContext": {"cutie-store": "test"}})
-        unwrap = runpy.run_path("tools/kms_key.py")["unwrap"]
+        helper = runpy.run_path("tools/kms_key.py")
+        unwrap = helper["unwrap"]
         assert unwrap(kms, "alias/cutie", b"wrapped", "test") == key
+        wrapped, rotated = root / "kms-original", root / "kms-next"
+        binding = {"cutie-store": "test"}
+        stub.add_response("generate_data_key_without_plaintext", {"CiphertextBlob": b"wrapped"},
+                          {"KeyId": "alias/cutie", "KeySpec": "AES_256", "EncryptionContext": binding})
+        helper["protect"](kms, "alias/cutie", wrapped, "test")
+        assert wrapped.stat().st_mode & 0o077 == 0
+        params = {"SourceKeyId": "alias/cutie", "DestinationKeyId": "alias/new",
+                  "SourceEncryptionContext": binding, "DestinationEncryptionContext": binding,
+                  "CiphertextBlob": b"wrapped"}
+        for blob in (b"rotated", b"replacement"):
+            stub.add_response("re_encrypt", {"CiphertextBlob": blob}, params)
+            try:
+                helper["protect"](kms, "alias/cutie", wrapped, "test", ("alias/new", rotated))
+                assert blob == b"rotated"
+            except FileExistsError:
+                assert blob == b"replacement"
+        assert wrapped.read_bytes() == b"wrapped" and rotated.read_bytes() == b"rotated"
+        stub.add_client_error("re_encrypt", "InvalidCiphertextException", expected_params=params)
+        failed = root / "kms-failed"
+        try:
+            helper["protect"](kms, "alias/cutie", wrapped, "test", ("alias/new", failed))
+            raise AssertionError("KMS error ignored")
+        except ClientError as error:
+            assert error.response["Error"]["Code"] == "InvalidCiphertextException"
+        assert not failed.exists()
         stub.assert_no_pending_responses()
-    print("KMS Decrypt request contract passed with a stub")
+    print("KMS generate, rewrap, refusal and decrypt contracts passed with a stub")
     if os.name == "posix":
         with tempfile.TemporaryDirectory(dir="/tmp") as audit_dir:
             sock_path = Path(audit_dir) / "events"

@@ -124,3 +124,21 @@ umask 077
 ```
 
 4. 원본과 분리한 백업 사본에서 재기동과 객체 복원을 확인한다. 키를 감싼 파일과 컨텍스트, HSM의 해당 키가 모두 필요하다. 소프트웨어 토큰으로 검증했으며 물리 장비의 지원 메커니즘과 장애 시 동작은 장비별 확인이 필요하다.
+
+### AWS KMS 키 발급과 교체
+
+[운영 도구](../tools/kms_key.py)의 관리 명령은 서버 밖에서 별도 권한으로 실행한다. 대칭 KMS 키와 하드 링크가 가능한 비공개 디렉터리를 준비한다. 예시의 별칭은 작업 중 변경하지 말고 운영 환경에서는 키 ARN으로 고정하는 것을 권장한다.
+
+```sh
+# 새 DB에 사용할 암호화된 32바이트 키 발급
+python tools/kms_key.py ap-northeast-2 alias/cutie /secure/db.v1 site-a --generate
+
+# 기존 DB 키를 새 KMS 키로 다시 보호
+python tools/kms_key.py ap-northeast-2 alias/cutie /secure/db.v1 site-a \
+  --rewrap alias/cutie-next /secure/db.v2
+```
+
+- 발급에는 [kms:GenerateDataKeyWithoutPlaintext](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKeyWithoutPlaintext.html), 교체에는 [기존 키의 kms:ReEncryptFrom과 새 키의 kms:ReEncryptTo](https://docs.aws.amazon.com/kms/latest/APIReference/API_ReEncrypt.html)가 필요하다. 서버 기동 역할에는 해당 DB 키를 복호화할 권한만 부여한다.
+- 두 관리 명령은 암호문만 받아 새 파일에 저장한다. 기존 파일은 덮어쓰지 않는다. 서버의 db_key_command에는 관리 옵션을 넣지 않는다. 기동 시 서버가 평문 DB 키를 메모리에서 사용한다.
+- 교체 후에는 db_key_command의 키 식별자와 암호문 경로를 함께 바꾼 별도 프로필로 백업 복원과 읽기를 검증한다. 컨텍스트는 유지한다. 실패하면 이전 프로필과 파일로 복구한다. 이전 백업 복원에 필요한 키와 암호문을 보관한다.
+- DB 키 자체가 노출됐다면 새 키를 발급하고 위의 --encrypt-copy로 DB를 다시 암호화한다. --rewrap은 같은 DB 키를 계속 사용한다.
