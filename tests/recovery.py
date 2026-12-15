@@ -36,9 +36,16 @@ blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
 
 
 @contextmanager
-def server(folder, fault=None, *, capture_errors=False):
+def server(folder, fault=None, *, capture_errors=False, security=None):
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
+    env.pop("CUTIE_SECURITY_FILE", None)
+    scheme = "http"
+    verify = True
+    if security:
+        env["CUTIE_SECURITY_FILE"] = str(security / "profile.json")
+        scheme = "https"
+        verify = str(security / "cert")
     args = [release]
     if fault:
         args = [test_binary(), "--ignored", "--exact", "recovery::server", "--nocapture"]
@@ -47,12 +54,12 @@ def server(folder, fault=None, *, capture_errors=False):
                             stderr=subprocess.PIPE if capture_errors or fault == "full" else None)
     try:
         for line in proc.stdout:
-            address = re.search(r"HTTP (127\.0\.0\.1:\d+)", line)
+            address = re.search(scheme.upper() + r" (127\.0\.0\.1:\d+)", line)
             if address:
                 break
         else:
             raise RuntimeError("Server did not start")
-        client = boto3.client("s3", endpoint_url="http://" + address[1],
+        client = boto3.client("s3", endpoint_url=scheme + "://" + address[1], verify=verify,
                               region_name="us-east-1", aws_access_key_id="test",
                               aws_secret_access_key=secret,
                               config=Config(signature_version="s3v4", read_timeout=15,

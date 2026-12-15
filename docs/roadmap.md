@@ -415,3 +415,25 @@ Python과 JavaScript의 직접 호출 작업 수는 각각 15개다. 브라우�
 | 암호화 DB의 용량 고갈과 강제 종료 후 복구 | 6 | 3 | 70% | 1.5 | 8.4 |
 | JavaScript SDK의 HTTPS와 버킷별 권한 검사 | 5 | 2 | 70% | 1 | 7.0 |
 | 소프트웨어 HSM과 PKCS#11 제공자 연동 검사 | 3 | 2 | 60% | 1.5 | 2.4 |
+
+## 2026-12-16 · 보안 2차 검증
+
+[AWS 멀티파트 권한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html), [동시에 실행 중인 다른 작업까지 정리된 사례](https://github.com/wisecom-oy/atlas/issues/345), [SQLCipher의 WAL 보호 범위](https://www.zetetic.net/sqlcipher/design/), [SoftHSM](https://github.com/softhsm/SoftHSMv2)과 [AES-GCM 표준](https://csrc.nist.gov/pubs/sp/800/38/d/final)을 검토했다.
+
+| 과제 | 임시 환경 관측 결과 |
+| --- | --- |
+| 멀티파트 소유권 | 보안 프로필의 name을 생성 트랜잭션에 기록한다. [JavaScript HTTPS 검사](../tests/js/security.mjs)에서 같은 버킷의 다른 writer가 파트 조회·교체·완료·취소를 요청하면 NoSuchUpload를 받았다. 소유자 필터는 페이지 제한 전에 적용한다. |
+| 키 교체와 감사 | [boto3](../tests/security.py)에서 콜드 백업을 복원하고 접근 키와 비밀 키를 함께 교체한 소유자가 기존 파트를 확인했다. 감사 로그의 접근 키 ID 지문 두 개를 대조했다. 소유자 없는 구형 작업은 관리자만 관리한다. |
+| 암호화 복구 | macOS ARM64 전용 HFS+ 64 MiB에서 TLS와 SQLCipher 사용 중 WAL이 남은 1,269,760바이트를 모두 소비했다. [강제 종료와 재시도](../tests/filesystem_full.py) 후 암호화 사본의 무결성, 외래 키와 최종 본문 SHA256을 확인했다. 평문과 암호화 검사를 Linux CI에 포함했다. |
+| 외부 키 관리 | [선택 검사](../tests/softhsm.py)에서 SoftHSM 2.7.0의 추출 불가 AES 키로 DB 키를 감싸고 원본 키 파일 없이 재기동해 객체를 읽었다. 인증 태그 변조 시 기동이 거부됐다. 물리 장비와 실제 KMS 호출은 미검증이다. |
+
+### 다음 RICE 평가
+
+이전 세 가지 검증을 완료했다. 아래는 분기 평가 팀 10곳을 가정한 계획용 추정이다. 접근 제어, 복구 결함과 키 유출 가능성은 점수보다 우선한다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 키 제공자 무응답·과다 출력 시 기동 제한과 회귀 검사 | 5 | 3 | 70% | 1.5 | 7.0 |
+| 감사 이벤트의 외부 보관과 수집 장애 처리 | 6 | 3 | 60% | 2 | 5.4 |
+| S3 버전 관리와 삭제 마커 저장 및 복구 | 7 | 3 | 60% | 3 | 4.2 |
+| 버전별 Object Lock 보존 기한과 법적 보존 | 6 | 3 | 60% | 3 | 3.6 |

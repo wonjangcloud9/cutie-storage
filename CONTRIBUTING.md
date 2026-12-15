@@ -34,3 +34,9 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 3. 수정 전 실패와 수정 후 성공을 확인하세요. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
 4. 데이터 형식을 바꾸면 기존 DB를 읽는 방법과 복구 방법을 기록하세요. 컨테이너 관련 변경은 [폐쇄망 리허설](docs/offline.md) 결과도 첨부하세요.
 5. PR에 원인, 수정 범위, 실행한 테스트와 미검증 환경을 적어 주세요. 라이브러리 변경 시 잠금 파일과 `python3 tools/notices.py` 결과를 검토하세요. 로그에서 인증 정보와 고객 식별 정보를 제거하세요.
+
+## 보안 통합 검사
+
+기본 검사에서 임시 CA를 신뢰하도록 구성한 JavaScript SDK와 boto3가 같은 HTTPS 서버를 사용해 사용자 권한과 키 교체를 확인합니다. Linux의 전용 64 MiB 마운트 검사는 평문과 SQLCipher에서 차례로 실행합니다.
+
+추가로 SoftHSM 2.7.0과 `python-pkcs11==0.10.1`을 설치한 테스트 환경에서 `.venv/bin/python tests/softhsm.py /path/to/libsofthsm2.so`를 실행할 수 있습니다. PATH에 softhsm2-util이 필요합니다. 전용 임시 토큰을 초기화하므로 SoftHSM 테스트 모듈만 지정하세요. 기본 CI에는 이 선택 검사가 포함되지 않습니다.

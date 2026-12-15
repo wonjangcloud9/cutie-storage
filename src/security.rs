@@ -57,6 +57,12 @@ enum Role {
     Writer,
 }
 
+#[derive(Clone)]
+pub enum Principal {
+    Admin,
+    User(String),
+}
+
 pub struct Policy {
     admin: String,
     users: HashMap<String, User>,
@@ -177,12 +183,15 @@ impl S3Access for Policy {
         };
         AUDIT.with(|event| {
             use sha2::{Digest, Sha256};
+            // Distinguish two active credentials during a rotation without logging their values.
+            let credential = format!("{:x}", Sha256::digest(creds.access_key.as_bytes()));
             let key_hash = cx
                 .s3_path()
                 .get_object_key()
                 .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
             *event.borrow_mut() = serde_json::json!({
-                "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash
+                "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
+                "access_key_sha256": credential
             });
         });
         if bucket.is_some_and(|b| self.protected.contains(b))
@@ -191,6 +200,7 @@ impl S3Access for Policy {
             return Err(s3_error!(AccessDenied));
         }
         if admin {
+            cx.extensions_mut().insert(Principal::Admin);
             return Ok(());
         }
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
@@ -210,7 +220,10 @@ impl S3Access for Policy {
                 Ok(())
             }
             _ => Err(s3_error!(AccessDenied)),
-        }
+        }?;
+        cx.extensions_mut()
+            .insert(Principal::User(user.name.clone()));
+        Ok(())
     }
 
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {

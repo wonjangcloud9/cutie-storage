@@ -11,6 +11,7 @@ on:
       - 'compose.secure.yaml'
       - 'docs/profile.example.json'
       - 'tools/kms_key.py'
+      - 'tools/pkcs11_key.py'
       - 'init.sh'
       - 'tools/offline_bundle.sh'
       - 'tools/import_image.sh'

@@ -24,6 +24,7 @@ def start(folder, executable=binary, *, secret=None):
     secret = secret or secrets.token_hex(32)
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
+    env.pop("CUTIE_SECURITY_FILE", None)
     proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE)
     try:
         address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]
@@ -34,3 +35,9 @@ def start(folder, executable=binary, *, secret=None):
     finally:
         proc.terminate()
         proc.wait(timeout=12)
+
+
+def test_certificate(cert, private):
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", private, "-out", cert], check=True, stderr=subprocess.PIPE)

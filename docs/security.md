@@ -45,7 +45,9 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | reader | 지정 버킷의 HeadBucket, ListObjectsV2, HeadObject, GetObject |
 | writer | reader 권한과 PutObject, 멀티파트 생성·업로드·조회·완료·취소 |
 
-일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷의 다른 사용자가 시작한 업로드도 취소할 수 있다. 상호 신뢰하지 않는 작업은 버킷을 분리한다. 키 교체 시 별도 access_key와 새 secret_file을 같은 사용자 이름으로 등록하고 재기동한다. 클라이언트 전환 후 구 키를 제거하고 다시 기동한다. 관리자 키 교체도 재기동이 필요하다.
+일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
+
+**프로필의 name은 멀티파트 소유자 식별자다.** 같은 이름을 쓰는 키는 업로드를 공유하므로 다른 사용자에게 이름을 재사용하지 않는다. 여러 계정이 공유하는 버킷에서 기존 객체까지 격리하려면 버킷을 분리한다. 키 교체 시 별도 access_key와 새 secret_file을 같은 사용자 이름으로 등록하고 재기동한다. 클라이언트 전환 후 구 키를 제거하고 다시 기동한다. 관리자 키 교체도 재기동이 필요하다.
 
 `protected_buckets`에 등록한 버킷은 관리자도 객체나 버킷을 삭제할 수 없다. PutObject와 CompleteMultipartUpload에는 `If-None-Match: *`가 필요하다. 누락 시 403, 기존 키와 충돌하면 412다. 조건은 저장 트랜잭션에서 검사한다. 기존 객체에도 즉시 적용되며 미완료 파트 취소는 허용한다. 설정 변경이나 호스트 파일 삭제까지 막을 수 없다. 버전 관리, 기간별 보존, 법적 보존 및 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)은 미지원이다. 별도 권한으로 관리하는 오프라인 백업을 유지한다.
 
@@ -53,7 +55,7 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
-- S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256을 포함한다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
+- S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256과 접근 키 ID의 SHA256을 포함한다. 키 교체 기간에 같은 사용자의 구 키와 신 키를 지문으로 구분할 수 있다. 비밀 키는 기록하지 않는다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
 
 ## 콜드 백업, 전환과 DB 키 교체
 
@@ -86,3 +88,26 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 ```json
 {"db_key_command":["/usr/bin/openssl","pkeyutl","-provider","default","-provider","pkcs11","-decrypt","-inkey","pkcs11:object=cutie;type=private","-in","/run/cutie/wrapped.bin","-pkeyopt","rsa_padding_mode:oaep","-pkeyopt","rsa_oaep_md:sha256","-pkeyopt","rsa_mgf1_md:sha256"]}
 ```
+
+### PKCS#11 AES-GCM 연동
+
+[PKCS#11 도구](../tools/pkcs11_key.py)는 토큰에 있는 AES 키로 DB 키를 감싼다. 별도 Python 환경에 `python-pkcs11==0.10.1`과 장비 드라이버가 필요하다. 현장 반입 시 대상 플랫폼에서 의존성을 포함해 미리 내려받는다. 기본 서버와 Compose 이미지에는 포함되지 않는다.
+
+1. HSM에서 AES-GCM 암복호화 권한이 있는 전용 256비트 키를 생성한다. 키를 추출할 수 없도록 설정하고 토큰 안에서 레이블을 고유하게 지정한다. HSM 백업 및 복구 절차도 확인한다.
+2. 접근이 제한된 디렉터리에서 다음 예시로 기존 32바이트 DB 키를 감싼다. 매번 무작위 12바이트 nonce를 만들고 컨텍스트를 인증한다. 기존 출력 파일은 덮어쓰지 않는다. PIN은 권한을 제한한 별도 파일로 전달한다.
+
+```sh
+umask 077
+/opt/cutie/.venv/bin/python /opt/cutie/tools/pkcs11_key.py \
+  --module /opt/vendor/libpkcs11.so --token storage --label wrapping \
+  --pin-file /run/secrets/hsm-pin --context site-a \
+  --seal /secure/database.key /run/cutie/database.wrapped
+```
+
+3. 프로필에서 db_key_file을 제거하고 아래 항목을 추가한다. 서버는 기동할 때만 이 명령을 실행한다. 복호화 결과를 터미널, 로그 또는 파일로 출력하지 않는다.
+
+```json
+{"db_key_command":["/opt/cutie/.venv/bin/python","/opt/cutie/tools/pkcs11_key.py","--module","/opt/vendor/libpkcs11.so","--token","storage","--label","wrapping","--pin-file","/run/secrets/hsm-pin","--context","site-a","/run/cutie/database.wrapped"]}
+```
+
+4. 원본과 분리한 백업 사본에서 재기동과 객체 복원을 확인한다. 키를 감싼 파일과 컨텍스트, HSM의 해당 키가 모두 필요하다. 소프트웨어 토큰으로 검증했으며 물리 장비의 지원 메커니즘과 장애 시 동작은 장비별 확인이 필요하다.

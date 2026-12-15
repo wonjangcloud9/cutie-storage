@@ -11,15 +11,35 @@ CREATE TABLE IF NOT EXISTS uploads(
  id TEXT PRIMARY KEY, bucket TEXT NOT NULL REFERENCES buckets(name), key TEXT NOT NULL,
  created INTEGER NOT NULL, mime TEXT, metadata TEXT NOT NULL, algorithm TEXT);
 CREATE INDEX IF NOT EXISTS uploads_by_key ON uploads(bucket,key,id);
+CREATE TABLE IF NOT EXISTS upload_owners(
+ upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE, principal TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS upload_parts(
  upload TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
  number INTEGER NOT NULL, updated INTEGER NOT NULL, etag TEXT NOT NULL,
  crc32 TEXT, sha256 TEXT, data BLOB NOT NULL, PRIMARY KEY(upload,number));";
 
-fn session(db: &Connection, id: &str, b: &str, k: &str) -> S3Result<Option<String>> {
+// A missing owner on a pre-upgrade upload grants access only to the administrator.
+fn principal<T>(store: &Store, request: &S3Request<T>) -> S3Result<Option<String>> {
+    use crate::security::Principal;
+    match request.extensions.get::<Principal>() {
+        Some(Principal::Admin) => Ok(None),
+        Some(Principal::User(name)) => Ok(Some(name.clone())),
+        None if store.key.is_none() => Ok(None),
+        None => Err(s3_error!(AccessDenied)),
+    }
+}
+
+fn session(
+    db: &Connection,
+    id: &str,
+    b: &str,
+    k: &str,
+    owner: Option<&str>,
+) -> S3Result<Option<String>> {
     db.query_row(
-        "SELECT algorithm FROM uploads WHERE id=? AND bucket=? AND key=?",
-        params![id, b, k],
+        "SELECT algorithm FROM uploads WHERE id=? AND bucket=? AND key=?
+         AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))",
+        params![id, b, k, owner],
         |r| r.get(0),
     )
     .optional()
@@ -30,6 +50,7 @@ pub(super) async fn create_multipart_upload(
     store: &Store,
     r: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<CreateMultipartUploadOutput> {
+    let owner = principal(store, &r)?;
     let i = r.input;
     if i.checksum_algorithm
         .as_ref()
@@ -92,6 +113,13 @@ pub(super) async fn create_multipart_upload(
                     |r| r.get(0),
                 )
                 .map_err(write_error)?;
+            if let Some(name) = owner {
+                tx.execute(
+                    "INSERT INTO upload_owners(upload,principal) VALUES(?,?)",
+                    params![id, name],
+                )
+                .map_err(write_error)?;
+            }
             tx.commit().map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
                 bucket: Some(i.bucket),
@@ -108,6 +136,7 @@ pub(super) async fn upload_part(
     store: &Store,
     r: S3Request<UploadPartInput>,
 ) -> S3Result<UploadPartOutput> {
+    let owner = principal(store, &r)?;
     let number = r.input.part_number;
     if !(1..=10000).contains(&number) {
         return Err(s3_error!(InvalidArgument));
@@ -137,7 +166,7 @@ pub(super) async fn upload_part(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let algorithm = session(&tx, &id, &i.bucket, &i.key)?;
+            let algorithm = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
             if (i.checksum_crc32.is_some() && i.checksum_sha256.is_some())
                 || (algorithm.as_deref() == Some("CRC32") && i.checksum_crc32.is_none())
                 || (algorithm.as_deref() == Some("SHA256") && i.checksum_sha256.is_none())
@@ -176,6 +205,7 @@ pub(super) async fn abort_multipart_upload(
     store: &Store,
     r: S3Request<AbortMultipartUploadInput>,
 ) -> S3Result<AbortMultipartUploadOutput> {
+    let owner = principal(store, &r)?;
     let i = r.input;
     if i.if_match_initiated_time.is_some() {
         return Err(s3_error!(NotImplemented));
@@ -184,8 +214,9 @@ pub(super) async fn abort_multipart_upload(
         .run(move |db| {
             if db
                 .execute(
-                    "DELETE FROM uploads WHERE id=? AND bucket=? AND key=?",
-                    params![i.upload_id, i.bucket, i.key],
+                    "DELETE FROM uploads WHERE id=? AND bucket=? AND key=?
+                     AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))",
+                    params![i.upload_id, i.bucket, i.key, owner],
                 )
                 .map_err(write_error)?
                 == 0
@@ -201,6 +232,7 @@ pub(super) async fn list_parts(
     store: &Store,
     r: S3Request<ListPartsInput>,
 ) -> S3Result<ListPartsOutput> {
+    let owner = principal(store, &r)?;
     let i = r.input;
     let marker = i.part_number_marker.unwrap_or(0);
     let max = i.max_parts.unwrap_or(1000).min(1000);
@@ -209,7 +241,7 @@ pub(super) async fn list_parts(
     }
     store
         .run(move |db| {
-            let algorithm = session(db, &i.upload_id, &i.bucket, &i.key)?;
+            let algorithm = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let mut query = db
                 .prepare(
                     "SELECT number,updated,etag,length(data),crc32,sha256 FROM upload_parts
@@ -253,6 +285,7 @@ pub(super) async fn list_multipart_uploads(
     store: &Store,
     r: S3Request<ListMultipartUploadsInput>,
 ) -> S3Result<ListMultipartUploadsOutput> {
+    let owner = principal(store, &r)?;
     let i = r.input;
     if i.delimiter.is_some() || i.encoding_type.is_some() {
         return Err(s3_error!(NotImplemented));
@@ -275,11 +308,12 @@ pub(super) async fn list_multipart_uploads(
                 .prepare(
                     "SELECT key,id,created,algorithm FROM uploads
                      WHERE bucket=?1 AND (key,id)>(?2,?3)
+                     AND (?5 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?5))
                      ORDER BY key,id LIMIT ?4",
                 )
                 .map_err(internal)?;
             let mut rows = query
-                .query(params![i.bucket, key, id, max + 1])
+                .query(params![i.bucket, key, id, max + 1, owner])
                 .map_err(internal)?;
             let mut items = Vec::new();
             while let Some(row) = rows.next().map_err(internal)? {
@@ -322,6 +356,7 @@ pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<CompleteMultipartUploadOutput> {
+    let owner = principal(store, &r)?;
     let i = r.input;
     if i.sse_customer_algorithm.is_some()
         || i.checksum_type
@@ -347,7 +382,7 @@ pub(super) async fn complete_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key)?;
+            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
             let mut previous = 0;

@@ -2,7 +2,7 @@
 # Run in the same way locally and on the Linux runner.
 set -eu
 cd "$(dirname "$0")/.."
-unset PYTHONOPTIMIZE CUTIE_PREVIOUS_BIN
+unset PYTHONOPTIMIZE CUTIE_PREVIOUS_BIN CUTIE_SECURITY_FILE
 export CUTIE_BIN="$PWD/target/release/cutie-storage"
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"

@@ -1,11 +1,16 @@
 """Run only on a fresh, isolated 64 MiB test mount. Never fill the host filesystem."""
+import json
 import os
+import secrets
+import subprocess
+from functools import partial
 from pathlib import Path
 import sys
 import tempfile
 
+from local_store import test_certificate
 from recovery import (assert_completed, assert_original, check_integrity,
-                      expect_full, prepare, server)
+                      expect_full, prepare, release, secret, server)
 
 MIB = 1024 * 1024
 
@@ -15,12 +20,13 @@ def available(path):
     return info.f_bavail * info.f_frsize
 
 
-def exercise(folder):
-    with server(folder) as (client, _):
+def exercise(folder, security=None):
+    launch = partial(server, security=security)
+    with launch(folder) as (client, _):
         session, parts, previous = prepare(client)
     completion = dict(**session, MultipartUpload={"Parts": parts}, IfMatch=previous["ETag"])
     wal = folder / "cutie.db-wal"
-    with server(folder, capture_errors=True) as (client, proc):
+    with launch(folder, capture_errors=True) as (client, proc):
         assert_original(client, session, parts, previous)
         before = wal.stat().st_size
         # Reserve capacity with a disposable file, leaving room for a partial WAL write.
@@ -45,12 +51,24 @@ def exercise(folder):
             proc.wait(timeout=10)
     diagnostics = proc.stderr.read()
     assert "storage error: SQLITE_FULL" in diagnostics, diagnostics
-    with server(folder) as (client, _):
+    with launch(folder) as (client, _):
         assert_original(client, session, parts, previous)
         client.complete_multipart_upload(**completion)
-    with server(folder) as (client, _):
+    with launch(folder) as (client, _):
         assert_completed(client)
-    check_integrity(folder)
+    if security:
+        # Plain SQLite cannot check an encrypted database. Export to a fresh path
+        # with SQLCipher's integrity and foreign key checks, then verify the copy.
+        restored = security / "restored"
+        profile = security / "profile.json"
+        env = dict(os.environ, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret,
+                   CUTIE_SECURITY_FILE=str(profile), CUTIE_DATA=str(restored))
+        subprocess.run([release, "--encrypt-copy", folder / "cutie.db", profile],
+                       check=True, env=env, timeout=30)
+        with launch(restored) as (client, _):
+            assert_completed(client)
+    else:
+        check_integrity(folder)
     print("Filesystem full during WAL write, crash, retry and restart passed")
 
 
@@ -63,3 +81,12 @@ if __name__ == "__main__":
         raise SystemExit("Requires a fresh isolated 64 MiB mount")
     with tempfile.TemporaryDirectory(dir=root) as directory:
         exercise(Path(directory))
+    with tempfile.TemporaryDirectory(dir=root) as directory, tempfile.TemporaryDirectory() as keys:
+        security = Path(keys)
+        test_certificate(security / "cert", security / "private")
+        (security / "key").write_bytes(secrets.token_bytes(32))
+        (security / "profile.json").write_text(json.dumps(dict(
+            certificate=str(security / "cert"), private_key=str(security / "private"),
+            db_key_file=str(security / "key"), hybrid_only=False, users=[], protected_buckets=[])))
+        print("Repeating on TLS 1.3 with SQLCipher")
+        exercise(Path(directory), security)

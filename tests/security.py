@@ -1,5 +1,6 @@
 """Private HTTPS, encrypted storage, authorization, retention and key rollover."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
-from local_store import start, binary
+from local_store import start, binary, test_certificate
 
 
 def denied(operation, code=403, **kwargs):
@@ -55,9 +56,7 @@ def reject_start(settings):
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     cert, private, keyfile, config, log = [root / n for n in ("cert", "private", "key", "profile", "audit")]
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                    "-keyout", private, "-out", cert], check=True, stderr=subprocess.PIPE)
+    test_certificate(cert, private)
     key = secrets.token_bytes(32)
     keyfile.write_bytes(key)
     admin = secrets.token_hex(32)
@@ -69,6 +68,9 @@ with tempfile.TemporaryDirectory() as folder:
         path = root / role
         path.write_text(secrets.token_hex(32))
         users.append(dict(name=role, access_key=role, secret_file=str(path), buckets=["archive"], role=role))
+    peer = root / "peer"
+    peer.write_text(secrets.token_hex(32))
+    users.append(dict(name="peer", access_key="peer", secret_file=str(peer), buckets=["archive"], role="writer"))
     profile = dict(certificate=str(cert), private_key=str(private), hybrid_only=False,
                    db_key_file=str(keyfile), users=users, protected_buckets=["archive"])
     obj = dict(Bucket="archive", Key="private-key-name")
@@ -90,12 +92,17 @@ with tempfile.TemporaryDirectory() as folder:
         session = dict(**obj, UploadId=writer.create_multipart_upload(**obj)["UploadId"])
         part = writer.upload_part(**session, Body=payload, PartNumber=1)
         upload = dict(**session, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
+        subprocess.run(["node", "tests/js/security.mjs"], check=True, timeout=30, text=True,
+                       env=dict(os.environ, NODE_EXTRA_CA_CERTS=str(cert)),
+                       input=json.dumps(dict(endpoint=url, reader=(root / "reader").read_text(),
+                                             writer=(root / "writer").read_text(), peer=peer.read_text(),
+                                             session=session, part=upload["MultipartUpload"]["Parts"][0])))
         denied(writer.complete_multipart_upload, **upload)
         denied(writer.complete_multipart_upload, code=412, **upload, IfNoneMatch="*")
         subprocess.run([sys.executable, "tools/pending_uploads.py", "archive", "--ca", cert,
                         "--port", str(urlsplit(url).port), "--idle-days", "1"], env=env, check=True,
                        stdout=subprocess.PIPE)
-        writer.abort_multipart_upload(**session)
+        assert owner.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
         fresh = dict(Bucket="archive", Key="new")
         pending = dict(**fresh, UploadId=writer.create_multipart_upload(**fresh)["UploadId"])
         sent = writer.upload_part(**pending, Body=payload, PartNumber=1)
@@ -120,6 +127,8 @@ with tempfile.TemporaryDirectory() as folder:
     restored = root / "restored"
     shutil.copytree(data, restored)
     env["CUTIE_DATA"] = str(restored)
+    users[1]["access_key"] = "writer-v2"
+    (root / "writer").write_text(secrets.token_hex(32))
     old = (root / "reader").read_text()
     (root / "reader").write_text(secrets.token_hex(32))
     del profile["db_key_file"]
@@ -134,6 +143,9 @@ with tempfile.TemporaryDirectory() as folder:
     profile["db_key_command"] = [shutil.which("openssl"), "pkeyutl", "-decrypt", "-inkey",
                                  str(rsa), "-in", str(wrapped), *oaep]
     with secure() as url:
+        resumed = sdk(url, "writer-v2", (root / "writer").read_text())
+        assert resumed.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
+        resumed.abort_multipart_upload(**session)
         denied(sdk(url, "reader", old).get_object, **obj)
         rotated = sdk(url, "reader", (root / "reader").read_text())
         assert rotated.get_object(**obj)["Body"].read() == payload
@@ -155,12 +167,15 @@ with tempfile.TemporaryDirectory() as folder:
     with start(plain) as (client, _, _):
         client.create_bucket(Bucket=obj["Bucket"])
         client.put_object(**obj, Body=payload)
+        legacy = dict(**obj, UploadId=client.create_multipart_upload(**obj)["UploadId"])
     env["CUTIE_DATA"] = str(root / "converted")
     command = [binary, "--encrypt-copy", plain / "cutie.db"]
     subprocess.run(command, env=env, check=True)
     assert subprocess.run(command, env=env, capture_output=True).returncode != 0
     with secure() as url:
         assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
+        denied(sdk(url, "writer-v2", (root / "writer").read_text()).list_parts, code=404, **legacy)
+        sdk(url, "admin", admin).abort_multipart_upload(**legacy)
     print("Restore, external key, key rotation and encrypted migration passed")
     # Re-encrypt the copy without changing the previous database or profile.
     previous_config = root / "previous.json"
@@ -176,7 +191,11 @@ with tempfile.TemporaryDirectory() as folder:
     with secure() as url:
         assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
     reject_start(dict(env, CUTIE_SECURITY_FILE=str(previous_config)))
-    print("Database key rotation passed")
+    events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+    writer_keys = {e["request"]["access_key_sha256"] for e in events
+                   if (e["request"] or {}).get("actor") == "writer" and e["status"] == 200}
+    assert writer_keys == {hashlib.sha256(key_id).hexdigest() for key_id in (b"writer", b"writer-v2")}
+    print("Database key rotation and writer credential audit passed")
     kms = boto3.client("kms", region_name="us-east-1", aws_access_key_id="test",
                        aws_secret_access_key=secrets.token_hex(32))
     with Stubber(kms) as stub:
