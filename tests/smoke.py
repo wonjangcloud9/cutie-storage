@@ -102,18 +102,21 @@ with tempfile.TemporaryDirectory() as directory:
         race = dict(**b, Key="race")
         expect("NoSuchKey", s3.put_object, **race, Body=b"missing", IfMatch=put["ETag"])
 
+        writers = ("aika", "risa", "kana", "emiru", "ayano", "nagisa", "miyu", "haruka")
+        assert all(f"var(--{name})" in html for name in writers)
+
         def compete(condition):
-            def claim(index):
+            def claim(writer):
                 try:
-                    body = bytes([index])
+                    body = f"{generation}/{writer}".encode()
                     s3.put_object(**race, Body=body, **condition)
                     return body
                 except ClientError as e:
                     assert e.response["ResponseMetadata"]["HTTPStatusCode"] == 412, e
                     assert e.response["Error"]["Code"] == "PreconditionFailed", e
-            with ThreadPoolExecutor(max_workers=4) as workers:
-                start = 10 if "IfMatch" in condition else 0
-                results = list(workers.map(claim, range(start, start+8)))
+            generation = "update" if "IfMatch" in condition else "create"
+            with ThreadPoolExecutor(max_workers=len(writers)) as workers:
+                results = list(workers.map(claim, writers))
             winners = [v for v in results if v is not None]
             assert len(winners) == 1, results
             result = s3.get_object(**race)
