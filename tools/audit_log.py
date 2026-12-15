@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import socket
 import stat
@@ -13,6 +14,7 @@ import sys
 import time
 
 LIMIT = 65536
+MAX_STREAMS = 16
 GENESIS = bytes(32)
 
 
@@ -72,34 +74,76 @@ def verify(stream, key, anchor, pairs=None):
 
 
 def messages(sock, acknowledge, stopped):
-    while not stopped():
-        try:
-            if not acknowledge:
+    if not acknowledge:
+        while not stopped():
+            try:
                 payload = sock.recv(LIMIT + 1)
-            else:
-                conn, _ = sock.accept()
-        except socket.timeout:
-            continue
-        if not acknowledge:
+            except socket.timeout:
+                continue
             yield payload, None
-            continue
-        with conn:
-            deadline = time.monotonic() + 1
-            data = bytearray()
-            while len(data) <= LIMIT:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                conn.settimeout(remaining)
-                try:
-                    part = conn.recv(LIMIT + 1 - len(data))
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not part:
-                    if data:
-                        yield bytes(data), conn
-                    break
-                data.extend(part)
+        return
+
+    # Multiplex incomplete frames, but keep a single ordered writer for the HMAC chain.
+    sock.setblocking(False)
+    pending = {}
+    with selectors.DefaultSelector() as selector:
+        selector.register(sock, selectors.EVENT_READ)
+        try:
+            while not stopped():
+                for key, _ in selector.select(0.1):
+                    conn = key.fileobj
+                    if conn is sock:
+                        try:
+                            peer, _ = sock.accept()
+                        except (BlockingIOError, ConnectionAbortedError):
+                            continue
+                        if len(pending) >= MAX_STREAMS:
+                            peer.close()
+                            continue
+                        peer.setblocking(False)
+                        pending[peer] = (time.monotonic() + 1, bytearray())
+                        selector.register(peer, selectors.EVENT_READ)
+                        continue
+                    deadline, data = pending[conn]
+                    try:
+                        chunk = conn.recv(LIMIT + 1 - len(data))
+                    except BlockingIOError:
+                        continue
+                    except ConnectionError:
+                        data.clear()
+                        chunk = b""
+                    data.extend(chunk)
+                    if chunk and len(data) <= LIMIT:
+                        continue
+                    selector.unregister(conn)
+                    del pending[conn]
+                    with conn:
+                        if not chunk and data and time.monotonic() < deadline:
+                            yield bytes(data), conn
+                now = time.monotonic()
+                for conn, (deadline, _) in list(pending.items()):
+                    if now >= deadline:
+                        selector.unregister(conn)
+                        del pending[conn]
+                        conn.close()
+        finally:
+            for conn in pending:
+                conn.close()
+
+
+def valid_event(payload):
+    if len(payload) > LIMIT or b"\n" in payload or b"\r" in payload:
+        return False
+    try:
+        event = json.loads(payload.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(event, dict):
+        return False
+    kind = event.get("event")
+    if kind == "audit_start":
+        return True
+    return kind in ("s3_authenticated", "s3", "console") and isinstance(event.get("id"), str)
 
 
 def collect(path, stream, key, sequence, previous, acknowledge):
@@ -119,16 +163,13 @@ def collect(path, stream, key, sequence, previous, acknowledge):
         try:
             path.chmod(0o660)
             if acknowledge:
-                sock.listen(16)
+                sock.listen(MAX_STREAMS)
             sock.settimeout(0.25)
             print("ready", flush=True)
             for payload, conn in messages(sock, acknowledge, lambda: stopping):
-                if len(payload) > LIMIT or b"\n" in payload or b"\r" in payload:
-                    raise ValueError("invalid datagram")
-                event = json.loads(payload)
-                if not isinstance(event, dict) or event.get("event") not in (
-                        "audit_start", "s3_authenticated", "s3", "console"):
-                    raise ValueError("invalid event")
+                if not valid_event(payload):
+                    print("invalid audit event discarded", file=sys.stderr)
+                    continue
                 sequence += 1
                 previous = mac(key, previous, sequence, payload)
                 line = previous.hex().encode() + b" " + payload + b"\n"
