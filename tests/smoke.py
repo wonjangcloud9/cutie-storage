@@ -2,6 +2,8 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import io
+import hashlib
 import os
 import secrets
 import socket
@@ -204,6 +206,62 @@ with tempfile.TemporaryDirectory() as directory:
         expect("EntityTooLarge", s3.put_object, **race, Body=bytes(limit+1))
         assert s3.head_object(**race)["ContentLength"] == limit
         s3.delete_object(**race)
+        # Managed SDK transfer above the single PUT ceiling.
+        big = dict(**b, Key="large.bin")
+        content = os.urandom(33 * 1024 * 1024 + 123)
+        s3.upload_fileobj(io.BytesIO(content), b["Bucket"], big["Key"],
+                          ExtraArgs={"Metadata": {"source":"managed"}})
+        head = s3.head_object(**big, ChecksumMode="ENABLED")
+        assert head["ContentLength"] == len(content) and head["Metadata"]["source"] == "managed"
+        assert head["ETag"].endswith('-5"'), head
+        assert s3.get_object(**big)["Body"].read() == content
+        assert s3.get_object(**big, Range="bytes=8388604-8388611")["Body"].read() == content[8388604:8388612]
+        s3.delete_object(**big)
+
+        # Preserve the old object until the complete transaction succeeds.
+        old = s3.put_object(**big, Body=b"original")
+        upload = s3.create_multipart_upload(**big, ContentType="text/plain", ChecksumAlgorithm="SHA256")
+        session = dict(**big, UploadId=upload["UploadId"])
+        assert s3.list_multipart_uploads(**b, Prefix="large")["Uploads"][0]["UploadId"] == session["UploadId"]
+        def send(number, body):
+            reply = s3.upload_part(**session, PartNumber=number, Body=body, ChecksumAlgorithm="SHA256")
+            return dict(PartNumber=number, ETag=reply["ETag"], ChecksumSHA256=reply["ChecksumSHA256"])
+        def finish(parts, **kwargs):
+            return s3.complete_multipart_upload(**session, MultipartUpload={"Parts": parts}, **kwargs)
+        tail = send(2, b"end")
+        small = send(1, b"small")
+        expect("EntityTooSmall", finish, parts=[small, tail])
+        first = send(1, content[:5*1024*1024])
+        expect("InvalidPart", finish, parts=[small, tail])
+        expect("InvalidPartOrder", finish, parts=[tail, first])
+        expect("PreconditionFailed", finish, parts=[first, tail], IfNoneMatch="*")
+        expect("NoSuchUpload", s3.abort_multipart_upload, **dict(session, Key="wrong"))
+        proc.kill()
+        proc.wait()
+        proc = start(restored)
+        assert s3.get_object(**big)["Body"].read() == b"original"
+        page = s3.list_parts(**session, MaxParts=1)
+        assert page["IsTruncated"] and page["Parts"][0]["ETag"] == first["ETag"]
+        assert s3.list_parts(**session, PartNumberMarker=page["NextPartNumberMarker"])["Parts"][0]["PartNumber"] == 2
+        # Fail after staging all bytes, then retry the same upload.
+        expect("BadDigest", finish, parts=[first, tail], ChecksumSHA256="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=-2")
+        assert s3.get_object(**big)["Body"].read() == b"original"
+        done = finish([first, tail], IfMatch=old["ETag"])
+        composite = hashlib.sha256(b"".join(base64.b64decode(p["ChecksumSHA256"]) for p in [first, tail]))
+        assert done["ChecksumSHA256"] == base64.b64encode(composite.digest()).decode() + "-2"
+        assert s3.head_object(**big, ChecksumMode="ENABLED")["ChecksumSHA256"] == done["ChecksumSHA256"]
+        assert done["ETag"].endswith('-2"')
+        assert s3.get_object(**big)["Body"].read() == content[:5*1024*1024] + b"end"
+        expect("NoSuchUpload", s3.list_parts, **session)
+        s3.delete_object(**big)
+        cancelled = s3.create_multipart_upload(**big)
+        session = dict(**big, UploadId=cancelled["UploadId"])
+        s3.upload_part(**session, PartNumber=1, Body=b"temporary")
+        s3.abort_multipart_upload(**session)
+        expect("NoSuchUpload", s3.list_parts, **session)
+        assert not s3.list_multipart_uploads(**b).get("Uploads")
+        with sqlite3.connect(restored/"cutie.db") as check:
+            assert check.execute("SELECT count(*) FROM upload_parts").fetchone() == (0,)
         for key in ["docs/one", "empty"]:
             s3.put_object(**b, Key=key, Body=b"")
         page = s3.list_objects_v2(**b, Delimiter="/", MaxKeys=1)
@@ -215,6 +273,9 @@ with tempfile.TemporaryDirectory() as directory:
         for key in keys + ["empty"]:
             s3.delete_object(**b, Key=key)
         expect("NoSuchKey", s3.get_object, **obj)
+        pending = s3.create_multipart_upload(**big)
+        expect("BucketNotEmpty", s3.delete_bucket, **b)
+        s3.abort_multipart_upload(**big, UploadId=pending["UploadId"])
         s3.delete_bucket(**b)
     finally:
         proc.terminate()

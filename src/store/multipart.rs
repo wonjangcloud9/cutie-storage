@@ -1,0 +1,470 @@
+use super::*;
+use rusqlite::TransactionBehavior;
+
+const MAX_OBJECT: i64 = 256 * 1024 * 1024;
+const MIN_PART: i64 = 5 * 1024 * 1024;
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS uploads(
+ id TEXT PRIMARY KEY, bucket TEXT NOT NULL REFERENCES buckets(name), key TEXT NOT NULL,
+ created INTEGER NOT NULL, mime TEXT, metadata TEXT NOT NULL, algorithm TEXT);
+CREATE INDEX IF NOT EXISTS uploads_by_key ON uploads(bucket,key,id);
+CREATE TABLE IF NOT EXISTS upload_parts(
+ upload TEXT NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+ number INTEGER NOT NULL, updated INTEGER NOT NULL, etag TEXT NOT NULL,
+ crc32 TEXT, sha256 TEXT, data BLOB NOT NULL, PRIMARY KEY(upload,number));";
+
+fn session(db: &Connection, id: &str, b: &str, k: &str) -> S3Result<Option<String>> {
+    db.query_row(
+        "SELECT algorithm FROM uploads WHERE id=? AND bucket=? AND key=?",
+        params![id, b, k],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| s3_error!(NoSuchUpload))
+}
+pub(super) async fn create_multipart_upload(
+    store: &Store,
+    r: S3Request<CreateMultipartUploadInput>,
+) -> S3Result<CreateMultipartUploadOutput> {
+    let i = r.input;
+    if i.checksum_algorithm
+        .as_ref()
+        .is_some_and(|a| !matches!(a.as_str(), "CRC32" | "SHA256"))
+        || i.checksum_type
+            .as_ref()
+            .is_some_and(|t| t.as_str() != "COMPOSITE")
+        || i.acl.is_some()
+        || i.server_side_encryption.is_some()
+        || i.sse_customer_algorithm.is_some()
+        || i.content_encoding.is_some()
+        || i.cache_control.is_some()
+        || i.content_disposition.is_some()
+        || i.tagging.is_some()
+        || i.storage_class
+            .as_ref()
+            .is_some_and(|c| c.as_str() != "STANDARD")
+        || i.content_language.is_some()
+        || i.expires.is_some()
+        || r.headers.keys().any(|k| {
+            [
+                "x-amz-grant-",
+                "x-amz-object-lock",
+                "x-amz-server-side-encryption",
+            ]
+            .iter()
+            .any(|p| k.as_str().starts_with(p))
+        })
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    store
+        .run(move |db| {
+            bucket(db, &i.bucket)?;
+            let id: String = db
+                .query_row(
+                    "INSERT INTO uploads
+ VALUES(lower(hex(randomblob(20))),?,?,unixepoch(),?,?,?) RETURNING id",
+                    params![
+                        i.bucket,
+                        i.key,
+                        i.content_type,
+                        serde_json::to_string(&i.metadata).map_err(internal)?,
+                        i.checksum_algorithm.as_ref().map(|a| a.as_str())
+                    ],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            Ok(CreateMultipartUploadOutput {
+                bucket: Some(i.bucket),
+                key: Some(i.key),
+                upload_id: Some(id),
+                checksum_algorithm: i.checksum_algorithm,
+                ..Default::default()
+            })
+        })
+        .await
+}
+
+pub(super) async fn upload_part(
+    store: &Store,
+    r: S3Request<UploadPartInput>,
+) -> S3Result<UploadPartOutput> {
+    let number = r.input.part_number;
+    if !(1..=10000).contains(&number) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    if r.input.sse_customer_algorithm.is_some() {
+        return Err(s3_error!(NotImplemented));
+    }
+    let id = r.input.upload_id.clone();
+    // Reuse PutObject's bounded body decoder and checksum validation.
+    let mut input = PutObjectInput::builder()
+        .bucket(r.input.bucket.clone())
+        .key(r.input.key.clone())
+        .build()
+        .map_err(internal)?;
+    let req = r.map_input(|p| {
+        input.body = p.body;
+        input.content_length = p.content_length;
+        input.content_md5 = p.content_md5;
+        input.checksum_crc32 = p.checksum_crc32;
+        input.checksum_sha256 = p.checksum_sha256;
+        input.checksum_algorithm = p.checksum_algorithm;
+        input
+    });
+    let (i, data, etag) = checked_body(req).await?;
+    store
+        .run(move |db| {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            let algorithm = session(&tx, &id, &i.bucket, &i.key)?;
+            if (i.checksum_crc32.is_some() && i.checksum_sha256.is_some())
+                || (algorithm.as_deref() == Some("CRC32") && i.checksum_crc32.is_none())
+                || (algorithm.as_deref() == Some("SHA256") && i.checksum_sha256.is_none())
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
+            let held: i64 = tx
+                .query_row(
+                    "SELECT coalesce(sum(length(data)),0) FROM upload_parts
+ WHERE upload=? AND number<>?",
+                    params![id, number],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if held + data.len() as i64 > MAX_OBJECT {
+                return Err(s3_error!(EntityTooLarge));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO upload_parts
+ VALUES(?,?,unixepoch(),?,?,?,?)",
+                params![id, number, etag, i.checksum_crc32, i.checksum_sha256, data],
+            )
+            .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(UploadPartOutput {
+                e_tag: Some(ETag::Strong(etag)),
+                checksum_crc32: i.checksum_crc32,
+                checksum_sha256: i.checksum_sha256,
+                ..Default::default()
+            })
+        })
+        .await
+}
+
+pub(super) async fn abort_multipart_upload(
+    store: &Store,
+    r: S3Request<AbortMultipartUploadInput>,
+) -> S3Result<AbortMultipartUploadOutput> {
+    let i = r.input;
+    if i.if_match_initiated_time.is_some() {
+        return Err(s3_error!(NotImplemented));
+    }
+    store
+        .run(move |db| {
+            if db
+                .execute(
+                    "DELETE FROM uploads WHERE id=? AND bucket=? AND key=?",
+                    params![i.upload_id, i.bucket, i.key],
+                )
+                .map_err(internal)?
+                == 0
+            {
+                return Err(s3_error!(NoSuchUpload));
+            }
+            Ok(Default::default())
+        })
+        .await
+}
+
+pub(super) async fn list_parts(
+    store: &Store,
+    r: S3Request<ListPartsInput>,
+) -> S3Result<ListPartsOutput> {
+    let i = r.input;
+    let marker = i.part_number_marker.unwrap_or(0);
+    let max = i.max_parts.unwrap_or(1000).min(1000);
+    if max < 0 || marker < 0 {
+        return Err(s3_error!(InvalidArgument));
+    }
+    store
+        .run(move |db| {
+            let algorithm = session(db, &i.upload_id, &i.bucket, &i.key)?;
+            let mut query = db
+                .prepare(
+                    "SELECT number,updated,etag,length(data),crc32,sha256 FROM upload_parts
+            WHERE upload=? AND number>? ORDER BY number LIMIT ?",
+                )
+                .map_err(internal)?;
+            let mut parts = query
+                .query_map(params![i.upload_id, marker, max + 1], |r| {
+                    Ok(Part {
+                        part_number: Some(r.get(0)?),
+                        last_modified: Some(time(r.get(1)?)),
+                        e_tag: Some(ETag::Strong(r.get(2)?)),
+                        size: Some(r.get(3)?),
+                        checksum_crc32: r.get(4)?,
+                        checksum_sha256: r.get(5)?,
+                        ..Default::default()
+                    })
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            let more = max > 0 && parts.len() > max as usize;
+            parts.truncate(max as usize);
+            Ok(ListPartsOutput {
+                bucket: Some(i.bucket),
+                key: Some(i.key),
+                upload_id: Some(i.upload_id),
+                part_number_marker: Some(marker),
+                next_part_number_marker: parts.last().filter(|_| more).and_then(|p| p.part_number),
+                max_parts: Some(max),
+                is_truncated: Some(more),
+                parts: Some(parts),
+                checksum_algorithm: algorithm.map(Into::into),
+                ..Default::default()
+            })
+        })
+        .await
+}
+
+pub(super) async fn list_multipart_uploads(
+    store: &Store,
+    r: S3Request<ListMultipartUploadsInput>,
+) -> S3Result<ListMultipartUploadsOutput> {
+    let i = r.input;
+    if i.delimiter.is_some() || i.encoding_type.is_some() {
+        return Err(s3_error!(NotImplemented));
+    }
+    let max = i.max_uploads.unwrap_or(1000).min(1000);
+    if max < 0 {
+        return Err(s3_error!(InvalidArgument));
+    }
+    store
+        .run(move |db| {
+            bucket(db, &i.bucket)?;
+            let mut query = db
+                .prepare(
+                    "SELECT key,id,created,algorithm FROM uploads WHERE bucket=?1
+          AND substr(key,1,length(?2))=?2 AND (key>?3 OR (key=?3 AND id>?4))
+          ORDER BY key,id LIMIT ?5",
+                )
+                .map_err(internal)?;
+            let mut items = query
+                .query_map(
+                    params![
+                        i.bucket,
+                        i.prefix.as_deref().unwrap_or(""),
+                        i.key_marker.as_deref().unwrap_or(""),
+                        i.upload_id_marker,
+                        max + 1
+                    ],
+                    |row| {
+                        Ok(MultipartUpload {
+                            key: Some(row.get(0)?),
+                            upload_id: Some(row.get(1)?),
+                            initiated: Some(time(row.get(2)?)),
+                            checksum_algorithm: row.get::<_, Option<String>>(3)?.map(Into::into),
+                            ..Default::default()
+                        })
+                    },
+                )
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            let more = max > 0 && items.len() > max as usize;
+            items.truncate(max as usize);
+            let last = items.last().filter(|_| more);
+            Ok(ListMultipartUploadsOutput {
+                bucket: Some(i.bucket),
+                prefix: i.prefix,
+                key_marker: i.key_marker,
+                upload_id_marker: i.upload_id_marker,
+                next_key_marker: last.and_then(|u| u.key.clone()),
+                next_upload_id_marker: last.and_then(|u| u.upload_id.clone()),
+                max_uploads: Some(max),
+                is_truncated: Some(more),
+                uploads: Some(items),
+                ..Default::default()
+            })
+        })
+        .await
+}
+
+pub(super) async fn complete_multipart_upload(
+    store: &Store,
+    r: S3Request<CompleteMultipartUploadInput>,
+) -> S3Result<CompleteMultipartUploadOutput> {
+    let i = r.input;
+    if i.sse_customer_algorithm.is_some()
+        || i.checksum_type
+            .as_ref()
+            .is_some_and(|t| t.as_str() != "COMPOSITE")
+        || r.headers.keys().any(|h| {
+            h.as_str().starts_with("x-amz-checksum-")
+                && !matches!(
+                    h.as_str(),
+                    "x-amz-checksum-crc32" | "x-amz-checksum-sha256" | "x-amz-checksum-type"
+                )
+        })
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    let parts = i
+        .multipart_upload
+        .and_then(|m| m.parts)
+        .filter(|p| !p.is_empty() && p.len() <= 10000)
+        .ok_or_else(|| s3_error!(MalformedXML))?;
+    store
+        .run(move |db| {
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key)?;
+            check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+            let mut total = 0i64;
+            let mut previous = 0;
+            let count = parts.len();
+            for (idx, p) in parts.iter().enumerate() {
+                let number = p.part_number.ok_or_else(|| s3_error!(InvalidPart))?;
+                if number <= previous || (algorithm.is_some() && number != idx as i32 + 1) {
+                    return Err(s3_error!(InvalidPartOrder));
+                }
+                previous = number;
+                let (tag, size, crc, sha) = tx
+                    .query_row(
+                        "SELECT etag,length(data),crc32,sha256 FROM upload_parts
+ WHERE upload=? AND number=?",
+                        params![i.upload_id, number],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(internal)?
+                    .ok_or_else(|| s3_error!(InvalidPart))?;
+                if p.e_tag.as_ref() != Some(&ETag::Strong(tag))
+                    || (p.checksum_crc32.is_some() && p.checksum_crc32 != crc)
+                    || (p.checksum_sha256.is_some() && p.checksum_sha256 != sha)
+                {
+                    return Err(s3_error!(InvalidPart));
+                }
+                if p.checksum_crc32c.is_some()
+                    || p.checksum_crc64nvme.is_some()
+                    || p.checksum_sha1.is_some()
+                    || p.checksum_md5.is_some()
+                    || p.checksum_sha512.is_some()
+                    || p.checksum_xxhash128.is_some()
+                    || p.checksum_xxhash3.is_some()
+                    || p.checksum_xxhash64.is_some()
+                {
+                    return Err(s3_error!(NotImplemented));
+                }
+                if idx + 1 < count && size < MIN_PART {
+                    return Err(s3_error!(EntityTooSmall));
+                }
+                total += size;
+            }
+            if total > MAX_OBJECT {
+                return Err(s3_error!(EntityTooLarge));
+            }
+            if i.mpu_object_size.is_some_and(|expected| expected != total) {
+                return Err(s3_error!(InvalidRequest));
+            }
+
+            // No reader can see the placeholder or a partially assembled object.
+            tx.execute(
+                "INSERT OR REPLACE INTO objects(bucket,key,updated,etag,mime,metadata,data)
+              SELECT bucket,key,unixepoch(),'',mime,metadata,zeroblob(?) FROM uploads WHERE id=?",
+                params![total, i.upload_id],
+            )
+            .map_err(internal)?;
+            let rowid = tx.last_insert_rowid();
+            let mut tags = Md5::new();
+            let mut checksums = Vec::new();
+            {
+                let mut blob = tx
+                    .blob_open("main", "objects", "data", rowid, false)
+                    .map_err(internal)?;
+                let mut offset = 0;
+                let mut fetch = tx
+                    .prepare(
+                        "SELECT data FROM upload_parts
+ WHERE upload=? AND number=?",
+                    )
+                    .map_err(internal)?;
+                for part in parts {
+                    let data: Vec<u8> = fetch
+                        .query_row(params![i.upload_id, part.part_number], |row| row.get(0))
+                        .map_err(internal)?;
+                    let md5 = Md5::digest(&data);
+                    if part.e_tag != Some(ETag::Strong(format!("{md5:x}"))) {
+                        return Err(s3_error!(BadDigest));
+                    }
+                    tags.update(md5);
+                    match algorithm.as_deref() {
+                        Some("CRC32") => checksums.extend(crc32fast::hash(&data).to_be_bytes()),
+                        Some("SHA256") => checksums.extend(sha2::Sha256::digest(&data)),
+                        _ => {}
+                    }
+                    if !data.is_empty() {
+                        blob.write_at(&data, offset).map_err(internal)?
+                    }
+                    offset += data.len();
+                }
+                blob.close().map_err(internal)?;
+            }
+            let tag = format!("{:x}-{count}", tags.finalize());
+            let crc = (algorithm.as_deref() == Some("CRC32")).then(|| {
+                format!(
+                    "{}-{count}",
+                    STANDARD.encode(crc32fast::hash(&checksums).to_be_bytes())
+                )
+            });
+            let sha = (algorithm.as_deref() == Some("SHA256")).then(|| {
+                format!(
+                    "{}-{count}",
+                    STANDARD.encode(sha2::Sha256::digest(&checksums))
+                )
+            });
+            if (i.checksum_crc32.is_some() && i.checksum_crc32 != crc)
+                || (i.checksum_sha256.is_some() && i.checksum_sha256 != sha)
+            {
+                return Err(s3_error!(BadDigest));
+            }
+            tx.execute(
+                "UPDATE objects SET etag=? WHERE rowid=?",
+                params![tag, rowid],
+            )
+            .map_err(internal)?;
+            if algorithm.is_some() {
+                tx.execute(
+                    "INSERT INTO object_checksums(bucket,key,crc32,sha256)
+ VALUES(?,?,?,?)",
+                    params![i.bucket, i.key, crc, sha],
+                )
+                .map_err(internal)?;
+            }
+            tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
+                .map_err(internal)?;
+            tx.commit().map_err(internal)?;
+            Ok(CompleteMultipartUploadOutput {
+                bucket: Some(i.bucket),
+                key: Some(i.key),
+                e_tag: Some(ETag::Strong(tag)),
+                checksum_crc32: crc,
+                checksum_sha256: sha,
+                checksum_type: algorithm.map(|_| ChecksumType::from_static("COMPOSITE")),
+                ..Default::default()
+            })
+        })
+        .await
+}

@@ -6,7 +6,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
-객체당 최대 32 MiB이며, 저장소 전체에 권한을 가진 키 한 쌍을 사용합니다.
+단일 PUT은 최대 32 MiB, 멀티파트 업로드는 최대 256 MiB이며, 저장소 전체에 권한을 가진 키 한 쌍을 사용합니다.
 운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
@@ -80,22 +80,41 @@ curl -fsS http://127.0.0.1:9000/_health
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, ListBuckets, DeleteBucket |
 | 객체 | PutObject, GetObject, HeadObject, DeleteObject, 단일 Range 읽기 |
+| 멀티파트 | CreateMultipartUpload, UploadPart, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
 | 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
 
 PutObject에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 기존 객체를 교체합니다.
 
-길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다. 메모리 사용량과 객체 크기 제한은 그대로입니다.
+길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
-멀티파트, 길이를 알 수 없는 스트림, 다른 트레일러 알고리즘, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. SDK의 자동 멀티파트 업로드 대신 단일 PutObject를 사용하세요. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+UploadPartCopy, 길이를 알 수 없는 스트림, 다른 트레일러 알고리즘, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
+
+## 멀티파트 업로드
+
+위 Python 예제에서 만든 클라이언트와 버킷을 사용합니다. boto3는 설정한 임계값을 넘긴 파일을 자동으로 분할하고 전송을 마치면 객체를 완성합니다.
+
+```python
+from boto3.s3.transfer import TransferConfig
+
+mib = 1024 * 1024
+config = TransferConfig(multipart_threshold=8*mib, multipart_chunksize=8*mib, max_concurrency=4)
+s3.upload_file("archive.zip", bucket, "backup/archive.zip", Config=config)
+```
+
+- 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 256 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
+- 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. CRC32 또는 SHA256 합성 체크섬을 지정하면 1부터 연속 번호를 사용하세요. 전체 파일 해시와 합성 체크섬은 계산 방식이 다릅니다. FULL_OBJECT는 지원하지 않습니다.
+- 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 실패한 완료 요청은 파트를 남겨 재시도할 수 있습니다. 완료 응답이 유실된 경우 HEAD로 결과를 확인하세요.
+- 미완료 업로드는 자동 만료되지 않습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.
+- 조립 시 파트와 완성 객체, 기존 객체의 롤백 저널을 위한 여유 공간을 확보하세요. 콘솔의 사용량에는 미완료 파트가 포함되지 않습니다. 용량 경계 검사는 임시 공간 1 GiB 이상을 확보하고 릴리스 빌드 후 `.venv/bin/python tests/multipart_limit.py`로 실행합니다.
 
 ## 운영과 복구
 
 - 기본 바인딩은 루프백입니다. HTTP 평문이므로 외부에 직접 공개하지 마세요. 원격 사용 시 TLS 프록시 뒤에 두고 Host, 경로와 쿼리를 유지하세요. 콘솔은 관리망에서만 허용하세요. 서명 URL을 로그에 남기지 마세요.
 - 키는 `CUTIE_ACCESS_KEY`(영문·숫자·하이픈·밑줄 3자 이상), `CUTIE_SECRET_KEY`(공백 없는 인쇄 가능 ASCII 24자 이상)입니다. 교체 후 재시작하면 기존 키로 서명한 URL도 무효가 됩니다. 데이터 디렉터리와 백업에 OS 접근 제한과 디스크 암호화를 적용하세요.
-- SQLite의 기본 롤백 저널과 synchronous=FULL을 사용합니다. 객체 하나를 메모리에 올리며 Range 조회도 원본 전체를 읽습니다. 최대 동시 연결 8개, 연결당 120초, 연결당 요청 1회입니다. DB 접근은 직렬화됩니다. 디스크 여유 공간과 메모리를 모니터링하세요.
+- SQLite의 기본 롤백 저널과 synchronous=FULL을 사용합니다. 멀티파트 조립은 한 파트씩 처리합니다. GET은 요청한 범위를 메모리에 올리므로 전체 다운로드는 연결당 최대 256 MiB 본문 버퍼가 필요합니다. 최대 동시 연결 8개, 연결당 120초, 연결당 요청 1회입니다. DB 접근은 직렬화됩니다. 디스크 여유 공간과 메모리를 모니터링하세요.
 - 백업은 별도 디스크의 새 경로에 보관하세요. 실행 중 DB 파일만 복사하면 일관성이 깨질 수 있습니다. 아래는 SQLite CLI를 사용하는 바이너리 배포 예입니다.
 
 ```sh
@@ -111,7 +130,7 @@ test -f data/cutie.db && sqlite3 data/cutie.db ".backup '$backup'" &&
 | 증상 | 확인할 항목 |
 | --- | --- |
 | 서명 오류 | 서버 시각, 키, 프록시 Host, URL 인코딩 및 경로 방식 |
-| 501 | 자동 멀티파트, 지원하지 않는 헤더·작업 |
+| 501 | 체크섬 종류, 지원하지 않는 헤더·작업 |
 | 재기동 후 빈 목록 | 실행 폴더, CUTIE_DATA, Compose 프로젝트 이름과 연결된 볼륨 |
 | 쓰기 실패 | 여유 공간, 디렉터리 쓰기 권한, 컨테이너 UID 10001, 서버 표준 오류 |
 

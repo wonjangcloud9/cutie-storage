@@ -70,6 +70,28 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.equal((await s3.headObject(obj)).ChecksumSHA256, undefined);
     await s3.deleteObject(obj);
   });
+  await t.test("multipart completion and cancellation", async () => {
+    const obj = { Bucket, Key: "multi.bin" };
+    const { UploadId } = await s3.createMultipartUpload({ ...obj, ChecksumAlgorithm: "CRC32" });
+    const session = { ...obj, UploadId };
+    const data = [randomBytes(5 * 1024 * 1024), Buffer.from("end")];
+    const Parts = await Promise.all(data.map(async (Body, index) => {
+      const PartNumber = index + 1;
+      const { ETag, ChecksumCRC32 } = await s3.uploadPart({ ...session, Body, PartNumber });
+      return { PartNumber, ETag, ChecksumCRC32 };
+    }));
+    assert.equal((await s3.listParts(session)).Parts.length, 2);
+    const completed = await s3.completeMultipartUpload({ ...session, MultipartUpload: { Parts } });
+    assert.match(completed.ETag, /-2"$/);
+    const result = await s3.getObject({ ...obj, ChecksumMode: "ENABLED" });
+    assert.equal(result.ChecksumType, "COMPOSITE");
+    assert.deepEqual(Buffer.from(await result.Body.transformToByteArray()), Buffer.concat(data));
+    await s3.deleteObject(obj);
+    const attempt = await s3.createMultipartUpload(obj);
+    const pending = await s3.listMultipartUploads({ Bucket });
+    assert.equal(pending.Uploads[0].UploadId, attempt.UploadId);
+    await s3.abortMultipartUpload({ ...obj, UploadId: attempt.UploadId });
+  });
   assert.equal((await s3.listObjectsV2({ Bucket })).KeyCount, 0);
   await s3.deleteBucket({ Bucket });
 });

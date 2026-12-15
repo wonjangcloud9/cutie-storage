@@ -11,6 +11,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod multipart;
+
 pub const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -48,6 +50,7 @@ impl Store {
             PRIMARY KEY(bucket,key),
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
+        db.execute_batch(multipart::SCHEMA)?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
     pub async fn run<T: Send + 'static>(
@@ -69,12 +72,12 @@ impl Store {
     ) -> S3Result<GetObjectOutput> {
         self.run(move |db| {
             bucket(db, &b)?;
-            let (updated, etag, mime, metadata, size, data, crc32, sha256) = db
+            let (updated, etag, mime, metadata, size, rowid, crc32, sha256) = db
                 .query_row(
-                    "SELECT updated,etag,mime,metadata,length(data),CASE WHEN ?3 THEN data END, crc32, sha256
+                    "SELECT updated,etag,mime,metadata,length(data),objects.rowid, crc32, sha256
  FROM objects LEFT JOIN object_checksums USING(bucket,key)
  WHERE bucket=?1 AND key=?2",
-                    params![b, k, body],
+                    params![b, k],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -82,7 +85,7 @@ impl Store {
                             r.get::<_, Option<String>>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
-                            r.get::<_, Option<Vec<u8>>>(5)?,
+                            r.get::<_, i64>(5)?,
                             r.get::<_, Option<String>>(6)?,
                             r.get::<_, Option<String>>(7)?,
                         ))
@@ -99,13 +102,24 @@ impl Store {
             let include_checksum = checksum_mode && range.is_none();
             let content_range =
                 range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end.saturating_sub(1)));
+            let payload = if body {
+                let mut bytes = vec![0; (span.end - span.start) as usize];
+                if !bytes.is_empty() {
+                    let blob = db
+                        .blob_open("main", "objects", "data", rowid, true)
+                        .map_err(internal)?;
+                    blob.read_at_exact(&mut bytes, span.start as usize)
+                        .map_err(internal)?;
+                }
+                Some(StreamingBlob::from_bytes(bytes.into()))
+            } else {
+                None
+            };
+            let composite =
+                include_checksum && etag.contains('-') && (crc32.is_some() || sha256.is_some());
             Ok(GetObjectOutput {
-                body: data.map(|data| {
-                    StreamingBlob::from_bytes(
-                        hyper::body::Bytes::from(data)
-                            .slice(span.start as usize..span.end as usize),
-                    )
-                }),
+                body: payload,
+                checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
                 content_length: Some((span.end - span.start) as i64),
                 content_range,
                 checksum_crc32: crc32.filter(|_| include_checksum),
@@ -123,6 +137,50 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn create_multipart_upload(
+        &self,
+        r: S3Request<CreateMultipartUploadInput>,
+    ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        multipart::create_multipart_upload(self, r)
+            .await
+            .map(S3Response::new)
+    }
+    async fn upload_part(
+        &self,
+        r: S3Request<UploadPartInput>,
+    ) -> S3Result<S3Response<UploadPartOutput>> {
+        multipart::upload_part(self, r).await.map(S3Response::new)
+    }
+    async fn abort_multipart_upload(
+        &self,
+        r: S3Request<AbortMultipartUploadInput>,
+    ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
+        multipart::abort_multipart_upload(self, r)
+            .await
+            .map(S3Response::new)
+    }
+    async fn complete_multipart_upload(
+        &self,
+        r: S3Request<CompleteMultipartUploadInput>,
+    ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
+        multipart::complete_multipart_upload(self, r)
+            .await
+            .map(S3Response::new)
+    }
+    async fn list_parts(
+        &self,
+        r: S3Request<ListPartsInput>,
+    ) -> S3Result<S3Response<ListPartsOutput>> {
+        multipart::list_parts(self, r).await.map(S3Response::new)
+    }
+    async fn list_multipart_uploads(
+        &self,
+        r: S3Request<ListMultipartUploadsInput>,
+    ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+        multipart::list_multipart_uploads(self, r)
+            .await
+            .map(S3Response::new)
+    }
     async fn create_bucket(
         &self,
         r: S3Request<CreateBucketInput>,
@@ -163,7 +221,7 @@ impl S3 for Store {
  FROM buckets
  WHERE name=?1 AND NOT EXISTS(SELECT 1
  FROM objects
- WHERE bucket=?1)",
+ WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [b],
                 )
                 .map_err(internal)?
@@ -205,131 +263,14 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
-        let mut i = r.input;
-        let trailer = r
-            .headers
-            .get("x-amz-trailer")
-            .map(|v| v.to_str())
-            .transpose()
-            .map_err(|_| s3_error!(InvalidRequest))?;
-        if let Some(name) = trailer {
-            if !matches!(name, "x-amz-checksum-crc32" | "x-amz-checksum-sha256") {
-                return Err(s3_error!(NotImplemented));
-            }
-            if r.trailing_headers.is_none()
-                || i.checksum_crc32.is_some()
-                || i.checksum_sha256.is_some()
-            {
-                return Err(s3_error!(InvalidRequest));
-            }
-        }
-        if i.content_length.unwrap_or(0) > LIMIT as i64 {
-            return Err(s3_error!(EntityTooLarge));
-        }
-        if (i.if_match.is_some() && i.if_none_match.is_some())
-            || matches!(i.if_none_match, Some(ETagCondition::ETag(_)))
-        {
-            return Err(s3_error!(InvalidRequest));
-        }
-        if i.server_side_encryption.is_some()
-            || i.sse_customer_algorithm.is_some()
-            || i.tagging.is_some()
-            || i.acl.is_some()
-            || (i.content_encoding.is_some()
-                && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
-            || i.content_disposition.is_some()
-            || i.cache_control.is_some()
-            || i.write_offset_bytes.is_some()
-            || r.headers.keys().any(|k| {
-                let h = k.as_str();
-                h.starts_with("x-amz-object-lock")
-                    || h.starts_with("x-amz-grant-")
-                    || (h.starts_with("x-amz-checksum-")
-                        && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
-            })
-        {
-            return Err(s3_error!(NotImplemented));
-        }
-        let mut data = Vec::new();
-        if let Some(mut stream) = i.body {
-            while let Some(part) = stream
-                .try_next()
-                .await
-                .map_err(|_| s3_error!(IncompleteBody))?
-            {
-                if data.len() + part.len() > LIMIT {
-                    return Err(s3_error!(EntityTooLarge));
-                }
-                data.extend_from_slice(&part)
-            }
-        }
-        if i.content_length.is_some_and(|n| n != data.len() as i64) {
-            return Err(s3_error!(IncompleteBody));
-        }
-        // The decoder exposes trailers only after the entire body has been consumed.
-        if let Some(name) = trailer {
-            let headers = r
-                .trailing_headers
-                .and_then(|handle| handle.take())
-                .ok_or_else(|| s3_error!(BadDigest))?;
-            let value = headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| s3_error!(BadDigest))?
-                .to_owned();
-            if name == "x-amz-checksum-crc32" {
-                i.checksum_crc32 = Some(value);
-            } else {
-                i.checksum_sha256 = Some(value);
-            }
-        }
-        let md5 = Md5::digest(&data);
-        let sha = sha2::Sha256::digest(&data);
-        if i.content_md5.is_some_and(|v| v != STANDARD.encode(md5))
-            || i.checksum_crc32
-                .as_ref()
-                .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
-            || i.checksum_sha256
-                .as_ref()
-                .is_some_and(|v| v != &STANDARD.encode(sha))
-        {
-            return Err(s3_error!(BadDigest));
-        }
-        if let Some(h) = r.headers.get("x-amz-content-sha256")
-            && trailer.is_none()
-            && h != "UNSIGNED-PAYLOAD"
-            && h.as_bytes() != format!("{sha:x}").as_bytes()
-        {
-            return Err(s3_error!(BadDigest));
-        }
-        let etag = format!("{md5:x}");
+        let (i, data, etag) = checked_body(r).await?;
         self.run(move |db| {
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(internal)?;
             bucket(&tx, &i.bucket)?;
-            if i.if_none_match.is_some() || i.if_match.is_some() {
-                let current: Option<String> = tx
-                    .query_row(
-                        "SELECT etag FROM objects WHERE bucket=? AND key=?",
-                        params![i.bucket, i.key],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(internal)?;
-                if i.if_none_match.is_some() && current.is_some() {
-                    return Err(s3_error!(PreconditionFailed));
-                }
-                if let Some(condition) = i.if_match {
-                    let tag = current.ok_or_else(|| s3_error!(NoSuchKey))?;
-                    if let ETagCondition::ETag(expected) = condition
-                        && !ETag::Strong(tag).strong_cmp(&expected)
-                    {
-                        return Err(s3_error!(PreconditionFailed));
-                    }
-                }
-            }
+            check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             tx.execute(
                 "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
                 params![
@@ -396,6 +337,7 @@ impl S3 for Store {
             .await?;
         Ok(S3Response::new(HeadObjectOutput {
             content_length: o.content_length,
+            checksum_type: o.checksum_type,
             checksum_crc32: o.checksum_crc32,
             checksum_sha256: o.checksum_sha256,
             content_type: o.content_type,
@@ -525,3 +467,139 @@ const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~')
     .remove(b'.');
+async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput, Vec<u8>, String)> {
+    let mut i = r.input;
+    let trailer = r
+        .headers
+        .get("x-amz-trailer")
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| s3_error!(InvalidRequest))?;
+    if let Some(name) = trailer {
+        if !matches!(name, "x-amz-checksum-crc32" | "x-amz-checksum-sha256") {
+            return Err(s3_error!(NotImplemented));
+        }
+        if r.trailing_headers.is_none() || i.checksum_crc32.is_some() || i.checksum_sha256.is_some()
+        {
+            return Err(s3_error!(InvalidRequest));
+        }
+    }
+    if i.content_length.unwrap_or(0) > LIMIT as i64 {
+        return Err(s3_error!(EntityTooLarge));
+    }
+    if (i.if_match.is_some() && i.if_none_match.is_some())
+        || matches!(i.if_none_match, Some(ETagCondition::ETag(_)))
+    {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if i.server_side_encryption.is_some()
+        || i.sse_customer_algorithm.is_some()
+        || i.tagging.is_some()
+        || i.acl.is_some()
+        || (i.content_encoding.is_some()
+            && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
+        || i.content_disposition.is_some()
+        || i.cache_control.is_some()
+        || i.write_offset_bytes.is_some()
+        || r.headers.keys().any(|k| {
+            let h = k.as_str();
+            h.starts_with("x-amz-object-lock")
+                || h.starts_with("x-amz-grant-")
+                || (h.starts_with("x-amz-checksum-")
+                    && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
+        })
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    let mut data = Vec::new();
+    if let Some(mut stream) = i.body.take() {
+        while let Some(part) = stream
+            .try_next()
+            .await
+            .map_err(|_| s3_error!(IncompleteBody))?
+        {
+            if data.len() + part.len() > LIMIT {
+                return Err(s3_error!(EntityTooLarge));
+            }
+            data.extend_from_slice(&part)
+        }
+    }
+    if i.content_length.is_some_and(|n| n != data.len() as i64) {
+        return Err(s3_error!(IncompleteBody));
+    }
+    // The decoder exposes trailers only after the entire body has been consumed.
+    if let Some(name) = trailer {
+        let headers = r
+            .trailing_headers
+            .and_then(|handle| handle.take())
+            .ok_or_else(|| s3_error!(BadDigest))?;
+        let value = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| s3_error!(BadDigest))?
+            .to_owned();
+        if name == "x-amz-checksum-crc32" {
+            i.checksum_crc32 = Some(value);
+        } else {
+            i.checksum_sha256 = Some(value);
+        }
+    }
+    let md5 = Md5::digest(&data);
+    let sha = sha2::Sha256::digest(&data);
+    if i.content_md5
+        .as_ref()
+        .is_some_and(|v| v != &STANDARD.encode(md5))
+        || i.checksum_crc32
+            .as_ref()
+            .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
+        || i.checksum_sha256
+            .as_ref()
+            .is_some_and(|v| v != &STANDARD.encode(sha))
+    {
+        return Err(s3_error!(BadDigest));
+    }
+    if let Some(h) = r.headers.get("x-amz-content-sha256")
+        && trailer.is_none()
+        && h != "UNSIGNED-PAYLOAD"
+        && h.as_bytes() != format!("{sha:x}").as_bytes()
+    {
+        return Err(s3_error!(BadDigest));
+    }
+    let etag = format!("{md5:x}");
+    Ok((i, data, etag))
+}
+fn check_write(
+    tx: &Connection,
+    bucket: &str,
+    key: &str,
+    if_match: Option<ETagCondition>,
+    if_none_match: Option<ETagCondition>,
+) -> S3Result<()> {
+    if (if_match.is_some() && if_none_match.is_some())
+        || matches!(if_none_match, Some(ETagCondition::ETag(_)))
+    {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if if_none_match.is_some() || if_match.is_some() {
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT etag FROM objects WHERE bucket=? AND key=?",
+                params![bucket, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if if_none_match.is_some() && current.is_some() {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        if let Some(condition) = if_match {
+            let tag = current.ok_or_else(|| s3_error!(NoSuchKey))?;
+            if let ETagCondition::ETag(expected) = condition
+                && !ETag::Strong(tag).strong_cmp(&expected)
+            {
+                return Err(s3_error!(PreconditionFailed));
+            }
+        }
+    }
+    Ok(())
+}
