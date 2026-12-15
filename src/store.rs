@@ -82,6 +82,26 @@ impl Store {
         name.into()
     }
 
+    // Readers pin one WAL snapshot without holding the serialized writer.
+    pub async fn snapshot<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(Connection) -> S3Result<T> + Send + 'static,
+    ) -> S3Result<T> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = Connection::open_with_flags(
+                path.as_ref(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(internal)?;
+            db.execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED")
+                .map_err(internal)?;
+            f(db)
+        })
+        .await
+        .map_err(internal)?
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,

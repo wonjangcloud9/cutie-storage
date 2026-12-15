@@ -146,6 +146,8 @@ console.log((await upload.done()).ETag);
 
 ### 미완료 업로드 점검
 
+콘솔과 ListMultipartUploads는 요청마다 읽기 전용 스냅샷을 사용합니다. 여러 페이지를 조회하는 사이에 목록이 바뀔 수 있습니다. 다음 페이지에는 응답의 NextKeyMarker와 NextUploadIdMarker를 함께 보내세요. 같은 키의 업로드는 ID 순으로 표시되므로 가장 오래된 작업을 찾을 때는 Initiated를 확인하세요.
+
 콘솔의 **Incomplete uploads**에서 전체 건수와 저장된 파트의 합계를 확인하세요. 최근 파트가 저장된 시각이 오래된 순으로 최대 50건을 표시합니다. 파트가 없으면 시작 시각으로 정렬합니다. Age는 시작 후 경과 시간이고 Last part는 마지막으로 저장된 파트의 UTC 시각입니다. 전송 중인 파트는 아직 집계되지 않습니다.
 
 1. 버킷, 전체 키와 펼친 Upload ID를 함께 확인하세요. 같은 키에 여러 업로드가 있을 수 있습니다. 50건을 넘으면 SDK의 ListMultipartUploads 페이지를 모두 조회하세요.

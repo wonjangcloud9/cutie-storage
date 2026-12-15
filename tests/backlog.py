@@ -1,0 +1,63 @@
+"""Measure real HTTP requests on a private synthetic backlog without timing gates."""
+from pathlib import Path
+import sqlite3
+from statistics import median
+import tempfile
+from time import perf_counter
+from urllib.request import urlopen
+
+from local_store import start
+
+bucket = "backlog"
+prefix = "한글/%_/"
+count = 20000
+
+
+def measure(label, operation):
+    operation()
+    samples = []
+    for _ in range(9):
+        before = perf_counter()
+        result = operation()
+        samples.append(1000 * (perf_counter() - before))
+    print(f"{label}: median {median(samples):.2f} ms, max {max(samples):.2f} ms")
+    return result
+
+
+with tempfile.TemporaryDirectory() as folder:
+    with start(folder) as (client, _, _):
+        client.create_bucket(Bucket=bucket)
+    # Seed only while stopped. Four uploads per key force page breaks inside keys.
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executemany("INSERT INTO uploads(id,bucket,key,created,metadata) VALUES(?,?,?,?,'null')",
+                       ((f"{i:040x}", bucket, f"{i//4:06d}" if i < count-12 else prefix + str(i//4),
+                         1700000000 + i) for i in range(count)))
+        db.execute("""INSERT INTO upload_parts(upload,number,updated,etag,data)
+                      SELECT id,1,created,'test',zeroblob(32) FROM uploads""")
+    with start(folder) as (client, _, request):
+        def page(**kwargs):
+            return client.list_multipart_uploads(Bucket=bucket, MaxUploads=5, **kwargs)
+
+        html = measure("Console", lambda: urlopen(request, timeout=10).read().decode())
+        assert "Total: 20000 · 625.0 KiB in stored parts" in html
+        assert html.count("<summary>Upload ID</summary>") == 50
+        assert f"<code>{49:040x}</code>" in html and f"<code>{50:040x}</code>" not in html
+        first = measure("First page", page)
+        assert first["IsTruncated"] and len(first["Uploads"]) == 5
+        result = measure("Late prefix", lambda: page(Prefix=prefix))
+        ids = [u["UploadId"] for u in result["Uploads"]]
+        marker = dict(KeyMarker=result["NextKeyMarker"], UploadIdMarker=result["NextUploadIdMarker"])
+        result = measure("Continuation", lambda: page(Prefix=prefix, **marker))
+        ids.extend(u["UploadId"] for u in result["Uploads"])
+        assert result["IsTruncated"]
+        result = page(Prefix=prefix, KeyMarker=result["NextKeyMarker"],
+                      UploadIdMarker=result["NextUploadIdMarker"])
+        ids.extend(u["UploadId"] for u in result["Uploads"])
+        assert not result["IsTruncated"] and ids == [f"{i:040x}" for i in range(count-12, count)]
+        assert page(KeyMarker=prefix + "4997")["Uploads"][0]["Key"] == prefix + "4998"
+        assert not page(Prefix="missing/").get("Uploads")
+        exact = page(Prefix=prefix + "4997", KeyMarker="000001")
+        assert not exact["IsTruncated"] and len(exact["Uploads"]) == 4
+        assert not page(Prefix="000001", KeyMarker="000002").get("Uploads")
+        assert not page(Prefix=prefix, KeyMarker=prefix + "4999").get("Uploads")

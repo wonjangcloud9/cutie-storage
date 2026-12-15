@@ -58,16 +58,7 @@ impl Store {
         checksum_mode: bool,
         conditions: Conditions,
     ) -> S3Result<GetObjectOutput> {
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            // Pin one SQLite snapshot for both the response headers and all body bytes.
-            let db = Connection::open_with_flags(
-                path.as_ref(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(internal)?;
-            db.execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED")
-                .map_err(internal)?;
+        self.snapshot(move |db| {
             bucket(&db, &b)?;
             let (updated, etag, mime, metadata, size, rowid, crc32, sha256) = db
                 .query_row(
@@ -131,7 +122,6 @@ impl Store {
             })
         })
         .await
-        .map_err(internal)?
     }
 }
 

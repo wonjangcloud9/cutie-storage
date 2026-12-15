@@ -1,42 +1,18 @@
 """Check read snapshots, RSS and automatic WAL reuse on Linux/macOS."""
-import base64
 import hashlib
 import os
 from pathlib import Path
-import secrets
 import sqlite3
 import statistics
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
-import boto3
-from botocore.config import Config
+from local_store import start
 
 obj = dict(Bucket="downloads", Key="sample.bin")
 mib = 1024 * 1024
-binary = Path(os.environ.get("CUTIE_BIN", "target/release/cutie-storage")).resolve()
-
-
-@contextmanager
-def start(folder):
-    secret = secrets.token_hex(32)
-    env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
-               CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
-    proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
-    try:
-        address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]
-        client = boto3.client("s3", region_name="us-east-1", endpoint_url="http://" + address,
-                              aws_access_key_id="test", aws_secret_access_key=secret,
-                              config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
-        token = base64.b64encode(f"test:{secret}".encode()).decode()
-        console = Request(f"http://{address}/_cutie/", headers={"Authorization": "Basic " + token})
-        yield client, proc, console
-    finally:
-        proc.terminate()
-        proc.wait(timeout=12)
 
 
 def rss(pid):

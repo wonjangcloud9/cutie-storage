@@ -244,37 +244,43 @@ pub(super) async fn list_multipart_uploads(
         return Err(s3_error!(InvalidArgument));
     }
     store
-        .run(move |db| {
-            bucket(db, &i.bucket)?;
+        .snapshot(move |db| {
+            bucket(&db, &i.bucket)?;
+            let prefix = i.prefix.as_deref().unwrap_or("");
+            // A bare key marker skips all uploads for that key. An empty ID
+            // starts before every real upload at the prefix itself.
+            let (key, id) = match i.key_marker.as_deref() {
+                Some(marker) if marker >= prefix => (marker, i.upload_id_marker.as_deref()),
+                _ => (prefix, Some("")),
+            };
             let mut query = db
                 .prepare(
-                    "SELECT key,id,created,algorithm FROM uploads WHERE bucket=?1
-          AND substr(key,1,length(?2))=?2 AND (key>?3 OR (key=?3 AND id>?4))
-          ORDER BY key,id LIMIT ?5",
+                    "SELECT key,id,created,algorithm FROM uploads
+                     WHERE bucket=?1 AND (key,id)>(?2,?3)
+                     ORDER BY key,id LIMIT ?4",
                 )
                 .map_err(internal)?;
-            let mut items = query
-                .query_map(
-                    params![
-                        i.bucket,
-                        i.prefix.as_deref().unwrap_or(""),
-                        i.key_marker.as_deref().unwrap_or(""),
-                        i.upload_id_marker,
-                        max + 1
-                    ],
-                    |row| {
-                        Ok(MultipartUpload {
-                            key: Some(row.get(0)?),
-                            upload_id: Some(row.get(1)?),
-                            initiated: Some(time(row.get(2)?)),
-                            checksum_algorithm: row.get::<_, Option<String>>(3)?.map(Into::into),
-                            ..Default::default()
-                        })
-                    },
-                )
-                .map_err(internal)?
-                .collect::<Result<Vec<_>, _>>()
+            let mut rows = query
+                .query(params![i.bucket, key, id, max + 1])
                 .map_err(internal)?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next().map_err(internal)? {
+                let key: String = row.get(0).map_err(internal)?;
+                // Binary ordering makes every literal prefix a contiguous range.
+                if !key.starts_with(prefix) {
+                    break;
+                }
+                items.push(MultipartUpload {
+                    key: Some(key),
+                    upload_id: Some(row.get(1).map_err(internal)?),
+                    initiated: Some(time(row.get(2).map_err(internal)?)),
+                    checksum_algorithm: row
+                        .get::<_, Option<String>>(3)
+                        .map_err(internal)?
+                        .map(Into::into),
+                    ..Default::default()
+                });
+            }
             let more = max > 0 && items.len() > max as usize;
             items.truncate(max as usize);
             let last = items.last().filter(|_| more);

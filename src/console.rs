@@ -24,7 +24,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
     }
     let wal_path = db.wal_path();
     let page = db
-        .run(move |db| {
+        .snapshot(move |db| {
             let wal_size = match std::fs::metadata(wal_path) {
                 Ok(file) => units(file.len() as i64),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => units(0),
@@ -90,7 +90,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
                 recent = "<tr><td colspan=3>No objects yet.</td></tr>".into()
             }
             let used = units(total);
-            let pending = incomplete_uploads(db).map_err(s3s::S3Error::internal_error)?;
+            let pending = incomplete_uploads(&db).map_err(s3s::S3Error::internal_error)?;
             Ok(format!(
                 include_str!("console.html"),
                 wal_size = wal_size,
@@ -129,7 +129,6 @@ fn units(n: i64) -> String {
     format!("{n} B")
 }
 
-#[derive(Default)]
 struct Pending {
     count: i64,
     bytes: i64,
@@ -137,7 +136,18 @@ struct Pending {
 }
 
 fn incomplete_uploads(db: &rusqlite::Connection) -> rusqlite::Result<Pending> {
-    // Aggregate before LIMIT so a long backlog cannot understate stored bytes.
+    // Compute totals independently so SQLite can keep only the oldest 50 rows.
+    let mut pending = db.query_row(
+        "SELECT (SELECT count(*) FROM uploads), coalesce(sum(length(data)),0) FROM upload_parts",
+        [],
+        |row| {
+            Ok(Pending {
+                count: row.get(0)?,
+                bytes: row.get(1)?,
+                rows: String::new(),
+            })
+        },
+    )?;
     let mut query = db.prepare(
         "WITH pending AS (
             SELECT u.id, u.bucket, u.key, u.created, count(p.number) AS parts,
@@ -146,11 +156,10 @@ fn incomplete_uploads(db: &rusqlite::Connection) -> rusqlite::Result<Pending> {
             GROUP BY u.id
          )
          SELECT id,bucket,key,parts,bytes,unixepoch()-created,
-                datetime(latest,'unixepoch'),count(*) OVER (),sum(bytes) OVER ()
+                datetime(latest,'unixepoch')
          FROM pending ORDER BY coalesce(latest,created),id LIMIT 50",
     )?;
     let mut records = query.query([])?;
-    let mut pending = Pending::default();
     while let Some(row) = records.next()? {
         let id = escape(&row.get::<_, String>(0)?);
         let bucket = escape(&row.get::<_, String>(1)?);
@@ -161,8 +170,6 @@ fn incomplete_uploads(db: &rusqlite::Connection) -> rusqlite::Result<Pending> {
         let last = row
             .get::<_, Option<String>>(6)?
             .unwrap_or_else(|| "No parts yet".into());
-        pending.count = row.get(7)?;
-        pending.bytes = row.get(8)?;
         pending.rows += &format!(
             "<tr><td><small>{bucket}</small><bdi>{key}</bdi>\
              <details><summary>Upload ID</summary><code>{id}</code></details></td>\
