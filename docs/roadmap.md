@@ -463,3 +463,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 ## 2026-12-16 · 보안 5차 검증
 
 [AWS CreateBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html)의 Object Lock 활성화 및 권한 설정을 대조했다. 기존 서버가 버킷 생성 때 보호 요청을 무시하고 성공을 반환하는 사례를 재현해 RICE 순위보다 우선 수정했다. HTTPS에서 보호 요청과 ACL, 개별 읽기 권한 지정에 각각 501을 확인하고 버킷이 생성되지 않았음을 검증했다. 법적 보존을 지정한 PUT과 멀티파트 시작도 501을 반환하며 객체와 업로드가 남지 않았다. 기존 버킷에 소급해 보존 기능을 적용하지 않는다.
+
+## 2026-12-16 · 보안 6차 검증
+
+[AWS HeadBucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html)과 [CompleteMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html)는 예상 소유자 불일치 시 403을 명시한다. [PyAthena 공개 이슈 #1372](https://github.com/pyathena-dev/PyAthena/issues/1372)(2026-11-07)는 목록 조회까지 해당 파라미터를 전달하려는 사례다. 2026-12-16에 확인했다. 32cf8a3에서 검증할 소유자 ID가 없어도 HeadBucket이 성공해 데이터 보호 회귀로 먼저 처리했다.
+
+- 실측 범위는 임시 HTTPS 인스턴스 한 곳이다. boto3로 ID 일치 시 읽기·쓰기·삭제 및 멀티파트 완료, 불일치 시 버킷 삭제·덮어쓰기·객체 삭제·파트 업로드·취소·완료 거부를 확인했다. 잘못된 삭제 후 같은 본문을 읽었고 잘못된 완료 후 같은 업로드를 완료했다. HTTP에서도 확인할 수 없는 소유자를 지정한 쓰기가 거부됐다.
+- JavaScript SDK로 일치하는 GET과 불일치하는 GET·목록·멀티파트 시작·파트 목록 요청을 검사했다. ID가 일치해도 다른 버킷 읽기는 거부됐다. PyAthena 전체 연동, 사전 서명 URL, 버킷별 서로 다른 계정은 검증하지 않았다. [서버 설정 및 업그레이드](security.md#버킷-소유자-확인)를 참고한다.
+- 가상 평가 팀 10곳 기준 RICE 추정은 소유자 검증 R 3 × I 3 × C 70% ÷ E 1 = 6.3(완료), 버전 관리·삭제 마커 복구 7 × 3 × 60% ÷ 3 = 4.2, 버전별 보존 6 × 3 × 60% ÷ 3 = 3.6이다. 공개 이슈는 도달 수 실측에 포함하지 않았다.

@@ -77,17 +77,33 @@ with tempfile.TemporaryDirectory() as folder:
                    db_key_file=str(keyfile), users=users, protected_buckets=["archive"])
     obj = dict(Bucket="archive", Key="private-key-name")
     payload = b"private-payload-marker" * 64
+    correct = {"ExpectedBucketOwner": "012345678901"}
+    wrong = {"ExpectedBucketOwner": "012345678902"}
+    with secure() as url:
+        owner = sdk(url, "admin", admin)
+        owner.create_bucket(Bucket="archive")
+        denied(owner.head_bucket, Bucket="archive", **correct)
+    config.write_text(json.dumps(dict(profile, bucket_owner_id="01234567890x")))
+    reject_start(env)
+    profile["bucket_owner_id"] = correct["ExpectedBucketOwner"]
     with secure() as url:
         owner = sdk(url, "admin", admin)
         reader = sdk(url, "reader", (root / "reader").read_text())
         writer = sdk(url, "writer", (root / "writer").read_text())
-        owner.create_bucket(Bucket="archive")
+        owner.head_bucket(Bucket="archive", **correct)
+        denied(owner.head_bucket, Bucket="archive", **wrong)
         denied(owner.create_bucket, code=501, Bucket="retention", ObjectLockEnabledForBucket=True)
         denied(owner.create_bucket, code=501, Bucket="retention", ACL="private")
         denied(owner.create_bucket, code=501, Bucket="retention", GrantRead='id="reader"')
         denied(owner.head_bucket, code=404, Bucket="retention")
         owner.create_bucket(Bucket="restricted")
         locked = dict(Bucket="restricted", Key="preserve")
+        denied(owner.delete_bucket, Bucket="restricted", **wrong)
+        owner.put_object(**locked, Body=payload, **correct)
+        denied(owner.put_object, **locked, Body=b"replace", **wrong)
+        denied(owner.delete_object, **locked, **wrong)
+        assert owner.get_object(**locked, **correct)["Body"].read() == payload
+        owner.delete_object(**locked, **correct)
         denied(owner.put_object, code=501, **locked, Body=payload, ObjectLockLegalHoldStatus="ON")
         denied(owner.create_multipart_upload, code=501, **locked, ObjectLockLegalHoldStatus="ON")
         denied(owner.head_object, code=404, **locked)
@@ -116,8 +132,12 @@ with tempfile.TemporaryDirectory() as folder:
         assert owner.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
         fresh = dict(Bucket="archive", Key="new")
         pending = dict(**fresh, UploadId=writer.create_multipart_upload(**fresh)["UploadId"])
-        sent = writer.upload_part(**pending, Body=payload, PartNumber=1)
-        writer.complete_multipart_upload(**pending, IfNoneMatch="*", MultipartUpload={
+        denied(writer.upload_part, **pending, Body=payload, PartNumber=1, **wrong)
+        sent = writer.upload_part(**pending, Body=payload, PartNumber=1, **correct)
+        denied(writer.abort_multipart_upload, **pending, **wrong)
+        denied(writer.complete_multipart_upload, **pending, IfNoneMatch="*", **wrong,
+               MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": sent["ETag"]}]})
+        writer.complete_multipart_upload(**pending, IfNoneMatch="*", **correct, MultipartUpload={
             "Parts": [{"PartNumber": 1, "ETag": sent["ETag"]}]})
         assert reader.get_object(**fresh, Range="bytes=1-8")["Body"].read() == payload[1:9]
         for file in data.glob("cutie.db*"):
@@ -198,6 +218,7 @@ with tempfile.TemporaryDirectory() as folder:
     plain = root / "plain"
     with start(plain) as (client, _, _):
         client.create_bucket(Bucket=obj["Bucket"])
+        denied(client.put_object, **obj, Body=payload, **correct)
         client.put_object(**obj, Body=payload)
         legacy = dict(**obj, UploadId=client.create_multipart_upload(**obj)["UploadId"])
     env["CUTIE_DATA"] = str(root / "converted")

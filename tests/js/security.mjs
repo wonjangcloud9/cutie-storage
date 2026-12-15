@@ -14,7 +14,16 @@ const other = client("peer", peer);
 const obj = { Bucket: session.Bucket, Key: session.Key };
 const hidden = { name: "NoSuchUpload" };
 try {
-  const get = await read.getObject(obj);
+  const expected = { ExpectedBucketOwner: "012345678901" };
+  const wrong = { ExpectedBucketOwner: "012345678902" };
+  const denied = { name: "AccessDenied" };
+  await assert.rejects(read.getObject({ ...obj, ...wrong }), denied);
+  await assert.rejects(read.listObjectsV2({ Bucket: obj.Bucket, ...wrong }), denied);
+  await assert.rejects(write.listParts({ ...session, ...wrong }), denied);
+  await assert.rejects(write.createMultipartUpload({ ...obj, ...wrong }), denied);
+  await assert.rejects(write.listMultipartUploads({ Bucket: obj.Bucket, ...wrong }), denied);
+  await assert.rejects(read.getObject({ Bucket: "restricted", Key: obj.Key, ...expected }), denied);
+  const get = await read.getObject({ ...obj, ...expected });
   assert.equal(await get.Body.transformToString(), "private-payload-marker".repeat(64));
   await assert.rejects(read.putObject({ ...obj, Body: "stop", IfNoneMatch: "*" }), { name: "AccessDenied" });
   await assert.rejects(write.listObjectsV2({ Bucket: "restricted" }), { name: "AccessDenied" });

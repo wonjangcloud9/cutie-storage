@@ -35,6 +35,7 @@ pub struct Profile {
     certificate: PathBuf,
     private_key: PathBuf,
     hybrid_only: bool,
+    bucket_owner_id: Option<String>,
     pub audit_socket: Option<PathBuf>,
     db_key_file: Option<PathBuf>,
     db_key_command: Option<Vec<String>>,
@@ -68,6 +69,7 @@ pub enum Principal {
 
 pub struct Policy {
     admin: String,
+    bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
     protected: HashSet<String>,
 }
@@ -162,6 +164,13 @@ impl Profile {
     }
 
     pub fn policy(self, admin: String, auth: &mut SimpleAuth) -> Result<Policy, Error> {
+        if self
+            .bucket_owner_id
+            .as_ref()
+            .is_some_and(|id| id.len() != 12 || !id.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return Err("bucket_owner_id must contain 12 ASCII digits".into());
+        }
         let mut users = HashMap::new();
         for user in self.users {
             let secret = Zeroizing::new(fs::read_to_string(&user.secret_file)?);
@@ -180,9 +189,33 @@ impl Profile {
         }
         Ok(Policy {
             admin,
+            bucket_owner_id: self.bucket_owner_id,
             users,
             protected: self.protected_buckets,
         })
+    }
+}
+
+// An explicit owner assertion must be verifiable even for the administrator.
+fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result<()> {
+    let mut values = headers.get_all("x-amz-expected-bucket-owner").iter();
+    if let Some(value) = values.next()
+        && (values.next().is_some() || Some(value.as_bytes()) != configured.map(str::as_bytes))
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
+
+pub struct DevelopmentAccess;
+
+#[async_trait::async_trait]
+impl S3Access for DevelopmentAccess {
+    async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        if cx.credentials().is_none() {
+            return Err(s3_error!(AccessDenied, "Signature is required"));
+        }
+        check_owner(cx.headers(), None)
     }
 }
 
@@ -214,6 +247,7 @@ impl S3Access for Policy {
                 }))
             })
             .map_err(|_| s3_error!(ServiceUnavailable))?;
+        check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
         if bucket.is_some_and(|b| self.protected.contains(b))
             && matches!(op, "DeleteObject" | "DeleteBucket" | "DeleteObjects")
         {
@@ -322,4 +356,25 @@ pub fn encrypt_copy(
     fs::remove_file(staging)?;
     println!("Encrypted copy verified");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_owner;
+    use hyper::HeaderMap;
+
+    #[test]
+    fn reject_ambiguous_or_unverifiable_owner() {
+        let mut headers = HeaderMap::new();
+        let name = "x-amz-expected-bucket-owner";
+        let id = "012345678901";
+        assert!(check_owner(&headers, None).is_ok());
+        headers.append(name, id.parse().unwrap());
+        assert!(check_owner(&headers, None).is_err());
+        assert!(check_owner(&headers, Some(id)).is_ok());
+        headers.append(name, id.parse().unwrap());
+        assert!(check_owner(&headers, Some(id)).is_err());
+        headers.insert(name, "".parse().unwrap());
+        assert!(check_owner(&headers, Some(id)).is_err());
+    }
 }

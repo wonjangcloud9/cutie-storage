@@ -15,6 +15,8 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 [보안 프로필과 데이터 전환](docs/security.md)을 먼저 확인하세요. `CUTIE_SECURITY_FILE`을 지정하면 TLS 1.3, SQLCipher 저장 암호화, 사용자별 버킷 권한, JSON 감사 로그를 함께 사용합니다. 보호 버킷, 하이브리드 키 교환 강제 여부, 외부 키 제공자의 제한 시간과 Unix 감사 수집기 연결을 프로필에서 정합니다. 기존 평문 DB는 별도 경로에 암호화 사본을 만들어 전환합니다.
 
+SDK에서 `ExpectedBucketOwner`를 보내는 경우 업그레이드 전에 [소유자 ID 설정](docs/security.md#버킷-소유자-확인)을 확인하세요. ID가 없거나 일치하지 않으면 403으로 거부합니다.
+
 **아래 기본 실행 예제는 로컬 개발용이며 HTTP와 평문 DB를 사용합니다.** 보안 모드에서는 URL을 HTTPS로 바꾸고 SDK에 신뢰할 CA를 지정하세요.
 
 ## 시작하기

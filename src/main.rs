@@ -91,6 +91,8 @@ async fn run(
     builder.set_auth(keys);
     if let Some(policy) = policy {
         builder.set_access(policy);
+    } else {
+        builder.set_access(security::DevelopmentAccess);
     }
     let s3 = builder.build();
     let listener =
