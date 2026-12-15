@@ -22,6 +22,10 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             .body(Body::empty())
             .unwrap();
     }
+    let database_size = db
+        .database_bytes()
+        .map(|bytes| units(bytes as i64))
+        .unwrap_or_else(|_| "Unavailable".into());
     let wal_path = db.wal_path();
     let page = db
         .snapshot(move |db| {
@@ -32,6 +36,9 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             };
             let mut buckets = String::new();
             let mut recent = String::new();
+            let mut retention = Retention::default();
+            let mut history = db.prepare(HISTORY).map_err(s3s::S3Error::internal_error)?;
+            let now = (::time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
             let mut total = 0i64;
             let mut count = 0i64;
             let mut n = 0;
@@ -47,6 +54,9 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
                 let name: String = row.get(0).map_err(s3s::S3Error::internal_error)?;
                 let c: i64 = row.get(1).map_err(s3s::S3Error::internal_error)?;
                 let size: i64 = row.get(2).map_err(s3s::S3Error::internal_error)?;
+                retention
+                    .add(&mut history, &name, c, size, now)
+                    .map_err(s3s::S3Error::internal_error)?;
                 total += size;
                 count += c;
                 n += 1;
@@ -93,6 +103,8 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             let pending = incomplete_uploads(&db).map_err(s3s::S3Error::internal_error)?;
             Ok(format!(
                 include_str!("console.html"),
+                database_size = database_size,
+                retention = retention.html(),
                 wal_size = wal_size,
                 n = n,
                 count = count,
@@ -127,6 +139,78 @@ fn units(n: i64) -> String {
         }
     }
     format!("{n} B")
+}
+
+// The history table includes the live version, including a migrated null version.
+// Subtract only visible bodies. A latest delete marker leaves all bodies noncurrent.
+const HISTORY: &str = "
+ SELECT v.locked, count(h.etag), coalesce(sum(length(h.data)),0),
+        count(h.seq) - count(h.etag),
+        count(*) FILTER (WHERE h.hold=1),
+        count(*) FILTER (WHERE h.until_ms>?2),
+        count(*) FILTER (WHERE h.until_ms>?2 AND h.until_ms<=?2+2592000000),
+        count(*) FILTER (WHERE h.until_ms<=?2)
+ FROM versioning v LEFT JOIN history h ON h.bucket=v.bucket
+ WHERE v.bucket=?1 GROUP BY v.bucket";
+
+#[derive(Default)]
+struct Retention {
+    count: i64,
+    bytes: i64,
+    rows: String,
+}
+impl Retention {
+    fn add(
+        &mut self,
+        stmt: &mut rusqlite::Statement<'_>,
+        bucket: &str,
+        live: i64,
+        size: i64,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let mut rows = stmt.query(rusqlite::params![bucket, now])?;
+        let Some(row) = rows.next()? else {
+            return Ok(());
+        };
+        let state = if row.get::<_, bool>(0)? {
+            "Lock enabled"
+        } else {
+            "Versioned"
+        };
+        let count = row.get::<_, i64>(1)? - live;
+        let bytes = row.get::<_, i64>(2)? - size;
+        let markers: i64 = row.get(3)?;
+        let holds: i64 = row.get(4)?;
+        let active: i64 = row.get(5)?;
+        let soon: i64 = row.get(6)?;
+        let expired: i64 = row.get(7)?;
+        self.count += count;
+        self.bytes += bytes;
+        self.rows += &format!(
+            "<tr><td><bdi>{}</bdi><small>{state}</small></td>\
+             <td>{count}</td><td>{}</td><td>{markers}</td><td>{active}</td>\
+             <td>{soon}</td><td>{expired}</td><td>{holds}</td></tr>",
+            escape(bucket),
+            units(bytes)
+        );
+        Ok(())
+    }
+    fn html(self) -> String {
+        if self.rows.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<h2>Version history</h2>\
+             <p><b>Noncurrent versions · {} · {}</b><br>\
+             Retention counts include current and older versions. Legal holds can outlast retention. Expiry does not delete data.</p>\
+             <div><table class=pending><tr><th>Bucket</th><th>Older versions</th>\
+             <th>Older data</th><th>Delete markers</th><th>Active retention</th>\
+             <th>Due in 30 days</th><th>Expired retention</th><th>Legal holds</th></tr>{}</table></div>",
+            self.count,
+            units(self.bytes),
+            self.rows
+        )
+    }
 }
 
 struct Pending {
@@ -195,6 +279,33 @@ fn age_label(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_age_boundaries_and_held_expired_versions() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE versioning(bucket TEXT PRIMARY KEY, locked INTEGER);
+            CREATE TABLE history(seq INTEGER PRIMARY KEY,bucket TEXT,etag TEXT,data BLOB,hold INTEGER,until_ms INTEGER);
+            INSERT INTO versioning VALUES ('<archive>',1),('empty',0);
+            INSERT INTO history VALUES
+              (1,'<archive>','old',zeroblob(13),1,1000),
+              (2,'<archive>','recent',zeroblob(4),1,2592001000),
+              (3,'<archive>','later',zeroblob(5),0,2592001001),
+              (4,'<archive>',NULL,NULL,0,NULL);").unwrap();
+        let mut query = db.prepare(HISTORY).unwrap();
+        let mut report = Retention::default();
+        report.add(&mut query, "<archive>", 0, 0, 1000).unwrap();
+        report.add(&mut query, "empty", 0, 0, 1000).unwrap();
+        report.add(&mut query, "plain", 2, 4, 1000).unwrap();
+        let html = report.html();
+        assert!(html.contains("&lt;archive&gt;"));
+        assert!(!html.contains("plain"));
+        assert!(
+            html.contains(
+                "<td>3</td><td>22 B</td><td>1</td><td>2</td><td>1</td><td>1</td><td>2</td>"
+            )
+        );
+        assert!(html.contains("Versioned</small></td><td>0</td><td>0 B</td>"));
+    }
 
     #[test]
     fn oldest_activity_first_with_totals_across_all_pages() {

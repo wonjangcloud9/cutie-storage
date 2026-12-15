@@ -90,6 +90,9 @@ impl Store {
             key,
         })
     }
+    pub fn database_bytes(&self) -> std::io::Result<u64> {
+        std::fs::metadata(self.path.as_ref()).map(|meta| meta.len())
+    }
     pub fn wal_path(&self) -> std::path::PathBuf {
         let mut name = self.path.as_os_str().to_owned();
         name.push("-wal");

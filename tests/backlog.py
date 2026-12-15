@@ -67,3 +67,16 @@ with tempfile.TemporaryDirectory() as folder:
         fresh = client.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
         resumed = page(KeyMarker=key, UploadIdMarker=legacy[-1]["UploadId"])
         assert [u["UploadId"] for u in resumed["Uploads"]] == [fresh]
+        client.create_bucket(Bucket="retention", ObjectLockEnabledForBucket=True)
+    # All bodies are noncurrent because the only key ends with a delete marker.
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("""INSERT INTO history(bucket,key,id,updated,etag,metadata,data,hold,mode,until_ms)
+                      SELECT 'retention','report',upload,updated,etag,'null',data,1,'COMPLIANCE',1000
+                      FROM upload_parts""")
+        db.execute("""INSERT INTO history(bucket,key,id,updated)
+                      VALUES('retention','report','marker',unixepoch())""")
+    with start(folder) as (_, _, request):
+        html = measure("Console with 20k older versions", lambda: urlopen(request, timeout=10).read().decode())
+        assert "Noncurrent versions · 20000 · 625.0 KiB" in html
+        assert "<td>20000</td><td>625.0 KiB</td><td>1</td><td>0</td><td>0</td><td>20000</td><td>20000</td>" in html

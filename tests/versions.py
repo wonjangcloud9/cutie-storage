@@ -2,10 +2,16 @@
 import os
 from pathlib import Path
 import tempfile
+from urllib.request import urlopen
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from botocore.exceptions import ClientError
 from local_store import start, binary
+
+
+def overview(request):
+    with urlopen(request, timeout=5) as page:
+        return page.read().decode()
 
 
 def reject(status, call, **args):
@@ -27,7 +33,8 @@ with tempfile.TemporaryDirectory() as folder:
         s3.put_object(**obj, Body=data, Metadata={"test": "first"}, ChecksumAlgorithm="SHA256")
         session = dict(**obj, UploadId=s3.create_multipart_upload(**obj)["UploadId"])
         part = s3.upload_part(**session, PartNumber=1, Body=b"second")
-    with start(root) as (s3, _, _):
+    with start(root) as (s3, _, console):
+        assert "Version history" not in overview(console)
         assert "Status" not in s3.get_bucket_versioning(**bucket)
         assert s3.list_object_versions(**bucket)["Versions"][0]["VersionId"] == "null"
         for _ in range(2):
@@ -38,12 +45,14 @@ with tempfile.TemporaryDirectory() as folder:
             "Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
         second = result["VersionId"]
         assert s3.head_object(**obj)["VersionId"] == second
+        assert "Noncurrent versions · 1 · 585.9 KiB" in overview(console)
         before = s3.get_object(**obj, VersionId="null", ChecksumMode="ENABLED")
         assert before["Body"].read() == data and before["Metadata"]["test"] == "first"
         assert before["ChecksumSHA256"]
         removed = s3.delete_object(**obj)
         assert removed["DeleteMarker"]
         marker = removed["VersionId"]
+        assert "Versioned</small></td><td>2</td><td>585.9 KiB</td><td>1</td>" in overview(console)
         assert reject(404, s3.get_object, **obj)["x-amz-delete-marker"] == "true"
         assert reject(405, s3.get_object, **obj, VersionId=marker)["x-amz-delete-marker"] == "true"
         reject(404, s3.get_object, **obj, VersionId="absent")
@@ -58,11 +67,12 @@ with tempfile.TemporaryDirectory() as folder:
     if os.getenv("CUTIE_PREVIOUS_BIN"):
         with start(root, Path(os.environ["CUTIE_PREVIOUS_BIN"]).resolve()) as (old, _, _):
             reject(500, old.put_object, **obj, Body=b"stale writer")
-    with start(root) as (s3, _, _):
+    with start(root) as (s3, _, console):
         assert s3.delete_object(**obj, VersionId=marker)["DeleteMarker"]
         assert s3.get_object(**obj)["Body"].read() == b"second"
         s3.delete_object(**obj, VersionId=second)
         restored = s3.get_object(**obj, ChecksumMode="ENABLED")
+        assert "Noncurrent versions · 0 · 0 B" in overview(console)
         assert restored["Body"].read() == data and restored["ChecksumSHA256"] == before["ChecksumSHA256"]
         def write(n):
             return s3.put_object(**obj, Body=bytes([n]))["VersionId"]
@@ -102,12 +112,13 @@ with tempfile.TemporaryDirectory() as folder:
         session = dict(**obj, UploadId=s3.create_multipart_upload(**obj, ObjectLockMode="COMPLIANCE",
                        ObjectLockRetainUntilDate=until, ObjectLockLegalHoldStatus="ON")["UploadId"])
         part = s3.upload_part(**session, PartNumber=1, Body=data)
-    with start(root) as (s3, _, _):
+    with start(root) as (s3, _, console):
         locked = dict(**obj, VersionId=s3.complete_multipart_upload(**session, MultipartUpload={
             "Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})["VersionId"])
         head = s3.head_object(**locked)
         assert head["ObjectLockMode"] == "COMPLIANCE" and head["ObjectLockLegalHoldStatus"] == "ON"
         assert head["ObjectLockRetainUntilDate"] == until
+        assert "Lock enabled</small></td><td>1</td><td>4 B</td><td>0</td><td>2</td><td>1</td><td>0</td><td>1</td>" in overview(console)
         s3.put_object_legal_hold(**locked, LegalHold={"Status": "OFF"})
         reject(403, s3.delete_object, **locked, BypassGovernanceRetention=True)
         reject(403, s3.put_object_retention, **locked, BypassGovernanceRetention=True,

@@ -1,5 +1,8 @@
 """Private HTTPS, encrypted storage, authorization, retention and key rollover."""
 from contextlib import contextmanager
+from base64 import b64encode
+import ssl
+from urllib.request import Request, urlopen
 import hashlib
 import json
 import os
@@ -204,6 +207,12 @@ with tempfile.TemporaryDirectory() as folder:
     profile["db_key_command"] = [shutil.which("openssl"), "pkeyutl", "-decrypt", "-inkey",
                                  str(rsa), "-in", str(wrapped), *oaep]
     with secure() as url:
+        token = b64encode(f"admin:{admin}".encode()).decode()
+        request = Request(url + "/_cutie/", headers={"Authorization": "Basic " + token})
+        with urlopen(request, context=ssl.create_default_context(cafile=cert), timeout=5) as page:
+            html = page.read().decode()
+            assert "Database file <b>" in html and "Database file <b>Unavailable" not in html
+            assert "Lock enabled</small></td><td>1</td><td>1.4 KiB</td><td>1</td><td>0</td><td>0</td><td>0</td><td>1</td>" in html
         restored_owner = sdk(url, "admin", admin)
         assert restored_owner.get_object(**held)["Body"].read() == payload
         denied(restored_owner.delete_object, **held)
@@ -225,7 +234,6 @@ with tempfile.TemporaryDirectory() as folder:
             assert reply["Status"] == "Enabled"
             print("Hybrid-only Python S3 SDK request passed")
         except (SSLError, ConnectionClosedError):
-            import ssl
             print("Hybrid-only TLS unavailable to this Python runtime", ssl.OPENSSL_VERSION)
         subprocess.run(["node", "tests/js/hybrid.mjs"], check=True, timeout=30, text=True,
                        env=dict(os.environ, NODE_EXTRA_CA_CERTS=str(cert)),
