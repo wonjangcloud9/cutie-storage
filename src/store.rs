@@ -14,6 +14,8 @@ use std::{
 mod download;
 mod multipart;
 
+// Reduce retained WAL space at a safe reset, without blocking active readers.
+const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -48,6 +50,7 @@ impl Store {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(rusqlite::Error::InvalidQuery);
         }
+        db.pragma_update(None, "journal_size_limit", RETAINED_WAL_BYTES)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS buckets(name TEXT PRIMARY KEY, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS objects(bucket TEXT REFERENCES buckets(name), key TEXT NOT NULL,
@@ -64,6 +67,12 @@ impl Store {
             path: Arc::new(path),
         })
     }
+    pub fn wal_path(&self) -> std::path::PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push("-wal");
+        name.into()
+    }
+
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,

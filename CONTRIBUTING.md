@@ -15,6 +15,10 @@ npm --prefix tests/js ci --ignore-scripts
 
 스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
 
+## WAL 회수 검사
+
+릴리스 빌드 후 `CUTIE_WAL_SOAK=1 .venv/bin/python tests/downloads.py`로 약 1분간 다운로드 세 건을 보류한 채 같은 키에 1 MiB씩 120번 덮어씁니다. 기본 검사는 대기 없이 32번 실행합니다. 로그 회수는 강제 체크포인트 없이 측정하고, 테스트 전용 프로세스를 강제 종료한 뒤 마지막 쓰기와 DB 무결성을 확인합니다. 느린 환경에서는 연결 제한 시간 120초를 고려하세요.
+
 ## 호환성 변경 예시
 
 1. [작업 목록](docs/s3.md)에서 작업과 SDK를 고르세요. AWS API 문서에서 해당 요청의 헤더, 응답과 오류 코드를 확인하세요.

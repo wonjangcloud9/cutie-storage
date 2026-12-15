@@ -1,13 +1,16 @@
-"""Measure server RSS with four outstanding 64 MiB reads on Linux/macOS."""
+"""Check read snapshots, RSS and automatic WAL reuse on Linux/macOS."""
+import base64
 import hashlib
 import os
 from pathlib import Path
 import secrets
 import sqlite3
+import statistics
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from urllib.request import Request, urlopen
 
 import boto3
 from botocore.config import Config
@@ -28,7 +31,9 @@ def start(folder):
         client = boto3.client("s3", region_name="us-east-1", endpoint_url="http://" + address,
                               aws_access_key_id="test", aws_secret_access_key=secret,
                               config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
-        yield client, proc.pid
+        token = base64.b64encode(f"test:{secret}".encode()).decode()
+        console = Request(f"http://{address}/_cutie/", headers={"Authorization": "Basic " + token})
+        yield client, proc, console
     finally:
         proc.terminate()
         proc.wait(timeout=12)
@@ -53,10 +58,11 @@ def prepare(client):
 
 
 with tempfile.TemporaryDirectory() as folder:
-    with start(folder) as (client, _):
+    with start(folder) as (client, _, _):
         expected = prepare(client)
     # Restart so upload allocations are excluded from the download baseline.
-    with start(folder) as (client, pid):
+    with start(folder) as (client, server, console):
+        pid = server.pid
         initial = client.head_object(**obj)
         before = rss(pid)
         held = [client.get_object(**obj) for _ in range(4)]
@@ -74,14 +80,47 @@ with tempfile.TemporaryDirectory() as folder:
         part = client.get_object(**obj, Range="bytes=8111111-9111111")
         assert part["ContentRange"] == f"bytes 8111111-9111111/{64*mib}"
         assert part["Body"].read() == b"\x01"*(8*mib-8111111) + b"\x02"*(9111112-8*mib)
-        client.put_object(**obj, Body=b"replacement")
-        assert client.get_object(**obj)["Body"].read() == b"replacement"
+        # Repeated updates are held in the WAL while older snapshots remain open.
+        wal = Path(folder) / "cutie.db-wal"
+        latencies = []
+        sizes = []
+        soak = os.getenv("CUTIE_WAL_SOAK") == "1"
+        for version in range(120 if soak else 32):
+            replacement = bytes([version + 32]) * mib
+            start_time = time.monotonic()
+            client.put_object(**obj, Body=replacement)
+            latencies.append((time.monotonic() - start_time) * 1000)
+            sizes.append(wal.stat().st_size)
+            assert client.get_object(**obj)["Body"].read() == replacement
+            if soak:
+                time.sleep(.5)
+        print(f"{len(latencies)} x 1 MiB PUT, median {statistics.median(latencies):.1f} ms, "
+              f"max {max(latencies):.1f} ms, WAL {sizes[0]/mib:.1f} -> {sizes[-1]/mib:.1f} MiB")
+        assert sizes[-1] > sizes[0] + 16*mib, "slow readers did not pin enough WAL frames"
+        with urlopen(console, timeout=5) as page:
+            assert f"WAL file <b>{sizes[-1]/mib:.1f} MiB</b>" in page.read().decode()
         for response in held:
             digest = hashlib.sha256()
             for chunk in response["Body"].iter_chunks(mib):
                 digest.update(chunk)
             assert digest.digest() == expected
-        with sqlite3.connect(Path(folder) / "cutie.db", timeout=4) as db:
-            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        print("Overwrite, snapshot reads, disconnect and checkpoint passed")
+        # Give SQLite a chance to checkpoint and then rewind on a later commit.
+        # Do not use an external checkpoint or restart to force the test to pass.
+        for attempt in range(10):
+            client.put_object(Bucket=obj["Bucket"], Key="probe", Body=b"probe")
+            retained = wal.stat().st_size
+            if retained <= 16*mib:
+                break
+            time.sleep(.05)
+        print(f"After {attempt+1} small PUTs, WAL {retained/mib:.1f} MiB")
+        assert retained <= 16*mib, "WAL space was not reclaimed after releasing snapshots"
+        assert client.get_object(**obj)["Body"].read() == replacement
+        # Crash after a confirmed commit, leaving the last frames in the WAL.
+        server.kill()
+        server.wait(timeout=5)
+    with start(folder) as (client, _, _):
+        assert client.get_object(Bucket=obj["Bucket"], Key="probe")["Body"].read() == b"probe"
+        assert client.get_object(**obj)["Body"].read() == replacement
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    print("Snapshot reads, disconnect, WAL reuse and restart passed")

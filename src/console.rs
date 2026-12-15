@@ -22,8 +22,14 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             .body(Body::empty())
             .unwrap();
     }
+    let wal_path = db.wal_path();
     let page = db
-        .run(|db| {
+        .run(move |db| {
+            let wal_size = match std::fs::metadata(wal_path) {
+                Ok(file) => units(file.len() as i64),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => units(0),
+                Err(_) => "Unavailable".to_owned(),
+            };
             let mut buckets = String::new();
             let mut recent = String::new();
             let mut total = 0i64;
@@ -87,6 +93,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             let pending = incomplete_uploads(db).map_err(s3s::S3Error::internal_error)?;
             Ok(format!(
                 include_str!("console.html"),
+                wal_size = wal_size,
                 n = n,
                 count = count,
                 used = used,
