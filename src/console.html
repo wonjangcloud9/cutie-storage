@@ -11,6 +11,10 @@ article+article{{border-left:1px solid #426350}}article small{{color:#eef5ef;fon
 h2{{margin:32px 0 12px;font-size:19px}}div{{overflow:auto;background:white;border:1px solid #dce1db;border-radius:14px}}
 table{{width:100%;text-align:left;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}}td,th{{padding:14px 16px}}th{{background:#eff2ec;color:#485c50;font-size:12px}}
 td{{border-top:1px solid #ecf0ea}}td:first-child{{overflow-wrap:anywhere;white-space:pre-wrap}}:is(td,th):not(:first-child){{text-align:right;white-space:nowrap}}
+h2 + p{{font-size:14px;line-height:1.5;margin-bottom:12px}}
+details{{margin-top:6px;font-size:12px;color:#476253}}summary{{cursor:pointer}}
+code{{display:block;margin-top:5px;overflow-wrap:anywhere;user-select:all}}
+.pending td:first-child{{min-width:170px}}.pending td small{{display:block}}
 header i:hover {{
   --aika: #ff626c; --risa: #ffdf5e; --kana: #77ebbc; --emiru: #ff9b43;
   --ayano: #5376ff; --nagisa: #be8aff; --miyu: #80dfff; --haruka: #ff9ece;
@@ -26,7 +30,10 @@ header i:hover {{
 </style>
 <header><i>˘ᴗ˘</i><b>Cutie Storage</b><a href="/_cutie/">Refresh ↻</a></header>
 <h1>Storage overview</h1><p>Single node · Read-only console</p>
-<section><article><small>Buckets</small>{n}</article><article><small>Objects</small>{count}</article><article><small>Payload size</small>{used}</article></section>
+<section><article><small>Buckets</small>{n}</article><article><small>Objects</small>{count}</article><article><small>Object data</small>{used}</article></section>
 <h2>Buckets</h2><div><table><tr><th>Name</th><th>Objects</th><th>Size</th></tr>{buckets}</table></div>
+<h2>Incomplete uploads</h2>
+<p><b>Total: {pending_count} · {pending_size} in stored parts</b><br>Up to 50 shown, least recent activity first. Check with the uploader before cancelling.</p>
+<div><table class="pending"><tr><th>Bucket / Key</th><th>Parts</th><th>Stored</th><th>Age</th><th>Last part (UTC)</th></tr>{pending_rows}</table></div>
 <h2>Latest objects</h2><div><table><tr><th>Bucket / Key</th><th>Size</th><th>Modified (UTC)</th></tr>{recent}</table></div>
 </html>

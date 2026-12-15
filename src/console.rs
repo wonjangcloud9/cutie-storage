@@ -84,12 +84,16 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
                 recent = "<tr><td colspan=3>No objects yet.</td></tr>".into()
             }
             let used = units(total);
+            let pending = incomplete_uploads(db).map_err(s3s::S3Error::internal_error)?;
             Ok(format!(
                 include_str!("console.html"),
                 n = n,
                 count = count,
                 used = used,
                 buckets = buckets,
+                pending_count = pending.count,
+                pending_size = units(pending.bytes),
+                pending_rows = pending.rows,
                 recent = recent
             ))
         })
@@ -116,4 +120,85 @@ fn units(n: i64) -> String {
         }
     }
     format!("{n} B")
+}
+
+#[derive(Default)]
+struct Pending {
+    count: i64,
+    bytes: i64,
+    rows: String,
+}
+
+fn incomplete_uploads(db: &rusqlite::Connection) -> rusqlite::Result<Pending> {
+    // Aggregate before LIMIT so a long backlog cannot understate stored bytes.
+    let mut query = db.prepare(
+        "WITH pending AS (
+            SELECT u.id, u.bucket, u.key, u.created, count(p.number) AS parts,
+                   coalesce(sum(length(p.data)),0) AS bytes, max(p.updated) AS latest
+            FROM uploads u LEFT JOIN upload_parts p ON p.upload=u.id
+            GROUP BY u.id
+         )
+         SELECT id,bucket,key,parts,bytes,unixepoch()-created,
+                datetime(latest,'unixepoch'),count(*) OVER (),sum(bytes) OVER ()
+         FROM pending ORDER BY coalesce(latest,created),id LIMIT 50",
+    )?;
+    let mut records = query.query([])?;
+    let mut pending = Pending::default();
+    while let Some(row) = records.next()? {
+        let id = escape(&row.get::<_, String>(0)?);
+        let bucket = escape(&row.get::<_, String>(1)?);
+        let key = escape(&row.get::<_, String>(2)?);
+        let parts: i64 = row.get(3)?;
+        let size = units(row.get(4)?);
+        let age = age_label(row.get(5)?);
+        let last = row
+            .get::<_, Option<String>>(6)?
+            .unwrap_or_else(|| "No parts yet".into());
+        pending.count = row.get(7)?;
+        pending.bytes = row.get(8)?;
+        pending.rows += &format!(
+            "<tr><td><small>{bucket}</small><bdi>{key}</bdi>\
+             <details><summary>Upload ID</summary><code>{id}</code></details></td>\
+             <td>{parts}</td><td>{size}</td><td>{age}</td><td>{last}</td></tr>"
+        );
+    }
+    if pending.count == 0 {
+        pending.rows = "<tr><td colspan=5>No incomplete uploads.</td></tr>".into();
+    }
+    Ok(pending)
+}
+
+fn age_label(seconds: i64) -> String {
+    match seconds {
+        ..0 => "Clock skew".into(),
+        0..60 => "&lt;1 min".into(),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86400 => format!("{} h {} min", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{} d {} h", seconds / 86400, seconds / 3600 % 24),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oldest_activity_first_with_totals_across_all_pages() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE uploads(id TEXT PRIMARY KEY,bucket TEXT,key TEXT,created INTEGER);
+             CREATE TABLE upload_parts(upload TEXT,number INTEGER,data BLOB,updated INTEGER);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<51)
+             INSERT INTO uploads SELECT i,'test','key-'||i,i FROM n;
+             INSERT INTO upload_parts VALUES('1',1,zeroblob(100),1000),('2',1,zeroblob(3),2);",
+        )
+        .unwrap();
+        let result = incomplete_uploads(&db).unwrap();
+        assert_eq!((result.count, result.bytes), (51, 103));
+        assert_eq!(result.rows.matches("<tr>").count(), 50);
+        assert!(!result.rows.contains(">key-1<"));
+        assert!(result.rows.find(">key-2<").unwrap() < result.rows.find(">key-3<").unwrap());
+        assert_eq!(age_label(90000), "1 d 1 h");
+        assert_eq!(age_label(-1), "Clock skew");
+    }
 }

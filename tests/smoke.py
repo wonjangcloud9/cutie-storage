@@ -160,7 +160,10 @@ with tempfile.TemporaryDirectory() as directory:
         signed = s3.generate_presigned_url("get_object", Params=obj, ExpiresIn=60)
         assert urllib.request.urlopen(signed).read() == payload
         req = urllib.request.Request(url+"/_cutie/", headers={"Authorization":"Basic "+base64.b64encode(("test:"+secret).encode()).decode()})
-        html = urllib.request.urlopen(req).read().decode()
+        def console():
+            return urllib.request.urlopen(req, timeout=5).read().decode()
+        html = console()
+        assert "No incomplete uploads." in html
         assert "&lt;img&gt;" in html and "<img>" not in html
         # Competing writers must never expose mixed bytes and metadata.
         race = dict(**b, Key="race")
@@ -240,6 +243,8 @@ with tempfile.TemporaryDirectory() as directory:
         proc.wait()
         proc = start(restored)
         assert s3.get_object(**big)["Body"].read() == b"original"
+        html = console()
+        assert session["UploadId"] in html and "5.0 MiB in stored parts" in html
         page = s3.list_parts(**session, MaxParts=1)
         assert page["IsTruncated"] and page["Parts"][0]["ETag"] == first["ETag"]
         assert s3.list_parts(**session, PartNumberMarker=page["NextPartNumberMarker"])["Parts"][0]["PartNumber"] == 2
@@ -254,12 +259,20 @@ with tempfile.TemporaryDirectory() as directory:
         assert s3.get_object(**big)["Body"].read() == content[:5*1024*1024] + b"end"
         expect("NoSuchUpload", s3.list_parts, **session)
         s3.delete_object(**big)
+        assert session["UploadId"] not in console()
+        big = dict(**b, Key="<script>hidden</script>")
         cancelled = s3.create_multipart_upload(**big)
         session = dict(**big, UploadId=cancelled["UploadId"])
+        html = console()
+        assert "No parts yet" in html and "&lt;script&gt;hidden" in html and "<script>" not in html
         s3.upload_part(**session, PartNumber=1, Body=b"temporary")
+        assert "9 B in stored parts" in console()
+        s3.upload_part(**session, PartNumber=1, Body=b"new")
+        assert "3 B in stored parts" in console()
         s3.abort_multipart_upload(**session)
         expect("NoSuchUpload", s3.list_parts, **session)
         assert not s3.list_multipart_uploads(**b).get("Uploads")
+        assert "No incomplete uploads." in console()
         with sqlite3.connect(restored/"cutie.db") as check:
             assert check.execute("SELECT count(*) FROM upload_parts").fetchone() == (0,)
         for key in ["docs/one", "empty"]:
