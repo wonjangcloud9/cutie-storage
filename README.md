@@ -85,6 +85,10 @@ curl -fsS http://127.0.0.1:9000/_health
 | 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
 
+GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면 내용이 그대로일 때 304를 받습니다. boto3와 JavaScript SDK에서는 예외의 HTTP 상태를 확인해 캐시를 재사용하세요. 분할 다운로드 중에는 각 Range 요청에 같은 `If-Match`를 지정하세요. 412가 오면 기존 조각을 버리고 새 ETag로 다시 시작하세요.
+
+`If-Modified-Since`와 `If-Unmodified-Since`는 초 단위로 비교합니다. 같은 초에 내용이 바뀔 수 있으면 ETag를 사용하세요. ETag 조건은 단일 값 또는 `*`를 지원합니다.
+
 PutObject에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 기존 객체를 교체합니다.
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.

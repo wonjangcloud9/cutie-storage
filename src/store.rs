@@ -263,17 +263,24 @@ impl S3 for Store {
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
         let i = r.input;
-        if i.version_id.is_some()
-            || i.if_match.is_some()
-            || i.if_none_match.is_some()
-            || i.if_modified_since.is_some()
-            || i.if_unmodified_since.is_some()
-        {
+        if i.version_id.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         Ok(S3Response::new(
-            self.read(i.bucket, i.key, true, i.range, i.checksum_mode.is_some())
-                .await?,
+            self.read(
+                i.bucket,
+                i.key,
+                true,
+                i.range,
+                i.checksum_mode.is_some(),
+                download::Conditions {
+                    if_match: i.if_match,
+                    if_none_match: i.if_none_match,
+                    if_modified_since: i.if_modified_since,
+                    if_unmodified_since: i.if_unmodified_since,
+                },
+            )
+            .await?,
         ))
     }
     async fn head_object(
@@ -281,16 +288,23 @@ impl S3 for Store {
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let i = r.input;
-        if i.version_id.is_some()
-            || i.if_match.is_some()
-            || i.if_none_match.is_some()
-            || i.if_modified_since.is_some()
-            || i.if_unmodified_since.is_some()
-        {
+        if i.version_id.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         let o = self
-            .read(i.bucket, i.key, false, i.range, i.checksum_mode.is_some())
+            .read(
+                i.bucket,
+                i.key,
+                false,
+                i.range,
+                i.checksum_mode.is_some(),
+                download::Conditions {
+                    if_match: i.if_match,
+                    if_none_match: i.if_none_match,
+                    if_modified_since: i.if_modified_since,
+                    if_unmodified_since: i.if_unmodified_since,
+                },
+            )
             .await?;
         Ok(S3Response::new(HeadObjectOutput {
             content_length: o.content_length,

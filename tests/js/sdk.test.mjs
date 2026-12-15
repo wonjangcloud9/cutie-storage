@@ -53,6 +53,23 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(obj);
   });
 
+  await t.test("conditional GET and HEAD revalidate a cached object", async () => {
+    const obj = { Bucket, Key: "cache.bin" };
+    const first = await s3.putObject({ ...obj, Body: "original" });
+    const head = await s3.headObject(obj);
+    for (const read of [s3.getObject.bind(s3), s3.headObject.bind(s3)]) {
+      for (const condition of [{ IfNoneMatch: first.ETag }, { IfModifiedSince: head.LastModified }]) {
+        await assert.rejects(read({ ...obj, ...condition }), e => e.$metadata.httpStatusCode === 304);
+      }
+      await assert.rejects(read({ ...obj, IfMatch: '"stale"' }), e => e.$metadata.httpStatusCode === 412);
+    }
+    const next = await s3.putObject({ ...obj, Body: "updated" });
+    const fresh = await s3.getObject({ ...obj, IfNoneMatch: first.ETag });
+    assert.equal(fresh.ETag, next.ETag);
+    assert.equal(await fresh.Body.transformToString(), "updated");
+    await s3.deleteObject(obj);
+  });
+
   await t.test("stream upload with decoded length and trailing checksum", async () => {
     const obj = { Bucket, Key: "stream.bin" };
     const data = randomBytes(128 * 1024);

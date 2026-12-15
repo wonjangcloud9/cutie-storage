@@ -4,6 +4,50 @@ use tokio::sync::mpsc;
 
 const CHUNK: usize = 256 * 1024;
 
+pub(super) struct Conditions {
+    pub if_match: Option<ETagCondition>,
+    pub if_none_match: Option<ETagCondition>,
+    pub if_modified_since: Option<Timestamp>,
+    pub if_unmodified_since: Option<Timestamp>,
+}
+
+impl Conditions {
+    fn check(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
+        // RFC 9110 section 13.2.2: each ETag condition overrides its paired date.
+        let failed = match self.if_match {
+            Some(ETagCondition::Any) => false,
+            Some(ETagCondition::ETag(expected)) => !tag.strong_cmp(&expected),
+            None => self
+                .if_unmodified_since
+                .is_some_and(|date| modified > &date),
+        };
+        if failed {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        let unchanged = match self.if_none_match {
+            Some(ETagCondition::Any) => true,
+            Some(ETagCondition::ETag(expected)) => tag.weak_cmp(&expected),
+            None => self.if_modified_since.is_some_and(|date| modified <= &date),
+        };
+        if unchanged {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(hyper::header::ETAG, tag.to_http_header().map_err(internal)?);
+            let mut date = Vec::new();
+            modified
+                .format(TimestampFormat::HttpDate, &mut date)
+                .map_err(internal)?;
+            headers.insert(
+                hyper::header::LAST_MODIFIED,
+                hyper::header::HeaderValue::from_bytes(&date).map_err(internal)?,
+            );
+            let mut error = s3_error!(NotModified);
+            error.set_headers(headers);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     pub(super) async fn read(
         &self,
@@ -12,6 +56,7 @@ impl Store {
         body: bool,
         range: Option<Range>,
         checksum_mode: bool,
+        conditions: Conditions,
     ) -> S3Result<GetObjectOutput> {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -46,6 +91,9 @@ impl Store {
                 .optional()
                 .map_err(internal)?
                 .ok_or_else(|| s3_error!(NoSuchKey))?;
+            let tag = ETag::Strong(etag);
+            let modified = time(updated);
+            conditions.check(&tag, &modified)?;
             let n = size as u64;
             let span = match range.as_ref() {
                 Some(r) => r.check(n)?,
@@ -64,8 +112,9 @@ impl Store {
             } else {
                 None
             };
-            let composite =
-                include_checksum && etag.contains('-') && (crc32.is_some() || sha256.is_some());
+            let composite = include_checksum
+                && tag.value().contains('-')
+                && (crc32.is_some() || sha256.is_some());
             Ok(GetObjectOutput {
                 body: payload,
                 checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
@@ -74,8 +123,8 @@ impl Store {
                 checksum_crc32: crc32.filter(|_| include_checksum),
                 checksum_sha256: sha256.filter(|_| include_checksum),
                 accept_ranges: Some("bytes".into()),
-                last_modified: Some(time(updated)),
-                e_tag: Some(ETag::Strong(etag)),
+                last_modified: Some(modified),
+                e_tag: Some(tag),
                 content_type: mime,
                 metadata: serde_json::from_str(&metadata).map_err(internal)?,
                 ..Default::default()

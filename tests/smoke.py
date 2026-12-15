@@ -1,6 +1,7 @@
 """Run against a private temporary store, never a configured endpoint."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 import http.client
 import io
 import hashlib
@@ -59,6 +60,45 @@ def expect(code, fn, **kwargs):
         assert e.response["Error"]["Code"] == code, e
         return
     raise AssertionError(code)
+
+
+def conditional_reads(obj, payload):
+    head = s3.head_object(**obj)
+    tag, modified = head["ETag"], head["LastModified"]
+    earlier = modified - timedelta(seconds=1)
+    for read in (s3.get_object, s3.head_object):
+        for status, conditions in [
+            (200, dict(IfMatch="*")),
+            (200, dict(IfModifiedSince=earlier)),
+            (200, dict(IfUnmodifiedSince=modified)),
+            (200, dict(IfMatch=tag, IfUnmodifiedSince=earlier)),
+            (200, dict(IfNoneMatch='"different"', IfModifiedSince=modified)),
+            (304, dict(IfNoneMatch="*")),
+            (304, dict(IfNoneMatch="W/" + tag)),
+            (304, dict(IfModifiedSince=modified)),
+            (304, dict(IfNoneMatch=tag, IfModifiedSince=earlier)),
+            (304, dict(IfNoneMatch=tag, Range="bytes=99999999-")),
+            (412, dict(IfMatch="W/" + tag)),
+            (412, dict(IfUnmodifiedSince=earlier)),
+            (412, dict(IfMatch='"different"', IfNoneMatch=tag)),
+        ]:
+            try:
+                result = read(**obj, **conditions)
+            except ClientError as exc:
+                meta = exc.response["ResponseMetadata"]
+                assert status != 200 and meta["HTTPStatusCode"] == status, (conditions, exc)
+                if status == 304:
+                    headers = meta["HTTPHeaders"]
+                    assert headers.get("content-length", str(len(payload))) == str(len(payload)), headers
+                    assert headers["etag"] == tag
+                    assert headers["last-modified"] == head["ResponseMetadata"]["HTTPHeaders"]["last-modified"]
+                elif read == s3.get_object:
+                    assert exc.response["Error"]["Code"] == "PreconditionFailed"
+            else:
+                assert status == result["ResponseMetadata"]["HTTPStatusCode"] == 200
+                assert result["ETag"] == tag
+                if read == s3.get_object:
+                    assert result["Body"].read() == payload
 
 
 def corrupt_trailer(path):
@@ -155,7 +195,8 @@ with tempfile.TemporaryDirectory() as directory:
         if not prior:
             assert s3.head_object(**obj, ChecksumMode="ENABLED")["ChecksumCRC32"] == put["ChecksumCRC32"]
         assert s3.get_object(**obj)["Body"].read() == payload
-        part = s3.get_object(**obj, Range="bytes=5-15")
+        conditional_reads(obj, payload)
+        part = s3.get_object(**obj, IfMatch=put["ETag"], Range="bytes=5-15")
         assert part["ResponseMetadata"]["HTTPStatusCode"] == 206 and part["Body"].read() == payload[5:16]
         signed = s3.generate_presigned_url("get_object", Params=obj, ExpiresIn=60)
         assert urllib.request.urlopen(signed).read() == payload
@@ -255,6 +296,9 @@ with tempfile.TemporaryDirectory() as directory:
         composite = hashlib.sha256(b"".join(base64.b64decode(p["ChecksumSHA256"]) for p in [first, tail]))
         assert done["ChecksumSHA256"] == base64.b64encode(composite.digest()).decode() + "-2"
         assert s3.head_object(**big, ChecksumMode="ENABLED")["ChecksumSHA256"] == done["ChecksumSHA256"]
+        expect("PreconditionFailed", s3.get_object, **big, IfMatch=old["ETag"], Range="bytes=0-2")
+        tail_read = s3.get_object(**big, IfMatch=done["ETag"], Range="bytes=-3")
+        assert tail_read["Body"].read() == b"end"
         assert done["ETag"].endswith('-2"')
         assert s3.get_object(**big)["Body"].read() == content[:5*1024*1024] + b"end"
         expect("NoSuchUpload", s3.list_parts, **session)

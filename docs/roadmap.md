@@ -225,3 +225,27 @@ macOS ARM64의 임시 저장소에서 64 MiB GET 네 건 중 하나를 끊고 �
 | 조건부 GET과 HEAD의 캐시 재검증 호환성 | 6 | 2 | 60% | 1 | 7.2 |
 | 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
 | 격리된 Linux 볼륨에서 WAL 공간 고갈 복구 검사 | 5 | 3 | 60% | 2 | 4.5 |
+
+## 2026-12-16 · 12차 검증
+
+[AWS GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [HTTP 조건 평가 순서](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2)를 확인했다. [DynamicTrafficEngine 공개 이슈 #27](https://github.com/IABTechLab/DynamicTrafficEngine/issues/27)에는 주기적 갱신 때 변경되지 않은 파일도 매번 전송한 사례가 있다. 실제 절감량은 호출 주기와 변경 빈도에 따라 달라진다.
+
+이전에는 읽기 조건을 보내면 501을 반환했다. 이제 본문과 같은 SQLite 스냅샷에서 Range 검사 전에 조건을 판정한다. If-Match가 있으면 If-Unmodified-Since를, If-None-Match가 있으면 If-Modified-Since를 생략한다. 304에 ETag와 Last-Modified를 포함한다.
+
+| 로컬 검증 | 결과 |
+| --- | --- |
+| [boto3](../tests/smoke.py) | GET과 HEAD 각 13개 조합 통과. 초 단위 경계, 약한 태그, 와일드카드, 조건 우선순위, 304 헤더와 412 확인 |
+| 멀티파트 완료 후 boto3 Range GET | 교체 전 ETag는 412, 새 ETag는 마지막 3바이트 일치 |
+| [JavaScript SDK](../tests/js/sdk.test.mjs) | GET과 HEAD의 304·412 예외 확인. 교체 후 이전 ETag로 재검증해 새 본문 수신 |
+
+직접 호출 작업은 SDK별 15개다. 쉼표로 구분한 복수 ETag와 버전 지정은 지원 범위 밖이다. JavaScript의 약한 ETag와 복합 조건, 실제 프록시 캐시 연동은 미검증이다.
+
+### 다음 RICE 평가
+
+7.2점의 조건부 읽기를 완료했다. 분기 평가 팀 10곳을 가정한 추정치다. JavaScript는 파트를 직접 전송한 결과만 있어 자동 분할 클라이언트의 호환성을 별도로 평가한다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JavaScript @aws-sdk/lib-storage 자동 멀티파트 업로드 검증 | 5 | 2 | 60% | 1 | 6.0 |
+| 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
+| 격리된 Linux 볼륨에서 WAL 공간 고갈 복구 검사 | 5 | 3 | 60% | 2 | 4.5 |
