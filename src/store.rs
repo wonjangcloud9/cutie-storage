@@ -11,12 +11,16 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod download;
 mod multipart;
 
 pub const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Connection>>);
+pub struct Store {
+    writer: Arc<Mutex<Connection>>,
+    path: Arc<std::path::PathBuf>,
+}
 fn internal(e: impl std::fmt::Display) -> S3Error {
     eprintln!("storage error: {e}");
     s3_error!(InternalError)
@@ -39,7 +43,11 @@ fn bucket(db: &Connection, name: &str) -> S3Result<()> {
 }
 impl Store {
     pub fn open(path: std::path::PathBuf) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let db = Connection::open(&path)?;
+        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS buckets(name TEXT PRIMARY KEY, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS objects(bucket TEXT REFERENCES buckets(name), key TEXT NOT NULL,
@@ -51,88 +59,19 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(multipart::SCHEMA)?;
-        Ok(Self(Arc::new(Mutex::new(db))))
+        Ok(Self {
+            writer: Arc::new(Mutex::new(db)),
+            path: Arc::new(path),
+        })
     }
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
-        let db = self.0.clone();
+        let db = self.writer.clone();
         tokio::task::spawn_blocking(move || f(&mut *db.lock().map_err(internal)?))
             .await
             .map_err(internal)?
-    }
-    async fn read(
-        &self,
-        b: String,
-        k: String,
-        body: bool,
-        range: Option<Range>,
-        checksum_mode: bool,
-    ) -> S3Result<GetObjectOutput> {
-        self.run(move |db| {
-            bucket(db, &b)?;
-            let (updated, etag, mime, metadata, size, rowid, crc32, sha256) = db
-                .query_row(
-                    "SELECT updated,etag,mime,metadata,length(data),objects.rowid, crc32, sha256
- FROM objects LEFT JOIN object_checksums USING(bucket,key)
- WHERE bucket=?1 AND key=?2",
-                    params![b, k],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(internal)?
-                .ok_or_else(|| s3_error!(NoSuchKey))?;
-            let n = size as u64;
-            let span = match range.as_ref() {
-                Some(r) => r.check(n)?,
-                None => 0..n,
-            };
-            let include_checksum = checksum_mode && range.is_none();
-            let content_range =
-                range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end.saturating_sub(1)));
-            let payload = if body {
-                let mut bytes = vec![0; (span.end - span.start) as usize];
-                if !bytes.is_empty() {
-                    let blob = db
-                        .blob_open("main", "objects", "data", rowid, true)
-                        .map_err(internal)?;
-                    blob.read_at_exact(&mut bytes, span.start as usize)
-                        .map_err(internal)?;
-                }
-                Some(StreamingBlob::from_bytes(bytes.into()))
-            } else {
-                None
-            };
-            let composite =
-                include_checksum && etag.contains('-') && (crc32.is_some() || sha256.is_some());
-            Ok(GetObjectOutput {
-                body: payload,
-                checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
-                content_length: Some((span.end - span.start) as i64),
-                content_range,
-                checksum_crc32: crc32.filter(|_| include_checksum),
-                checksum_sha256: sha256.filter(|_| include_checksum),
-                accept_ranges: Some("bytes".into()),
-                last_modified: Some(time(updated)),
-                e_tag: Some(ETag::Strong(etag)),
-                content_type: mime,
-                metadata: serde_json::from_str(&metadata).map_err(internal)?,
-                ..Default::default()
-            })
-        })
-        .await
     }
 }
 #[async_trait::async_trait]
