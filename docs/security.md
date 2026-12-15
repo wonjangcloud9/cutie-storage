@@ -51,6 +51,8 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 
 `protected_buckets`에 등록한 버킷은 관리자도 객체나 버킷을 삭제할 수 없다. PutObject와 CompleteMultipartUpload에는 `If-None-Match: *`가 필요하다. 누락 시 403, 기존 키와 충돌하면 412다. 조건은 저장 트랜잭션에서 검사한다. 기존 객체에도 즉시 적용되며 미완료 파트 취소는 허용한다. 설정 변경이나 호스트 파일 삭제까지 막을 수 없다. 버전 관리, 기간별 보존, 법적 보존 및 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)은 미지원이다. 별도 권한으로 관리하는 오프라인 백업을 유지한다.
 
+이전 버전에서 Object Lock을 요청해 생성한 버킷도 보존 기능이 활성화되지 않았다. 해당 버킷과 백업을 점검한다. 이제 CreateBucket에서 Object Lock 활성화, ACL 또는 개별 권한 부여를 요청하면 501로 거부한다. 명시적인 private ACL도 포함한다. 일반 버킷은 이 옵션들을 생략하고 프로필로 권한을 설정한다.
+
 ## 암호화와 감사
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.

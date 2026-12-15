@@ -170,6 +170,15 @@ impl S3 for Store {
         &self,
         r: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
+        // Never acknowledge protection or grants the store cannot enforce.
+        if r.input.object_lock_enabled_for_bucket == Some(true)
+            || r.input.acl.is_some()
+            || r.headers
+                .keys()
+                .any(|k| k.as_str().starts_with("x-amz-grant-"))
+        {
+            return Err(s3_error!(NotImplemented));
+        }
         let b = r.input.bucket;
         self.run(move |db| {
             if db
