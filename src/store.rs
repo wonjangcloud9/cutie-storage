@@ -62,6 +62,8 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(multipart::SCHEMA)?;
+        #[cfg(test)]
+        crate::recovery::limit_pages(&db)?;
         Ok(Self {
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),

@@ -419,6 +419,10 @@ pub(super) async fn complete_multipart_upload(
                         blob.write_at(&data, offset).map_err(internal)?
                     }
                     offset += data.len();
+                    #[cfg(test)]
+                    if offset < total as usize {
+                        crate::recovery::interrupt("mid-copy");
+                    }
                 }
                 blob.close().map_err(internal)?;
             }
@@ -455,7 +459,11 @@ pub(super) async fn complete_multipart_upload(
             }
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(internal)?;
+            #[cfg(test)]
+            crate::recovery::interrupt("before-commit");
             tx.commit().map_err(internal)?;
+            #[cfg(test)]
+            crate::recovery::interrupt("after-commit");
             Ok(CompleteMultipartUploadOutput {
                 bucket: Some(i.bucket),
                 key: Some(i.key),

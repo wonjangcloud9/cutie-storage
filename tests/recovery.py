@@ -1,0 +1,134 @@
+"""Interrupt real multipart transactions on private, temporary stores only."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import tempfile
+from contextlib import contextmanager
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError, ConnectionClosedError
+
+
+def test_binary():
+    output = subprocess.check_output(
+        ["cargo", "test", "--locked", "--no-run", "--message-format=json"], text=True)
+    for line in output.splitlines():
+        item = json.loads(line)
+        if (item.get("reason") == "compiler-artifact" and item["profile"]["test"]
+                and item["target"]["name"] == "cutie-storage" and item.get("executable")):
+            return item["executable"]
+    raise RuntimeError("Missing recovery harness")
+
+
+release = Path(os.getenv("CUTIE_BIN", "target/release/cutie-storage")).resolve()
+harness = test_binary()
+secret = secrets.token_hex(32)
+obj = {"Bucket": "recovery", "Key": "archive"}
+old = b"previous version"
+blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
+
+
+@contextmanager
+def server(folder, fault=None):
+    env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
+               CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
+    args = [release]
+    if fault:
+        args = [harness, "--ignored", "--exact", "recovery::server", "--nocapture"]
+        env["CUTIE_TEST_FAULT"] = fault
+    proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True,
+                            stderr=subprocess.PIPE if fault == "full" else None)
+    try:
+        for line in proc.stdout:
+            address = re.search(r"HTTP (127\.0\.0\.1:\d+)", line)
+            if address:
+                break
+        else:
+            raise RuntimeError("Server did not start")
+        client = boto3.client("s3", endpoint_url="http://" + address[1],
+                              region_name="us-east-1", aws_access_key_id="test",
+                              aws_secret_access_key=secret,
+                              config=Config(signature_version="s3v4", read_timeout=15,
+                                            retries={"max_attempts": 0}))
+        yield client, proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+
+
+def prepare(client):
+    client.create_bucket(Bucket=obj["Bucket"])
+    previous = client.put_object(**obj, Body=old, Metadata={"generation": "old"})
+    upload = client.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256",
+                                            Metadata={"generation": "new"})
+    session = dict(**obj, UploadId=upload["UploadId"])
+    parts = []
+    for number, data in enumerate(blocks, 1):
+        part = client.upload_part(**session, PartNumber=number, Body=data, ChecksumAlgorithm="SHA256")
+        parts.append(dict(PartNumber=number, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"]))
+    return session, parts, previous
+
+
+def check(folder, fault):
+    with server(folder) as (client, _):
+        session, parts, previous = prepare(client)
+    completion = dict(**session, MultipartUpload={"Parts": parts}, IfMatch=previous["ETag"])
+    with server(folder, fault) as (client, proc):
+        try:
+            client.complete_multipart_upload(**completion)
+        except ConnectionClosedError:
+            assert fault != "full" and proc.wait(timeout=5) == 86
+        except ClientError as exc:
+            assert fault == "full" and exc.response["Error"]["Code"] == "InternalError", exc
+            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 500
+            assert client.get_object(**obj)["Body"].read() == old
+        else:
+            raise AssertionError(f"{fault} did not interrupt completion")
+
+    if fault == "full":
+        assert "database or disk is full" in proc.stderr.read()
+
+    with server(folder) as (client, _):
+        if fault != "after-commit":
+            result = client.get_object(**obj, ChecksumMode="ENABLED")
+            assert result["Body"].read() == old and result["Metadata"]["generation"] == "old"
+            assert result["ETag"] == previous["ETag"]
+            assert result["ChecksumCRC32"] == previous["ChecksumCRC32"]
+            remaining = client.list_parts(**session)["Parts"]
+            assert [{key: part[key] for key in parts[0]} for part in remaining] == parts
+            client.complete_multipart_upload(**completion)
+        # A missing upload ID alone does not establish whether the previous commit succeeded.
+        try:
+            client.complete_multipart_upload(**completion)
+        except ClientError as exc:
+            assert exc.response["Error"]["Code"] == "NoSuchUpload", exc
+        else:
+            raise AssertionError("Completed upload still available")
+        result = client.get_object(**obj, ChecksumMode="ENABLED")
+        assert result["Metadata"]["generation"] == "new"
+        assert result["ChecksumType"] == "COMPOSITE"
+        assert hashlib.sha256(result["Body"].read()).digest() == hashlib.sha256(b"".join(blocks)).digest()
+        assert not client.list_multipart_uploads(Bucket=obj["Bucket"]).get("Uploads")
+
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("SELECT count(*) FROM upload_parts").fetchone() == (0,)
+    print(f"Multipart recovery passed: {fault}")
+
+
+for point in ("mid-copy", "before-commit", "after-commit", "full"):
+    with tempfile.TemporaryDirectory() as directory:
+        check(directory, point)

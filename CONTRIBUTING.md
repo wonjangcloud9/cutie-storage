@@ -15,6 +15,12 @@ npm --prefix tests/js ci --ignore-scripts
 
 스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
 
+## 멀티파트 장애 복구 검사
+
+릴리스 빌드 후 `.venv/bin/python tests/recovery.py`로 별도 실행할 수 있습니다. `./tools/check.sh`에도 포함돼 있습니다. `cargo test`에서 ignored로 표시되는 `recovery::server`는 이 스크립트만 호출하는 테스트 서버입니다. 장애 주입 코드는 `cfg(test)`에만 포함됩니다.
+
+각 시나리오에서 임시 DB에 기존 객체와 파트 두 개를 저장합니다. 조립 중, 커밋 직전, 커밋 직후에 테스트 서버를 종료하고 릴리스 바이너리로 복구합니다. 별도 시나리오에서는 SQLite 페이지 수를 제한해 SQLITE_FULL을 유도합니다. 호스트 디스크를 채우지 않습니다. 실제 전원 차단이나 파일 시스템 수준의 쓰기 실패는 별도 시험이 필요합니다.
+
 ## WAL 회수 검사
 
 릴리스 빌드 후 `CUTIE_WAL_SOAK=1 .venv/bin/python tests/downloads.py`로 약 1분간 다운로드 세 건을 보류한 채 같은 키에 1 MiB씩 120번 덮어씁니다. 기본 검사는 대기 없이 32번 실행합니다. 로그 회수는 강제 체크포인트 없이 측정하고, 테스트 전용 프로세스를 강제 종료한 뒤 마지막 쓰기와 DB 무결성을 확인합니다. 느린 환경에서는 연결 제한 시간 120초를 고려하세요.

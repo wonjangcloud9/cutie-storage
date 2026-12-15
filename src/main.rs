@@ -1,4 +1,6 @@
 mod console;
+#[cfg(test)]
+mod recovery;
 mod store;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
