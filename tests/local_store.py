@@ -14,11 +14,11 @@ binary = Path(os.environ.get("CUTIE_BIN", "target/release/cutie-storage")).resol
 
 
 @contextmanager
-def start(folder):
+def start(folder, executable=binary):
     secret = secrets.token_hex(32)
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
-    proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
+    proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE)
     try:
         address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]
         client = boto3.client("s3", region_name="us-east-1", endpoint_url="http://" + address,

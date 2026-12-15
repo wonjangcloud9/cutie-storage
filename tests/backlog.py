@@ -61,3 +61,9 @@ with tempfile.TemporaryDirectory() as folder:
         assert not exact["IsTruncated"] and len(exact["Uploads"]) == 4
         assert not page(Prefix="000001", KeyMarker="000002").get("Uploads")
         assert not page(Prefix=prefix, KeyMarker=prefix + "4999").get("Uploads")
+        # Old hex IDs stay valid. A new upload must sort after their last marker.
+        key = prefix + "4999"
+        legacy = page(Prefix=key)["Uploads"]
+        fresh = client.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]
+        resumed = page(KeyMarker=key, UploadIdMarker=legacy[-1]["UploadId"])
+        assert [u["UploadId"] for u in resumed["Uploads"]] == [fresh]

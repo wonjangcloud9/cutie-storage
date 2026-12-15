@@ -4,6 +4,9 @@ use rusqlite::TransactionBehavior;
 const MAX_OBJECT: i64 = 256 * 1024 * 1024;
 const MIN_PART: i64 = 5 * 1024 * 1024;
 pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS upload_sequence(
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ value INTEGER NOT NULL CHECK(typeof(value)='integer' AND value>0));
 CREATE TABLE IF NOT EXISTS uploads(
  id TEXT PRIMARY KEY, bucket TEXT NOT NULL REFERENCES buckets(name), key TEXT NOT NULL,
  created INTEGER NOT NULL, mime TEXT, metadata TEXT NOT NULL, algorithm TEXT);
@@ -61,11 +64,25 @@ pub(super) async fn create_multipart_upload(
     store
         .run(move |db| {
             bucket(db, &i.bucket)?;
-            let id: String = db
+            // Keep the cursor ordered even when all previous uploads were aborted.
+            // 'u' sorts after legacy hex IDs, which remain valid across upgrades.
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(write_error)?;
+            let sequence: i64 = tx
+                .query_row(
+                    "INSERT INTO upload_sequence(singleton,value) VALUES(1,1)
+                 ON CONFLICT(singleton) DO UPDATE SET value=value+1 RETURNING value",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(write_error)?;
+            let id: String = tx
                 .query_row(
                     "INSERT INTO uploads
- VALUES(lower(hex(randomblob(20))),?,?,unixepoch(),?,?,?) RETURNING id",
+ VALUES(printf('u%016x',?) || lower(hex(randomblob(20))),?,?,unixepoch(),?,?,?) RETURNING id",
                     params![
+                        sequence,
                         i.bucket,
                         i.key,
                         i.content_type,
@@ -75,6 +92,7 @@ pub(super) async fn create_multipart_upload(
                     |r| r.get(0),
                 )
                 .map_err(write_error)?;
+            tx.commit().map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
                 bucket: Some(i.bucket),
                 key: Some(i.key),

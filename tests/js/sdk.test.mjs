@@ -163,6 +163,32 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(obj);
   });
 
+  await t.test("multipart markers survive aborting a page before fetching the next", async () => {
+    const Prefix = "목록/ +%/";
+    const expected = [];
+    for (const suffix of ["b", "a", "a", "a", "a", "a"]) {
+      const Key = Prefix + suffix;
+      const { UploadId } = await s3.createMultipartUpload({ Bucket, Key });
+      expected.push({ Key, UploadId });
+    }
+    // Key order first, then initiation order within each key.
+    expected.push(expected.shift());
+    let markers = {};
+    for (let offset = 0; offset < expected.length; offset += 2) {
+      const page = await s3.listMultipartUploads({ Bucket, Prefix, MaxUploads: 2, ...markers });
+      const actual = page.Uploads.map(({ Key, UploadId }) => ({ Key, UploadId }));
+      assert.deepEqual(actual, expected.slice(offset, offset + 2));
+      assert.equal(page.IsTruncated, offset + 2 < expected.length);
+      if (page.IsTruncated) {
+        markers = { KeyMarker: page.NextKeyMarker, UploadIdMarker: page.NextUploadIdMarker };
+        assert.equal(markers.KeyMarker, actual[1].Key);
+        assert.equal(markers.UploadIdMarker, actual[1].UploadId);
+      }
+      for (const item of actual) await s3.abortMultipartUpload({ Bucket, ...item });
+    }
+    assert.equal((await s3.listMultipartUploads({ Bucket, Prefix })).Uploads?.length ?? 0, 0);
+  });
+
   await t.test("multipart completion and cancellation", async () => {
     const obj = { Bucket, Key: "multi.bin" };
     const { UploadId } = await s3.createMultipartUpload({ ...obj, ChecksumAlgorithm: "CRC32" });

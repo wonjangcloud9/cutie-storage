@@ -146,7 +146,9 @@ console.log((await upload.done()).ETag);
 
 ### 미완료 업로드 점검
 
-콘솔과 ListMultipartUploads는 요청마다 읽기 전용 스냅샷을 사용합니다. 여러 페이지를 조회하는 사이에 목록이 바뀔 수 있습니다. 다음 페이지에는 응답의 NextKeyMarker와 NextUploadIdMarker를 함께 보내세요. 같은 키의 업로드는 ID 순으로 표시되므로 가장 오래된 작업을 찾을 때는 Initiated를 확인하세요.
+콘솔과 ListMultipartUploads는 요청마다 읽기 전용 스냅샷을 사용합니다. 여러 페이지를 조회하는 사이에 목록이 바뀔 수 있습니다. 다음 페이지에는 응답의 NextKeyMarker와 NextUploadIdMarker를 함께 보내세요. 같은 키에서 새로 시작한 업로드는 서버가 생성한 순서대로 표시됩니다. 업그레이드 전에 시작한 업로드는 기존 ID 순서로 먼저 표시되므로 시작 시각은 Initiated로 확인하세요.
+
+첫 기동 시 SQLite에 업로드 순번을 저장하는 `upload_sequence` 테이블을 추가합니다. 기존 ID와 파트는 그대로 유지됩니다. UploadId의 길이와 형식은 달라질 수 있으므로 SDK 응답값 전체를 저장해 그대로 보내세요. 이전 백업으로 복원한 경우에는 복원 후 목록을 처음부터 다시 조회하세요.
 
 콘솔의 **Incomplete uploads**에서 전체 건수와 저장된 파트의 합계를 확인하세요. 최근 파트가 저장된 시각이 오래된 순으로 최대 50건을 표시합니다. 파트가 없으면 시작 시각으로 정렬합니다. Age는 시작 후 경과 시간이고 Last part는 마지막으로 저장된 파트의 UTC 시각입니다. 전송 중인 파트는 아직 집계되지 않습니다.
 
