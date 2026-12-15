@@ -66,7 +66,8 @@ docker compose up -d
 curl -fsS http://127.0.0.1:9000/_health
 ```
 
-내부망에는 대상 CPU 아키텍처로 미리 빌드한 이미지를 `docker save -o cutie.tar cutie-storage:0.1.0`으로 내보내고 compose.yaml, init.sh와 함께 옮기세요. 대상 서버에서 `docker load -i cutie.tar`, 최초 키 생성, `docker compose up -d --no-build` 순으로 시작합니다.
+폐쇄망 반입 시 빌드 후 `./tools/offline_bundle.sh`를 실행하세요. 이미지, Compose 설정, 체크섬과 복구 테스트를 함께 묶습니다. [폐쇄망 반입과 복구 리허설](docs/offline.md)에서 현장 검증 절차를 확인하세요.
+
 데이터는 `cutie-data` 볼륨에 남습니다. Compose 프로젝트 이름을 고정하고 볼륨을 삭제하는 `down -v`는 피하세요.
 
 ## 호환 범위

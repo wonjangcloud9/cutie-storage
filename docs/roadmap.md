@@ -26,3 +26,23 @@
 - [AWS 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)와 [공개 도입 요청](https://github.com/ovh/public-cloud-roadmap/issues/671)은 덮어쓰기 방지와 기존 앱의 호환성 요구를 뒷받침한다. [Terraform 구현](https://github.com/hashicorp/terraform/blob/ff79b3b490ca06ec4acc0003212f46a0e89c9008/internal/backend/remote-state/s3/client.go)은 잠금 파일을 만들 때 If-None-Match를 보낸다. Terraform 전체 연동은 미검증이다.
 - [오류 코드 차이 사례](https://github.com/aws/aws-emulator/issues/251)를 참고해 없는 키의 If-Match는 404, 오래된 ETag는 412로 검증했다. 이전 값을 확인하고 교체하는 과정을 같은 SQLite 쓰기 트랜잭션에서 처리한다. 동시 삭제와 경합할 때의 409, CopyObject 및 멀티파트 완료 조건은 아직 검증하지 않았다.
 - [작업 목록](s3.md)은 boto3 테스트 범위를 점검하는 출발점이다. 현재 Apple Silicon 로컬 바이너리에서 강제 종료, 백업 복원과 동시 쓰기를 검증했다. Linux 컨테이너, 실제 정전과 장기 부하는 남아 있다.
+
+## 2026-12-16 · 2차 검증
+
+[Docker 네트워크 격리](https://docs.docker.com/engine/network/drivers/none/)와 [볼륨 복원](https://docs.docker.com/engine/storage/volumes/#back-up-restore-or-migrate-data-volumes) 절차를 적용했다. [현장 리허설](offline.md)은 사전 반입한 이미지로 실행하며 서버 컨테이너는 외부 네트워크에 연결하지 않는다.
+
+- Docker Desktop의 Linux ARM64, Engine 28.3.2에서 1 MiB 객체 업로드 직후 강제 종료, 동일 볼륨 재기동, 정지 백업 및 새 볼륨 복원 후 SHA-256이 일치했다.
+- 첫 시험에서 정상 정지 요청도 종료 코드 137로 끝났다. SIGTERM 처리 추가 후 종료 코드 0을 확인했다. 수정 후 한 차례 측정에서 기동 및 상태 확인 0.53초, 정상 정지 0.09초, 복원부터 읽기까지 1.18초였다. 이미지 로드 시간은 제외했다.
+- macOS ARM64에서 진행 중인 서명 PUT의 마지막 바이트를 종료 신호 뒤에 보내고 재시작 후 조회하는 테스트를 세 번 통과했다.
+
+### RICE 갱신
+
+기존 Linux 인수 테스트 중 ARM64 격리 실행과 복구는 완료했다. 남은 x86_64와 깨끗한 호스트 반입 검증은 별도로 추정했다. 아래 수치는 계획용 가정이며 실제 고객 수요는 여전히 미측정이다.
+
+| 다음 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 두 번째 SDK의 업로드·체크섬 회귀 검증 | 9 | 2 | 80% | 1 | 14.4 |
+| 보안 신고 절차와 기여 가이드 | 6 | 1 | 50% | 0.25 | 12 |
+| 새 Linux x86_64 호스트에서 오프라인 반입과 복원 | 7 | 3 | 70% | 1.5 | 9.8 |
+
+멀티파트와 접근 제어 추정은 유지한다. 실물 서버의 디스크 장애, 이전 버전 데이터 업그레이드, 대용량 복원은 미검증이다.
