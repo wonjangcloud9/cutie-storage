@@ -249,3 +249,28 @@ macOS ARM64의 임시 저장소에서 64 MiB GET 네 건 중 하나를 끊고 �
 | JavaScript @aws-sdk/lib-storage 자동 멀티파트 업로드 검증 | 5 | 2 | 60% | 1 | 6.0 |
 | 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
 | 격리된 Linux 볼륨에서 WAL 공간 고갈 복구 검사 | 5 | 3 | 60% | 2 | 4.5 |
+
+## 2026-12-16 · 13차 검증
+
+[AWS 멀티파트 업로드 절차](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html), [JavaScript Upload 구현](https://github.com/aws/aws-sdk-js-v3/blob/v3.1190.0/lib/lib-storage/src/Upload.ts)과 [파트 수 불일치 시 정리 누락 사례 #8299](https://github.com/aws/aws-sdk-js-v3/issues/8299)를 검토했다. 테스트 전용 의존성으로 클라이언트와 같은 버전의 lib-storage를 고정했다. 서버와 오프라인 실행 이미지에는 Node.js가 필요하지 않다.
+
+[Node.js 22, SDK 3.1190.0 로컬 검사](../tests/js/sdk.test.mjs)에서 실제 HTTP 요청을 임시 서버로 보냈다.
+
+| 입력 | 결과 |
+| --- | --- |
+| 전체 길이를 지정하지 않은 10 MiB + 123바이트 스트림, 동시 작업 2개 | 3개 파트로 완료. 독립 계산한 합성 CRC32, 메타데이터, 전체 본문과 첫 경계의 8바이트 일치 |
+| 실제 2개 파트에 3개 분량의 길이 지정 | SDK에서 개수 불일치로 실패. 기존 ETag와 본문 유지, 목록에서 업로드 제거 및 NoSuchUpload 확인 |
+| 기존 키에 If-None-Match 별표로 완료 시도 | PreconditionFailed 후 기본 SDK 정리와 기존 객체 보존 확인 |
+| 파일 스트림, 오래된 If-Match와 leavePartsOnError 활성화 | 412 후 5 MiB와 123바이트 파트 유지. 원래 객체를 확인한 뒤 같은 UploadId로 재전송 없이 완료, 본문 일치 |
+
+Python과 JavaScript의 직접 호출 작업 수는 각각 15개다. 브라우저, SDK 프로세스 강제 종료 후 자동 정리, 길이를 지정하지 않은 단일 PutObject는 이번 검증 범위 밖이다.
+
+### 다음 RICE 평가
+
+6.0점의 자동 분할 검사를 완료했다. 아래 값은 분기 평가 팀 10곳 기준의 계획용 추정이다. 오류 주입 결과로 고객 발생 빈도를 추정하지 않았다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
+| 격리된 Linux 볼륨에서 WAL 공간 고갈 복구 검사 | 5 | 3 | 60% | 2 | 4.5 |
+| 장시간 중단된 업로드의 선별 정리 절차 자동 검증 | 5 | 2 | 60% | 1.5 | 4.0 |

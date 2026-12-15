@@ -1,1 +1,1 @@
-{"name":"cutie-sdk-tests","private":true,"scripts":{"test":"node --test sdk.test.mjs"},"dependencies":{"@aws-sdk/client-s3":"3.1190.0"}}
+{"name":"cutie-sdk-tests","private":true,"scripts":{"test":"node --test sdk.test.mjs"},"dependencies":{"@aws-sdk/client-s3":"3.1190.0","@aws-sdk/lib-storage":"3.1190.0"}}

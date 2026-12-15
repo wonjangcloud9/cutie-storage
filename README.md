@@ -93,7 +93,7 @@ PutObject에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
-UploadPartCopy, 길이를 알 수 없는 스트림, 다른 트레일러 알고리즘, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+UploadPartCopy, 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
 
 ## 멀티파트 업로드
@@ -107,6 +107,29 @@ mib = 1024 * 1024
 config = TransferConfig(multipart_threshold=8*mib, multipart_chunksize=8*mib, max_concurrency=4)
 s3.upload_file("archive.zip", bucket, "backup/archive.zip", Config=config)
 ```
+
+Node.js 22에서 `@aws-sdk/client-s3`와 `@aws-sdk/lib-storage` 3.1190.0으로 자동 분할을 검증했습니다. 위 예제에서 만든 버킷과 환경 변수를 사용합니다. 파일을 읽는 동안 원본을 변경하지 마세요.
+
+```js
+import { createReadStream } from "node:fs";
+import { S3 } from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
+
+const client = new S3({
+  endpoint: "http://127.0.0.1:9000", region: "us-east-1", forcePathStyle: true,
+  credentials: {
+    accessKeyId: process.env.CUTIE_ACCESS_KEY,
+    secretAccessKey: process.env.CUTIE_SECRET_KEY,
+  },
+});
+const upload = new Upload({
+  client, queueSize: 2, partSize: 5 * 1024 * 1024,
+  params: { Bucket: "cutie-demo", Key: "backup/archive.zip", Body: createReadStream("archive.zip") },
+});
+console.log((await upload.done()).ETag);
+```
+
+기본 설정에서는 SDK가 실패한 멀티파트 업로드를 중단하려고 시도합니다. 수동 복구를 위해 `leavePartsOnError: true`를 선택하면 실패 시 `upload.uploadId`를 기록하세요. 412가 발생하면 다른 쓰기가 있었는지 확인하고 덮어쓰기가 허용될 때만 기존 파트로 완료를 재시도하세요. 사용하지 않을 파트는 직접 정리해야 합니다.
 
 - 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 256 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
 - 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. CRC32 또는 SHA256 합성 체크섬을 지정하면 1부터 연속 번호를 사용하세요. 전체 파일 해시와 합성 체크섬은 계산 방식이 다릅니다. FULL_OBJECT는 지원하지 않습니다.

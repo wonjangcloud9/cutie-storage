@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
+import { Upload } from "@aws-sdk/lib-storage";
 import { S3 } from "@aws-sdk/client-s3";
 
 const binary = process.env.CUTIE_BIN ?? fileURLToPath(new URL("../../target/release/cutie-storage", import.meta.url));
@@ -87,6 +90,79 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.equal((await s3.headObject(obj)).ChecksumSHA256, undefined);
     await s3.deleteObject(obj);
   });
+  await t.test("Upload splits an unknown-length stream and preserves part boundaries", async () => {
+    const obj = { Bucket, Key: "백업/archive + 1.bin" };
+    const partSize = 5 * 1024 * 1024;
+    const data = randomBytes(2 * partSize + 123);
+    const Body = Readable.from([data.subarray(0, 731), data.subarray(731, partSize + 17),
+      data.subarray(partSize + 17)]);
+    const result = await new Upload({ client: s3, partSize, queueSize: 2,
+      params: { ...obj, Body, Metadata: { generation: "one" }, ContentType: "application/octet-stream" },
+    }).done();
+    assert.match(result.ETag, /-3"$/);
+    const sums = Buffer.alloc(12);
+    for (let i = 0; i < 3; i++) {
+      sums.writeUInt32BE(crc32(data.subarray(i * partSize, (i + 1) * partSize)), i * 4);
+    }
+    const composite = Buffer.alloc(4);
+    composite.writeUInt32BE(crc32(sums));
+    assert.equal(result.ChecksumCRC32, composite.toString("base64") + "-3");
+    const get = await s3.getObject({ ...obj, ChecksumMode: "ENABLED" });
+    assert.equal(get.Metadata.generation, "one");
+    assert.equal(get.ContentType, "application/octet-stream");
+    assert.equal(get.ChecksumType, "COMPOSITE");
+    assert.equal(get.ChecksumCRC32, result.ChecksumCRC32);
+    assert.deepEqual(Buffer.from(await get.Body.transformToByteArray()), data);
+    const range = await s3.getObject({ ...obj, IfMatch: result.ETag,
+      Range: `bytes=${partSize - 4}-${partSize + 3}` });
+    assert.deepEqual(Buffer.from(await range.Body.transformToByteArray()), data.subarray(partSize - 4, partSize + 4));
+    assert.equal((await s3.listMultipartUploads({ Bucket })).Uploads?.length ?? 0, 0);
+    await s3.deleteObject(obj);
+  });
+
+  await t.test("Upload cleans up failed attempts without replacing an existing object", async () => {
+    const obj = { Bucket, Key: "protected.bin" };
+    const original = await s3.putObject({ ...obj, Body: "original" });
+    const partSize = 5 * 1024 * 1024;
+    const Body = randomBytes(partSize + 1);
+    for (const [options, error] of [
+      [{ ContentLength: partSize * 3 }, /Expected 3 part.*but uploaded 2/],
+      [{ IfNoneMatch: "*" }, { name: "PreconditionFailed" }],
+    ]) {
+      const upload = new Upload({ client: s3, partSize, params: { ...obj, Body, ...options } });
+      await assert.rejects(upload.done(), error);
+      assert.ok(upload.uploadId);
+      assert.equal((await s3.listMultipartUploads({ Bucket })).Uploads?.length ?? 0, 0);
+      await assert.rejects(s3.listParts({ ...obj, UploadId: upload.uploadId }), { name: "NoSuchUpload" });
+      const get = await s3.getObject(obj);
+      assert.equal(get.ETag, original.ETag);
+      assert.equal(await get.Body.transformToString(), "original");
+    }
+    await s3.deleteObject(obj);
+  });
+
+  await t.test("Upload can retain file parts for conditional completion after a conflict", async () => {
+    const obj = { Bucket, Key: "resume.bin" };
+    const original = await s3.putObject({ ...obj, Body: "previous" });
+    const data = randomBytes(5 * 1024 * 1024 + 123);
+    const file = join(dir, "archive.bin");
+    await writeFile(file, data);
+    const upload = new Upload({ client: s3, leavePartsOnError: true,
+      params: { ...obj, Body: createReadStream(file), IfMatch: '"stale"' } });
+    await assert.rejects(upload.done(), { name: "PreconditionFailed" });
+    const session = { ...obj, UploadId: upload.uploadId };
+    const pending = await s3.listParts(session);
+    assert.deepEqual(pending.Parts.map(p => p.Size), [5 * 1024 * 1024, 123]);
+    assert.equal((await s3.headObject(obj)).ETag, original.ETag);
+    const Parts = pending.Parts.map(({ PartNumber, ETag, ChecksumCRC32 }) =>
+      ({ PartNumber, ETag, ChecksumCRC32 }));
+    await s3.completeMultipartUpload({ ...session, IfMatch: original.ETag, MultipartUpload: { Parts } });
+    const result = await s3.getObject(obj);
+    assert.deepEqual(Buffer.from(await result.Body.transformToByteArray()), data);
+    await assert.rejects(s3.listParts(session), { name: "NoSuchUpload" });
+    await s3.deleteObject(obj);
+  });
+
   await t.test("multipart completion and cancellation", async () => {
     const obj = { Bucket, Key: "multi.bin" };
     const { UploadId } = await s3.createMultipartUpload({ ...obj, ChecksumAlgorithm: "CRC32" });
