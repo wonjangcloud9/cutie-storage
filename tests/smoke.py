@@ -100,6 +100,31 @@ with tempfile.TemporaryDirectory() as directory:
         assert "&lt;img&gt;" in html and "<img>" not in html
         # Competing writers must never expose mixed bytes and metadata.
         race = dict(**b, Key="race")
+        expect("NoSuchKey", s3.put_object, **race, Body=b"missing", IfMatch=put["ETag"])
+
+        def compete(condition):
+            def claim(index):
+                try:
+                    body = bytes([index])
+                    s3.put_object(**race, Body=body, **condition)
+                    return body
+                except ClientError as e:
+                    assert e.response["ResponseMetadata"]["HTTPStatusCode"] == 412, e
+                    assert e.response["Error"]["Code"] == "PreconditionFailed", e
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                start = 10 if "IfMatch" in condition else 0
+                results = list(workers.map(claim, range(start, start+8)))
+            winners = [v for v in results if v is not None]
+            assert len(winners) == 1, results
+            result = s3.get_object(**race)
+            assert result["Body"].read() == winners[0]
+            return result["ETag"]
+
+        previous = compete({"IfNoneMatch": "*"})
+        updated = compete({"IfMatch": previous})
+        expect("PreconditionFailed", s3.put_object, **race, Body=b"stale", IfMatch=previous)
+        assert s3.head_object(**race)["ETag"] == updated
+
         def write(index):
             s3.put_object(**race, Body=bytes([index])*65536, Metadata={"id":str(index)})
         with ThreadPoolExecutor(max_workers=4) as workers:

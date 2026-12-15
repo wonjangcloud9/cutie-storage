@@ -198,9 +198,12 @@ impl S3 for Store {
         if i.content_length.unwrap_or(0) > LIMIT as i64 {
             return Err(s3_error!(EntityTooLarge));
         }
-        if i.if_match.is_some()
-            || i.if_none_match.is_some()
-            || i.server_side_encryption.is_some()
+        if (i.if_match.is_some() && i.if_none_match.is_some())
+            || matches!(i.if_none_match, Some(ETagCondition::ETag(_)))
+        {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if i.server_side_encryption.is_some()
             || i.sse_customer_algorithm.is_some()
             || i.tagging.is_some()
             || i.acl.is_some()
@@ -255,8 +258,33 @@ impl S3 for Store {
         }
         let etag = format!("{md5:x}");
         self.run(move |db| {
-            bucket(db, &i.bucket)?;
-            db.execute(
+            // Reserve the write lock before checking the prior state.
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(internal)?;
+            bucket(&tx, &i.bucket)?;
+            if i.if_none_match.is_some() || i.if_match.is_some() {
+                let current: Option<String> = tx
+                    .query_row(
+                        "SELECT etag FROM objects WHERE bucket=? AND key=?",
+                        params![i.bucket, i.key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(internal)?;
+                if i.if_none_match.is_some() && current.is_some() {
+                    return Err(s3_error!(PreconditionFailed));
+                }
+                if let Some(condition) = i.if_match {
+                    let tag = current.ok_or_else(|| s3_error!(NoSuchKey))?;
+                    if let ETagCondition::ETag(expected) = condition
+                        && !ETag::Strong(tag).strong_cmp(&expected)
+                    {
+                        return Err(s3_error!(PreconditionFailed));
+                    }
+                }
+            }
+            tx.execute(
                 "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
                 params![
                     i.bucket,
@@ -268,6 +296,7 @@ impl S3 for Store {
                 ],
             )
             .map_err(internal)?;
+            tx.commit().map_err(internal)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
