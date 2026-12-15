@@ -1,6 +1,7 @@
 """Run against a private temporary store, never a configured endpoint."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 import os
 import secrets
 import socket
@@ -87,8 +88,33 @@ with tempfile.TemporaryDirectory() as directory:
         assert head["Metadata"]["author"] == "test" and head["ContentType"] == "image/png"
         assert head["ETag"] == put["ETag"] and head["ContentLength"] == len(payload)
         assert s3.get_object(**obj)["Body"].read() == payload
+        # Deliver the final byte only after SIGTERM closes the listening socket.
+        pending = dict(**b, Key="in-flight")
+        upload = s3.generate_presigned_url("put_object", Params=pending, ExpiresIn=60)
+        conn = http.client.HTTPConnection(bind, timeout=3)
+        conn.putrequest("PUT", upload.removeprefix(url))
+        conn.putheader("Content-Length", "2")
+        conn.endheaders(b"a")
+        assert urllib.request.urlopen(url + "/_health", timeout=2).read() == b"ok"
         proc.terminate()
-        proc.wait()
+        for _ in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", conn.port), timeout=.2):
+                    time.sleep(.01)
+            except ConnectionRefusedError:
+                break
+        else:
+            raise AssertionError("Listener is still open")
+        conn.send(b"b")
+        response = conn.getresponse()
+        assert response.status == 200, response.read()
+        response.read()
+        conn.close()
+        assert proc.wait(timeout=5) == 0
+        proc = start(directory)
+        assert s3.get_object(**pending)["Body"].read() == b"ab"
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
         proc = start(restored)
         assert s3.get_object(**obj)["Body"].read() == payload
         part = s3.get_object(**obj, Range="bytes=5-15")

@@ -7,6 +7,22 @@ use s3s::{Body, auth::SimpleAuth, service::S3ServiceBuilder};
 use std::{env, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
 
+const CONNECTIONS: u32 = 8;
+
+async fn shutdown() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = env::var("CUTIE_ACCESS_KEY")?;
@@ -39,10 +55,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Cutie Storage • HTTP {} • console /_cutie/",
         listener.local_addr()?
     );
-    let slots = Arc::new(Semaphore::new(8));
+    let slots = Arc::new(Semaphore::new(CONNECTIONS as usize));
+    let stop = shutdown();
+    tokio::pin!(stop);
     loop {
-        let permit = slots.clone().acquire_owned().await?;
-        let (socket, _) = listener.accept().await?;
+        let (permit, socket) = tokio::select! {
+            biased;
+            result = &mut stop => {
+                result?;
+                break;
+            }
+            accepted = async {
+                let permit = slots.clone().acquire_owned().await?;
+                let (socket, _) = listener.accept().await?;
+                Ok::<_, Box<dyn std::error::Error>>((permit, socket))
+            } => accepted?,
+        };
         let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
         tokio::spawn(async move {
             let _permit = permit;
@@ -79,4 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         });
     }
+    drop(listener);
+    // Each connection owns one permit until its response completes.
+    let _drained = tokio::time::timeout(Duration::from_secs(8), slots.acquire_many(CONNECTIONS))
+        .await
+        .map_err(|_| "connections still active at shutdown deadline")??;
+    Ok(())
 }
