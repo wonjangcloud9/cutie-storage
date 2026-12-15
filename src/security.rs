@@ -7,13 +7,14 @@ use s3s::{
 };
 use serde::Deserialize;
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, process::Command};
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
@@ -34,8 +35,10 @@ pub struct Profile {
     certificate: PathBuf,
     private_key: PathBuf,
     hybrid_only: bool,
+    pub audit_socket: Option<PathBuf>,
     db_key_file: Option<PathBuf>,
     db_key_command: Option<Vec<String>>,
+    db_key_timeout_seconds: Option<u64>,
     users: Vec<User>,
     protected_buckets: HashSet<String>,
 }
@@ -74,25 +77,57 @@ impl Profile {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
-    pub fn key(&self) -> Result<DbKey, Error> {
-        let bytes = Zeroizing::new(match (&self.db_key_file, &self.db_key_command) {
-            (Some(path), None) => fs::read(path)?,
+    pub async fn key(&self) -> Result<DbKey, Error> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        match (&self.db_key_file, &self.db_key_command) {
+            (Some(path), None) => {
+                use std::io::Read;
+                if !path.metadata()?.is_file() {
+                    return Err("database key must be a regular file".into());
+                }
+                let mut file = fs::File::open(path)?;
+                file.read_exact(&mut *bytes)?;
+                if file.read(&mut [0])? != 0 {
+                    return Err("database key file exceeds 32 bytes".into());
+                }
+            }
             (None, Some(cmd)) if !cmd.is_empty() && std::path::Path::new(&cmd[0]).is_absolute() => {
-                let output = Command::new(&cmd[0])
+                let seconds = self.db_key_timeout_seconds.unwrap_or(30);
+                if !(1..=120).contains(&seconds) {
+                    return Err("db_key_timeout_seconds must be 1 through 120".into());
+                }
+                let mut child = Command::new(&cmd[0])
                     .args(&cmd[1..])
                     .env_remove("CUTIE_SECRET_KEY")
                     .env_remove("CUTIE_ACCESS_KEY")
                     .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::null())
-                    .output()?;
-                if !output.status.success() {
-                    return Err("database key provider failed".into());
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let mut pipe = child.stdout.take().ok_or("missing provider pipe")?;
+                // Accept precisely one binary key and a successful exit within one deadline.
+                let result = tokio::time::timeout(Duration::from_secs(seconds), async {
+                    pipe.read_exact(&mut *bytes).await?;
+                    if pipe.read(&mut [0]).await? != 0 {
+                        return Ok::<_, std::io::Error>(false);
+                    }
+                    Ok(child.wait().await?.success())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(true))) {
+                    let _ = child.kill().await;
+                    return Err(if result.is_err() {
+                        "database key provider timed out"
+                    } else {
+                        "database key provider failed or returned an invalid key length"
+                    }
+                    .into());
                 }
-                output.stdout
             }
             _ => return Err("specify one database key file or absolute provider command".into()),
-        });
-        if bytes.len() != 32 || bytes.iter().all(|b| *b == 0) {
+        }
+        if bytes.iter().all(|b| *b == 0) {
             return Err("database key must be 32 random binary bytes".into());
         }
         use std::fmt::Write;
@@ -151,23 +186,6 @@ impl Profile {
     }
 }
 
-tokio::task_local! {
-    pub static AUDIT: RefCell<serde_json::Value>;
-}
-
-pub fn audit_response(console: bool, peer: Option<std::net::SocketAddr>, status: u16) {
-    let request = AUDIT.with(|e| e.take());
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let record = serde_json::json!({
-        "event": if console {"console"} else {"s3"}, "peer": peer, "status": status,
-        "time": time, "request": request
-    });
-    eprintln!("{record}");
-}
-
 #[async_trait::async_trait]
 impl S3Access for Policy {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
@@ -181,19 +199,21 @@ impl S3Access for Policy {
         } else {
             user.map(|u| u.name.as_str())
         };
-        AUDIT.with(|event| {
-            use sha2::{Digest, Sha256};
-            // Distinguish two active credentials during a rotation without logging their values.
-            let credential = format!("{:x}", Sha256::digest(creds.access_key.as_bytes()));
-            let key_hash = cx
-                .s3_path()
-                .get_object_key()
-                .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
-            *event.borrow_mut() = serde_json::json!({
-                "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
-                "access_key_sha256": credential
-            });
-        });
+        crate::audit::CURRENT
+            .with(|event| {
+                use sha2::{Digest, Sha256};
+                // Distinguish two active credentials during a rotation without logging their values.
+                let credential = format!("{:x}", Sha256::digest(creds.access_key.as_bytes()));
+                let key_hash = cx
+                    .s3_path()
+                    .get_object_key()
+                    .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+                event.authenticated(serde_json::json!({
+                    "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
+                    "access_key_sha256": credential
+                }))
+            })
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
         if bucket.is_some_and(|b| self.protected.contains(b))
             && matches!(op, "DeleteObject" | "DeleteBucket" | "DeleteObjects")
         {

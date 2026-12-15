@@ -1,3 +1,4 @@
+mod audit;
 mod console;
 #[cfg(test)]
 mod recovery;
@@ -54,7 +55,10 @@ async fn run(
         .map(|p| security::Profile::load(p.into()))
         .transpose()?;
     let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
-    let db_key = profile.as_ref().map(security::Profile::key).transpose()?;
+    let db_key = match &profile {
+        Some(p) => Some(p.key().await?),
+        None => None,
+    };
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     std::fs::create_dir_all(&dir)?;
     let path = std::path::Path::new(&dir).join("cutie.db");
@@ -64,9 +68,10 @@ async fn run(
         }
         return security::encrypt_copy(
             &std::path::PathBuf::from(args.next().unwrap()),
-            args.next()
-                .map(|p| security::Profile::load(p.into())?.key())
-                .transpose()?,
+            match args.next() {
+                Some(p) => Some(security::Profile::load(p.into())?.key().await?),
+                None => None,
+            },
             &path,
             db_key.ok_or("security profile required")?,
         );
@@ -74,6 +79,7 @@ async fn run(
     if path.with_extension("encrypting").try_exists()? {
         return Err("unfinished encrypted copy in data directory".into());
     }
+    let audit = audit::Sink::new(profile.as_ref().and_then(|p| p.audit_socket.as_deref()))?;
     let auth = Arc::new(format!(
         "Basic {}",
         STANDARD.encode(format!("{key}:{secret}"))
@@ -113,6 +119,7 @@ async fn run(
         };
         let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
         let tls = tls.clone();
+        let audit = audit.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let peer = socket.peer_addr().ok();
@@ -129,6 +136,7 @@ async fn run(
             };
             let svc = service_fn(move |req: Request<Incoming>| {
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
+                let audit = audit.clone();
                 async move {
                     let console = req.method() == "GET" && req.uri().path() == "/_cutie/";
                     let health = req.method() == "GET" && req.uri().path() == "/_health";
@@ -156,12 +164,12 @@ async fn run(
                     if !secure || health {
                         return serve.await;
                     }
-                    security::AUDIT
-                        .scope(Default::default(), async move {
+                    audit::CURRENT
+                        .scope(audit::Context::new(audit, peer), async move {
                             let result = serve.await;
                             let status =
                                 result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
-                            security::audit_response(console, peer, status);
+                            audit::CURRENT.with(|event| event.response(console, status));
                             result
                         })
                         .await

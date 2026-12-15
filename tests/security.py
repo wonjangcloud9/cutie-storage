@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import shutil
 import runpy
 import sys
@@ -51,6 +52,7 @@ def secure():
 def reject_start(settings):
     result = subprocess.run([binary], env=settings, capture_output=True, timeout=8)
     assert result.returncode != 0 and b"HTTP" not in result.stdout
+    return result.stderr
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -123,6 +125,27 @@ with tempfile.TemporaryDirectory() as folder:
     keyfile.write_bytes(key)
     reject_start({k: v for k, v in env.items() if k != "CUTIE_SECURITY_FILE"})
     print("HTTPS, SQLCipher, policy and audit passed")
+    # Exercise process failures before opening a database or accepting requests.
+    invalid = dict(profile)
+    del invalid["db_key_file"]
+    invalid["db_key_timeout_seconds"] = 1
+    failed_dir = root / "must-not-exist"
+    test_env = dict(env, CUTIE_DATA=str(failed_dir))
+    for body, expected in [
+        ("print('too short')", b"provider failed"),
+        ("os.write(1, b'X' * 33); time.sleep(60)", b"provider failed"),
+        ("os.write(1, b'X' * 32); sys.exit(1)", b"provider failed"),
+        ("os.write(1, b'X' * 32); os.close(1); time.sleep(60)", b"timed out"),
+        ("time.sleep(60)", b"timed out"),
+    ]:
+        script = ("import os, time, sys; os.write(2, b'private-provider-error'); " + body)
+        invalid["db_key_command"] = [sys.executable, "-c", script]
+        config.write_text(json.dumps(invalid))
+        error = reject_start(test_env)
+        assert expected in error and b"private-provider-error" not in error
+        assert not failed_dir.exists()
+    config.write_text(json.dumps(profile))
+    print("Bounded provider output, failed exit and timeout checks passed")
     # Restore a cold copy, revoke the old credential and unwrap the key externally.
     restored = root / "restored"
     shutil.copytree(data, restored)
@@ -206,3 +229,36 @@ with tempfile.TemporaryDirectory() as folder:
         assert unwrap(kms, "alias/cutie", b"wrapped", "test") == key
         stub.assert_no_pending_responses()
     print("KMS Decrypt request contract passed with a stub")
+    if os.name == "posix":
+        with tempfile.TemporaryDirectory(dir="/tmp") as audit_dir:
+            sock_path = Path(audit_dir) / "events"
+            profile["audit_socket"] = str(sock_path)
+            config.write_text(json.dumps(profile))
+            reject_start(env)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as collector:
+                collector.settimeout(3)
+                collector.bind(str(sock_path))
+                with secure() as url:
+                    assert json.loads(collector.recv(8192))["event"] == "audit_start"
+                    client = sdk(url, "admin", admin)
+                    assert client.get_object(**obj)["Body"].read() == payload
+                    before, after = [json.loads(collector.recv(8192)) for _ in range(2)]
+                    assert before["id"] == after["id"]
+                    assert before["event"] == "s3_authenticated"
+                    assert before["request"]["operation"] == "GetObject"
+                    assert after["status"] == 200
+                    assert obj["Key"] not in json.dumps([before, after])
+                    collector.close()
+                    sock_path.unlink()
+                    probe = dict(Bucket=obj["Bucket"], Key="audit-outage")
+                    denied(client.put_object, code=503, **probe, IfNoneMatch="*", Body=payload)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as restarted:
+                        restarted.settimeout(3)
+                        restarted.bind(str(sock_path))
+                        denied(client.get_object, code=404, **probe)
+                        assert json.loads(restarted.recv(8192))["event"] == "s3_authenticated"
+                        assert json.loads(restarted.recv(8192))["status"] == 404
+                        client.put_object(**probe, IfNoneMatch="*", Body=payload)
+                        assert json.loads(restarted.recv(8192))["event"] == "s3_authenticated"
+                        assert json.loads(restarted.recv(8192))["status"] == 200
+        print("Audit collector, rejected write during outage and live reconnect passed")
