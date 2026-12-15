@@ -1,4 +1,4 @@
-//! Optional local collector. A successful datagram send is not a durability receipt.
+//! Optional Unix collector with either datagrams or one acknowledged event per stream.
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -11,26 +11,56 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct Sink(Option<Arc<PathBuf>>);
+pub struct Sink {
+    path: Option<Arc<PathBuf>>,
+    ack_ms: Option<u64>,
+}
 
 impl Sink {
-    pub fn new(path: Option<&Path>) -> io::Result<Self> {
+    pub async fn new(path: Option<&Path>, ack_ms: Option<u64>) -> io::Result<Self> {
         if path.is_some_and(|p| !p.is_absolute()) {
             return Err(io::Error::other("audit_socket must be absolute"));
         }
-        let sink = Self(path.map(|p| Arc::new(p.to_owned())));
-        sink.send(&json!({"event":"audit_start","time":now()}))?;
+        if ack_ms.is_some_and(|n| path.is_none() || !(1..=5000).contains(&n)) {
+            return Err(io::Error::other(
+                "audit_ack_timeout_ms requires audit_socket and 1 through 5000 ms",
+            ));
+        }
+        let sink = Self {
+            path: path.map(|p| Arc::new(p.to_owned())),
+            ack_ms,
+        };
+        sink.send(json!({"event":"audit_start","time":now()}))
+            .await?;
         Ok(sink)
     }
 
-    fn send(&self, record: &Value) -> io::Result<()> {
-        let Some(path) = &self.0 else { return Ok(()) };
+    async fn send(&self, record: Value) -> io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         #[cfg(unix)]
         {
+            let bytes = serde_json::to_vec(&record)?;
+            if let Some(ms) = self.ack_ms {
+                return tokio::time::timeout(std::time::Duration::from_millis(ms), async {
+                    use sha2::{Digest, Sha256};
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut conn = tokio::net::UnixStream::connect(path.as_ref()).await?;
+                    conn.write_all(&bytes).await?;
+                    conn.shutdown().await?;
+                    let mut receipt = [0u8; 32];
+                    conn.read_exact(&mut receipt).await?;
+                    if receipt[..] != Sha256::digest(&bytes)[..] {
+                        return Err(io::Error::other("incorrect audit receipt"));
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
             // Resolve the socket again after a collector restart. Never wait on a full queue.
             let socket = std::os::unix::net::UnixDatagram::unbound()?;
             socket.set_nonblocking(true)?;
-            let bytes = serde_json::to_vec(record)?;
             if socket.send_to(&bytes, path.as_ref())? != bytes.len() {
                 return Err(io::Error::other("incomplete audit record"));
             }
@@ -38,7 +68,7 @@ impl Sink {
         }
         #[cfg(not(unix))]
         {
-            let _ = (path, record);
+            let _ = (path, record, self.ack_ms);
             Err(io::Error::other("audit_socket requires Unix"))
         }
     }
@@ -67,7 +97,10 @@ impl Context {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = format!(
             "{}-{}-{}",
-            now(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
@@ -79,25 +112,38 @@ impl Context {
         }
     }
 
-    pub fn authenticated(&self, request: Value) -> io::Result<()> {
+    pub fn authenticated(&self, request: Value) -> impl Future<Output = io::Result<()>> + use<> {
         self.request.replace(request);
-        if self.sink.0.is_none() {
-            return Ok(());
+        let sink = self.sink.clone();
+        let id = self.id.clone();
+        let record = sink.path.as_ref().map(|_| {
+            json!({
+                "event":"s3_authenticated","id":self.id,"time":now(),
+                "peer":self.peer,"request":*self.request.borrow()
+            })
+        });
+        async move {
+            match record {
+                Some(record) => sink.send(record).await.inspect_err(|_| {
+                    eprintln!("audit request delivery failed: {id}");
+                }),
+                None => Ok(()),
+            }
         }
-        self.sink.send(&json!({
-            "event":"s3_authenticated","id":self.id,"time":now(),
-            "peer":self.peer,"request":*self.request.borrow()
-        }))
     }
 
-    pub fn response(&self, console: bool, status: u16) {
+    pub fn response(&self, console: bool, status: u16) -> impl Future<Output = ()> + use<> {
         let record = json!({
             "event":if console {"console"} else {"s3"}, "id": self.id, "peer":self.peer,
             "status":status, "time":now(), "request":self.request.take()
         });
         eprintln!("{record}");
-        if self.sink.send(&record).is_err() {
-            eprintln!("audit response delivery failed: {}", self.id);
+        let sink = self.sink.clone();
+        let id = self.id.clone();
+        async move {
+            if sink.send(record).await.is_err() {
+                eprintln!("audit response delivery failed: {id}");
+            }
         }
     }
 }

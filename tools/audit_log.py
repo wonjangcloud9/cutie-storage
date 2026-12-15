@@ -1,6 +1,7 @@
 """Collect or verify a local Cutie audit journal. Save checkpoints off-host."""
 import argparse
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import socket
 import stat
 import sys
+import time
 
 LIMIT = 65536
 GENESIS = bytes(32)
@@ -22,7 +24,35 @@ def checkpoint(sequence, digest):
     return f"{sequence}:{digest.hex()}"
 
 
-def verify(stream, key, anchor):
+class Pairs:
+    """Compare authenticated requests with their responses in a complete journal."""
+    def __init__(self):
+        self.pending = {}
+        self.matched = self.unexpected = self.duplicates = self.changed = 0
+
+    def observe(self, payload):
+        event = json.loads(payload)
+        kind = event["event"]
+        if kind == "s3_authenticated":
+            if event["id"] in self.pending:
+                self.duplicates += 1
+            self.pending[event["id"]] = event["request"]
+        elif kind == "s3" and event.get("request") is not None:
+            original = self.pending.pop(event["id"], None)
+            if original is None:
+                self.unexpected += 1
+            elif original != event["request"]:
+                self.changed += 1
+            else:
+                self.matched += 1
+
+    def summary(self):
+        return dict(matched=self.matched, missing_responses=len(self.pending),
+                    missing_requests=self.unexpected, duplicate_requests=self.duplicates,
+                    mismatched_requests=self.changed)
+
+
+def verify(stream, key, anchor, pairs=None):
     sequence, previous = 0, GENESIS
     matched = anchor is None
     while line := stream.readline(LIMIT + 66):
@@ -33,13 +63,46 @@ def verify(stream, key, anchor):
         previous = mac(key, previous, sequence, payload[:-1])
         if not hmac.compare_digest(tag, previous.hex().encode()):
             raise ValueError(f"authentication failed at record {sequence}")
+        if pairs is not None:
+            pairs.observe(payload[:-1])
         matched |= anchor == checkpoint(sequence, previous)
     if not matched:
         raise ValueError("trusted checkpoint missing or mismatched")
     return sequence, previous
 
 
-def collect(path, stream, key, sequence, previous):
+def messages(sock, acknowledge, stopped):
+    while not stopped():
+        try:
+            if not acknowledge:
+                payload = sock.recv(LIMIT + 1)
+            else:
+                conn, _ = sock.accept()
+        except socket.timeout:
+            continue
+        if not acknowledge:
+            yield payload, None
+            continue
+        with conn:
+            deadline = time.monotonic() + 1
+            data = bytearray()
+            while len(data) <= LIMIT:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                conn.settimeout(remaining)
+                try:
+                    part = conn.recv(LIMIT + 1 - len(data))
+                except (socket.timeout, ConnectionResetError):
+                    break
+                if not part:
+                    if data:
+                        yield bytes(data), conn
+                    break
+                data.extend(part)
+
+
+def collect(path, stream, key, sequence, previous, acknowledge):
     if not path.is_absolute():
         raise ValueError("absolute socket path required")
     stopping = False
@@ -50,17 +113,16 @@ def collect(path, stream, key, sequence, previous):
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    protocol = socket.SOCK_STREAM if acknowledge else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_UNIX, protocol) as sock:
         sock.bind(str(path))
         try:
             path.chmod(0o660)
+            if acknowledge:
+                sock.listen(16)
             sock.settimeout(0.25)
             print("ready", flush=True)
-            while not stopping:
-                try:
-                    payload = sock.recv(LIMIT + 1)
-                except socket.timeout:
-                    continue
+            for payload, conn in messages(sock, acknowledge, lambda: stopping):
                 if len(payload) > LIMIT or b"\n" in payload or b"\r" in payload:
                     raise ValueError("invalid datagram")
                 event = json.loads(payload)
@@ -74,6 +136,11 @@ def collect(path, stream, key, sequence, previous):
                     raise OSError("incomplete record")
                 stream.flush()
                 os.fsync(stream.fileno())
+                if conn is not None:
+                    try:
+                        conn.sendall(hashlib.sha256(payload).digest())
+                    except OSError:
+                        print(f"receipt delivery failed at record {sequence}", file=sys.stderr)
                 print(checkpoint(sequence, previous), flush=True)
         finally:
             path.unlink(missing_ok=True)
@@ -85,7 +152,13 @@ def main():
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--anchor", help="previous trusted sequence:tag")
     parser.add_argument("--socket", type=Path, help="collect after verification (default: verify only)")
+    parser.add_argument("--ack", action="store_true", help="use stream receipts after fsync")
+    parser.add_argument("--reconcile", action="store_true", help="verify request and response pairs")
     args = parser.parse_args()
+    if args.ack and not args.socket:
+        parser.error("--ack requires --socket")
+    if args.reconcile and args.socket:
+        parser.error("--reconcile requires a stopped journal or copy")
     os.umask(0o077)
     info = args.key_file.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != 32:
@@ -103,11 +176,24 @@ def main():
             raise ValueError("journal must be a private regular file")
         fcntl.flock(fd, (fcntl.LOCK_EX if args.socket else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         stream.seek(0)
-        sequence, previous = verify(stream, key, args.anchor)
+        pairs = Pairs() if args.reconcile else None
+        sequence, previous = verify(stream, key, args.anchor, pairs)
         if args.socket:
-            collect(args.socket, stream, key, sequence, previous)
+            if args.ack:
+                directory = os.open(args.journal.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            collect(args.socket, stream, key, sequence, previous, args.ack)
         elif sequence:
-            print(checkpoint(sequence, previous))
+            if pairs is None:
+                print(checkpoint(sequence, previous))
+            else:
+                summary = pairs.summary()
+                print(json.dumps(dict(checkpoint=checkpoint(sequence, previous), **summary)))
+                if any(value for key, value in summary.items() if key != "matched"):
+                    raise ValueError("unpaired or inconsistent audit records")
         else:
             raise ValueError("empty journal")
 

@@ -91,7 +91,11 @@ async fn run(
     if path.with_extension("encrypting").try_exists()? {
         return Err("unfinished encrypted copy in data directory".into());
     }
-    let audit = audit::Sink::new(profile.as_ref().and_then(|p| p.audit_socket.as_deref()))?;
+    let audit = audit::Sink::new(
+        profile.as_ref().and_then(|p| p.audit_socket.as_deref()),
+        profile.as_ref().and_then(|p| p.audit_ack_timeout_ms),
+    )
+    .await?;
     let auth = Arc::new(format!(
         "Basic {}",
         STANDARD.encode(format!("{key}:{secret}"))
@@ -183,7 +187,9 @@ async fn run(
                             let result = serve.await;
                             let status =
                                 result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
-                            audit::CURRENT.with(|event| event.response(console, status));
+                            audit::CURRENT
+                                .with(|event| event.response(console, status))
+                                .await;
                             result
                         })
                         .await

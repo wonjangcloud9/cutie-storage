@@ -37,6 +37,7 @@ pub struct Profile {
     hybrid_only: bool,
     bucket_owner_id: Option<String>,
     pub audit_socket: Option<PathBuf>,
+    pub audit_ack_timeout_ms: Option<u64>,
     db_key_file: Option<PathBuf>,
     db_key_command: Option<Vec<String>>,
     db_key_timeout_seconds: Option<u64>,
@@ -246,6 +247,7 @@ impl S3Access for Policy {
                     "access_key_sha256": credential
                 }))
             })
+            .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
         if bucket.is_some_and(|b| self.protected.contains(b))

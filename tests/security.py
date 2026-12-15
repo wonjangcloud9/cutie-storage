@@ -400,3 +400,74 @@ with tempfile.TemporaryDirectory() as folder:
             mac_key.write_bytes(secrets.token_bytes(32))
             assert subprocess.run(verify, capture_output=True).returncode != 0
         print("Audit journal restart, changed records, wrong key and truncation checks passed")
+        with tempfile.TemporaryDirectory(dir="/tmp") as audit_dir:
+            from concurrent.futures import ThreadPoolExecutor
+            sock_path = Path(audit_dir) / "receipt.sock"
+            profile["audit_socket"] = str(sock_path)
+            profile["audit_ack_timeout_ms"] = 1000
+            config.write_text(json.dumps(dict(profile, audit_ack_timeout_ms=0)))
+            assert b"audit_ack_timeout_ms" in reject_start(env)
+            config.write_text(json.dumps({k: v for k, v in profile.items() if k != "audit_socket"}))
+            assert b"audit_ack_timeout_ms" in reject_start(env)
+            journal = root / "receipts.journal"
+            verify = [sys.executable, "tools/audit_log.py", journal, "--key-file", mac_key]
+            collect = [*verify, "--socket", sock_path, "--ack"]
+            proc = subprocess.Popen(collect, stdout=subprocess.PIPE, text=True)
+            try:
+                assert select.select([proc.stdout], [], [], 5)[0]
+                assert proc.stdout.readline().strip() == "ready"
+                with secure() as url:
+                    client = sdk(url, "admin", admin)
+                    assert client.get_object(**obj)["Body"].read() == payload
+                    denied(client.delete_object, **held)
+                    assert len(journal.read_bytes().splitlines()) == 5
+            finally:
+                proc.terminate()
+                tips = proc.communicate(timeout=5)[0].splitlines()
+            assert proc.returncode == 0 and len(tips) == 5
+            result = json.loads(subprocess.check_output([*verify, "--reconcile", "--anchor", tips[-1]]))
+            assert result["matched"] == 2 and result["missing_responses"] == 0
+            # A valid chain prefix can still end with an unpaired request.
+            lines = journal.read_bytes().splitlines(keepends=True)
+            journal.write_bytes(b"".join(lines[:-1]))
+            gap = subprocess.run([*verify, "--reconcile"], capture_output=True)
+            assert gap.returncode != 0 and json.loads(gap.stdout)["missing_responses"] == 1
+
+            def receive(actions):
+                for action in actions:
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(3)
+                        with conn.makefile("rb") as stream:
+                            raw = stream.read()
+                        if action == "timeout":
+                            time.sleep(0.35)
+                        elif action == "wrong":
+                            conn.sendall(bytes(32))
+                        else:
+                            conn.sendall(hashlib.sha256(raw).digest())
+
+            profile["audit_ack_timeout_ms"] = 250
+            config.write_text(json.dumps(profile))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(1) as pool:
+                listener.bind(str(sock_path))
+                listener.listen(8)
+                listener.settimeout(5)
+                future = pool.submit(receive, ["wrong"])
+                reject_start(env)
+                future.result()
+                # Startup, then two rejected writes, GET, committed write with lost receipt, GET.
+                future = pool.submit(receive, ["ok", "wrong", "ok", "timeout", "ok",
+                                               "ok", "ok", "ok", "wrong", "ok", "ok"])
+                with secure() as url:
+                    client = sdk(url, "admin", admin)
+                    probe = dict(Bucket="archive", Key="unconfirmed")
+                    for _ in range(2):
+                        denied(client.put_object, code=503, **probe, Body=payload, IfNoneMatch="*")
+                    denied(client.get_object, code=404, **probe)
+                    client.put_object(**probe, Body=payload, IfNoneMatch="*")
+                    assert client.get_object(**probe)["Body"].read() == payload
+                future.result()
+                assert "audit request delivery failed" in log.read_text()
+                assert "audit response delivery failed" in log.read_text()
+        print("Audit fsync receipts, missing pair, timeout, incorrect receipt and committed write passed")
