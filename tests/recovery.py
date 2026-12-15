@@ -1,4 +1,5 @@
 """Interrupt real multipart transactions on private, temporary stores only."""
+from functools import cache
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionClosedError
 
 
+@cache
 def test_binary():
     output = subprocess.check_output(
         ["cargo", "test", "--locked", "--no-run", "--message-format=json"], text=True)
@@ -27,7 +29,6 @@ def test_binary():
 
 
 release = Path(os.getenv("CUTIE_BIN", "target/release/cutie-storage")).resolve()
-harness = test_binary()
 secret = secrets.token_hex(32)
 obj = {"Bucket": "recovery", "Key": "archive"}
 old = b"previous version"
@@ -35,15 +36,15 @@ blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
 
 
 @contextmanager
-def server(folder, fault=None):
+def server(folder, fault=None, *, capture_errors=False):
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     args = [release]
     if fault:
-        args = [harness, "--ignored", "--exact", "recovery::server", "--nocapture"]
+        args = [test_binary(), "--ignored", "--exact", "recovery::server", "--nocapture"]
         env["CUTIE_TEST_FAULT"] = fault
     proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True,
-                            stderr=subprocess.PIPE if fault == "full" else None)
+                            stderr=subprocess.PIPE if capture_errors or fault == "full" else None)
     try:
         for line in proc.stdout:
             address = re.search(r"HTTP (127\.0\.0\.1:\d+)", line)
@@ -141,19 +142,28 @@ def check(folder, fault):
             assert exc.response["Error"]["Code"] == "NoSuchUpload", exc
         else:
             raise AssertionError("Completed upload still available")
-        result = client.get_object(**obj, ChecksumMode="ENABLED")
-        assert result["Metadata"]["generation"] == "new"
-        assert result["ChecksumType"] == "COMPOSITE"
-        assert hashlib.sha256(result["Body"].read()).digest() == hashlib.sha256(b"".join(blocks)).digest()
-        assert not client.list_multipart_uploads(Bucket=obj["Bucket"]).get("Uploads")
+        assert_completed(client)
 
+    check_integrity(folder)
+    print(f"Multipart recovery passed: {fault}")
+
+
+def assert_completed(client):
+    result = client.get_object(**obj, ChecksumMode="ENABLED")
+    assert result["Metadata"]["generation"] == "new"
+    assert result["ChecksumType"] == "COMPOSITE"
+    assert hashlib.sha256(result["Body"].read()).digest() == hashlib.sha256(b"".join(blocks)).digest()
+    assert not client.list_multipart_uploads(Bucket=obj["Bucket"]).get("Uploads")
+
+
+def check_integrity(folder):
     with sqlite3.connect(Path(folder) / "cutie.db") as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert db.execute("SELECT count(*) FROM upload_parts").fetchone() == (0,)
-    print(f"Multipart recovery passed: {fault}")
 
 
-for point in ("mid-copy", "before-commit", "after-commit", "full"):
-    with tempfile.TemporaryDirectory() as directory:
-        check(directory, point)
+if __name__ == "__main__":
+    for point in ("mid-copy", "before-commit", "after-commit", "full"):
+        with tempfile.TemporaryDirectory() as directory:
+            check(directory, point)

@@ -1,0 +1,65 @@
+"""Run only on a fresh, isolated 64 MiB test mount. Never fill the host filesystem."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from recovery import (assert_completed, assert_original, check_integrity,
+                      expect_full, prepare, server)
+
+MIB = 1024 * 1024
+
+
+def available(path):
+    info = os.statvfs(path)
+    return info.f_bavail * info.f_frsize
+
+
+def exercise(folder):
+    with server(folder) as (client, _):
+        session, parts, previous = prepare(client)
+    completion = dict(**session, MultipartUpload={"Parts": parts}, IfMatch=previous["ETag"])
+    wal = folder / "cutie.db-wal"
+    with server(folder, capture_errors=True) as (client, proc):
+        assert_original(client, session, parts, previous)
+        before = wal.stat().st_size
+        # Reserve capacity with a disposable file, leaving room for a partial WAL write.
+        with tempfile.TemporaryFile(dir=folder) as reserve:
+            chunk = b"R" * MIB
+            for _ in range(64):
+                if available(folder) <= 2 * MIB:
+                    break
+                reserve.write(chunk)
+                reserve.flush()
+            os.fsync(reserve.fileno())
+            free = available(folder)
+            assert 0 < free <= 2 * MIB, free
+            expect_full(client.complete_multipart_upload, **completion)
+            after = wal.stat().st_size
+            remaining = available(folder)
+            print(f"Free bytes {free} -> {remaining}, WAL bytes {before} -> {after}")
+            assert after > before and remaining == 0
+            assert_original(client, session, parts, previous)
+            # No graceful checkpoint. Release only our reservation after the crash.
+            proc.kill()
+            proc.wait(timeout=10)
+    diagnostics = proc.stderr.read()
+    assert "storage error: SQLITE_FULL" in diagnostics, diagnostics
+    with server(folder) as (client, _):
+        assert_original(client, session, parts, previous)
+        client.complete_multipart_upload(**completion)
+    with server(folder) as (client, _):
+        assert_completed(client)
+    check_integrity(folder)
+    print("Filesystem full during WAL write, crash, retry and restart passed")
+
+
+if __name__ == "__main__":
+    root = Path(sys.argv[1]).resolve(strict=True)
+    info = os.statvfs(root)
+    if (not root.is_mount() or (sys.platform == "linux" and any(root.iterdir())) or root == root.parent or
+            not 60 * MIB <= info.f_blocks * info.f_frsize <= 64 * MIB or
+            available(root) < 55 * MIB):
+        raise SystemExit("Requires a fresh isolated 64 MiB mount")
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        exercise(Path(directory))

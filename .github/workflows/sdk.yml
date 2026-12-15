@@ -31,3 +31,10 @@ jobs:
           npm --prefix tests/js ci --ignore-scripts
       - name: Run both SDK suites and check the inventory
         run: ./tools/check.sh
+      - name: Recover a multipart upload after a full Linux tmpfs
+        run: |
+          set -eu
+          scratch=$(mktemp -d "$RUNNER_TEMP/cutie-wal.XXXXXXXX")
+          sudo mount -t tmpfs -o "size=64m,uid=$(id -u),mode=0700,nosuid,nodev,noexec" tmpfs "$scratch"
+          trap 'sudo umount "$scratch" && rmdir "$scratch"' EXIT
+          .venv/bin/python tests/filesystem_full.py "$scratch"

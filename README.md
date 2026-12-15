@@ -192,7 +192,7 @@ test -f data/cutie.db && sqlite3 data/cutie.db ".backup '$backup'" &&
 CUTIE_PREVIOUS_BIN=/path/to/previous/cutie-storage CUTIE_BIN=target/release/cutie-storage .venv/bin/python tests/smoke.py
 ```
 
-테스트는 임시 디렉터리와 임의의 로컬 포트에서 인증, SigV4, 목록, 한글 키, 부분 읽기, 체크섬 실패, 강제 종료 후 재기동, 백업 복원, 동시 덮어쓰기, 용량 경계 및 삭제를 확인합니다. 실제 정전이나 디스크 장애를 모사하지 않습니다.
+테스트는 임시 디렉터리와 임의의 로컬 포트에서 인증, SigV4, 목록, 한글 키, 부분 읽기, 체크섬 실패, 강제 종료 후 재기동, 백업 복원, 동시 덮어쓰기, 용량 경계 및 삭제를 확인합니다. Linux SDK CI에서는 별도 64 MiB tmpfs에서 멀티파트 조립 도중 WAL이 남은 공간을 모두 사용할 때의 복구도 검사합니다. 실제 정전과 물리 디스크 고장은 모사하지 않습니다.
 
 업그레이드 검증은 Python 테스트 실행 시 `CUTIE_PREVIOUS_BIN`에 이전 실행 파일 경로를 지정하세요. 이 테스트는 체크섬 테이블이 없던 c1dc8c5에서 현재 버전으로 전환하는 경우를 다룹니다. 기존 객체의 체크섬을 소급 생성하지 않습니다.
 
