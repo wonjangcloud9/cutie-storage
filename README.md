@@ -2,12 +2,12 @@
 
 **The boring S3 storage that just works.**
 
-고객사 내부망에서 애플리케이션과 함께 실행하는 단일 노드 객체 저장소입니다.
+Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설치해 사용하는 단일 노드 객체 저장소입니다.
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
 객체당 최대 32 MiB이며, 저장소 전체에 권한을 가진 키 한 쌍을 사용합니다.
-실제 납품 전 고객사 SDK와 부하, 백업 복구, 보안 요구사항을 확인하세요.
+운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
 
