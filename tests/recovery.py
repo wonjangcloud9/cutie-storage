@@ -81,33 +81,58 @@ def prepare(client):
     return session, parts, previous
 
 
+def expect_full(operation, **kwargs):
+    try:
+        operation(**kwargs)
+    except ClientError as exc:
+        assert exc.response["Error"]["Code"] == "InternalError", exc
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 500
+        assert "SQLITE_FULL" not in exc.response["Error"].get("Message", "")
+    else:
+        raise AssertionError(f"{operation.__name__} unexpectedly succeeded")
+
+
+def assert_original(client, session, parts, previous):
+    result = client.get_object(**obj, ChecksumMode="ENABLED")
+    assert result["Body"].read() == old and result["Metadata"]["generation"] == "old"
+    assert result["ETag"] == previous["ETag"]
+    assert result["ChecksumCRC32"] == previous["ChecksumCRC32"]
+    remaining = client.list_parts(**session)["Parts"]
+    assert [{key: part[key] for key in parts[0]} for part in remaining] == parts
+
+
 def check(folder, fault):
     with server(folder) as (client, _):
         session, parts, previous = prepare(client)
     completion = dict(**session, MultipartUpload={"Parts": parts}, IfMatch=previous["ETag"])
     with server(folder, fault) as (client, proc):
-        try:
-            client.complete_multipart_upload(**completion)
-        except ConnectionClosedError:
-            assert fault != "full" and proc.wait(timeout=5) == 86
-        except ClientError as exc:
-            assert fault == "full" and exc.response["Error"]["Code"] == "InternalError", exc
-            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 500
-            assert client.get_object(**obj)["Body"].read() == old
+        if fault == "full":
+            # Larger than either the old object or the space freed by replacing part 2.
+            payload = b"Z" * (8 * 1024 * 1024)
+            expect_full(client.put_object, **obj, Body=payload, IfMatch=previous["ETag"],
+                        Metadata={"generation": "rejected"}, ChecksumAlgorithm="SHA256")
+            assert_original(client, session, parts, previous)
+            for number in (2, 3):
+                expect_full(client.upload_part, **session, PartNumber=number,
+                            Body=payload, ChecksumAlgorithm="SHA256")
+                assert_original(client, session, parts, previous)
+            expect_full(client.complete_multipart_upload, **completion)
+            assert_original(client, session, parts, previous)
         else:
-            raise AssertionError(f"{fault} did not interrupt completion")
+            try:
+                client.complete_multipart_upload(**completion)
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError(f"{fault} did not interrupt completion")
 
     if fault == "full":
-        assert "database or disk is full" in proc.stderr.read()
+        diagnostics = proc.stderr.read()
+        assert diagnostics.count("storage error: SQLITE_FULL") == 4, diagnostics
 
     with server(folder) as (client, _):
         if fault != "after-commit":
-            result = client.get_object(**obj, ChecksumMode="ENABLED")
-            assert result["Body"].read() == old and result["Metadata"]["generation"] == "old"
-            assert result["ETag"] == previous["ETag"]
-            assert result["ChecksumCRC32"] == previous["ChecksumCRC32"]
-            remaining = client.list_parts(**session)["Parts"]
-            assert [{key: part[key] for key in parts[0]} for part in remaining] == parts
+            assert_original(client, session, parts, previous)
             client.complete_multipart_upload(**completion)
         # A missing upload ID alone does not establish whether the previous commit succeeded.
         try:

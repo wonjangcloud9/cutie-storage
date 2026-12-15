@@ -27,6 +27,13 @@ fn internal(e: impl std::fmt::Display) -> S3Error {
     eprintln!("storage error: {e}");
     s3_error!(InternalError)
 }
+fn write_error(e: rusqlite::Error) -> S3Error {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        eprintln!("storage error: SQLITE_FULL (check free space, quota and database size limit)");
+        return s3_error!(InternalError);
+    }
+    internal(e)
+}
 fn time(t: i64) -> Timestamp {
     (UNIX_EPOCH + Duration::from_secs(t as u64)).into()
 }
@@ -139,7 +146,7 @@ impl S3 for Store {
         self.run(move |db| {
             if db
                 .execute("INSERT OR IGNORE INTO buckets VALUES(?,unixepoch())", [&b])
-                .map_err(internal)?
+                .map_err(write_error)?
                 == 0
             {
                 return Err(s3_error!(BucketAlreadyOwnedByYou));
@@ -174,7 +181,7 @@ impl S3 for Store {
  WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [b],
                 )
-                .map_err(internal)?
+                .map_err(write_error)?
                 == 0
             {
                 return Err(s3_error!(BucketNotEmpty));
@@ -218,7 +225,7 @@ impl S3 for Store {
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(internal)?;
+                .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             tx.execute(
@@ -232,16 +239,16 @@ impl S3 for Store {
                     data
                 ],
             )
-            .map_err(internal)?;
+            .map_err(write_error)?;
             // REPLACE cascades deletion of the previous object's checksum row.
             if i.checksum_crc32.is_some() || i.checksum_sha256.is_some() {
                 tx.execute(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256) VALUES(?,?,?,?)",
                     params![i.bucket, i.key, i.checksum_crc32, i.checksum_sha256],
                 )
-                .map_err(internal)?;
+                .map_err(write_error)?;
             }
-            tx.commit().map_err(internal)?;
+            tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
@@ -312,7 +319,7 @@ impl S3 for Store {
                 "DELETE FROM objects WHERE bucket=? AND key=?",
                 params![r.input.bucket, r.input.key],
             )
-            .map_err(internal)?;
+            .map_err(write_error)?;
             Ok(S3Response::new(Default::default()))
         })
         .await

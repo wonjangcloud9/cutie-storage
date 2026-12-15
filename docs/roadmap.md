@@ -200,3 +200,28 @@ macOS ARM64의 임시 저장소에서 64 MiB GET 네 건 중 하나를 끊고 �
 | 공간 부족 시 PUT과 파트 교체 실패 및 복구 검증 | 7 | 3 | 70% | 1.5 | 9.8 |
 | 조건부 GET과 HEAD의 캐시 재검증 호환성 | 6 | 2 | 60% | 1 | 7.2 |
 | 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
+
+## 2026-12-16 · 11차 검증
+
+[AWS PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)의 전체 객체 저장과 [UploadPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html)의 동일 번호 교체 규칙을 검토했다. [SQLite 트랜잭션 오류 처리](https://www.sqlite.org/lang_transaction.html)와 [롤백 오류가 최초 원인을 가린 공개 사례](https://github.com/jimmie-potts/agent-device-hub/issues/1001)를 참고해 쓰기 오류를 반환하는 시점에 SQLite 오류 코드를 판별한다.
+
+[복구 검사](../tests/recovery.py)에서 임시 DB의 [페이지 상한](https://www.sqlite.org/limits.html#max_page_count)을 고정했다. boto3 재시도를 끄고 같은 서버에서 다음 순서로 네 번 실패시켰다.
+
+| 요청 | 로컬에서 확인한 결과 |
+| --- | --- |
+| If-Match PUT으로 8 MiB 덮어쓰기 | 이전 본문, 메타데이터, ETag, CRC32 보존 |
+| 3 MiB인 파트 2를 8 MiB로 교체 | 기존 두 파트의 번호, ETag, SHA256 유지 |
+| 8 MiB 파트 3 추가 | 새 파트가 목록에 남지 않음 |
+| 원래 두 파트로 완료 | 기존 객체와 두 파트 유지, 제한 해제 후 재기동해 같은 UploadId와 ETag로 완료 성공 |
+
+서버 로그에 SQLITE_FULL이 네 번 기록됐고 클라이언트는 매번 HTTP 500 InternalError를 받았다. 복구한 8 MiB 본문의 SHA256, DB 무결성, 외래 키와 임시 파트 정리를 확인했다. 실제 파일 시스템의 공간 고갈과 WAL 쓰기 실패, JavaScript SDK의 용량 부족 시 재시도는 미검증이다.
+
+### 다음 RICE 평가
+
+9.8점의 PUT과 파트 교체 복구 검사를 완료했다. 아래는 분기 평가 팀 10곳을 가정한 계획용 추정이다. 위의 장애 재현 횟수는 고객 발생 빈도에 반영하지 않았다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 조건부 GET과 HEAD의 캐시 재검증 호환성 | 6 | 2 | 60% | 1 | 7.2 |
+| 미완료 업로드 대량 집계와 조회 지연 측정 | 4 | 1 | 60% | 0.5 | 4.8 |
+| 격리된 Linux 볼륨에서 WAL 공간 고갈 복구 검사 | 5 | 3 | 60% | 2 | 4.5 |

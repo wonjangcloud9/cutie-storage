@@ -74,7 +74,7 @@ pub(super) async fn create_multipart_upload(
                     ],
                     |r| r.get(0),
                 )
-                .map_err(internal)?;
+                .map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
                 bucket: Some(i.bucket),
                 key: Some(i.key),
@@ -118,7 +118,7 @@ pub(super) async fn upload_part(
         .run(move |db| {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(internal)?;
+                .map_err(write_error)?;
             let algorithm = session(&tx, &id, &i.bucket, &i.key)?;
             if (i.checksum_crc32.is_some() && i.checksum_sha256.is_some())
                 || (algorithm.as_deref() == Some("CRC32") && i.checksum_crc32.is_none())
@@ -142,8 +142,8 @@ pub(super) async fn upload_part(
  VALUES(?,?,unixepoch(),?,?,?,?)",
                 params![id, number, etag, i.checksum_crc32, i.checksum_sha256, data],
             )
-            .map_err(internal)?;
-            tx.commit().map_err(internal)?;
+            .map_err(write_error)?;
+            tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
@@ -169,7 +169,7 @@ pub(super) async fn abort_multipart_upload(
                     "DELETE FROM uploads WHERE id=? AND bucket=? AND key=?",
                     params![i.upload_id, i.bucket, i.key],
                 )
-                .map_err(internal)?
+                .map_err(write_error)?
                 == 0
             {
                 return Err(s3_error!(NoSuchUpload));
@@ -322,7 +322,7 @@ pub(super) async fn complete_multipart_upload(
         .run(move |db| {
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(internal)?;
+                .map_err(write_error)?;
             let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
@@ -386,14 +386,14 @@ pub(super) async fn complete_multipart_upload(
               SELECT bucket,key,unixepoch(),'',mime,metadata,zeroblob(?) FROM uploads WHERE id=?",
                 params![total, i.upload_id],
             )
-            .map_err(internal)?;
+            .map_err(write_error)?;
             let rowid = tx.last_insert_rowid();
             let mut tags = Md5::new();
             let mut checksums = Vec::new();
             {
                 let mut blob = tx
                     .blob_open("main", "objects", "data", rowid, false)
-                    .map_err(internal)?;
+                    .map_err(write_error)?;
                 let mut offset = 0;
                 let mut fetch = tx
                     .prepare(
@@ -416,7 +416,7 @@ pub(super) async fn complete_multipart_upload(
                         _ => {}
                     }
                     if !data.is_empty() {
-                        blob.write_at(&data, offset).map_err(internal)?
+                        blob.write_at(&data, offset).map_err(write_error)?
                     }
                     offset += data.len();
                     #[cfg(test)]
@@ -424,7 +424,7 @@ pub(super) async fn complete_multipart_upload(
                         crate::recovery::interrupt("mid-copy");
                     }
                 }
-                blob.close().map_err(internal)?;
+                blob.close().map_err(write_error)?;
             }
             let tag = format!("{:x}-{count}", tags.finalize());
             let crc = (algorithm.as_deref() == Some("CRC32")).then(|| {
@@ -448,20 +448,20 @@ pub(super) async fn complete_multipart_upload(
                 "UPDATE objects SET etag=? WHERE rowid=?",
                 params![tag, rowid],
             )
-            .map_err(internal)?;
+            .map_err(write_error)?;
             if algorithm.is_some() {
                 tx.execute(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256)
  VALUES(?,?,?,?)",
                     params![i.bucket, i.key, crc, sha],
                 )
-                .map_err(internal)?;
+                .map_err(write_error)?;
             }
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
-                .map_err(internal)?;
+                .map_err(write_error)?;
             #[cfg(test)]
             crate::recovery::interrupt("before-commit");
-            tx.commit().map_err(internal)?;
+            tx.commit().map_err(write_error)?;
             #[cfg(test)]
             crate::recovery::interrupt("after-commit");
             Ok(CompleteMultipartUploadOutput {
