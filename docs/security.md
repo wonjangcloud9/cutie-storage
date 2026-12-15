@@ -1,0 +1,88 @@
+# 온프레미스 보안 프로필
+
+보안 프로필은 선택 사항이다. 프로필을 설정하면 인증서, DB 키, 사용자 설정을 읽을 수 없거나 DB 키가 맞지 않을 때 기동을 거부한다. 설정을 생략한 새 인스턴스는 기존 개발용 HTTP 모드로 시작한다. 운영 환경에서는 서비스 설정과 키 파일을 관리자만 변경할 수 있도록 보호한다.
+
+## 새 설치
+
+1. 저장소 밖에 접근이 제한된 설정 디렉터리를 준비하고 [프로필 예시](profile.example.json)를 `profile.json`으로 복사한다. 서버가 읽을 수 있도록 경로를 조정한다. 운영용 인증서 체인과 해당 개인 키를 PEM으로 준비한다. SDK가 사용하는 호스트 이름이나 IP가 인증서 SAN에 있어야 한다.
+2. 빈 설정 디렉터리에만 아래 명령으로 새 키를 생성한다. 기존 DB의 키를 덮어쓰면 복구할 수 없다. 키를 데이터와 분리해 백업하고 복구 담당자를 정한다.
+
+```sh
+umask 077
+set -C
+openssl rand 32 > database.key
+openssl rand -hex 32 > writer.secret
+openssl rand -hex 32 > reader.secret
+```
+
+3. 기존 관리자 환경 변수 `CUTIE_ACCESS_KEY`, `CUTIE_SECRET_KEY`를 준비한다. 바이너리 실행 예시는 다음과 같다.
+
+```sh
+export CUTIE_SECURITY_FILE=/run/cutie/profile.json
+export CUTIE_DATA=/srv/cutie-encrypted
+./cutie-storage
+```
+
+Compose에서는 호스트의 설정 디렉터리를 `CUTIE_CONFIG_DIR`로 지정한다. 컨테이너 UID 10001이 설정과 키 파일을 읽을 수 있어야 한다. 기본 Compose와 동일한 볼륨을 사용하므로 기존 평문 데이터가 있다면 먼저 전환한다.
+
+```sh
+export CUTIE_CONFIG_DIR=/srv/cutie-config
+docker compose -f compose.yaml -f compose.secure.yaml up -d
+```
+
+HTTPS로 기동했는지 확인하고 신뢰하는 CA로 검증한다. 기본 Compose는 호스트 루프백에만 포트를 연다. 콘솔은 관리망에서만 접근시키고 관리자 인증을 사용한다. 예시의 archive 버킷은 관리자가 먼저 만든다.
+
+```sh
+curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
+.venv/bin/python tools/pending_uploads.py archive --idle-days 7 --ca /path/to/ca.pem
+```
+
+## 권한과 보호 정책
+
+| 주체 | 허용 범위 |
+| --- | --- |
+| 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
+| reader | 지정 버킷의 HeadBucket, ListObjectsV2, HeadObject, GetObject |
+| writer | reader 권한과 PutObject, 멀티파트 생성·업로드·조회·완료·취소 |
+
+일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷의 다른 사용자가 시작한 업로드도 취소할 수 있다. 상호 신뢰하지 않는 작업은 버킷을 분리한다. 키 교체 시 별도 access_key와 새 secret_file을 같은 사용자 이름으로 등록하고 재기동한다. 클라이언트 전환 후 구 키를 제거하고 다시 기동한다. 관리자 키 교체도 재기동이 필요하다.
+
+`protected_buckets`에 등록한 버킷은 관리자도 객체나 버킷을 삭제할 수 없다. PutObject와 CompleteMultipartUpload에는 `If-None-Match: *`가 필요하다. 누락 시 403, 기존 키와 충돌하면 412다. 조건은 저장 트랜잭션에서 검사한다. 기존 객체에도 즉시 적용되며 미완료 파트 취소는 허용한다. 설정 변경이나 호스트 파일 삭제까지 막을 수 없다. 버전 관리, 기간별 보존, 법적 보존 및 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)은 미지원이다. 별도 권한으로 관리하는 오프라인 백업을 유지한다.
+
+## 암호화와 감사
+
+- TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
+- [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
+- S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256을 포함한다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
+
+## 콜드 백업, 전환과 DB 키 교체
+
+쓰기를 중단하고 정상 종료한 뒤 데이터 디렉터리 전체를 복사한다. 복원은 새 디렉터리에서 원래 키로 수행한다. 평문 SQLite CLI로 암호화 DB를 다룰 수 없다. 원본과 백업은 새 인스턴스의 객체 본문, 메타데이터, 체크섬, 미완료 파트 대조가 끝날 때까지 보존한다. 평문 원본과 백업은 검증 후 조직의 보안 폐기 절차를 따른다.
+
+아래 두 명령은 각각 별도 작업이다. `CUTIE_DATA`는 매번 새 빈 디렉터리, `CUTIE_SECURITY_FILE`은 대상 키가 있는 새 프로필로 설정한다. 새 파일을 위한 여유 공간과 하드 링크를 지원하는 로컬 파일시스템이 필요하다.
+
+```sh
+# 평문에서 암호화 사본 생성
+./cutie-storage --encrypt-copy /backup/plain/cutie.db
+
+# 암호화 DB를 새 키로 복사
+./cutie-storage --encrypt-copy /backup/encrypted/cutie.db /secure/old-profile.json
+```
+
+원본을 읽기 전용으로 열고 사본의 객체 수, 무결성과 외래 키를 검사한다. 기존 대상은 덮어쓰지 않는다. 실패 후 cutie.encrypting이 남으면 해당 디렉터리를 격리하고 새 경로로 다시 시도한다. 이전 백업에는 이전 키가 필요하다.
+
+## 외부 키 관리
+
+`db_key_file` 대신 `db_key_command`를 설정할 수 있다. 절대 경로 실행 파일과 인자를 배열로 지정한다. 기동 시 셸 없이 실행해 표준 출력에서 정확히 32바이트를 받는다. 0이 아닌 종료 코드나 잘못된 길이는 기동 실패다. 명령은 서비스 계정 권한으로 실행되므로 설정과 실행 파일을 신뢰할 수 있는 관리자가 관리한다. PIN과 비밀 키를 인자에 넣지 않는다. 외부 호출 제한 시간은 제공자 측에서 설정한다.
+
+- AWS KMS는 [Decrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html) 권한과 botocore가 있는 호스트에서 아래 예시를 사용한다. 동일 대칭 KMS 키와 `cutie-store=site-a` 컨텍스트로 미리 래핑한 32바이트 키의 암호문을 바이너리로 준비한다. 컨텍스트에는 비밀을 넣지 않는다. KMS에 접근 가능한 네트워크가 필요하다.
+- HSM은 제조사가 지원하는 OpenSSL 3 PKCS#11 제공자와 RSA-OAEP SHA256 래핑 키를 준비한다. 아래는 제공자 이름이 pkcs11인 환경의 예시다. PIN 전달과 인증은 제공자에 구성한다. 서버는 복호화한 DB 키를 메모리에서 사용한다. 고객 장비에서 기동과 장애 복구를 별도로 검증한다.
+- 기본 Docker 이미지에는 Python이나 HSM 제공자가 없다. 해당 실행 환경을 갖춘 바이너리 설치 또는 별도 이미지가 필요하다. 외부 연결이 없는 환경은 로컬 키 파일이나 현장 HSM을 사용한다.
+
+```json
+{"db_key_command":["/opt/cutie/.venv/bin/python","/opt/cutie/tools/kms_key.py","ap-northeast-2","alias/cutie","/run/cutie/wrapped.bin","site-a"]}
+```
+
+```json
+{"db_key_command":["/usr/bin/openssl","pkeyutl","-provider","default","-provider","pkcs11","-decrypt","-inkey","pkcs11:object=cutie;type=private","-in","/run/cutie/wrapped.bin","-pkeyopt","rsa_padding_mode:oaep","-pkeyopt","rsa_oaep_md:sha256","-pkeyopt","rsa_mgf1_md:sha256"]}
+```

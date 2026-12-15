@@ -1,0 +1,23 @@
+{
+  "certificate": "/run/cutie/cert.pem",
+  "private_key": "/run/cutie/private.pem",
+  "hybrid_only": false,
+  "db_key_file": "/run/cutie/database.key",
+  "protected_buckets": ["archive"],
+  "users": [
+    {
+      "name": "backup-service",
+      "access_key": "backup-writer",
+      "secret_file": "/run/cutie/writer.secret",
+      "buckets": ["archive"],
+      "role": "writer"
+    },
+    {
+      "name": "restore-service",
+      "access_key": "backup-reader",
+      "secret_file": "/run/cutie/reader.secret",
+      "buckets": ["archive"],
+      "role": "reader"
+    }
+  ]
+}

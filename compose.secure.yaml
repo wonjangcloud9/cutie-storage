@@ -1,0 +1,11 @@
+services:
+  cutie:
+    environment:
+      CUTIE_SECURITY_FILE: /run/cutie/profile.json
+    volumes:
+      - type: bind
+        source: ${CUTIE_CONFIG_DIR:?Set CUTIE_CONFIG_DIR to a private absolute directory}
+        target: /run/cutie
+        read_only: true
+        bind:
+          create_host_path: false

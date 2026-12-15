@@ -6,3 +6,10 @@
 node_modules/
 
 __pycache__/
+
+# Local security profile and key material
+profile.json
+*.pem
+*.key
+*.secret
+wrapped.bin

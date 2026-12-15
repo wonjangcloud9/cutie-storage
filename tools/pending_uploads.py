@@ -53,6 +53,7 @@ def main():
     parser.add_argument("bucket")
     parser.add_argument("--prefix", default="")
     parser.add_argument("--idle-days", type=int, required=True)
+    parser.add_argument("--ca", help="Use HTTPS with this trusted CA bundle")
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--page-size", type=int, default=1000)
     args = parser.parse_args()
@@ -61,9 +62,10 @@ def main():
     if not os.getenv("CUTIE_ACCESS_KEY") or not os.getenv("CUTIE_SECRET_KEY"):
         parser.error("Set CUTIE_ACCESS_KEY and CUTIE_SECRET_KEY.")
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.idle_days)
+    scheme = "https" if args.ca else "http"
     try:
         with closing(get_session().create_client(
-            "s3", endpoint_url=f"http://127.0.0.1:{args.port}", region_name="us-east-1",
+            "s3", endpoint_url=f"{scheme}://127.0.0.1:{args.port}", verify=args.ca, region_name="us-east-1",
             aws_access_key_id=os.environ["CUTIE_ACCESS_KEY"],
             aws_secret_access_key=os.environ["CUTIE_SECRET_KEY"],
             config=Config(signature_version="s3v4", proxies={}, s3={"addressing_style": "path"}),

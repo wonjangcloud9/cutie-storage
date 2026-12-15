@@ -9,7 +9,10 @@ fn server() {
     assert_eq!(env::var("CUTIE_BIND").as_deref(), Ok("127.0.0.1:0"));
     assert!(env::var_os("CUTIE_TEST_FAULT").is_some());
     assert!(env::var_os("CUTIE_DATA").is_some());
-    super::main().unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::run(std::iter::empty()))
+        .unwrap();
 }
 
 pub(super) fn interrupt(point: &str) {

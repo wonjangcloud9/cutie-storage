@@ -22,6 +22,8 @@ with open("THIRD_PARTY.txt", "w", encoding="utf-8") as out:
         root = Path(crate["manifest_path"]).parent
         files = sorted(p for p in root.iterdir() if p.is_file() and
                        p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE")))
+        if crate["name"] == "sqlcipher-src":
+            files.append(root / "sqlcipher" / "LICENSE-sqlcipher")
         if not files:
             if crate["repository"] == "https://github.com/Nugine/simd":
                 files = [Path("tools/simd.LICENSE")]

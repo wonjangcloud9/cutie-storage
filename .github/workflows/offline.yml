@@ -8,6 +8,9 @@ on:
       - 'Dockerfile'
       - '.dockerignore'
       - 'compose.yaml'
+      - 'compose.secure.yaml'
+      - 'docs/profile.example.json'
+      - 'tools/kms_key.py'
       - 'init.sh'
       - 'tools/offline_bundle.sh'
       - 'tools/import_image.sh'
@@ -50,6 +53,8 @@ jobs:
           python3 -m venv .venv
           .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
           .venv/bin/python tools/pending_uploads.py --help
+          .venv/bin/python tools/kms_key.py --help
+          CUTIE_CONFIG_DIR="$PWD" docker compose -f compose.yaml -f compose.secure.yaml config --quiet
           .venv/bin/python tests/offline.py "$image"
       - name: Reject a damaged bundle
         run: |

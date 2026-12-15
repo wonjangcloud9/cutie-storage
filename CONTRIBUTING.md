@@ -4,7 +4,7 @@
 
 ## 로컬 검증
 
-저장소 루트에서 Rust 1.96.0과 rustfmt, Clippy, C 컴파일러, Python 3.14, Node.js 22와 npm을 준비하세요. 동시 다운로드 검사는 Linux 또는 macOS의 `ps`와 임시 디스크 공간 1 GiB를 권장합니다. 최초 의존성 설치에는 인터넷이나 로컬 미러가 필요합니다.
+저장소 루트에서 Rust 1.96.0과 rustfmt, Clippy, C/C++ 컴파일러, Make, Perl, OpenSSL 3 이상, Python 3.14, Node.js 22와 npm을 준비하세요. 동시 다운로드 검사는 Linux 또는 macOS의 `ps`와 임시 디스크 공간 1 GiB를 권장합니다. 최초 의존성 설치에는 인터넷이나 로컬 미러가 필요합니다.
 
 ```sh
 python3 -m venv .venv

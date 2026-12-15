@@ -1,0 +1,292 @@
+use s3s::{
+    S3Request, S3Result,
+    access::{S3Access, S3AccessContext},
+    auth::SimpleAuth,
+    dto::{CompleteMultipartUploadInput, ETagCondition, PutObjectInput},
+    s3_error,
+};
+use serde::Deserialize;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::Arc,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        version::TLS13,
+    },
+};
+use zeroize::Zeroizing;
+
+type Error = Box<dyn std::error::Error>;
+pub type DbKey = Arc<Zeroizing<String>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    certificate: PathBuf,
+    private_key: PathBuf,
+    hybrid_only: bool,
+    db_key_file: Option<PathBuf>,
+    db_key_command: Option<Vec<String>>,
+    users: Vec<User>,
+    protected_buckets: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct User {
+    name: String,
+    access_key: String,
+    secret_file: PathBuf,
+    buckets: HashSet<String>,
+    role: Role,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Reader,
+    Writer,
+}
+
+pub struct Policy {
+    admin: String,
+    users: HashMap<String, User>,
+    protected: HashSet<String>,
+}
+
+impl Profile {
+    pub fn load(path: PathBuf) -> Result<Self, Error> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    pub fn key(&self) -> Result<DbKey, Error> {
+        let bytes = Zeroizing::new(match (&self.db_key_file, &self.db_key_command) {
+            (Some(path), None) => fs::read(path)?,
+            (None, Some(cmd)) if !cmd.is_empty() && std::path::Path::new(&cmd[0]).is_absolute() => {
+                let output = Command::new(&cmd[0])
+                    .args(&cmd[1..])
+                    .env_remove("CUTIE_SECRET_KEY")
+                    .env_remove("CUTIE_ACCESS_KEY")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()?;
+                if !output.status.success() {
+                    return Err("database key provider failed".into());
+                }
+                output.stdout
+            }
+            _ => return Err("specify one database key file or absolute provider command".into()),
+        });
+        if bytes.len() != 32 || bytes.iter().all(|b| *b == 0) {
+            return Err("database key must be 32 random binary bytes".into());
+        }
+        use std::fmt::Write;
+        let mut raw = Zeroizing::new(String::with_capacity(67));
+        raw.push_str("x'");
+        for byte in bytes.iter() {
+            write!(raw, "{byte:02x}")?;
+        }
+        raw.push('\'');
+        Ok(Arc::new(raw))
+    }
+
+    pub fn tls(&self) -> Result<TlsAcceptor, Error> {
+        let mut provider = aws_lc_rs::default_provider();
+        let hybrid = aws_lc_rs::kx_group::X25519MLKEM768;
+        if self.hybrid_only {
+            provider.kx_groups = vec![hybrid];
+        } else {
+            provider
+                .kx_groups
+                .retain(|group| group.name() != hybrid.name());
+            provider.kx_groups.insert(0, hybrid);
+        }
+        let certs =
+            CertificateDer::pem_file_iter(&self.certificate)?.collect::<Result<Vec<_>, _>>()?;
+        let key = PrivateKeyDer::from_pem_file(&self.private_key)?;
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    }
+
+    pub fn policy(self, admin: String, auth: &mut SimpleAuth) -> Result<Policy, Error> {
+        let mut users = HashMap::new();
+        for user in self.users {
+            let secret = Zeroizing::new(fs::read_to_string(&user.secret_file)?);
+            let secret = secret.trim_end_matches(['\r', '\n']);
+            if !super::valid_credentials(&user.access_key, secret)
+                || user.name.trim().is_empty()
+                || user.name == "admin"
+                || user.buckets.is_empty()
+                || auth
+                    .register(user.access_key.clone(), secret.to_owned().into())
+                    .is_some()
+            {
+                return Err("invalid or duplicate S3 user credentials".into());
+            }
+            users.insert(user.access_key.clone(), user);
+        }
+        Ok(Policy {
+            admin,
+            users,
+            protected: self.protected_buckets,
+        })
+    }
+}
+
+tokio::task_local! {
+    pub static AUDIT: RefCell<serde_json::Value>;
+}
+
+pub fn audit_response(console: bool, peer: Option<std::net::SocketAddr>, status: u16) {
+    let request = AUDIT.with(|e| e.take());
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let record = serde_json::json!({
+        "event": if console {"console"} else {"s3"}, "peer": peer, "status": status,
+        "time": time, "request": request
+    });
+    eprintln!("{record}");
+}
+
+#[async_trait::async_trait]
+impl S3Access for Policy {
+    async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        let op = cx.s3_op().name();
+        let bucket = cx.s3_path().get_bucket_name();
+        let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
+        let user = self.users.get(&creds.access_key);
+        let admin = creds.access_key == self.admin;
+        let actor = if admin {
+            Some("admin")
+        } else {
+            user.map(|u| u.name.as_str())
+        };
+        AUDIT.with(|event| {
+            use sha2::{Digest, Sha256};
+            let key_hash = cx
+                .s3_path()
+                .get_object_key()
+                .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+            *event.borrow_mut() = serde_json::json!({
+                "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash
+            });
+        });
+        if bucket.is_some_and(|b| self.protected.contains(b))
+            && matches!(op, "DeleteObject" | "DeleteBucket" | "DeleteObjects")
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        if admin {
+            return Ok(());
+        }
+        let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
+            return Err(s3_error!(AccessDenied));
+        };
+        match op {
+            "HeadBucket" | "ListObjectsV2" | "HeadObject" | "GetObject" => Ok(()),
+            "PutObject"
+            | "CreateMultipartUpload"
+            | "UploadPart"
+            | "CompleteMultipartUpload"
+            | "ListParts"
+            | "ListMultipartUploads"
+            | "AbortMultipartUpload"
+                if matches!(user.role, Role::Writer) =>
+            {
+                Ok(())
+            }
+            _ => Err(s3_error!(AccessDenied)),
+        }
+    }
+
+    async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
+        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
+    }
+    async fn complete_multipart_upload(
+        &self,
+        req: &mut S3Request<CompleteMultipartUploadInput>,
+    ) -> S3Result<()> {
+        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
+    }
+}
+impl Policy {
+    fn require_create(&self, bucket: &str, condition: Option<&ETagCondition>) -> S3Result<()> {
+        if self.protected.contains(bucket) && !matches!(condition, Some(ETagCondition::Any)) {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
+}
+
+pub fn unlock(db: &rusqlite::Connection, key: Option<&DbKey>) -> rusqlite::Result<()> {
+    if let Some(key) = key {
+        db.pragma_update(None, "key", key.as_str())?;
+        let _: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
+        db.execute_batch("PRAGMA temp_store=MEMORY;")?;
+    }
+    Ok(())
+}
+
+pub fn encrypt_copy(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    use rusqlite::{Connection, OpenFlags, params};
+    let path = source.canonicalize()?;
+    const PATH_CHARS: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC.remove(b'/');
+    let encoded = utf8_percent_encode(path.to_str().ok_or("invalid source path")?, PATH_CHARS);
+    let uri = format!("file:{encoded}?mode=ro");
+    if dest.try_exists()? {
+        return Err("destination already exists".into());
+    }
+    let staging = dest.with_extension("encrypting");
+    fs::File::create_new(&staging)?;
+    {
+        let copy = Connection::open_with_flags(
+            &staging,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        unlock(&copy, Some(&key))?;
+        let previous = source_key.as_ref().map(|k| k.as_str()).unwrap_or("");
+        copy.execute(
+            "ATTACH DATABASE ?1 AS original KEY ?2",
+            params![uri, previous],
+        )?;
+        let count: i64 =
+            copy.query_row("SELECT count(*) FROM original.objects", [], |r| r.get(0))?;
+        copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
+        let copied: i64 = copy.query_row("SELECT count(*) FROM main.objects", [], |r| r.get(0))?;
+        if count != copied {
+            return Err("object count mismatch".into());
+        }
+    }
+    {
+        let copy = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        unlock(&copy, Some(&key))?;
+        let ok: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if ok != "ok" || copy.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err("encrypted copy failed integrity check".into());
+        }
+    }
+    fs::hard_link(&staging, dest)?;
+    fs::remove_file(staging)?;
+    println!("Encrypted copy verified");
+    Ok(())
+}

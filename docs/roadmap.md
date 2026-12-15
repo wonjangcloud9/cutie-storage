@@ -390,3 +390,28 @@ Python과 JavaScript의 직접 호출 작업 수는 각각 15개다. 브라우�
 | 공간 확보 후 서버 재기동 없이 완료 재시도 검사 | 4 | 2 | 60% | 1.5 | 3.2 |
 | 대규모 점검의 요청 수와 실행 시간 계측 | 3 | 1 | 50% | 0.5 | 3.0 |
 | 조건부 완료와 객체 삭제가 겹치는 경우의 응답 검증 | 3 | 3 | 60% | 2 | 2.7 |
+
+## 2026-12-16 · 보안 프로필 도입
+
+[운영 절차](security.md)와 [통합 검사](../tests/security.py)를 추가했다. 로컬 macOS ARM64에서 임시 키와 격리된 DB를 사용했다. 실제 운영 데이터는 전환하지 않았다.
+
+| 우선순위 | 이번 구현과 로컬 검증 | 남은 범위 |
+| --- | --- | --- |
+| P0 전송과 저장 | TLS 1.3과 SQLCipher, DB 및 WAL 평문 표식 검사, 평문 사본 전환과 잘못된 키 거부 | 암호화 환경의 대형 파일 처리량과 정전 시험 |
+| P0 접근 제어 | 버킷별 reader와 writer, 다른 버킷 및 관리자 작업 거부 | IAM 정책 호환, 사용자별 멀티파트 소유권 |
+| P0 감사와 교체 | JSON 응답 로그, 사용자 비밀 키 교체, 다른 DB 키로 사본 생성 및 복원 | 외부 변조 방지 로그 보관과 무중단 교체 |
+| P1 삭제 방지 | 관리자 삭제와 덮어쓰기 차단, 조건부 PUT과 멀티파트 완료 | S3 Object Lock, 버전, 보존 기간과 법적 보존 |
+| P1 양자내성 키 교환 | OpenSSL로 X25519MLKEM768 전용 연결 성공 및 일반 X25519 차단 | 클라이언트별 하이브리드 협상과 인증서 전환 |
+| P2 외부 키 관리 | KMS Decrypt 요청 모의 검사와 OpenSSL RSA-OAEP 외부 복호화 | 실 KMS 권한, HSM 제공자와 장비별 장애 복구 |
+
+설계 근거는 [SQLCipher 저장 설계](https://www.zetetic.net/sqlcipher/design/), [rustls 하이브리드 그룹](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html), [AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html), [KMS 암호화 컨텍스트](https://docs.aws.amazon.com/kms/latest/developerguide/encrypt_context.html)를 참고했다. 외부 장비와 규제 준수 인증은 별도 확인이 필요하다.
+
+### 다음 RICE 평가
+
+가상 평가 팀 10곳 기준의 추정치다. 권한과 복구 회귀는 점수와 관계없이 우선한다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 암호화 DB의 용량 고갈과 강제 종료 후 복구 | 6 | 3 | 70% | 1.5 | 8.4 |
+| JavaScript SDK의 HTTPS와 버킷별 권한 검사 | 5 | 2 | 70% | 1 | 7.0 |
+| 소프트웨어 HSM과 PKCS#11 제공자 연동 검사 | 3 | 2 | 60% | 1.5 | 2.4 |

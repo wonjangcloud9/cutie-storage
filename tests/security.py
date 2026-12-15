@@ -1,0 +1,189 @@
+"""Private HTTPS, encrypted storage, authorization, retention and key rollover."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import runpy
+import sys
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from botocore.stub import Stubber
+from local_store import start, binary
+
+
+def denied(operation, code=403, **kwargs):
+    try:
+        operation(**kwargs)
+    except ClientError as exc:
+        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == code, exc
+    else:
+        raise AssertionError(operation.__name__)
+
+
+def sdk(url, key, secret):
+    return boto3.client("s3", endpoint_url=url, verify=str(cert), region_name="us-east-1",
+                        aws_access_key_id=key, aws_secret_access_key=secret,
+                        config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
+
+
+@contextmanager
+def secure():
+    config.write_text(json.dumps(profile))
+    with log.open("a") as errors:
+        proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE, stderr=errors, text=True)
+        try:
+            line = proc.stdout.readline()
+            assert "HTTPS " in line, log.read_text()[-600:]
+            yield "https://" + line.split("HTTPS ")[1].split()[0]
+        finally:
+            proc.terminate()
+            proc.wait(timeout=12)
+
+
+def reject_start(settings):
+    result = subprocess.run([binary], env=settings, capture_output=True, timeout=8)
+    assert result.returncode != 0 and b"HTTP" not in result.stdout
+
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    cert, private, keyfile, config, log = [root / n for n in ("cert", "private", "key", "profile", "audit")]
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", private, "-out", cert], check=True, stderr=subprocess.PIPE)
+    key = secrets.token_bytes(32)
+    keyfile.write_bytes(key)
+    admin = secrets.token_hex(32)
+    data = root / "encrypted"
+    env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=str(data), CUTIE_SECURITY_FILE=str(config),
+               CUTIE_ACCESS_KEY="admin", CUTIE_SECRET_KEY=admin)
+    users = []
+    for role in ["reader", "writer"]:
+        path = root / role
+        path.write_text(secrets.token_hex(32))
+        users.append(dict(name=role, access_key=role, secret_file=str(path), buckets=["archive"], role=role))
+    profile = dict(certificate=str(cert), private_key=str(private), hybrid_only=False,
+                   db_key_file=str(keyfile), users=users, protected_buckets=["archive"])
+    obj = dict(Bucket="archive", Key="private-key-name")
+    payload = b"private-payload-marker" * 64
+    with secure() as url:
+        owner = sdk(url, "admin", admin)
+        reader = sdk(url, "reader", (root / "reader").read_text())
+        writer = sdk(url, "writer", (root / "writer").read_text())
+        owner.create_bucket(Bucket="archive")
+        owner.create_bucket(Bucket="restricted")
+        denied(reader.list_buckets)
+        denied(writer.list_objects_v2, Bucket="restricted")
+        denied(reader.put_object, **obj, Body=payload, IfNoneMatch="*")
+        writer.put_object(**obj, Body=payload, IfNoneMatch="*")
+        assert reader.get_object(**obj)["Body"].read() == payload
+        denied(owner.delete_object, **obj)
+        denied(owner.put_object, **obj, Body=b"replace")
+        denied(owner.put_object, code=412, **obj, Body=b"replace", IfNoneMatch="*")
+        session = dict(**obj, UploadId=writer.create_multipart_upload(**obj)["UploadId"])
+        part = writer.upload_part(**session, Body=payload, PartNumber=1)
+        upload = dict(**session, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
+        denied(writer.complete_multipart_upload, **upload)
+        denied(writer.complete_multipart_upload, code=412, **upload, IfNoneMatch="*")
+        subprocess.run([sys.executable, "tools/pending_uploads.py", "archive", "--ca", cert,
+                        "--port", str(urlsplit(url).port), "--idle-days", "1"], env=env, check=True,
+                       stdout=subprocess.PIPE)
+        writer.abort_multipart_upload(**session)
+        fresh = dict(Bucket="archive", Key="new")
+        pending = dict(**fresh, UploadId=writer.create_multipart_upload(**fresh)["UploadId"])
+        sent = writer.upload_part(**pending, Body=payload, PartNumber=1)
+        writer.complete_multipart_upload(**pending, IfNoneMatch="*", MultipartUpload={
+            "Parts": [{"PartNumber": 1, "ETag": sent["ETag"]}]})
+        assert reader.get_object(**fresh, Range="bytes=1-8")["Body"].read() == payload[1:9]
+        for file in data.glob("cutie.db*"):
+            raw = file.read_bytes()
+            assert payload not in raw and obj["Key"].encode() not in raw
+    assert not (data / "cutie.db").read_bytes().startswith(b"SQLite format 3")
+    audit = log.read_text()
+    assert not any(v in audit for v in (admin, obj["Key"], "X-Amz-Signature", "Authorization"))
+    events = [json.loads(line) for line in audit.splitlines() if line.startswith("{")]
+    assert any(e["status"] == 403 and (e["request"] or {}).get("actor") == "reader" for e in events)
+    assert any(e["status"] == 200 and (e["request"] or {}).get("actor") == "writer" for e in events)
+    keyfile.write_bytes(secrets.token_bytes(32))
+    reject_start(env)
+    keyfile.write_bytes(key)
+    reject_start({k: v for k, v in env.items() if k != "CUTIE_SECURITY_FILE"})
+    print("HTTPS, SQLCipher, policy and audit passed")
+    # Restore a cold copy, revoke the old credential and unwrap the key externally.
+    restored = root / "restored"
+    shutil.copytree(data, restored)
+    env["CUTIE_DATA"] = str(restored)
+    old = (root / "reader").read_text()
+    (root / "reader").write_text(secrets.token_hex(32))
+    del profile["db_key_file"]
+    wrapped = root / "wrapped"
+    rsa = root / "wrapping.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-out", rsa,
+                    "-pkeyopt", "rsa_keygen_bits:2048"], check=True, stderr=subprocess.PIPE)
+    oaep = ["-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+            "-pkeyopt", "rsa_mgf1_md:sha256"]
+    subprocess.run(["openssl", "pkeyutl", "-encrypt", "-inkey", rsa, "-out", wrapped, *oaep],
+                   input=key, check=True)
+    profile["db_key_command"] = [shutil.which("openssl"), "pkeyutl", "-decrypt", "-inkey",
+                                 str(rsa), "-in", str(wrapped), *oaep]
+    with secure() as url:
+        denied(sdk(url, "reader", old).get_object, **obj)
+        rotated = sdk(url, "reader", (root / "reader").read_text())
+        assert rotated.get_object(**obj)["Body"].read() == payload
+    profile["hybrid_only"] = True
+    with secure() as url:
+        def handshake(group):
+            return subprocess.run(["openssl", "s_client", "-connect", urlsplit(url).netloc,
+                                   "-tls1_3", "-groups", group, "-CAfile", cert, "-verify_return_error"],
+                                  input=b"", capture_output=True, timeout=10)
+        assert handshake("X25519").returncode != 0
+        groups = subprocess.run(["openssl", "list", "-tls-groups"], capture_output=True)
+        if b"x25519mlkem768" in groups.stdout.lower():
+            pq = handshake("X25519MLKEM768")
+            assert pq.returncode == 0, pq.stderr
+            print("X25519MLKEM768 handshake passed")
+    profile["hybrid_only"] = False
+    config.write_text(json.dumps(profile))
+    plain = root / "plain"
+    with start(plain) as (client, _, _):
+        client.create_bucket(Bucket=obj["Bucket"])
+        client.put_object(**obj, Body=payload)
+    env["CUTIE_DATA"] = str(root / "converted")
+    command = [binary, "--encrypt-copy", plain / "cutie.db"]
+    subprocess.run(command, env=env, check=True)
+    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    with secure() as url:
+        assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
+    print("Restore, external key, key rotation and encrypted migration passed")
+    # Re-encrypt the copy without changing the previous database or profile.
+    previous_config = root / "previous.json"
+    previous_config.write_text(config.read_text())
+    next_key = root / "next-key"
+    next_key.write_bytes(secrets.token_bytes(32))
+    del profile["db_key_command"]
+    profile["db_key_file"] = str(next_key)
+    config.write_text(json.dumps(profile))
+    env["CUTIE_DATA"] = str(root / "rekeyed")
+    subprocess.run([binary, "--encrypt-copy", root / "converted" / "cutie.db", previous_config],
+                   env=env, check=True)
+    with secure() as url:
+        assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
+    reject_start(dict(env, CUTIE_SECURITY_FILE=str(previous_config)))
+    print("Database key rotation passed")
+    kms = boto3.client("kms", region_name="us-east-1", aws_access_key_id="test",
+                       aws_secret_access_key=secrets.token_hex(32))
+    with Stubber(kms) as stub:
+        stub.add_response("decrypt", {"Plaintext": key}, {
+            "KeyId": "alias/cutie", "CiphertextBlob": b"wrapped",
+            "EncryptionContext": {"cutie-store": "test"}})
+        unwrap = runpy.run_path("tools/kms_key.py")["unwrap"]
+        assert unwrap(kms, "alias/cutie", b"wrapped", "test") == key
+        stub.assert_no_pending_responses()
+    print("KMS Decrypt request contract passed with a stub")

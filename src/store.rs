@@ -22,6 +22,7 @@ pub const LIMIT: usize = 32 * 1024 * 1024;
 pub struct Store {
     writer: Arc<Mutex<Connection>>,
     path: Arc<std::path::PathBuf>,
+    key: Option<crate::security::DbKey>,
 }
 fn internal(e: impl std::fmt::Display) -> S3Error {
     eprintln!("storage error: {e}");
@@ -51,8 +52,12 @@ fn bucket(db: &Connection, name: &str) -> S3Result<()> {
     Ok(())
 }
 impl Store {
-    pub fn open(path: std::path::PathBuf) -> rusqlite::Result<Self> {
+    pub fn open(
+        path: std::path::PathBuf,
+        key: Option<crate::security::DbKey>,
+    ) -> rusqlite::Result<Self> {
         let db = Connection::open(&path)?;
+        crate::security::unlock(&db, key.as_ref())?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(rusqlite::Error::InvalidQuery);
@@ -74,6 +79,7 @@ impl Store {
         Ok(Self {
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
+            key,
         })
     }
     pub fn wal_path(&self) -> std::path::PathBuf {
@@ -88,12 +94,14 @@ impl Store {
         f: impl FnOnce(Connection) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let path = self.path.clone();
+        let key = self.key.clone();
         tokio::task::spawn_blocking(move || {
             let db = Connection::open_with_flags(
                 path.as_ref(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             )
             .map_err(internal)?;
+            crate::security::unlock(&db, key.as_ref()).map_err(internal)?;
             db.execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED")
                 .map_err(internal)?;
             f(db)

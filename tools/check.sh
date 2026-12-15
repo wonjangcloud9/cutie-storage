@@ -14,6 +14,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
+.venv/bin/python tests/security.py
 .venv/bin/python tests/smoke.py
 .venv/bin/python tests/downloads.py
 .venv/bin/python tests/backlog.py

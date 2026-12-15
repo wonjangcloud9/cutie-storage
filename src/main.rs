@@ -1,7 +1,10 @@
 mod console;
 #[cfg(test)]
 mod recovery;
+mod security;
 mod store;
+trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -25,36 +28,71 @@ async fn shutdown() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let key = env::var("CUTIE_ACCESS_KEY")?;
-    let secret = env::var("CUTIE_SECRET_KEY")?;
-    if key.len() < 3
-        || !key
+fn valid_credentials(key: &str, secret: &str) -> bool {
+    key.len() >= 3
+        && key
             .bytes()
             .all(|x| x.is_ascii_alphanumeric() || b"-_".contains(&x))
-        || secret.len() < 24
-        || !secret.bytes().all(|x| x.is_ascii_graphic())
-    {
-        return Err(
-            "Use an alphanumeric access key (3+) and a random printable ASCII secret (24+)".into(),
-        );
+        && secret.len() >= 24
+        && secret.bytes().all(|x| x.is_ascii_graphic())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run(env::args_os().skip(1)).await
+}
+
+async fn run(
+    mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let key = env::var("CUTIE_ACCESS_KEY")?;
+    let secret = env::var("CUTIE_SECRET_KEY")?;
+    if !valid_credentials(&key, &secret) {
+        return Err("invalid admin credentials".into());
     }
+    let profile = env::var_os("CUTIE_SECURITY_FILE")
+        .map(|p| security::Profile::load(p.into()))
+        .transpose()?;
+    let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
+    let db_key = profile.as_ref().map(security::Profile::key).transpose()?;
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     std::fs::create_dir_all(&dir)?;
-    let db = store::Store::open(std::path::Path::new(&dir).join("cutie.db"))?;
+    let path = std::path::Path::new(&dir).join("cutie.db");
+    if let Some(arg) = args.next() {
+        if arg != "--encrypt-copy" || !(1..=2).contains(&args.len()) {
+            return Err("expected --encrypt-copy SOURCE_DB [SOURCE_PROFILE]".into());
+        }
+        return security::encrypt_copy(
+            &std::path::PathBuf::from(args.next().unwrap()),
+            args.next()
+                .map(|p| security::Profile::load(p.into())?.key())
+                .transpose()?,
+            &path,
+            db_key.ok_or("security profile required")?,
+        );
+    }
+    if path.with_extension("encrypting").try_exists()? {
+        return Err("unfinished encrypted copy in data directory".into());
+    }
     let auth = Arc::new(format!(
         "Basic {}",
         STANDARD.encode(format!("{key}:{secret}"))
     ));
+    let mut keys = SimpleAuth::from_single(key.clone(), secret);
+    let policy = profile.map(|p| p.policy(key, &mut keys)).transpose()?;
+    let db = store::Store::open(path, db_key)?;
     let mut builder = S3ServiceBuilder::new(db.clone());
-    builder.set_auth(SimpleAuth::from_single(key, secret));
+    builder.set_auth(keys);
+    if let Some(policy) = policy {
+        builder.set_access(policy);
+    }
     let s3 = builder.build();
     let listener =
         TcpListener::bind(env::var("CUTIE_BIND").unwrap_or_else(|_| "127.0.0.1:9000".into()))
             .await?;
     println!(
-        "Cutie Storage • HTTP {} • console /_cutie/",
+        "Cutie Storage • {} {} • console /_cutie/",
+        if tls.is_some() { "HTTPS" } else { "HTTP" },
         listener.local_addr()?
     );
     let slots = Arc::new(Semaphore::new(CONNECTIONS as usize));
@@ -74,30 +112,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => accepted?,
         };
         let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let peer = socket.peer_addr().ok();
+            let secure = tls.is_some();
+            let socket: Box<dyn Transport> = if let Some(acceptor) = tls {
+                let Ok(Ok(stream)) =
+                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await
+                else {
+                    return;
+                };
+                Box::new(stream)
+            } else {
+                Box::new(socket)
+            };
             let svc = service_fn(move |req: Request<Incoming>| {
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
                 async move {
-                    if req.method() == "GET" && req.uri().path() == "/_cutie/" {
-                        return Ok(console::render(req, db, &auth).await);
+                    let console = req.method() == "GET" && req.uri().path() == "/_cutie/";
+                    let health = req.method() == "GET" && req.uri().path() == "/_health";
+                    let serve = async move {
+                        if console {
+                            return Ok(console::render(req, db, &auth).await);
+                        }
+                        if health {
+                            return Ok(Response::new(Body::from("ok".to_string())));
+                        }
+                        let mut req = req.map(Body::from);
+                        req.body_mut().set_limit(Some(store::LIMIT as u64));
+                        let mut response = s3.call(req).await?;
+                        // Uploaded HTML must never execute in the console's origin.
+                        response.headers_mut().insert(
+                            "content-security-policy",
+                            hyper::header::HeaderValue::from_static("sandbox; default-src 'none'"),
+                        );
+                        response.headers_mut().insert(
+                            "x-content-type-options",
+                            hyper::header::HeaderValue::from_static("nosniff"),
+                        );
+                        Ok::<_, s3s::HttpError>(response)
+                    };
+                    if !secure || health {
+                        return serve.await;
                     }
-                    if req.method() == "GET" && req.uri().path() == "/_health" {
-                        return Ok(Response::new(Body::from("ok".to_string())));
-                    }
-                    let mut req = req.map(Body::from);
-                    req.body_mut().set_limit(Some(store::LIMIT as u64));
-                    let mut response = s3.call(req).await?;
-                    // Uploaded HTML must never execute in the console's origin.
-                    response.headers_mut().insert(
-                        "content-security-policy",
-                        hyper::header::HeaderValue::from_static("sandbox; default-src 'none'"),
-                    );
-                    response.headers_mut().insert(
-                        "x-content-type-options",
-                        hyper::header::HeaderValue::from_static("nosniff"),
-                    );
-                    Ok::<_, s3s::HttpError>(response)
+                    security::AUDIT
+                        .scope(Default::default(), async move {
+                            let result = serve.await;
+                            let status =
+                                result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
+                            security::audit_response(console, peer, status);
+                            result
+                        })
+                        .await
                 }
             });
             let mut http = http1::Builder::new();
