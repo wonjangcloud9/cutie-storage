@@ -46,3 +46,13 @@
 | 새 Linux x86_64 호스트에서 오프라인 반입과 복원 | 7 | 3 | 70% | 1.5 | 9.8 |
 
 멀티파트와 접근 제어 추정은 유지한다. 실물 서버의 디스크 장애, 이전 버전 데이터 업그레이드, 대용량 복원은 미검증이다.
+
+## 2026-12-16 · 3차 검증
+
+[AWS JavaScript SDK 체크섬 문서](https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/s3-checksums.html)에서 기본 CRC32 처리를 확인했다. [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)와 [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)의 체크섬 조회 옵션을 기준으로 테스트했다.
+
+- Node.js 22.24.0과 @aws-sdk/client-s3 3.1190.0에서 기존 버전의 전체 GET 체크섬 누락과 길이를 지정한 스트림 PUT의 501 오류를 재현했다. SDK의 기본 체크섬 설정을 유지하고 서버에서 수정했다.
+- [작업 목록](s3.md)의 동일한 9개 작업을 boto3와 JavaScript로 호출했다. JavaScript에서 기본 CRC32와 명시적 SHA256 트레일러, 부분 읽기, 덮어쓰기 시 이전 체크섬 제거를 확인했다. 잘못된 CRC32 트레일러는 400 BadDigest로 거부하고 기존 ETag를 유지했다.
+- macOS ARM64에서 c1dc8c5가 만든 DB를 새 바이너리로 열어 기존 데이터와 메타데이터를 확인했다. 새 DB의 체크섬은 강제 종료 및 백업 복원 뒤에도 유지됐다. 기존 Linux 패키지는 2차 빌드이며 이 변경의 Linux 검증은 남아 있다.
+
+두 번째 SDK 검증은 위 범위에서 완료했다. 다음 RICE 순위는 신고 절차·기여 가이드 12점, 새 x86_64 호스트 검증 9.8점이다. 신규 후보인 SDK별 자동 회귀 검사는 두 SDK에서 발견한 차이와 현재 수동 실행 의존성을 근거로 R 7, I 2, C 80%, E 1일로 추정해 11.2점으로 평가했다. 두 SDK의 호출 수는 합산하지 않는다.

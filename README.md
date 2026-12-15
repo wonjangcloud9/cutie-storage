@@ -84,7 +84,9 @@ curl -fsS http://127.0.0.1:9000/_health
 
 PutObject에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 기존 객체를 교체합니다.
 
-멀티파트, 스트리밍 트레일러, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. SDK의 자동 멀티파트 업로드 대신 단일 PutObject를 사용하세요. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다. 메모리 사용량과 객체 크기 제한은 그대로입니다.
+
+멀티파트, 길이를 알 수 없는 스트림, 다른 트레일러 알고리즘, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. SDK의 자동 멀티파트 업로드 대신 단일 PutObject를 사용하세요. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
 
 ## 운영과 복구
@@ -120,9 +122,14 @@ cargo build --locked --release
 python3 -m venv .venv
 .venv/bin/python -m pip install boto3==1.45.0
 CUTIE_BIN=target/release/cutie-storage .venv/bin/python tests/smoke.py
+# Node.js 22
+npm --prefix tests/js ci --ignore-scripts
+npm --prefix tests/js test
 ```
 
 테스트는 임시 디렉터리와 임의의 로컬 포트에서 인증, SigV4, 목록, 한글 키, 부분 읽기, 체크섬 실패, 강제 종료 후 재기동, 백업 복원, 동시 덮어쓰기, 용량 경계 및 삭제를 확인합니다. 실제 정전이나 디스크 장애를 모사하지 않습니다.
+
+업그레이드 검증은 Python 테스트 실행 시 `CUTIE_PREVIOUS_BIN`에 이전 실행 파일 경로를 지정하세요. 이 테스트는 체크섬 테이블이 없던 c1dc8c5에서 현재 버전으로 전환하는 경우를 다룹니다. 기존 객체의 체크섬을 소급 생성하지 않습니다.
 
 ## 라이선스
 
