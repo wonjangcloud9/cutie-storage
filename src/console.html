@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cutie Storage</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0 auto;max-width:1080px;padding:0 5% 60px;background:#f7f8f5;color:#202b25;font:15px system-ui,sans-serif}}
+header,section,article{{display:flex;align-items:center}}header{{padding:26px 0;border-bottom:1px solid #dce1db;gap:10px;font-size:18px}}
+i{{background:#183c30;color:#c7f88b;border-radius:11px;font:700 22px monospace;padding:5px 9px}}a{{margin-left:auto;color:#265340;font-size:14px}}
+h1{{font-size:clamp(30px,5vw,44px);letter-spacing:-.045em;margin:36px 0 6px}}small,p{{color:#607368}}p{{margin:0 0 24px}}
+section{{background:#163d31;color:#ccf99f;border-radius:18px;padding:26px 0}}article{{width:33.33%;flex-direction:column;gap:8px;font-size:clamp(16px,3vw,30px);font-weight:600}}
+article+article{{border-left:1px solid #426350}}article small{{color:#eef5ef;font-size:13px;font-weight:400}}
+h2{{margin:32px 0 12px;font-size:19px}}div{{overflow:auto;background:white;border:1px solid #dce1db;border-radius:14px}}
+table{{width:100%;text-align:left;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px}}td,th{{padding:14px 16px}}th{{background:#eff2ec;color:#485c50;font-size:12px}}
+td{{border-top:1px solid #ecf0ea}}td:first-child{{overflow-wrap:anywhere;white-space:pre-wrap}}:is(td,th):not(:first-child){{text-align:right;white-space:nowrap}}
+</style>
+<header><i>˘ᴗ˘</i><b>Cutie Storage</b><a href="/_cutie/">Refresh ↻</a></header>
+<h1>Storage overview</h1><p>Single node · Read-only console</p>
+<section><article><small>Buckets</small>{n}</article><article><small>Objects</small>{count}</article><article><small>Payload size</small>{used}</article></section>
+<h2>Buckets</h2><div><table><tr><th>Name</th><th>Objects</th><th>Size</th></tr>{buckets}</table></div>
+<h2>Latest objects</h2><div><table><tr><th>Bucket / Key</th><th>Size</th><th>Modified (UTC)</th></tr>{recent}</table></div>
+</html>

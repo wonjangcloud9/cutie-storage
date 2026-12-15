@@ -1,0 +1,439 @@
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use futures_util::TryStreamExt;
+use md5::{Digest, Md5};
+use rusqlite::{Connection, OptionalExtension, params};
+use s3s::{S3, S3Error, S3Request, S3Response, S3Result, dto::*, s3_error};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, UNIX_EPOCH},
+};
+
+pub const LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Store(Arc<Mutex<Connection>>);
+fn internal(e: impl std::fmt::Display) -> S3Error {
+    eprintln!("storage error: {e}");
+    s3_error!(InternalError)
+}
+fn time(t: i64) -> Timestamp {
+    (UNIX_EPOCH + Duration::from_secs(t as u64)).into()
+}
+fn bucket(db: &Connection, name: &str) -> S3Result<()> {
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM buckets WHERE name=?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(internal)?
+    {
+        return Err(s3_error!(NoSuchBucket));
+    }
+    Ok(())
+}
+impl Store {
+    pub fn open(path: std::path::PathBuf) -> rusqlite::Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS buckets(name TEXT PRIMARY KEY, created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS objects(bucket TEXT REFERENCES buckets(name), key TEXT NOT NULL,
+        updated INTEGER NOT NULL, etag TEXT NOT NULL, mime TEXT, metadata TEXT NOT NULL, data BLOB NOT NULL,
+        PRIMARY KEY(bucket,key));")?;
+        Ok(Self(Arc::new(Mutex::new(db))))
+    }
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,
+    ) -> S3Result<T> {
+        let db = self.0.clone();
+        tokio::task::spawn_blocking(move || f(&mut *db.lock().map_err(internal)?))
+            .await
+            .map_err(internal)?
+    }
+    async fn read(
+        &self,
+        b: String,
+        k: String,
+        body: bool,
+        range: Option<Range>,
+    ) -> S3Result<GetObjectOutput> {
+        self.run(move |db| {
+            bucket(db, &b)?;
+            let (updated, etag, mime, metadata, size, data) = db
+                .query_row(
+                    "SELECT updated,etag,mime,metadata,length(data),CASE WHEN ?3 THEN data END
+ FROM objects
+ WHERE bucket=?1 AND key=?2",
+                    params![b, k, body],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<Vec<u8>>>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(internal)?
+                .ok_or_else(|| s3_error!(NoSuchKey))?;
+            let n = size as u64;
+            let span = match range.as_ref() {
+                Some(r) => r.check(n)?,
+                None => 0..n,
+            };
+            let content_range =
+                range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end.saturating_sub(1)));
+            Ok(GetObjectOutput {
+                body: data.map(|data| {
+                    StreamingBlob::from_bytes(
+                        hyper::body::Bytes::from(data)
+                            .slice(span.start as usize..span.end as usize),
+                    )
+                }),
+                content_length: Some((span.end - span.start) as i64),
+                content_range,
+                accept_ranges: Some("bytes".into()),
+                last_modified: Some(time(updated)),
+                e_tag: Some(ETag::Strong(etag)),
+                content_type: mime,
+                metadata: serde_json::from_str(&metadata).map_err(internal)?,
+                ..Default::default()
+            })
+        })
+        .await
+    }
+}
+#[async_trait::async_trait]
+impl S3 for Store {
+    async fn create_bucket(
+        &self,
+        r: S3Request<CreateBucketInput>,
+    ) -> S3Result<S3Response<CreateBucketOutput>> {
+        let b = r.input.bucket;
+        self.run(move |db| {
+            if db
+                .execute("INSERT OR IGNORE INTO buckets VALUES(?,unixepoch())", [&b])
+                .map_err(internal)?
+                == 0
+            {
+                return Err(s3_error!(BucketAlreadyOwnedByYou));
+            }
+            Ok(S3Response::new(CreateBucketOutput {
+                location: Some(format!("/{b}")),
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+    async fn head_bucket(
+        &self,
+        r: S3Request<HeadBucketInput>,
+    ) -> S3Result<S3Response<HeadBucketOutput>> {
+        self.run(move |db| bucket(db, &r.input.bucket)).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket(
+        &self,
+        r: S3Request<DeleteBucketInput>,
+    ) -> S3Result<S3Response<DeleteBucketOutput>> {
+        self.run(move |db| {
+            let b = r.input.bucket;
+            bucket(db, &b)?;
+            if db
+                .execute(
+                    "DELETE
+ FROM buckets
+ WHERE name=?1 AND NOT EXISTS(SELECT 1
+ FROM objects
+ WHERE bucket=?1)",
+                    [b],
+                )
+                .map_err(internal)?
+                == 0
+            {
+                return Err(s3_error!(BucketNotEmpty));
+            }
+            Ok(S3Response::new(Default::default()))
+        })
+        .await
+    }
+    async fn list_buckets(
+        &self,
+        _: S3Request<ListBucketsInput>,
+    ) -> S3Result<S3Response<ListBucketsOutput>> {
+        self.run(|db| {
+            let mut stmt = db
+                .prepare("SELECT name,created FROM buckets ORDER BY name")
+                .map_err(internal)?;
+            let buckets = stmt
+                .query_map([], |r| {
+                    Ok(Bucket {
+                        name: Some(r.get(0)?),
+                        creation_date: Some(time(r.get(1)?)),
+                        ..Default::default()
+                    })
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            Ok(S3Response::new(ListBucketsOutput {
+                buckets: Some(buckets),
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+    async fn put_object(
+        &self,
+        r: S3Request<PutObjectInput>,
+    ) -> S3Result<S3Response<PutObjectOutput>> {
+        let i = r.input;
+        if i.content_length.unwrap_or(0) > LIMIT as i64 {
+            return Err(s3_error!(EntityTooLarge));
+        }
+        if i.if_match.is_some()
+            || i.if_none_match.is_some()
+            || i.server_side_encryption.is_some()
+            || i.sse_customer_algorithm.is_some()
+            || i.tagging.is_some()
+            || i.acl.is_some()
+            || i.content_encoding.is_some()
+            || i.content_disposition.is_some()
+            || i.cache_control.is_some()
+            || i.write_offset_bytes.is_some()
+            || r.headers.keys().any(|k| {
+                let h = k.as_str();
+                h.starts_with("x-amz-object-lock")
+                    || h.starts_with("x-amz-grant-")
+                    || h == "x-amz-trailer"
+                    || (h.starts_with("x-amz-checksum-")
+                        && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
+            })
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let mut data = Vec::new();
+        if let Some(mut stream) = i.body {
+            while let Some(part) = stream
+                .try_next()
+                .await
+                .map_err(|_| s3_error!(IncompleteBody))?
+            {
+                if data.len() + part.len() > LIMIT {
+                    return Err(s3_error!(EntityTooLarge));
+                }
+                data.extend_from_slice(&part)
+            }
+        }
+        if i.content_length.is_some_and(|n| n != data.len() as i64) {
+            return Err(s3_error!(IncompleteBody));
+        }
+        let md5 = Md5::digest(&data);
+        let sha = sha2::Sha256::digest(&data);
+        if i.content_md5.is_some_and(|v| v != STANDARD.encode(md5))
+            || i.checksum_crc32
+                .as_ref()
+                .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
+            || i.checksum_sha256
+                .as_ref()
+                .is_some_and(|v| v != &STANDARD.encode(sha))
+        {
+            return Err(s3_error!(BadDigest));
+        }
+        if let Some(h) = r.headers.get("x-amz-content-sha256")
+            && h != "UNSIGNED-PAYLOAD"
+            && h.as_bytes() != format!("{sha:x}").as_bytes()
+        {
+            return Err(s3_error!(BadDigest));
+        }
+        let etag = format!("{md5:x}");
+        self.run(move |db| {
+            bucket(db, &i.bucket)?;
+            db.execute(
+                "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
+                params![
+                    i.bucket,
+                    i.key,
+                    etag,
+                    i.content_type,
+                    serde_json::to_string(&i.metadata).map_err(internal)?,
+                    data
+                ],
+            )
+            .map_err(internal)?;
+            Ok(S3Response::new(PutObjectOutput {
+                e_tag: Some(ETag::Strong(etag)),
+                checksum_crc32: i.checksum_crc32,
+                checksum_sha256: i.checksum_sha256,
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+    async fn get_object(
+        &self,
+        r: S3Request<GetObjectInput>,
+    ) -> S3Result<S3Response<GetObjectOutput>> {
+        let i = r.input;
+        if i.version_id.is_some()
+            || i.if_match.is_some()
+            || i.if_none_match.is_some()
+            || i.if_modified_since.is_some()
+            || i.if_unmodified_since.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        Ok(S3Response::new(
+            self.read(i.bucket, i.key, true, i.range).await?,
+        ))
+    }
+    async fn head_object(
+        &self,
+        r: S3Request<HeadObjectInput>,
+    ) -> S3Result<S3Response<HeadObjectOutput>> {
+        let i = r.input;
+        if i.version_id.is_some()
+            || i.if_match.is_some()
+            || i.if_none_match.is_some()
+            || i.if_modified_since.is_some()
+            || i.if_unmodified_since.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let o = self.read(i.bucket, i.key, false, i.range).await?;
+        Ok(S3Response::new(HeadObjectOutput {
+            content_length: o.content_length,
+            content_type: o.content_type,
+            metadata: o.metadata,
+            e_tag: o.e_tag,
+            last_modified: o.last_modified,
+            accept_ranges: o.accept_ranges,
+            ..Default::default()
+        }))
+    }
+    async fn delete_object(
+        &self,
+        r: S3Request<DeleteObjectInput>,
+    ) -> S3Result<S3Response<DeleteObjectOutput>> {
+        if r.input.version_id.is_some() || r.headers.keys().any(|k| k.as_str().contains("if-match"))
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        self.run(move |db| {
+            bucket(db, &r.input.bucket)?;
+            db.execute(
+                "DELETE FROM objects WHERE bucket=? AND key=?",
+                params![r.input.bucket, r.input.key],
+            )
+            .map_err(internal)?;
+            Ok(S3Response::new(Default::default()))
+        })
+        .await
+    }
+    async fn list_objects_v2(
+        &self,
+        r: S3Request<ListObjectsV2Input>,
+    ) -> S3Result<S3Response<ListObjectsV2Output>> {
+        let i = r.input;
+        let max = i.max_keys.unwrap_or(1000).min(1000);
+        if max < 0 {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let after = match &i.continuation_token {
+            Some(t) => String::from_utf8(
+                URL_SAFE_NO_PAD
+                    .decode(t)
+                    .map_err(|_| s3_error!(InvalidArgument))?,
+            )
+            .map_err(|_| s3_error!(InvalidArgument))?,
+            None => i.start_after.clone().unwrap_or_default(),
+        };
+        self.run(move |db| {
+            bucket(db, &i.bucket)?;
+            let p = i.prefix.as_deref().unwrap_or("");
+            let encode = |v: &str| {
+                if i.encoding_type.is_some() {
+                    percent_encoding::utf8_percent_encode(v, URL_SET).to_string()
+                } else {
+                    v.to_owned()
+                }
+            };
+            let mut stmt = db
+                .prepare(
+                    "SELECT key,updated,etag,length(data)
+ FROM objects
+ WHERE bucket=? AND key>=? AND key>?
+ ORDER BY key",
+                )
+                .map_err(internal)?;
+            let mut rows = stmt.query(params![i.bucket, p, after]).map_err(internal)?;
+            let mut contents = vec![];
+            let mut prefixes = vec![];
+            let mut last = String::new();
+            let mut next = None;
+            while max > 0
+                && let Some(row) = rows.next().map_err(internal)?
+            {
+                let k: String = row.get(0).map_err(internal)?;
+                let Some(tail) = k.strip_prefix(p) else { break };
+                let group = i
+                    .delimiter
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .and_then(|d| tail.find(d).map(|n| &k[..p.len() + n + d.len()]));
+                let entry = group.unwrap_or(&k);
+                if entry <= after.as_str() || entry == last {
+                    continue;
+                }
+                if contents.len() + prefixes.len() == max as usize {
+                    next = Some(URL_SAFE_NO_PAD.encode(last));
+                    break;
+                }
+                last = entry.to_owned();
+                if group.is_some() {
+                    prefixes.push(CommonPrefix {
+                        prefix: Some(encode(entry)),
+                    })
+                } else {
+                    contents.push(Object {
+                        key: Some(encode(&k)),
+                        last_modified: Some(time(row.get(1).map_err(internal)?)),
+                        e_tag: Some(ETag::Strong(row.get(2).map_err(internal)?)),
+                        size: Some(row.get(3).map_err(internal)?),
+                        ..Default::default()
+                    })
+                }
+            }
+            Ok(S3Response::new(ListObjectsV2Output {
+                name: Some(i.bucket),
+                prefix: Some(encode(p)),
+                delimiter: i.delimiter.as_deref().map(encode),
+                start_after: i.start_after.as_deref().map(encode),
+                encoding_type: i.encoding_type,
+                max_keys: Some(max),
+                key_count: Some((contents.len() + prefixes.len()) as i32),
+                is_truncated: Some(next.is_some()),
+                next_continuation_token: next,
+                continuation_token: i.continuation_token,
+                contents: Some(contents),
+                common_prefixes: Some(prefixes),
+                ..Default::default()
+            }))
+        })
+        .await
+    }
+}
+
+const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'.');

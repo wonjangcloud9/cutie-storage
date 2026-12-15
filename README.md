@@ -1,0 +1,124 @@
+# Cutie Storage
+
+**The boring S3 storage that just works.**
+
+고객사 내부망에서 애플리케이션과 함께 실행하는 단일 노드 객체 저장소입니다.
+하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
+
+**0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
+객체당 최대 32 MiB이며, 저장소 전체에 권한을 가진 키 한 쌍을 사용합니다.
+실제 납품 전 고객사 SDK와 부하, 백업 복구, 보안 요구사항을 확인하세요.
+
+## 시작하기
+
+배포 압축을 풀고 터미널에서 해당 폴더로 이동합니다. 최초 한 번만 `./init.sh`를 실행하세요.
+OpenSSL로 무작위 비밀 키를 생성하고 접근 권한이 제한된 `.env`에 기록합니다. 기존 파일은 덮어쓰지 않습니다.
+
+```sh
+./init.sh
+set -a
+. ./.env
+set +a
+./cutie-storage
+```
+
+소스에서 시작할 경우 Rust 1.96 이상과 C 컴파일러로 `cargo build --locked --release`를 실행하고 마지막 줄을 `./target/release/cutie-storage`로 바꾸세요. 초기 빌드는 인터넷이 필요할 수 있습니다.
+
+- S3 엔드포인트는 `http://127.0.0.1:9000`입니다. 경로 방식과 SigV4를 사용하세요.
+- [콘솔](http://127.0.0.1:9000/_cutie/)에 .env의 접근 키와 비밀 키로 로그인하면 버킷별 사용량과 최근 객체 50개를 볼 수 있습니다. 수정은 SDK로 합니다.
+- `curl -fsS http://127.0.0.1:9000/_health`는 프로세스 응답만 확인합니다.
+- 데이터는 기본적으로 현재 디렉터리의 `data/cutie.db`에 저장됩니다. 서비스 등록 시 `CUTIE_DATA`에 전용 로컬 디스크의 절대 경로를 지정하세요. 동일 디렉터리에 여러 서버를 띄우지 마세요.
+
+## Python 예제
+
+다른 터미널에서 같은 폴더의 환경 변수를 불러오고 boto3가 설치된 Python으로 실행하세요.
+
+```sh
+set -a
+. ./.env
+set +a
+python3 - <<'PY'
+import os, boto3
+from botocore.config import Config
+
+s3 = boto3.client(
+    "s3", endpoint_url="http://127.0.0.1:9000", region_name="us-east-1",
+    aws_access_key_id=os.environ["CUTIE_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["CUTIE_SECRET_KEY"],
+    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+)
+bucket = "cutie-demo"
+if bucket not in [b["Name"] for b in s3.list_buckets()["Buckets"]]:
+    s3.create_bucket(Bucket=bucket)
+obj = dict(Bucket=bucket, Key="reports/hello.txt")
+s3.put_object(**obj, Body=b"Hello, Cutie!", ContentType="text/plain")
+print(s3.get_object(**obj)["Body"].read().decode())
+PY
+```
+
+## Docker Compose
+
+소스 폴더에서 `.env`를 준비한 뒤 실행합니다. 바이너리와 동시에 같은 포트를 사용할 수 없습니다.
+
+```sh
+docker compose build
+docker compose up -d
+curl -fsS http://127.0.0.1:9000/_health
+```
+
+내부망에는 대상 CPU 아키텍처로 미리 빌드한 이미지를 `docker save -o cutie.tar cutie-storage:0.1.0`으로 내보내고 compose.yaml, init.sh와 함께 옮기세요. 대상 서버에서 `docker load -i cutie.tar`, 최초 키 생성, `docker compose up -d --no-build` 순으로 시작합니다.
+데이터는 `cutie-data` 볼륨에 남습니다. Compose 프로젝트 이름을 고정하고 볼륨을 삭제하는 `down -v`는 피하세요.
+
+## 호환 범위
+
+| 구분 | 지원 범위 |
+| --- | --- |
+| 버킷 | CreateBucket, HeadBucket, ListBuckets, DeleteBucket |
+| 객체 | PutObject, GetObject, HeadObject, DeleteObject, 단일 Range 읽기 |
+| 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
+| 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
+| 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
+
+멀티파트, 스트리밍 트레일러, 조건부 쓰기, 버전 관리, 객체 잠금, 서버 측 암호화, 개별 사용자 권한, 복제는 지원하지 않습니다. SDK의 자동 멀티파트 업로드 대신 단일 PutObject를 사용하세요. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
+
+## 운영과 복구
+
+- 기본 바인딩은 루프백입니다. HTTP 평문이므로 외부에 직접 공개하지 마세요. 원격 사용 시 TLS 프록시 뒤에 두고 Host, 경로와 쿼리를 유지하세요. 콘솔은 관리망에서만 허용하세요. 서명 URL을 로그에 남기지 마세요.
+- 키는 `CUTIE_ACCESS_KEY`(영문·숫자·하이픈·밑줄 3자 이상), `CUTIE_SECRET_KEY`(공백 없는 인쇄 가능 ASCII 24자 이상)입니다. 교체 후 재시작하면 기존 키로 서명한 URL도 무효가 됩니다. 데이터 디렉터리와 백업에 OS 접근 제한과 디스크 암호화를 적용하세요.
+- SQLite의 기본 롤백 저널과 synchronous=FULL을 사용합니다. 객체 하나를 메모리에 올리며 Range 조회도 원본 전체를 읽습니다. 최대 동시 연결 8개, 연결당 120초, 연결당 요청 1회입니다. DB 접근은 직렬화됩니다. 디스크 여유 공간과 메모리를 모니터링하세요.
+- 백업은 별도 디스크의 새 경로에 보관하세요. 실행 중 DB 파일만 복사하면 일관성이 깨질 수 있습니다. 아래는 SQLite CLI를 사용하는 바이너리 배포 예입니다.
+
+```sh
+umask 077
+mkdir -p backups
+backup="backups/cutie-$(date +%Y%m%d-%H%M%S).db"
+test -f data/cutie.db && sqlite3 data/cutie.db ".backup '$backup'" &&
+  sqlite3 -readonly "$backup" 'PRAGMA integrity_check;'
+```
+
+결과가 `ok`인지 확인하세요. 복구 시 쓰기를 중지하고 서버를 종료한 다음 새 디렉터리에 백업을 `cutie.db`로 복사하세요. `CUTIE_DATA`를 해당 경로로 바꿔 기동하고 실제 객체의 내용과 메타데이터를 대조하세요. 원본 디렉터리는 검증이 끝날 때까지 보존하세요. Compose에서는 서비스를 정지하고 볼륨 전체를 백업한 뒤 새 볼륨으로 복원하세요.
+
+| 증상 | 확인할 항목 |
+| --- | --- |
+| 서명 오류 | 서버 시각, 키, 프록시 Host, URL 인코딩 및 경로 방식 |
+| 501 | 자동 멀티파트, 지원하지 않는 헤더·작업 |
+| 재기동 후 빈 목록 | 실행 폴더, CUTIE_DATA, Compose 프로젝트 이름과 연결된 볼륨 |
+| 쓰기 실패 | 여유 공간, 디렉터리 쓰기 권한, 컨테이너 UID 10001, 서버 표준 오류 |
+
+## 개발 검증
+
+```sh
+cargo fmt --check
+cargo clippy --locked -- -D warnings
+cargo build --locked --release
+python3 -m venv .venv
+.venv/bin/python -m pip install boto3==1.45.0
+CUTIE_BIN=target/release/cutie-storage .venv/bin/python tests/smoke.py
+```
+
+테스트는 임시 디렉터리와 임의의 로컬 포트에서 인증, SigV4, 목록, 한글 키, 부분 읽기, 체크섬 실패, 강제 종료 후 재기동, 백업 복원, 동시 덮어쓰기, 용량 경계 및 삭제를 확인합니다. 실제 정전이나 디스크 장애를 모사하지 않습니다.
+
+## 라이선스
+
+프로젝트 코드는 [Apache-2.0](LICENSE)으로 제공합니다. 상업적 배포 시 라이선스 사본, 변경 표시 및 해당 고지 의무를 확인하세요. [의존성 고지 자료](THIRD_PARTY.txt)는 `python3 tools/notices.py`로 갱신합니다. 실제 납품 패키지에 들어가는 OS 구성 요소와 추가 라이브러리도 별도로 검토하세요.

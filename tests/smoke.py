@@ -1,0 +1,131 @@
+"""Run against a private temporary store, never a configured endpoint."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import os
+import secrets
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+binary = Path(os.environ.get("CUTIE_BIN", "target/debug/cutie-storage")).resolve()
+secret = secrets.token_hex(32)
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    bind = "127.0.0.1:%s" % sock.getsockname()[1]
+url = "http://" + bind
+
+
+def start(directory):
+    proc = subprocess.Popen([binary], env=dict(os.environ, CUTIE_BIND=bind,
+        CUTIE_DATA=directory, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret))
+    for _ in range(100):
+        if proc.poll() is not None:
+            raise RuntimeError("Startup failed")
+        try:
+            if urllib.request.urlopen(url + "/_health", timeout=1).read() == b"ok":
+                return proc
+        except OSError:
+            time.sleep(.05)
+    proc.kill()
+    raise RuntimeError("Startup timeout")
+
+
+def client(password):
+    return boto3.client("s3", endpoint_url=url, region_name="us-east-1",
+        aws_access_key_id="test", aws_secret_access_key=password,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                      retries={"max_attempts": 0}))
+
+
+def expect(code, fn, **kwargs):
+    try:
+        fn(**kwargs)
+    except ClientError as e:
+        assert e.response["Error"]["Code"] == code, e
+        return
+    raise AssertionError(code)
+
+
+s3 = client(secret)
+b = dict(Bucket="test-docs")
+obj = dict(**b, Key="docs/파일 + <img>.bin")
+payload = os.urandom(131072)
+with tempfile.TemporaryDirectory() as directory:
+    proc = start(directory)
+    try:
+        for path, status in [("/", 403), ("/_cutie/", 401)]:
+            try:
+                urllib.request.urlopen(url + path)
+                raise AssertionError("anonymous access")
+            except urllib.error.HTTPError as e:
+                assert e.code == status, e
+        expect("SignatureDoesNotMatch", client("invalid").list_buckets)
+        s3.create_bucket(**b)
+        s3.head_bucket(**b)
+        assert s3.list_buckets()["Buckets"][0]["Name"] == b["Bucket"]
+        put = s3.put_object(**obj, Body=payload, Metadata={"author":"test"}, ContentType="image/png")
+        expect("BucketNotEmpty", s3.delete_bucket, **b)
+        expect("BadDigest", s3.put_object, **obj, Body=b"bad", ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==")
+        proc.kill()
+        proc.wait()
+        proc = start(directory)
+        restored = Path(directory) / "restore"
+        restored.mkdir()
+        with sqlite3.connect(Path(directory)/"cutie.db") as source, sqlite3.connect(restored/"cutie.db") as dest:
+            source.backup(dest)
+            assert dest.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        head = s3.head_object(**obj)
+        assert head["Metadata"]["author"] == "test" and head["ContentType"] == "image/png"
+        assert head["ETag"] == put["ETag"] and head["ContentLength"] == len(payload)
+        assert s3.get_object(**obj)["Body"].read() == payload
+        proc.terminate()
+        proc.wait()
+        proc = start(restored)
+        assert s3.get_object(**obj)["Body"].read() == payload
+        part = s3.get_object(**obj, Range="bytes=5-15")
+        assert part["ResponseMetadata"]["HTTPStatusCode"] == 206 and part["Body"].read() == payload[5:16]
+        signed = s3.generate_presigned_url("get_object", Params=obj, ExpiresIn=60)
+        assert urllib.request.urlopen(signed).read() == payload
+        req = urllib.request.Request(url+"/_cutie/", headers={"Authorization":"Basic "+base64.b64encode(("test:"+secret).encode()).decode()})
+        html = urllib.request.urlopen(req).read().decode()
+        assert "&lt;img&gt;" in html and "<img>" not in html
+        # Competing writers must never expose mixed bytes and metadata.
+        race = dict(**b, Key="race")
+        def write(index):
+            s3.put_object(**race, Body=bytes([index])*65536, Metadata={"id":str(index)})
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(write, range(12)))
+        result = s3.get_object(**race)
+        assert result["Body"].read() == bytes([int(result["Metadata"]["id"])])*65536
+        limit = 32 * 1024 * 1024
+        s3.put_object(**race, Body=bytes(limit))
+        expect("EntityTooLarge", s3.put_object, **race, Body=bytes(limit+1))
+        assert s3.head_object(**race)["ContentLength"] == limit
+        s3.delete_object(**race)
+        for key in ["docs/one", "empty"]:
+            s3.put_object(**b, Key=key, Body=b"")
+        page = s3.list_objects_v2(**b, Delimiter="/", MaxKeys=1)
+        assert page["CommonPrefixes"] == [{"Prefix":"docs/"}]
+        page = s3.list_objects_v2(**b, Delimiter="/", ContinuationToken=page["NextContinuationToken"])
+        assert page["Contents"][0]["Key"] == "empty" and not page["IsTruncated"]
+        keys = [e["Key"] for e in s3.list_objects_v2(**b, Prefix="docs/")["Contents"]]
+        assert keys == ["docs/one",obj["Key"]], keys
+        for key in keys + ["empty"]:
+            s3.delete_object(**b, Key=key)
+        expect("NoSuchKey", s3.get_object, **obj)
+        s3.delete_bucket(**b)
+    finally:
+        proc.terminate()
+        proc.wait()
+    with sqlite3.connect(Path(directory)/"cutie.db") as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+print("Smoke test passed")

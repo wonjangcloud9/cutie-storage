@@ -1,0 +1,18 @@
+services:
+  cutie:
+    image: cutie-storage:0.1.0
+    build: .
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:9000:9000"
+    environment:
+      CUTIE_ACCESS_KEY: ${CUTIE_ACCESS_KEY:?Set CUTIE_ACCESS_KEY}
+      CUTIE_SECRET_KEY: ${CUTIE_SECRET_KEY:?Set CUTIE_SECRET_KEY}
+    volumes:
+      - cutie-data:/data
+volumes:
+  cutie-data:
