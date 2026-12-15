@@ -471,3 +471,28 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 실측 범위는 임시 HTTPS 인스턴스 한 곳이다. boto3로 ID 일치 시 읽기·쓰기·삭제 및 멀티파트 완료, 불일치 시 버킷 삭제·덮어쓰기·객체 삭제·파트 업로드·취소·완료 거부를 확인했다. 잘못된 삭제 후 같은 본문을 읽었고 잘못된 완료 후 같은 업로드를 완료했다. HTTP에서도 확인할 수 없는 소유자를 지정한 쓰기가 거부됐다.
 - JavaScript SDK로 일치하는 GET과 불일치하는 GET·목록·멀티파트 시작·파트 목록 요청을 검사했다. ID가 일치해도 다른 버킷 읽기는 거부됐다. PyAthena 전체 연동, 사전 서명 URL, 버킷별 서로 다른 계정은 검증하지 않았다. [서버 설정 및 업그레이드](security.md#버킷-소유자-확인)를 참고한다.
 - 가상 평가 팀 10곳 기준 RICE 추정은 소유자 검증 R 3 × I 3 × C 70% ÷ E 1 = 6.3(완료), 버전 관리·삭제 마커 복구 7 × 3 × 60% ÷ 3 = 4.2, 버전별 보존 6 × 3 × 60% ÷ 3 = 3.6이다. 공개 이슈는 도달 수 실측에 포함하지 않았다.
+
+## 2026-12-16 · 보안 7차 검증
+
+[AWS 버전 처리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/versioning-workflows.html), [삭제 마커 복구](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManagingDelMarkers.html), [목록 커서](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html), [Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)을 검토했다. [Java SDK 공개 이슈 #1620](https://github.com/aws/aws-sdk-java-v2/issues/1620)은 마커와 버전이 별도 목록으로 전달될 때 순서 판단이 어려운 사례다. 페이지 크기 1에서 마커와 같은 키의 두 버전을 순서대로 검증했다. Java 전체 연동은 미검증이다.
+
+- b09a5fe에서 만든 객체와 미완료 업로드를 전환했다. 기존 객체를 null 버전으로 읽고 업로드를 완료했다. 동시 쓰기 8건, 버전별 본문, 마커 제거와 체크섬 복구, 구버전 객체 쓰기 거부를 확인했다. 64 MiB 격리 볼륨에서 암호화 상태로 여유 공간을 0까지 소진하고 강제 종료했다. 재시도 전에는 null 버전만, 복원 후에는 두 버전과 새 버전의 COMPLIANCE 설정을 확인했다.
+- Python과 JavaScript SDK의 직접 호출 범위는 각각 15개에서 24개로 늘었다. 두 SDK로 기본 보존, 법적 보존, 관리자 거부와 삭제 복구를 확인했다. Python은 COMPLIANCE 단축 거부와 연장, 연 단위 기본값, 멀티파트별 잠금도 확인했다. [범위와 운영 제한](versions.md)을 참고한다.
+
+## 2026-12-16 · 보안 8차 검증
+
+[OWASP 로그 보호 지침](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)과 [CloudTrail 무결성 검증 절차](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-validation-intro.html)를 참고했다. 로컬 수집기는 공유 비밀을 사용하는 HMAC 체인과 별도 검증값을 사용한다. 임시 저널 6건으로 재시작, 내용 변경, 앞뒤 삭제, 역순, 잘못된 키를 검증했다. 외부 검증값의 독립 보관과 전송 누락 감시는 운영 환경에서 확인해야 한다.
+
+- 로컬 하이브리드 전용 서버에서 Python(OpenSSL 3.5.9)과 JavaScript(OpenSSL 3.5.10)의 GetBucketVersioning을 확인했다. X25519 단독 연결은 실패했다. 다른 TLS 구현과 인증서의 양자내성은 미검증이다.
+- Moto 5.2.7 루프백 KMS로 키 발급, 재래핑, 법적 보존 중인 과거 버전 읽기와 KMS 중단 시 기동 거부를 확인했다. SoftHSM에서 별도로 재기동과 변조 거부를 확인했다. 실제 AWS 권한과 물리 장비 장애 복구는 미검증이다.
+
+### 다음 RICE 평가
+
+아래는 분기 평가 팀 10곳 기준의 가정이다. 위 검증 결과는 제품 동작을 측정한 것으로 시장 수요와 구별한다.
+
+| 과제 | 도달 | 영향 | 확신 | 인일 | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 버전별 저장 용량과 보존 만료 현황 조회 | 7 | 2 | 70% | 1.5 | 6.53 |
+| 대규모 버킷 전환 시간 및 여유 공간 사전 점검 | 6 | 3 | 60% | 2 | 5.4 |
+| 외부 감사 수신 확인과 누락 대조 | 5 | 3 | 60% | 3 | 3.0 |
+| 실제 KMS 및 물리 HSM 인수 | 3 | 3 | 50% | 2 | 2.25 |

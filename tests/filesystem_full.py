@@ -24,6 +24,12 @@ def exercise(folder, security=None):
     launch = partial(server, security=security)
     with launch(folder) as (client, _):
         session, parts, previous = prepare(client)
+        if security:
+            bucket = dict(Bucket=session["Bucket"])
+            client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
+            client.put_object_lock_configuration(**bucket, ObjectLockConfiguration={
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 1}}})
     completion = dict(**session, MultipartUpload={"Parts": parts}, IfMatch=previous["ETag"])
     wal = folder / "cutie.db-wal"
     with launch(folder, capture_errors=True) as (client, proc):
@@ -53,6 +59,9 @@ def exercise(folder, security=None):
     assert "storage error: SQLITE_FULL" in diagnostics, diagnostics
     with launch(folder) as (client, _):
         assert_original(client, session, parts, previous)
+        if security:
+            versions = client.list_object_versions(**bucket)["Versions"]
+            assert [item["VersionId"] for item in versions] == ["null"]
         client.complete_multipart_upload(**completion)
     with launch(folder) as (client, _):
         assert_completed(client)
@@ -67,6 +76,9 @@ def exercise(folder, security=None):
                        check=True, env=env, timeout=30)
         with launch(restored) as (client, _):
             assert_completed(client)
+            versions = client.list_object_versions(**bucket)["Versions"]
+            assert len(versions) == 2 and versions[-1]["VersionId"] == "null"
+            assert client.head_object(**bucket, Key=session["Key"])["ObjectLockMode"] == "COMPLIANCE"
     else:
         check_integrity(folder)
     print("Filesystem full during WAL write, crash, retry and restart passed")

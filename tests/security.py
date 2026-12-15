@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, SSLError, ConnectionClosedError
 from botocore.stub import Stubber
 from local_store import start, binary, test_certificate
 
@@ -92,10 +92,13 @@ with tempfile.TemporaryDirectory() as folder:
         writer = sdk(url, "writer", (root / "writer").read_text())
         owner.head_bucket(Bucket="archive", **correct)
         denied(owner.head_bucket, Bucket="archive", **wrong)
-        denied(owner.create_bucket, code=501, Bucket="retention", ObjectLockEnabledForBucket=True)
         denied(owner.create_bucket, code=501, Bucket="retention", ACL="private")
         denied(owner.create_bucket, code=501, Bucket="retention", GrantRead='id="reader"')
         denied(owner.head_bucket, code=404, Bucket="retention")
+        owner.create_bucket(Bucket="retention", ObjectLockEnabledForBucket=True)
+        protected = dict(Bucket="retention", Key="snapshot")
+        held = dict(**protected, VersionId=owner.put_object(**protected, Body=payload, ObjectLockLegalHoldStatus="ON")["VersionId"])
+        owner.delete_object(**protected)
         owner.create_bucket(Bucket="restricted")
         locked = dict(Bucket="restricted", Key="preserve")
         denied(owner.delete_bucket, Bucket="restricted", **wrong)
@@ -104,14 +107,20 @@ with tempfile.TemporaryDirectory() as folder:
         denied(owner.delete_object, **locked, **wrong)
         assert owner.get_object(**locked, **correct)["Body"].read() == payload
         owner.delete_object(**locked, **correct)
-        denied(owner.put_object, code=501, **locked, Body=payload, ObjectLockLegalHoldStatus="ON")
-        denied(owner.create_multipart_upload, code=501, **locked, ObjectLockLegalHoldStatus="ON")
+        denied(owner.put_object, code=404, **locked, Body=payload, ObjectLockLegalHoldStatus="ON")
+        denied(owner.create_multipart_upload, code=404, **locked, ObjectLockLegalHoldStatus="ON")
         denied(owner.head_object, code=404, **locked)
         assert not owner.list_multipart_uploads(Bucket="restricted").get("Uploads")
         denied(reader.list_buckets)
         denied(writer.list_objects_v2, Bucket="restricted")
         denied(reader.put_object, **obj, Body=payload, IfNoneMatch="*")
         writer.put_object(**obj, Body=payload, IfNoneMatch="*")
+        owner.put_bucket_versioning(Bucket="archive", VersioningConfiguration={"Status": "Enabled"})
+        denied(reader.get_object, **obj, VersionId="null")
+        denied(writer.head_object, **obj, VersionId="null")
+        denied(writer.list_object_versions, Bucket="archive")
+        denied(writer.put_object_lock_configuration, Bucket="archive", ObjectLockConfiguration={"ObjectLockEnabled": "Enabled"})
+        denied(owner.delete_object, **obj, VersionId="null")
         assert reader.get_object(**obj)["Body"].read() == payload
         denied(owner.delete_object, **obj)
         denied(owner.put_object, **obj, Body=b"replace")
@@ -195,6 +204,9 @@ with tempfile.TemporaryDirectory() as folder:
     profile["db_key_command"] = [shutil.which("openssl"), "pkeyutl", "-decrypt", "-inkey",
                                  str(rsa), "-in", str(wrapped), *oaep]
     with secure() as url:
+        restored_owner = sdk(url, "admin", admin)
+        assert restored_owner.get_object(**held)["Body"].read() == payload
+        denied(restored_owner.delete_object, **held)
         resumed = sdk(url, "writer-v2", (root / "writer").read_text())
         assert resumed.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
         resumed.abort_multipart_upload(**session)
@@ -208,6 +220,16 @@ with tempfile.TemporaryDirectory() as folder:
                                    "-tls1_3", "-groups", group, "-CAfile", cert, "-verify_return_error"],
                                   input=b"", capture_output=True, timeout=10)
         assert handshake("X25519").returncode != 0
+        try:
+            reply = sdk(url, "admin", admin).get_bucket_versioning(Bucket="archive")
+            assert reply["Status"] == "Enabled"
+            print("Hybrid-only Python S3 SDK request passed")
+        except (SSLError, ConnectionClosedError):
+            import ssl
+            print("Hybrid-only TLS unavailable to this Python runtime", ssl.OPENSSL_VERSION)
+        subprocess.run(["node", "tests/js/hybrid.mjs"], check=True, timeout=30, text=True,
+                       env=dict(os.environ, NODE_EXTRA_CA_CERTS=str(cert)),
+                       input=json.dumps(dict(endpoint=url, secretAccessKey=admin)))
         groups = subprocess.run(["openssl", "list", "-tls-groups"], capture_output=True)
         if b"x25519mlkem768" in groups.stdout.lower():
             pq = handshake("X25519MLKEM768")
@@ -220,13 +242,20 @@ with tempfile.TemporaryDirectory() as folder:
         client.create_bucket(Bucket=obj["Bucket"])
         denied(client.put_object, **obj, Body=payload, **correct)
         client.put_object(**obj, Body=payload)
+        client.create_bucket(Bucket="retention", ObjectLockEnabledForBucket=True)
+        held = dict(**protected, VersionId=client.put_object(**protected, Body=payload, ObjectLockLegalHoldStatus="ON")["VersionId"])
+        client.delete_object(**protected)
         legacy = dict(**obj, UploadId=client.create_multipart_upload(**obj)["UploadId"])
     env["CUTIE_DATA"] = str(root / "converted")
     command = [binary, "--encrypt-copy", plain / "cutie.db"]
     subprocess.run(command, env=env, check=True)
     assert subprocess.run(command, env=env, capture_output=True).returncode != 0
     with secure() as url:
-        assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
+        owner = sdk(url, "admin", admin)
+        assert owner.get_object(**obj)["Body"].read() == payload
+        assert owner.get_object(**held)["Body"].read() == payload
+        denied(owner.delete_object, **held, BypassGovernanceRetention=True)
+        denied(owner.get_object, **protected, code=404)
         denied(sdk(url, "writer-v2", (root / "writer").read_text()).list_parts, code=404, **legacy)
         sdk(url, "admin", admin).abort_multipart_upload(**legacy)
     print("Restore, external key, key rotation and encrypted migration passed")
@@ -242,7 +271,11 @@ with tempfile.TemporaryDirectory() as folder:
     subprocess.run([binary, "--encrypt-copy", root / "converted" / "cutie.db", previous_config],
                    env=env, check=True)
     with secure() as url:
-        assert sdk(url, "admin", admin).get_object(**obj)["Body"].read() == payload
+        owner = sdk(url, "admin", admin)
+        assert owner.get_object(**obj)["Body"].read() == payload
+        assert owner.get_object(**held)["Body"].read() == payload
+        denied(owner.delete_object, **held, BypassGovernanceRetention=True)
+        denied(owner.get_object, **protected, code=404)
     reject_start(dict(env, CUTIE_SECURITY_FILE=str(previous_config)))
     events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
     writer_keys = {e["request"]["access_key_sha256"] for e in events
@@ -318,3 +351,44 @@ with tempfile.TemporaryDirectory() as folder:
                         assert json.loads(restarted.recv(8192))["event"] == "s3_authenticated"
                         assert json.loads(restarted.recv(8192))["status"] == 200
         print("Audit collector, rejected write during outage and live reconnect passed")
+        with tempfile.TemporaryDirectory(dir="/tmp") as audit_dir:
+            sock_path = Path(audit_dir) / "journal.sock"
+            profile["audit_socket"] = str(sock_path)
+            journal = root / "audit.journal"
+            mac_key = root / "audit.key"
+            mac_key.write_bytes(secrets.token_bytes(32))
+            mac_key.chmod(0o600)
+            verify = [sys.executable, "tools/audit_log.py", journal, "--key-file", mac_key]
+            import time
+            import select
+            anchor = []
+            for cycle in range(2):
+                collector = subprocess.Popen([*verify, *anchor, "--socket", sock_path],
+                                             stdout=subprocess.PIPE, text=True)
+                try:
+                    assert select.select([collector.stdout], [], [], 5)[0]
+                    assert collector.stdout.readline().strip() == "ready"
+                    with secure() as url:
+                        administrator = sdk(url, "admin", admin)
+                        denied(administrator.delete_object, **held, BypassGovernanceRetention=True)
+                    for _ in range(100):
+                        if len(journal.read_bytes().splitlines()) == (cycle+1)*3:
+                            break
+                        time.sleep(0.02)
+                finally:
+                    collector.terminate()
+                    tips = collector.communicate(timeout=5)[0].splitlines()
+                assert collector.returncode == 0 and len(tips) == 3
+                anchor = ["--anchor", tips[-1]]
+                assert subprocess.check_output(verify + anchor, text=True).strip() == tips[-1]
+            lines = journal.read_bytes().splitlines(keepends=True)
+            assert len(lines) == 6 and b'"status":403' in lines[-1]
+            assert obj["Key"].encode() not in b"".join(lines)
+            for altered in (lines[:-1], lines[1:], lines[::-1],
+                            lines[:-1] + [lines[-1].replace(b"403", b"200")]):
+                journal.write_bytes(b"".join(altered))
+                assert subprocess.run(verify + anchor, capture_output=True).returncode != 0
+            journal.write_bytes(b"".join(lines))
+            mac_key.write_bytes(secrets.token_bytes(32))
+            assert subprocess.run(verify, capture_output=True).returncode != 0
+        print("Audit journal restart, changed records, wrong key and truncation checks passed")

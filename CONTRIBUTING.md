@@ -40,3 +40,8 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 기본 검사에서 임시 CA를 신뢰하도록 구성한 JavaScript SDK와 boto3가 같은 HTTPS 서버를 사용해 사용자 권한과 키 교체를 확인합니다. Linux의 전용 64 MiB 마운트 검사는 평문과 SQLCipher에서 차례로 실행합니다.
 
 추가로 SoftHSM 2.7.0과 `python-pkcs11==0.10.1`을 설치한 테스트 환경에서 `.venv/bin/python tests/softhsm.py /path/to/libsofthsm2.so`를 실행할 수 있습니다. PATH에 softhsm2-util이 필요합니다. 전용 임시 토큰을 초기화하므로 SoftHSM 테스트 모듈만 지정하세요. 기본 CI에는 이 선택 검사가 포함되지 않습니다.
+
+## 보존과 외부 키 검증
+
+- `./tools/check.sh`는 [버전과 삭제 복구](tests/versions.py), TLS 전용 SDK 연결, 감사 기록 검증을 포함한다. 하이브리드 TLS를 지원하지 않는 런타임은 별도로 표시한다. 이전 바이너리와 대조하려면 `CUTIE_PREVIOUS_BIN=/path/to/b09a5fe .venv/bin/python tests/versions.py`를 실행한다. 이 테스트는 이전 바이너리의 객체 쓰기 거부도 확인한다.
+- 선택 검사 [KMS 모의 서버](tests/kms_local.py)는 별도 Python 환경에 `moto[kms]==5.2.7`, `boto3==1.45.0`, flask, flask-cors를 설치하고 `python tests/kms_local.py`로 실행한다. 루프백 HTTP에서만 모의 KMS를 띄운다. 운영 자격 증명은 사용하지 않는다.

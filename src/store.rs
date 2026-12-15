@@ -13,6 +13,7 @@ use std::{
 
 mod download;
 mod multipart;
+mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
@@ -74,6 +75,13 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(multipart::SCHEMA)?;
+        db.execute_batch(versions::SCHEMA)?;
+        db.create_scalar_function(
+            "cutie_history_writer",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            |_| Ok(1),
+        )?;
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
@@ -122,6 +130,114 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn get_bucket_versioning(
+        &self,
+        r: S3Request<GetBucketVersioningInput>,
+    ) -> S3Result<S3Response<GetBucketVersioningOutput>> {
+        let i = r.input;
+        self.snapshot(move |db| {
+            let db = &db;
+            versions::get_versioning(db, &i.bucket)
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_bucket_versioning(
+        &self,
+        r: S3Request<PutBucketVersioningInput>,
+    ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
+        let i = r.input;
+        self.run(move |db| versions::put_versioning(db, i))
+            .await
+            .map(S3Response::new)
+    }
+    async fn list_object_versions(
+        &self,
+        r: S3Request<ListObjectVersionsInput>,
+    ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+        let i = r.input;
+        self.snapshot(move |db| {
+            let db = &db;
+            versions::list(db, i)
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_lock_configuration(
+        &self,
+        r: S3Request<PutObjectLockConfigurationInput>,
+    ) -> S3Result<S3Response<PutObjectLockConfigurationOutput>> {
+        let i = r.input;
+        self.run(move |db| versions::configure(db, i))
+            .await
+            .map(S3Response::new)
+    }
+    async fn get_object_lock_configuration(
+        &self,
+        r: S3Request<GetObjectLockConfigurationInput>,
+    ) -> S3Result<S3Response<GetObjectLockConfigurationOutput>> {
+        let i = r.input;
+        self.snapshot(move |db| {
+            let db = &db;
+            versions::config(db, &i.bucket)
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_retention(
+        &self,
+        r: S3Request<PutObjectRetentionInput>,
+    ) -> S3Result<S3Response<PutObjectRetentionOutput>> {
+        let i = r.input;
+        self.run(move |db| versions::retain(db, i))
+            .await
+            .map(S3Response::new)
+    }
+    async fn put_object_legal_hold(
+        &self,
+        r: S3Request<PutObjectLegalHoldInput>,
+    ) -> S3Result<S3Response<PutObjectLegalHoldOutput>> {
+        let i = r.input;
+        self.run(move |db| versions::hold(db, i))
+            .await
+            .map(S3Response::new)
+    }
+    async fn get_object_retention(
+        &self,
+        r: S3Request<GetObjectRetentionInput>,
+    ) -> S3Result<S3Response<GetObjectRetentionOutput>> {
+        let i = r.input;
+        self.snapshot(move |db| {
+            let db = &db;
+            let (_, lock) = versions::locked(db, &i.bucket, &i.key, i.version_id.as_deref())?;
+            Ok(GetObjectRetentionOutput {
+                retention: Some(ObjectLockRetention {
+                    retain_until_date: lock.date(),
+                    mode: lock.mode.map(Into::into),
+                }),
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_object_legal_hold(
+        &self,
+        r: S3Request<GetObjectLegalHoldInput>,
+    ) -> S3Result<S3Response<GetObjectLegalHoldOutput>> {
+        let i = r.input;
+        self.snapshot(move |db| {
+            let db = &db;
+            let (_, lock) = versions::locked(db, &i.bucket, &i.key, i.version_id.as_deref())?;
+            Ok(GetObjectLegalHoldOutput {
+                legal_hold: Some(ObjectLockLegalHold {
+                    status: Some(lock.legal()),
+                }),
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+
     async fn create_multipart_upload(
         &self,
         r: S3Request<CreateMultipartUploadInput>,
@@ -171,8 +287,7 @@ impl S3 for Store {
         r: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
         // Never acknowledge protection or grants the store cannot enforce.
-        if r.input.object_lock_enabled_for_bucket == Some(true)
-            || r.input.acl.is_some()
+        if r.input.acl.is_some()
             || r.headers
                 .keys()
                 .any(|k| k.as_str().starts_with("x-amz-grant-"))
@@ -181,13 +296,18 @@ impl S3 for Store {
         }
         let b = r.input.bucket;
         self.run(move |db| {
-            if db
+            let tx = versions::begin(db)?;
+            if tx
                 .execute("INSERT OR IGNORE INTO buckets VALUES(?,unixepoch())", [&b])
                 .map_err(write_error)?
                 == 0
             {
                 return Err(s3_error!(BucketAlreadyOwnedByYou));
             }
+            if r.input.object_lock_enabled_for_bucket == Some(true) {
+                versions::enable(&tx, &b, true)?
+            }
+            tx.commit().map_err(write_error)?;
             Ok(S3Response::new(CreateBucketOutput {
                 location: Some(format!("/{b}")),
                 ..Default::default()
@@ -215,7 +335,7 @@ impl S3 for Store {
  FROM buckets
  WHERE name=?1 AND NOT EXISTS(SELECT 1
  FROM objects
- WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
+ WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM history WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [b],
                 )
                 .map_err(write_error)?
@@ -285,8 +405,15 @@ impl S3 for Store {
                 )
                 .map_err(write_error)?;
             }
+            let lock = versions::Lock::headers(
+                i.object_lock_mode,
+                i.object_lock_retain_until_date,
+                i.object_lock_legal_hold_status,
+            )?;
+            let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
+                version_id,
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
                 checksum_sha256: i.checksum_sha256,
@@ -300,9 +427,6 @@ impl S3 for Store {
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
         let i = r.input;
-        if i.version_id.is_some() {
-            return Err(s3_error!(NotImplemented));
-        }
         Ok(S3Response::new(
             self.read(
                 i.bucket,
@@ -311,6 +435,7 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    version_id: i.version_id,
                     if_match: i.if_match,
                     if_none_match: i.if_none_match,
                     if_modified_since: i.if_modified_since,
@@ -325,9 +450,6 @@ impl S3 for Store {
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let i = r.input;
-        if i.version_id.is_some() {
-            return Err(s3_error!(NotImplemented));
-        }
         let o = self
             .read(
                 i.bucket,
@@ -336,6 +458,7 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    version_id: i.version_id,
                     if_match: i.if_match,
                     if_none_match: i.if_none_match,
                     if_modified_since: i.if_modified_since,
@@ -344,6 +467,10 @@ impl S3 for Store {
             )
             .await?;
         Ok(S3Response::new(HeadObjectOutput {
+            version_id: o.version_id,
+            object_lock_legal_hold_status: o.object_lock_legal_hold_status,
+            object_lock_mode: o.object_lock_mode,
+            object_lock_retain_until_date: o.object_lock_retain_until_date,
             content_length: o.content_length,
             checksum_type: o.checksum_type,
             checksum_crc32: o.checksum_crc32,
@@ -360,20 +487,12 @@ impl S3 for Store {
         &self,
         r: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
-        if r.input.version_id.is_some() || r.headers.keys().any(|k| k.as_str().contains("if-match"))
-        {
+        if r.input.mfa.is_some() || r.headers.keys().any(|k| k.as_str().contains("if-match")) {
             return Err(s3_error!(NotImplemented));
         }
-        self.run(move |db| {
-            bucket(db, &r.input.bucket)?;
-            db.execute(
-                "DELETE FROM objects WHERE bucket=? AND key=?",
-                params![r.input.bucket, r.input.key],
-            )
-            .map_err(write_error)?;
-            Ok(S3Response::new(Default::default()))
-        })
-        .await
+        self.run(move |db| versions::delete(db, r.input))
+            .await
+            .map(S3Response::new)
     }
     async fn list_objects_v2(
         &self,
@@ -511,8 +630,7 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
         || i.write_offset_bytes.is_some()
         || r.headers.keys().any(|k| {
             let h = k.as_str();
-            h.starts_with("x-amz-object-lock")
-                || h.starts_with("x-amz-grant-")
+            h.starts_with("x-amz-grant-")
                 || (h.starts_with("x-amz-checksum-")
                     && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
         })

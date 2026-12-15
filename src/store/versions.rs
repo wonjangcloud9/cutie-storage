@@ -1,0 +1,610 @@
+//! Only enabled buckets maintain history. The objects table remains the live view.
+use super::*;
+use ::time::OffsetDateTime;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS versioning(
+ bucket TEXT PRIMARY KEY REFERENCES buckets(name) ON DELETE CASCADE,
+ locked INTEGER NOT NULL DEFAULT 0, mode TEXT, days INTEGER, years INTEGER,
+ CHECK((mode IS NULL AND days IS NULL AND years IS NULL) OR
+       (mode IS NOT NULL AND ((days IS NULL) != (years IS NULL)))));
+CREATE TABLE IF NOT EXISTS history(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL REFERENCES versioning(bucket),
+ key TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL,
+ etag TEXT, mime TEXT, metadata TEXT, data BLOB, crc32 TEXT, sha256 TEXT,
+ hold INTEGER NOT NULL DEFAULT 0, mode TEXT, until_ms INTEGER,
+ UNIQUE(bucket,key,id), CHECK((etag IS NULL)=(data IS NULL)));
+CREATE INDEX IF NOT EXISTS history_order ON history(bucket,key,seq DESC);
+CREATE TABLE IF NOT EXISTS upload_locks(
+ upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+ hold INTEGER NOT NULL, mode TEXT, until_ms INTEGER);";
+
+fn now() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+fn instant(ms: i64) -> Timestamp {
+    (UNIX_EPOCH + Duration::from_millis(ms as u64)).into()
+}
+fn deadline(date: Timestamp) -> S3Result<i64> {
+    let nanos = OffsetDateTime::from(date).unix_timestamp_nanos();
+    let ms = i64::try_from((nanos + 999_999) / 1_000_000).map_err(internal)?;
+    if ms <= now() || ms > 253_402_300_799_999 {
+        return Err(s3_error!(InvalidRequest));
+    }
+    Ok(ms)
+}
+// On leap day round forward to March 1 when the target year has no February 29.
+fn years_later(start: OffsetDateTime, years: i32) -> S3Result<i64> {
+    let year = start
+        .year()
+        .checked_add(years)
+        .ok_or_else(|| s3_error!(InvalidArgument))?;
+    let end = start
+        .replace_year(year)
+        .or_else(|_| start.replace_ordinal(61)?.replace_year(year))
+        .map_err(internal)?;
+    deadline(end.into())
+}
+fn mode(value: &str) -> S3Result<String> {
+    match value {
+        "GOVERNANCE" | "COMPLIANCE" => Ok(value.to_owned()),
+        _ => Err(s3_error!(InvalidArgument)),
+    }
+}
+fn status(value: &str) -> S3Result<bool> {
+    match value {
+        "ON" => Ok(true),
+        "OFF" => Ok(false),
+        _ => Err(s3_error!(InvalidArgument)),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Lock {
+    pub hold: bool,
+    pub mode: Option<String>,
+    pub until: Option<i64>,
+}
+impl Lock {
+    pub fn headers(
+        m: Option<ObjectLockMode>,
+        date: Option<Timestamp>,
+        hold: Option<ObjectLockLegalHoldStatus>,
+    ) -> S3Result<Option<Self>> {
+        if m.is_none() && date.is_none() && hold.is_none() {
+            return Ok(None);
+        }
+        if m.is_some() != date.is_some() {
+            return Err(s3_error!(InvalidRequest));
+        }
+        Ok(Some(Self {
+            mode: m.map(|v| mode(v.as_str())).transpose()?,
+            until: date.map(deadline).transpose()?,
+            hold: hold
+                .map(|v| status(v.as_str()))
+                .transpose()?
+                .unwrap_or(false),
+        }))
+    }
+    pub fn date(&self) -> Option<Timestamp> {
+        self.until.map(instant)
+    }
+    pub fn legal(&self) -> ObjectLockLegalHoldStatus {
+        ObjectLockLegalHoldStatus::from_static(if self.hold { "ON" } else { "OFF" })
+    }
+    fn load(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            hold: row.get(0)?,
+            mode: row.get(1)?,
+            until: row.get(2)?,
+        })
+    }
+    pub fn stage(&self, db: &Connection, b: &str, id: &str) -> S3Result<()> {
+        require_lock(db, b)?;
+        db.execute(
+            "INSERT INTO upload_locks VALUES(?,?,?,?)",
+            params![id, self.hold, self.mode, self.until],
+        )
+        .map_err(write_error)?;
+        Ok(())
+    }
+    pub fn staged(db: &Connection, id: &str) -> S3Result<Option<Self>> {
+        db.query_row(
+            "SELECT hold,mode,until_ms FROM upload_locks WHERE upload=?",
+            [id],
+            Self::load,
+        )
+        .optional()
+        .map_err(internal)
+    }
+}
+
+pub fn begin(db: &mut Connection) -> S3Result<rusqlite::Transaction<'_>> {
+    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(write_error)
+}
+fn enabled(db: &Connection, b: &str) -> S3Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=?)",
+        [b],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
+    bucket(db, b)?;
+    if !db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=? AND locked=1)",
+            [b],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(internal)?
+    {
+        return Err(s3_error!(ObjectLockConfigurationNotFoundError));
+    }
+    Ok(())
+}
+pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
+    bucket(db, b)?;
+    // A pre-versioning binary cannot maintain the live view and history together.
+    // Install once per database on first opt-in. A legacy writer lacks the function.
+    db.execute_batch(
+        "
+        CREATE TRIGGER IF NOT EXISTS history_insert BEFORE INSERT ON objects
+          BEGIN SELECT cutie_history_writer(); END;
+        CREATE TRIGGER IF NOT EXISTS history_delete BEFORE DELETE ON objects
+          BEGIN SELECT cutie_history_writer(); END;
+        CREATE TRIGGER IF NOT EXISTS history_update BEFORE UPDATE ON objects
+          BEGIN SELECT cutie_history_writer(); END;
+        CREATE TRIGGER IF NOT EXISTS history_bucket_delete BEFORE DELETE ON buckets
+          BEGIN SELECT cutie_history_writer(); END;",
+    )
+    .map_err(write_error)?;
+    if db
+        .execute(
+            "INSERT OR IGNORE INTO versioning(bucket,locked) VALUES(?,?)",
+            params![b, locked],
+        )
+        .map_err(write_error)?
+        != 0
+    {
+        db.execute(
+            "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256)
+        SELECT bucket,key,'null',updated,etag,mime,metadata,data,crc32,sha256
+        FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=?",
+            [b],
+        )
+        .map_err(write_error)?;
+    } else if locked {
+        db.execute("UPDATE versioning SET locked=1 WHERE bucket=?", [b])
+            .map_err(write_error)?;
+    }
+    Ok(())
+}
+pub fn record(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    explicit: Option<Lock>,
+) -> S3Result<Option<String>> {
+    if explicit.is_some() {
+        require_lock(db, b)?
+    }
+    if !enabled(db, b)? {
+        return Ok(None);
+    }
+    let mut lock = explicit.unwrap_or_default();
+    if lock.until.is_some_and(|t| t <= now()) {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if lock.until.is_none() {
+        let (m, days, years): (Option<String>, Option<i64>, Option<i32>) = db
+            .query_row(
+                "SELECT mode,days,years FROM versioning WHERE bucket=?",
+                [b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(internal)?;
+        lock.mode = m;
+        lock.until = match (days, years) {
+            (Some(d), None) => Some(now() + d * 86_400_000 + 1),
+            (None, Some(y)) => Some(years_later(OffsetDateTime::now_utc(), y)?),
+            (None, None) => None,
+            _ => return Err(s3_error!(InternalError)),
+        };
+    }
+    let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
+      SELECT bucket,key,lower(hex(randomblob(20))),updated,etag,mime,metadata,data,crc32,sha256,?,?,?
+      FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key=? RETURNING id";
+    db.query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
+        r.get(0)
+    })
+    .map_err(write_error)
+}
+
+pub struct Version {
+    pub seq: i64,
+    pub id: String,
+    pub lock: Option<Lock>,
+}
+pub fn resolve(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<Option<Version>> {
+    if !enabled(db, b)? {
+        if id.is_some_and(|s| s != "null") {
+            return Err(s3_error!(NoSuchVersion));
+        }
+        return Ok(None);
+    }
+    let sql = "SELECT hold,h.mode,until_ms,seq,id,etag IS NULL,updated,locked
+        FROM history h JOIN versioning USING(bucket)
+        WHERE bucket=? AND key=? AND (?3 IS NULL OR id=?3) ORDER BY seq DESC LIMIT 1";
+    let (v, marker, updated) = db
+        .query_row(sql, params![b, k, id], |r| {
+            let lock = if r.get(7)? {
+                Some(Lock::load(r)?)
+            } else {
+                None
+            };
+            let v = Version {
+                seq: r.get(3)?,
+                id: r.get(4)?,
+                lock,
+            };
+            Ok((v, r.get::<_, bool>(5)?, r.get::<_, i64>(6)?))
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| {
+            if id.is_some() {
+                s3_error!(NoSuchVersion)
+            } else {
+                s3_error!(NoSuchKey)
+            }
+        })?;
+    if marker {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "x-amz-delete-marker",
+            hyper::header::HeaderValue::from_static("true"),
+        );
+        headers.insert("x-amz-version-id", v.id.parse().map_err(internal)?);
+        let mut date = Vec::new();
+        time(updated)
+            .format(TimestampFormat::HttpDate, &mut date)
+            .map_err(internal)?;
+        headers.insert(
+            "last-modified",
+            hyper::header::HeaderValue::from_bytes(&date).map_err(internal)?,
+        );
+        let mut err = if id.is_some() {
+            s3_error!(MethodNotAllowed)
+        } else {
+            s3_error!(NoSuchKey)
+        };
+        err.set_headers(headers);
+        return Err(err);
+    }
+    Ok(Some(v))
+}
+
+pub fn delete(db: &mut Connection, i: DeleteObjectInput) -> S3Result<DeleteObjectOutput> {
+    let tx = begin(db)?;
+    let (b, k) = (&i.bucket, &i.key);
+    bucket(&tx, b)?;
+    let mut out = DeleteObjectOutput::default();
+    if !enabled(&tx, b)? {
+        if i.version_id.as_deref().is_some_and(|v| v != "null") {
+            return Err(s3_error!(NoSuchVersion));
+        }
+        tx.execute(
+            "DELETE FROM objects WHERE bucket=? AND key=?",
+            params![b, k],
+        )
+        .map_err(write_error)?;
+        out.version_id = i.version_id;
+    } else if let Some(id) = i.version_id {
+        let sql = "SELECT hold,mode,until_ms,etag IS NULL,
+            seq=(SELECT max(seq) FROM history WHERE bucket=?1 AND key=?2)
+            FROM history WHERE bucket=?1 AND key=?2 AND id=?3";
+        let found = tx
+            .query_row(sql, params![b, k, id], |r| {
+                Ok((Lock::load(r)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?))
+            })
+            .optional()
+            .map_err(internal)?;
+        out.version_id = Some(id.clone());
+        if let Some((lock, marker, latest)) = found {
+            if lock.hold
+                || (lock.until.is_some_and(|t| t > now())
+                    && !(lock.mode.as_deref() == Some("GOVERNANCE")
+                        && i.bypass_governance_retention == Some(true)))
+            {
+                return Err(s3_error!(AccessDenied));
+            }
+            out.delete_marker = marker.then_some(true);
+            tx.execute(
+                "DELETE FROM history WHERE bucket=? AND key=? AND id=?",
+                params![b, k, id],
+            )
+            .map_err(write_error)?;
+            if latest {
+                tx.execute(
+                    "DELETE FROM objects WHERE bucket=? AND key=?",
+                    params![b, k],
+                )
+                .map_err(write_error)?;
+                tx.execute("INSERT INTO objects SELECT bucket,key,updated,etag,mime,metadata,data FROM history
+                    WHERE seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND etag IS NOT NULL",params![b,k]).map_err(write_error)?;
+                tx.execute("INSERT INTO object_checksums SELECT bucket,key,crc32,sha256 FROM history
+                    WHERE seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND (crc32 IS NOT NULL OR sha256 IS NOT NULL)",params![b,k]).map_err(write_error)?;
+            }
+        }
+    } else {
+        let sql = "INSERT INTO history(bucket,key,id,updated)
+            VALUES(?,?,lower(hex(randomblob(20))),unixepoch()) RETURNING id";
+        out.version_id = Some(
+            tx.query_row(sql, params![b, k], |r| r.get(0))
+                .map_err(write_error)?,
+        );
+        out.delete_marker = Some(true);
+        tx.execute(
+            "DELETE FROM objects WHERE bucket=? AND key=?",
+            params![b, k],
+        )
+        .map_err(write_error)?;
+    }
+    tx.commit().map_err(write_error)?;
+    Ok(out)
+}
+
+pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectVersionsOutput> {
+    bucket(db, &i.bucket)?;
+    let b = &i.bucket;
+    let max = i.max_keys.unwrap_or(1000).min(1000);
+    if max < 0 || (i.key_marker.is_none() && i.version_id_marker.is_some()) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    if i.optional_object_attributes.is_some() {
+        return Err(s3_error!(NotImplemented));
+    }
+    let prefix = i.prefix.as_deref().unwrap_or("");
+    let marker = i.key_marker.as_deref().unwrap_or("");
+    let encode = |key: &str| {
+        if i.encoding_type.is_some() {
+            percent_encoding::utf8_percent_encode(key, URL_SET).to_string()
+        } else {
+            key.to_owned()
+        }
+    };
+    let versioned = enabled(db, b)?;
+    let boundary = match i.version_id_marker.as_deref() {
+        None => 0,
+        Some("null") if !versioned => 0,
+        Some(id) => db
+            .query_row(
+                "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
+                params![b, marker, id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .ok_or_else(|| s3_error!(InvalidArgument))?,
+    };
+    let sql = if versioned {
+        "SELECT key,id,updated,etag,length(data),seq=(SELECT max(seq) FROM history x WHERE x.bucket=h.bucket AND x.key=h.key)
+         FROM history h WHERE bucket=?1 AND key>=?2 AND (key>?3 OR (key=?3 AND seq<?4)) ORDER BY key,seq DESC"
+    } else {
+        "SELECT key,'null',updated,etag,length(data),1 FROM objects WHERE bucket=?1 AND key>=?2 AND key>?3 AND ?4=0 ORDER BY key"
+    };
+    let mut stmt = db.prepare(sql).map_err(internal)?;
+    let mut rows = stmt
+        .query(params![b, prefix, marker, boundary])
+        .map_err(internal)?;
+    let (mut versions, mut markers, mut groups) = (vec![], vec![], vec![]);
+    let mut last = String::new();
+    let mut last_id = None;
+    let mut more = false;
+    while max > 0
+        && let Some(row) = rows.next().map_err(internal)?
+    {
+        let key: String = row.get(0).map_err(internal)?;
+        let Some(tail) = key.strip_prefix(prefix) else {
+            break;
+        };
+        let group = i
+            .delimiter
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .and_then(|d| tail.find(d).map(|pos| &key[..prefix.len() + pos + d.len()]));
+        if group.is_some_and(|g| g <= marker || g == last) {
+            continue;
+        }
+        if versions.len() + markers.len() + groups.len() == max as usize {
+            more = true;
+            break;
+        }
+        if let Some(g) = group {
+            last = g.to_owned();
+            last_id = None;
+            groups.push(CommonPrefix {
+                prefix: Some(encode(g)),
+            });
+            continue;
+        }
+        last = key;
+        last_id = Some(row.get::<_, String>(1).map_err(internal)?);
+        let last_modified = Some(time(row.get(2).map_err(internal)?));
+        let is_latest = Some(row.get(5).map_err(internal)?);
+        let key = Some(encode(&last));
+        if let Some(tag) = row.get::<_, Option<String>>(3).map_err(internal)? {
+            versions.push(ObjectVersion {
+                key,
+                version_id: last_id.clone(),
+                last_modified,
+                is_latest,
+                e_tag: Some(ETag::Strong(tag)),
+                size: row.get(4).map_err(internal)?,
+                storage_class: Some(ObjectVersionStorageClass::from_static("STANDARD")),
+                ..Default::default()
+            });
+        } else {
+            markers.push(DeleteMarkerEntry {
+                key,
+                version_id: last_id.clone(),
+                last_modified,
+                is_latest,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(ListObjectVersionsOutput {
+        name: Some(i.bucket),
+        prefix: Some(encode(prefix)),
+        encoding_type: i.encoding_type.clone(),
+        delimiter: i.delimiter.as_deref().map(encode),
+        max_keys: Some(max),
+        key_marker: i.key_marker.as_deref().map(encode),
+        version_id_marker: i.version_id_marker,
+        is_truncated: Some(more),
+        next_key_marker: more.then(|| encode(&last)),
+        next_version_id_marker: if more { last_id } else { None },
+        versions: Some(versions),
+        delete_markers: Some(markers),
+        common_prefixes: Some(groups),
+        ..Default::default()
+    })
+}
+
+pub fn get_versioning(db: &Connection, b: &str) -> S3Result<GetBucketVersioningOutput> {
+    bucket(db, b)?;
+    Ok(GetBucketVersioningOutput {
+        status: enabled(db, b)?.then(|| BucketVersioningStatus::from_static("Enabled")),
+        ..Default::default()
+    })
+}
+pub fn put_versioning(
+    db: &mut Connection,
+    i: PutBucketVersioningInput,
+) -> S3Result<PutBucketVersioningOutput> {
+    let v = i.versioning_configuration;
+    if i.mfa.is_some()
+        || v.mfa_delete.is_some()
+        || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    let tx = begin(db)?;
+    enable(&tx, &i.bucket, false)?;
+    tx.commit().map_err(write_error)?;
+    Ok(Default::default())
+}
+pub fn configure(
+    db: &mut Connection,
+    i: PutObjectLockConfigurationInput,
+) -> S3Result<PutObjectLockConfigurationOutput> {
+    let c = i
+        .object_lock_configuration
+        .ok_or_else(|| s3_error!(InvalidRequest))?;
+    if i.token.is_some() || c.object_lock_enabled.as_ref().map(|v| v.as_str()) != Some("Enabled") {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let (m, d, y) = if let Some(rule) = c.rule {
+        let r = rule
+            .default_retention
+            .ok_or_else(|| s3_error!(InvalidRequest))?;
+        match (r.days, r.years) {
+            (Some(1..=36500), None) | (None, Some(1..=100)) => {}
+            _ => return Err(s3_error!(InvalidArgument)),
+        }
+        (
+            Some(mode(
+                r.mode.ok_or_else(|| s3_error!(InvalidArgument))?.as_str(),
+            )?),
+            r.days,
+            r.years,
+        )
+    } else {
+        (None, None, None)
+    };
+    let tx = begin(db)?;
+    bucket(&tx, &i.bucket)?;
+    if !enabled(&tx, &i.bucket)? {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    enable(&tx, &i.bucket, true)?;
+    tx.execute(
+        "UPDATE versioning SET mode=?,days=?,years=? WHERE bucket=?",
+        params![m, d, y, i.bucket],
+    )
+    .map_err(write_error)?;
+    tx.commit().map_err(write_error)?;
+    Ok(Default::default())
+}
+pub fn config(db: &Connection, b: &str) -> S3Result<GetObjectLockConfigurationOutput> {
+    require_lock(db, b)?;
+    let (m, days, years): (Option<String>, Option<i32>, Option<i32>) = db
+        .query_row(
+            "SELECT mode,days,years FROM versioning WHERE bucket=?",
+            [b],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    Ok(GetObjectLockConfigurationOutput {
+        object_lock_configuration: Some(ObjectLockConfiguration {
+            object_lock_enabled: Some(ObjectLockEnabled::from_static("Enabled")),
+            rule: m.map(|v| ObjectLockRule {
+                default_retention: Some(DefaultRetention {
+                    mode: Some(v.into()),
+                    days,
+                    years,
+                }),
+            }),
+        }),
+    })
+}
+pub fn locked(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<(i64, Lock)> {
+    require_lock(db, b)?;
+    let v = resolve(db, b, k, id)?.ok_or_else(|| s3_error!(InvalidRequest))?;
+    Ok((v.seq, v.lock.ok_or_else(|| s3_error!(InvalidRequest))?))
+}
+pub fn retain(
+    db: &mut Connection,
+    i: PutObjectRetentionInput,
+) -> S3Result<PutObjectRetentionOutput> {
+    let tx = begin(db)?;
+    let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
+    let m = r.mode.map(|v| mode(v.as_str())).transpose()?;
+    let t = r.retain_until_date.map(deadline).transpose()?;
+    if m.is_some() != t.is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if old.until.is_some_and(|v| v > now())
+        && (t < old.until || m != old.mode)
+        && !(old.mode.as_deref() == Some("GOVERNANCE")
+            && i.bypass_governance_retention == Some(true))
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    tx.execute(
+        "UPDATE history SET mode=?,until_ms=? WHERE seq=?",
+        params![m, t, seq],
+    )
+    .map_err(write_error)?;
+    tx.commit().map_err(write_error)?;
+    Ok(Default::default())
+}
+pub fn hold(db: &mut Connection, i: PutObjectLegalHoldInput) -> S3Result<PutObjectLegalHoldOutput> {
+    let tx = begin(db)?;
+    let (seq, _) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    let hold = status(
+        i.legal_hold
+            .and_then(|l| l.status)
+            .ok_or_else(|| s3_error!(InvalidRequest))?
+            .as_str(),
+    )?;
+    tx.execute("UPDATE history SET hold=? WHERE seq=?", params![hold, seq])
+        .map_err(write_error)?;
+    tx.commit().map_err(write_error)?;
+    Ok(Default::default())
+}

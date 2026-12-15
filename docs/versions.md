@@ -1,0 +1,57 @@
+# 버전 관리와 삭제 복구
+
+버전 관리는 버킷별로 선택한다. 새 일반 버킷에서는 같은 키에 쓰면 이전 값을 교체한다. 버전 관리를 켜면 이후 성공한 PutObject와 CompleteMultipartUpload마다 별도 VersionId를 발급한다. 전환 시 남아 있는 객체에는 문자열 `null`을 버전 ID로 부여한다. 이미 사라진 데이터는 복구할 수 없다.
+
+## 전환 전에 확인할 사항
+
+- 쓰기를 중지하고 정상 종료한 뒤 DB 전체와 키를 분리해 백업한다. 임시 사본에서 복원과 전환 시간을 측정한다. 실행 중인 구버전 서버를 모두 중지한다.
+- 이력에 각 버전의 본문을 보관하고 최신 본문을 별도로 한 번 더 저장한다. 버전 활성화는 기존 객체를 한 트랜잭션으로 복사한다. 복사 공간과 WAL, 재시도 공간을 확보한다. 콘솔의 객체 용량 표시는 현재 보이는 객체 기준이다. 실제 파일 크기와 남은 공간을 함께 감시한다.
+- 활성화 이후 중지와 구버전으로의 다운그레이드는 지원하지 않는다. 한 번이라도 활성화하면 DB 전체에 구버전 객체 쓰기와 버킷 삭제를 차단하는 트리거가 남는다. 되돌려야 할 경우 전환 전 백업을 별도 위치에 복원하고 이후 쓰기 내역을 대조한다.
+- 보안 프로필에서는 관리자만 버전별 읽기, 목록, 영구 삭제와 보존 정책 변경을 할 수 있다. 일반 사용자는 허용된 버킷의 현재 객체와 버전 관리 상태를 조회한다. writer의 쓰기에는 기본 보존 정책이 적용된다. 별도 잠금 헤더는 관리자에게만 허용한다.
+
+## 버킷 설정
+
+아래 예제는 관리자 자격 증명으로 만든 boto3 클라이언트 `s3`를 사용한다. 테스트용 새 버킷에서 먼저 확인한다. Object Lock을 켜면 버전 관리도 활성화된다. **잠금 활성화만으로는 보존 기간이 설정되지 않는다.** 기본 정책을 정하기 전에는 보호가 필요한 쓰기를 시작하지 않는다.
+
+```python
+bucket = {"Bucket": "archive-test"}
+s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
+s3.put_object_lock_configuration(**bucket, ObjectLockConfiguration={
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 7}},
+})
+print(s3.get_bucket_versioning(**bucket))
+print(s3.get_object_lock_configuration(**bucket))
+```
+
+기존 버킷에서는 CreateBucket 대신 다음 호출을 먼저 실행한다. 보존이 필요하면 위의 PutObjectLockConfiguration을 이어서 실행한다. 기본값은 새로 저장되는 버전에만 적용된다. 기존 버전은 개별 정책을 지정한다.
+
+```python
+s3.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
+```
+
+## 삭제 복구
+
+버전 ID 없는 삭제는 삭제 마커를 남긴다. 기존 버전과 보존 상태가 유지되며 일반 GET은 404를 반환한다. 삭제 마커 자체를 버전으로 지정한 GET은 405다. 과거 버전이나 마커가 남은 버킷의 삭제는 거부한다.
+
+```python
+key = "reports/daily.csv"
+for page in s3.get_paginator("list_object_versions").paginate(**bucket, Prefix=key):
+    for group in ("Versions", "DeleteMarkers"):
+        for item in page.get(group, []):
+            if item["Key"] == key:
+                print(group, item["VersionId"], item["IsLatest"], item["LastModified"])
+```
+
+1. 쓰기를 멈추고 모든 페이지에서 정확히 일치하는 키를 확인한다. 버전과 마커는 SDK에서 서로 다른 배열로 반환된다. 최신 항목은 IsLatest로 구별한다. 같은 초에 생성된 항목을 시간만으로 정렬하지 않는다.
+2. 복구할 VersionId로 GetObject를 실행해 본문, 메타데이터, 체크섬을 확인한다. 최신 마커만 제거하려면 DeleteObject에 그 마커의 VersionId를 명시한다. 직전 항목도 마커이면 여전히 404다. **데이터 버전의 ID를 지정한 삭제는 영구 삭제다.**
+3. 복구 직후 HeadObject와 GetObject로 최신 버전과 본문을 다시 확인한다. protected_buckets에서는 관리자도 마커를 삭제할 수 없다. 이 경우 검증한 과거 버전을 새 키로 저장한다.
+
+## 보존 정책
+
+- 기본 기간은 Days 1~36500 또는 Years 1~100 중 하나를 지정한다. UTC 기준으로 연 단위를 계산할 때 다음 연도에 2월 29일이 없으면 3월 1일로 올린다. 개별 보존 시각은 미래로 지정하고 밀리초 단위로 올림한다.
+- GOVERNANCE는 관리자에게 명시적 BypassGovernanceRetention이 있어야 만료 전 삭제나 기간 단축이 가능하다. COMPLIANCE는 관리자도 만료 전에 영구 삭제, 기간 단축, 모드 변경을 할 수 없다. 기간 연장은 가능하다.
+- PutObjectLegalHold의 ON은 기간과 독립적으로 삭제를 차단한다. 관리자가 OFF로 해제해도 남은 기간은 유지된다. 버전 ID를 명시해 대상이 바뀌지 않게 한다.
+- 멀티파트는 시작할 때 지정한 개별 잠금을 완료 시 적용한다. 지정한 시각이 지나면 완료를 거부한다. 개별 기간을 생략하면 완료 시점의 버킷 기본값을 적용한다.
+- 이 기능은 S3 요청 경로에서 동작한다. 호스트 관리자, 시스템 시계 변경, DB 파일 삭제 및 과거 백업으로의 교체는 별도 통제가 필요하다. 규제 인증을 받지 않았다. 다른 관리 계정과 매체에 복구 가능한 오프라인 사본을 보관한다.
+- 버전 관리 중지, MFA Delete, 자동 만료, 여러 객체 일괄 삭제는 지원하지 않는다. 대규모 기존 버킷의 전환 시간과 장기 보존 용량은 현장에서 측정한다.

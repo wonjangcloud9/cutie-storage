@@ -71,13 +71,9 @@ pub(super) async fn create_multipart_upload(
         || i.content_language.is_some()
         || i.expires.is_some()
         || r.headers.keys().any(|k| {
-            [
-                "x-amz-grant-",
-                "x-amz-object-lock",
-                "x-amz-server-side-encryption",
-            ]
-            .iter()
-            .any(|p| k.as_str().starts_with(p))
+            ["x-amz-grant-", "x-amz-server-side-encryption"]
+                .iter()
+                .any(|p| k.as_str().starts_with(p))
         })
     {
         return Err(s3_error!(NotImplemented));
@@ -119,6 +115,13 @@ pub(super) async fn create_multipart_upload(
                     params![id, name],
                 )
                 .map_err(write_error)?;
+            }
+            if let Some(lock) = versions::Lock::headers(
+                i.object_lock_mode,
+                i.object_lock_retain_until_date,
+                i.object_lock_legal_hold_status,
+            )? {
+                lock.stage(&tx, &i.bucket, &id)?;
             }
             tx.commit().map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
@@ -516,6 +519,8 @@ pub(super) async fn complete_multipart_upload(
                 )
                 .map_err(write_error)?;
             }
+            let lock = versions::Lock::staged(&tx, &i.upload_id)?;
+            let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(write_error)?;
             #[cfg(test)]
@@ -524,6 +529,7 @@ pub(super) async fn complete_multipart_upload(
             #[cfg(test)]
             crate::recovery::interrupt("after-commit");
             Ok(CompleteMultipartUploadOutput {
+                version_id,
                 bucket: Some(i.bucket),
                 key: Some(i.key),
                 e_tag: Some(ETag::Strong(tag)),

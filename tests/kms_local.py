@@ -1,0 +1,69 @@
+"""Optional KMS HTTP integration. Only loopback endpoints and synthetic credentials."""
+from pathlib import Path
+from threading import Thread
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+
+import boto3
+from moto.server import create_backend_app
+from werkzeug.serving import make_server
+from local_store import binary, test_certificate
+
+region = "us-east-1"
+with tempfile.TemporaryDirectory() as directory, make_server(
+        "127.0.0.1", 0, create_backend_app("kms")) as server:
+    root = Path(directory)
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    env = dict(PATH=os.environ["PATH"], HOME=directory, AWS_ENDPOINT_URL_KMS=endpoint,
+               AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY=secrets.token_hex(32),
+               AWS_DEFAULT_REGION=region, AWS_EC2_METADATA_DISABLED="true",
+               AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+               CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=str(root / "data"),
+               CUTIE_SECURITY_FILE=str(root / "profile.json"), CUTIE_ACCESS_KEY="test",
+               CUTIE_SECRET_KEY=secrets.token_hex(32), NO_PROXY="127.0.0.1")
+    test_certificate(root / "cert", root / "private")
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = boto3.client("kms", region_name=region, endpoint_url=endpoint,
+                          aws_access_key_id="test", aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"])
+    keys = [client.create_key()["KeyMetadata"]["Arn"] for _ in range(2)]
+    wrapped = [str(root / name) for name in ("old", "new")]
+    tool = [sys.executable, str(Path("tools/kms_key.py").resolve()), region]
+    data = secrets.token_bytes(1024)
+    obj = dict(Bucket="kms-local", Key="item")
+    for n in range(2):
+        cmd = [*tool, keys[n], wrapped[n], "fixture"]
+        action = [*cmd, "--generate"] if not n else [
+            *tool, keys[0], wrapped[0], "fixture", "--rewrap", keys[1], wrapped[1]]
+        result = subprocess.run(action, env=env, check=True, stdout=subprocess.PIPE, timeout=15)
+        assert result.stdout == b""
+        profile = dict(certificate=str(root / "cert"), private_key=str(root / "private"),
+                       hybrid_only=False, users=[], protected_buckets=[], db_key_command=cmd,
+                       db_key_timeout_seconds=8)
+        Path(env["CUTIE_SECURITY_FILE"]).write_text(json.dumps(profile))
+        proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
+        try:
+            line = proc.stdout.readline().decode()
+            assert "HTTPS " in line
+            url = "https://" + line.split("HTTPS ")[1].split()[0]
+            s3 = boto3.client("s3", region_name=region, endpoint_url=url, verify=str(root / "cert"),
+                              aws_access_key_id="test", aws_secret_access_key=env["CUTIE_SECRET_KEY"])
+            if not n:
+                s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
+                version = s3.put_object(**obj, Body=data, ObjectLockLegalHoldStatus="ON")["VersionId"]
+                s3.delete_object(**obj)
+            assert s3.get_object(**obj, VersionId=version)["Body"].read() == data
+            assert s3.get_object_legal_hold(**obj, VersionId=version)["LegalHold"]["Status"] == "ON"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=12)
+    server.shutdown()
+    thread.join(timeout=5)
+    server.server_close()
+    failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)
+    assert failure.returncode != 0 and b"HTTPS " not in failure.stdout
+    print("Loopback KMS issue, rewrap, historical object restore and outage refusal passed")

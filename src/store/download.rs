@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 const CHUNK: usize = 256 * 1024;
 
 pub(super) struct Conditions {
+    pub version_id: Option<String>,
     pub if_match: Option<ETagCondition>,
     pub if_none_match: Option<ETagCondition>,
     pub if_modified_since: Option<Timestamp>,
@@ -60,30 +61,37 @@ impl Store {
     ) -> S3Result<GetObjectOutput> {
         self.snapshot(move |db| {
             bucket(&db, &b)?;
+            let version = versions::resolve(&db, &b, &k, conditions.version_id.as_deref())?;
+            let lock = version.as_ref().and_then(|v| v.lock.as_ref());
+            let seq = version.as_ref().map(|v| v.seq);
+            let table = if seq.is_some() { "history" } else { "objects" };
+            let sql = if seq.is_some() {
+                "SELECT updated,etag,mime,metadata,length(data),seq,crc32,sha256
+                 FROM history WHERE bucket=?1 AND key=?2 AND seq=?3"
+            } else {
+                "SELECT updated,etag,mime,metadata,length(data),objects.rowid,crc32,sha256
+                 FROM objects LEFT JOIN object_checksums USING(bucket,key)
+                 WHERE bucket=?1 AND key=?2 AND ?3 IS NULL"
+            };
             let (updated, etag, mime, metadata, size, rowid, crc32, sha256) = db
-                .query_row(
-                    "SELECT updated,etag,mime,metadata,length(data),objects.rowid, crc32, sha256
- FROM objects LEFT JOIN object_checksums USING(bucket,key)
- WHERE bucket=?1 AND key=?2",
-                    params![b, k],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, i64>(4)?,
-                            r.get::<_, i64>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                        ))
-                    },
-                )
+                .query_row(sql, params![b, k, seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })
                 .optional()
                 .map_err(internal)?
                 .ok_or_else(|| s3_error!(NoSuchKey))?;
             let tag = ETag::Strong(etag);
             let modified = time(updated);
+            let requested = conditions.version_id.clone();
             conditions.check(&tag, &modified)?;
             let n = size as u64;
             let span = match range.as_ref() {
@@ -96,6 +104,7 @@ impl Store {
             let payload = if body {
                 Some(stream_blob(
                     db,
+                    table,
                     rowid,
                     span.start as usize,
                     span.end as usize,
@@ -107,6 +116,10 @@ impl Store {
                 && tag.value().contains('-')
                 && (crc32.is_some() || sha256.is_some());
             Ok(GetObjectOutput {
+                version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
+                object_lock_legal_hold_status: lock.map(versions::Lock::legal),
+                object_lock_mode: lock.and_then(|l| l.mode.clone()).map(Into::into),
+                object_lock_retain_until_date: lock.and_then(versions::Lock::date),
                 body: payload,
                 checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
                 content_length: Some((span.end - span.start) as i64),
@@ -127,12 +140,18 @@ impl Store {
 
 // Called on a blocking worker. Small reads finish before returning to Hyper.
 // For larger reads, closing the channel releases the transaction on disconnect.
-fn stream_blob(db: Connection, row: i64, start: usize, end: usize) -> S3Result<StreamingBlob> {
+fn stream_blob(
+    db: Connection,
+    table: &'static str,
+    row: i64,
+    start: usize,
+    end: usize,
+) -> S3Result<StreamingBlob> {
     let first_end = (start + CHUNK).min(end);
     let mut first = vec![0; first_end - start];
     if !first.is_empty() {
         let blob = db
-            .blob_open("main", "objects", "data", row, true)
+            .blob_open("main", table, "data", row, true)
             .map_err(internal)?;
         blob.read_at_exact(&mut first, start).map_err(internal)?;
     }
@@ -143,7 +162,7 @@ fn stream_blob(db: Connection, row: i64, start: usize, end: usize) -> S3Result<S
     tx.try_send(Ok(first.into())).map_err(internal)?;
     tokio::task::spawn_blocking(move || {
         let produce = || -> rusqlite::Result<()> {
-            let blob = db.blob_open("main", "objects", "data", row, true)?;
+            let blob = db.blob_open("main", table, "data", row, true)?;
             for pos in (first_end..end).step_by(CHUNK) {
                 let mut bytes = vec![0; (end - pos).min(CHUNK)];
                 blob.read_at_exact(&mut bytes, pos)?;

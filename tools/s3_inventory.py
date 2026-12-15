@@ -7,7 +7,7 @@ import botocore.session
 from botocore import xform_name
 
 model = botocore.session.get_session().get_service_model("s3")
-tree = ast.parse(Path("tests/smoke.py").read_text())
+tree = ast.parse("\n".join(Path(p).read_text() for p in ("tests/smoke.py", "tests/versions.py")))
 calls = {node.func.attr for node in ast.walk(tree)
          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
          and isinstance(node.func.value, ast.Name) and node.func.value.id == "s3"}

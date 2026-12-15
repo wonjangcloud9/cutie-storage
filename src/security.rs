@@ -257,11 +257,20 @@ impl S3Access for Policy {
             cx.extensions_mut().insert(Principal::Admin);
             return Ok(());
         }
+        if cx
+            .headers()
+            .keys()
+            .any(|k| k.as_str().starts_with("x-amz-object-lock-"))
+        {
+            return Err(s3_error!(AccessDenied));
+        }
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
             return Err(s3_error!(AccessDenied));
         };
         match op {
-            "HeadBucket" | "ListObjectsV2" | "HeadObject" | "GetObject" => Ok(()),
+            "HeadBucket" | "GetBucketVersioning" | "ListObjectsV2" | "HeadObject" | "GetObject" => {
+                Ok(())
+            }
             "PutObject"
             | "CreateMultipartUpload"
             | "UploadPart"
@@ -280,6 +289,12 @@ impl S3Access for Policy {
         Ok(())
     }
 
+    async fn get_object(&self, req: &mut S3Request<s3s::dto::GetObjectInput>) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn head_object(&self, req: &mut S3Request<s3s::dto::HeadObjectInput>) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
         self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
     }
@@ -291,6 +306,12 @@ impl S3Access for Policy {
     }
 }
 impl Policy {
+    fn check_version(id: Option<&String>, extensions: &hyper::http::Extensions) -> S3Result<()> {
+        if id.is_some() && !matches!(extensions.get::<Principal>(), Some(Principal::Admin)) {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
     fn require_create(&self, bucket: &str, condition: Option<&ETagCondition>) -> S3Result<()> {
         if self.protected.contains(bucket) && !matches!(condition, Some(ETagCondition::Any)) {
             return Err(s3_error!(AccessDenied));

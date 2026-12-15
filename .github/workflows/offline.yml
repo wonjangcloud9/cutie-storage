@@ -10,6 +10,7 @@ on:
       - 'compose.yaml'
       - 'compose.secure.yaml'
       - 'docs/profile.example.json'
+      - 'tools/audit_log.py'
       - 'tools/kms_key.py'
       - 'tools/pkcs11_key.py'
       - 'init.sh'
@@ -55,6 +56,7 @@ jobs:
           .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
           .venv/bin/python tools/pending_uploads.py --help
           .venv/bin/python tools/kms_key.py --help
+          .venv/bin/python tools/audit_log.py --help
           CUTIE_CONFIG_DIR="$PWD" docker compose -f compose.yaml -f compose.secure.yaml config --quiet
           .venv/bin/python tests/offline.py "$image"
       - name: Reject a damaged bundle

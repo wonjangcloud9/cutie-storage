@@ -248,4 +248,34 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   });
   assert.equal((await s3.listObjectsV2({ Bucket })).KeyCount, 0);
   await s3.deleteBucket({ Bucket });
+
+  await t.test("version recovery, governance retention and legal hold", async () => {
+    const bucket = { Bucket: "history" };
+    const obj = { ...bucket, Key: "보존/자료 + v1" };
+    await s3.createBucket(bucket);
+    await s3.putBucketVersioning({ ...bucket, VersioningConfiguration: { Status: "Enabled" } });
+    assert.equal((await s3.getBucketVersioning(bucket)).Status, "Enabled");
+    const config = { ObjectLockEnabled: "Enabled", Rule: { DefaultRetention: { Mode: "GOVERNANCE", Days: 1 } } };
+    await s3.putObjectLockConfiguration({ ...bucket, ObjectLockConfiguration: config });
+    assert.deepEqual((await s3.getObjectLockConfiguration(bucket)).ObjectLockConfiguration, config);
+    const first = await s3.putObject({ ...obj, Body: "v1" });
+    const version = { ...obj, VersionId: first.VersionId };
+    assert.equal((await s3.getObjectRetention(version)).Retention.Mode, "GOVERNANCE");
+    await s3.putObjectRetention({ ...version, Retention: {
+      Mode: "GOVERNANCE", RetainUntilDate: new Date(Date.now() + 172800000) } });
+    await s3.putObjectLegalHold({ ...version, LegalHold: { Status: "ON" } });
+    assert.equal((await s3.getObjectLegalHold(version)).LegalHold.Status, "ON");
+    await assert.rejects(s3.deleteObject({ ...version, BypassGovernanceRetention: true }), { name: "AccessDenied" });
+    const deleted = await s3.deleteObject(obj);
+    assert.equal(deleted.DeleteMarker, true);
+    const list = await s3.listObjectVersions(bucket);
+    assert.equal(list.DeleteMarkers[0].VersionId, deleted.VersionId);
+    assert.equal(list.Versions[0].Key, obj.Key);
+    assert.equal(list.Versions[0].VersionId, version.VersionId);
+    await s3.deleteObject({ ...obj, VersionId: deleted.VersionId });
+    assert.equal(await (await s3.getObject(obj)).Body.transformToString(), "v1");
+    await s3.putObjectLegalHold({ ...version, LegalHold: { Status: "OFF" } });
+    await s3.deleteObject({ ...version, BypassGovernanceRetention: true });
+    await s3.deleteBucket(bucket);
+  });
 });

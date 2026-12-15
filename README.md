@@ -15,6 +15,8 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 [보안 프로필과 데이터 전환](docs/security.md)을 먼저 확인하세요. `CUTIE_SECURITY_FILE`을 지정하면 TLS 1.3, SQLCipher 저장 암호화, 사용자별 버킷 권한, JSON 감사 로그를 함께 사용합니다. 보호 버킷, 하이브리드 키 교환 강제 여부, 외부 키 제공자의 제한 시간과 Unix 감사 수집기 연결을 프로필에서 정합니다. 기존 평문 DB는 별도 경로에 암호화 사본을 만들어 전환합니다.
 
+[버전 관리와 삭제 복구](docs/versions.md)를 선택할 수 있습니다. Object Lock을 켜고 기본 보존 기간이나 법적 보존을 지정하세요. 버전 관리 활성화 후에는 구버전으로 되돌릴 수 없습니다. 전환 전 백업과 여유 공간을 확인하세요.
+
 SDK에서 `ExpectedBucketOwner`를 보내는 경우 업그레이드 전에 [소유자 ID 설정](docs/security.md#버킷-소유자-확인)을 확인하세요. ID가 없거나 일치하지 않으면 403으로 거부합니다.
 
 **아래 기본 실행 예제는 로컬 개발용이며 HTTP와 평문 DB를 사용합니다.** 보안 모드에서는 URL을 HTTPS로 바꾸고 SDK에 신뢰할 CA를 지정하세요.
@@ -87,6 +89,8 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, ListBuckets, DeleteBucket |
+| 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
+| 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, DeleteObject, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
@@ -97,11 +101,11 @@ GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면
 
 `If-Modified-Since`와 `If-Unmodified-Since`는 초 단위로 비교합니다. 같은 초에 내용이 바뀔 수 있으면 ETag를 사용하세요. ETag 조건은 단일 값 또는 `*`를 지원합니다.
 
-PutObject와 CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 기존 객체를 교체합니다.
+PutObject와 CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
-UploadPartCopy, 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리, S3 Object Lock, 객체별 SSE 요청, IAM 정책 문서, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+UploadPartCopy, 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, IAM 정책 문서, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
 
 ## 멀티파트 업로드
