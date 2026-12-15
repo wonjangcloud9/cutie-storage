@@ -14,6 +14,9 @@ import urllib.request
 from pathlib import Path
 
 import boto3
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -25,8 +28,8 @@ with socket.socket() as sock:
 url = "http://" + bind
 
 
-def start(directory):
-    proc = subprocess.Popen([binary], env=dict(os.environ, CUTIE_BIND=bind,
+def start(directory, executable=binary):
+    proc = subprocess.Popen([executable], env=dict(os.environ, CUTIE_BIND=bind,
         CUTIE_DATA=directory, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret))
     for _ in range(100):
         if proc.poll() is not None:
@@ -56,12 +59,34 @@ def expect(code, fn, **kwargs):
     raise AssertionError(code)
 
 
+def corrupt_trailer(path):
+    # Sign a request with a syntactically valid but incorrect CRC32 trailer.
+    method = "PUT"
+    body = b"3\r\nbad\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+    req = AWSRequest(method=method, url=url + path, data=body, headers={
+        "Content-Encoding": "aws-chunked",
+        "X-Amz-Decoded-Content-Length": "3",
+        "X-Amz-Trailer": "x-amz-checksum-crc32",
+        "X-Amz-Content-SHA256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+    })
+    SigV4Auth(Credentials("test", secret), "s3", "us-east-1").add_auth(req)
+    conn = http.client.HTTPConnection(bind, timeout=3)
+    try:
+        conn.request(method, path, body, dict(req.headers))
+        res = conn.getresponse()
+        error = res.read()
+        assert res.status == 400 and b"<Code>BadDigest</Code>" in error, (res.status, error)
+    finally:
+        conn.close()
+
+
 s3 = client(secret)
 b = dict(Bucket="test-docs")
 obj = dict(**b, Key="docs/파일 + <img>.bin")
 payload = os.urandom(131072)
 with tempfile.TemporaryDirectory() as directory:
-    proc = start(directory)
+    prior = os.environ.get("CUTIE_PREVIOUS_BIN")
+    proc = start(directory, Path(prior).resolve() if prior else binary)
     try:
         for path, status in [("/", 403), ("/_cutie/", 401)]:
             try:
@@ -84,6 +109,11 @@ with tempfile.TemporaryDirectory() as directory:
         with sqlite3.connect(Path(directory)/"cutie.db") as source, sqlite3.connect(restored/"cutie.db") as dest:
             source.backup(dest)
             assert dest.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        checked = s3.head_object(**obj, ChecksumMode="ENABLED")
+        if prior:
+            assert "ChecksumCRC32" not in checked
+        else:
+            assert checked["ChecksumCRC32"] == put["ChecksumCRC32"]
         head = s3.head_object(**obj)
         assert head["Metadata"]["author"] == "test" and head["ContentType"] == "image/png"
         assert head["ETag"] == put["ETag"] and head["ContentLength"] == len(payload)
@@ -116,6 +146,8 @@ with tempfile.TemporaryDirectory() as directory:
         proc.terminate()
         assert proc.wait(timeout=5) == 0
         proc = start(restored)
+        if not prior:
+            assert s3.head_object(**obj, ChecksumMode="ENABLED")["ChecksumCRC32"] == put["ChecksumCRC32"]
         assert s3.get_object(**obj)["Body"].read() == payload
         part = s3.get_object(**obj, Range="bytes=5-15")
         assert part["ResponseMetadata"]["HTTPStatusCode"] == 206 and part["Body"].read() == payload[5:16]
@@ -160,6 +192,9 @@ with tempfile.TemporaryDirectory() as directory:
             list(workers.map(write, range(12)))
         result = s3.get_object(**race)
         assert result["Body"].read() == bytes([int(result["Metadata"]["id"])])*65536
+        original = s3.head_object(**race)["ETag"]
+        corrupt_trailer("/test-docs/race")
+        assert s3.head_object(**race)["ETag"] == original
         limit = 32 * 1024 * 1024
         s3.put_object(**race, Body=bytes(limit))
         expect("EntityTooLarge", s3.put_object, **race, Body=bytes(limit+1))

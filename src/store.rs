@@ -42,7 +42,12 @@ impl Store {
         CREATE TABLE IF NOT EXISTS buckets(name TEXT PRIMARY KEY, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS objects(bucket TEXT REFERENCES buckets(name), key TEXT NOT NULL,
         updated INTEGER NOT NULL, etag TEXT NOT NULL, mime TEXT, metadata TEXT NOT NULL, data BLOB NOT NULL,
-        PRIMARY KEY(bucket,key));")?;
+        PRIMARY KEY(bucket,key));
+        CREATE TABLE IF NOT EXISTS object_checksums(
+            bucket TEXT NOT NULL, key TEXT NOT NULL, crc32 TEXT, sha256 TEXT,
+            PRIMARY KEY(bucket,key),
+            FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
+        );")?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
     pub async fn run<T: Send + 'static>(
@@ -60,13 +65,14 @@ impl Store {
         k: String,
         body: bool,
         range: Option<Range>,
+        checksum_mode: bool,
     ) -> S3Result<GetObjectOutput> {
         self.run(move |db| {
             bucket(db, &b)?;
-            let (updated, etag, mime, metadata, size, data) = db
+            let (updated, etag, mime, metadata, size, data, crc32, sha256) = db
                 .query_row(
-                    "SELECT updated,etag,mime,metadata,length(data),CASE WHEN ?3 THEN data END
- FROM objects
+                    "SELECT updated,etag,mime,metadata,length(data),CASE WHEN ?3 THEN data END, crc32, sha256
+ FROM objects LEFT JOIN object_checksums USING(bucket,key)
  WHERE bucket=?1 AND key=?2",
                     params![b, k, body],
                     |r| {
@@ -77,6 +83,8 @@ impl Store {
                             r.get::<_, String>(3)?,
                             r.get::<_, i64>(4)?,
                             r.get::<_, Option<Vec<u8>>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
                         ))
                     },
                 )
@@ -88,6 +96,7 @@ impl Store {
                 Some(r) => r.check(n)?,
                 None => 0..n,
             };
+            let include_checksum = checksum_mode && range.is_none();
             let content_range =
                 range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end.saturating_sub(1)));
             Ok(GetObjectOutput {
@@ -99,6 +108,8 @@ impl Store {
                 }),
                 content_length: Some((span.end - span.start) as i64),
                 content_range,
+                checksum_crc32: crc32.filter(|_| include_checksum),
+                checksum_sha256: sha256.filter(|_| include_checksum),
                 accept_ranges: Some("bytes".into()),
                 last_modified: Some(time(updated)),
                 e_tag: Some(ETag::Strong(etag)),
@@ -194,7 +205,24 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
-        let i = r.input;
+        let mut i = r.input;
+        let trailer = r
+            .headers
+            .get("x-amz-trailer")
+            .map(|v| v.to_str())
+            .transpose()
+            .map_err(|_| s3_error!(InvalidRequest))?;
+        if let Some(name) = trailer {
+            if !matches!(name, "x-amz-checksum-crc32" | "x-amz-checksum-sha256") {
+                return Err(s3_error!(NotImplemented));
+            }
+            if r.trailing_headers.is_none()
+                || i.checksum_crc32.is_some()
+                || i.checksum_sha256.is_some()
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
+        }
         if i.content_length.unwrap_or(0) > LIMIT as i64 {
             return Err(s3_error!(EntityTooLarge));
         }
@@ -207,7 +235,8 @@ impl S3 for Store {
             || i.sse_customer_algorithm.is_some()
             || i.tagging.is_some()
             || i.acl.is_some()
-            || i.content_encoding.is_some()
+            || (i.content_encoding.is_some()
+                && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
             || i.content_disposition.is_some()
             || i.cache_control.is_some()
             || i.write_offset_bytes.is_some()
@@ -215,7 +244,6 @@ impl S3 for Store {
                 let h = k.as_str();
                 h.starts_with("x-amz-object-lock")
                     || h.starts_with("x-amz-grant-")
-                    || h == "x-amz-trailer"
                     || (h.starts_with("x-amz-checksum-")
                         && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
             })
@@ -238,6 +266,23 @@ impl S3 for Store {
         if i.content_length.is_some_and(|n| n != data.len() as i64) {
             return Err(s3_error!(IncompleteBody));
         }
+        // The decoder exposes trailers only after the entire body has been consumed.
+        if let Some(name) = trailer {
+            let headers = r
+                .trailing_headers
+                .and_then(|handle| handle.take())
+                .ok_or_else(|| s3_error!(BadDigest))?;
+            let value = headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| s3_error!(BadDigest))?
+                .to_owned();
+            if name == "x-amz-checksum-crc32" {
+                i.checksum_crc32 = Some(value);
+            } else {
+                i.checksum_sha256 = Some(value);
+            }
+        }
         let md5 = Md5::digest(&data);
         let sha = sha2::Sha256::digest(&data);
         if i.content_md5.is_some_and(|v| v != STANDARD.encode(md5))
@@ -251,6 +296,7 @@ impl S3 for Store {
             return Err(s3_error!(BadDigest));
         }
         if let Some(h) = r.headers.get("x-amz-content-sha256")
+            && trailer.is_none()
             && h != "UNSIGNED-PAYLOAD"
             && h.as_bytes() != format!("{sha:x}").as_bytes()
         {
@@ -296,6 +342,14 @@ impl S3 for Store {
                 ],
             )
             .map_err(internal)?;
+            // REPLACE cascades deletion of the previous object's checksum row.
+            if i.checksum_crc32.is_some() || i.checksum_sha256.is_some() {
+                tx.execute(
+                    "INSERT INTO object_checksums(bucket,key,crc32,sha256) VALUES(?,?,?,?)",
+                    params![i.bucket, i.key, i.checksum_crc32, i.checksum_sha256],
+                )
+                .map_err(internal)?;
+            }
             tx.commit().map_err(internal)?;
             Ok(S3Response::new(PutObjectOutput {
                 e_tag: Some(ETag::Strong(etag)),
@@ -320,7 +374,8 @@ impl S3 for Store {
             return Err(s3_error!(NotImplemented));
         }
         Ok(S3Response::new(
-            self.read(i.bucket, i.key, true, i.range).await?,
+            self.read(i.bucket, i.key, true, i.range, i.checksum_mode.is_some())
+                .await?,
         ))
     }
     async fn head_object(
@@ -336,9 +391,13 @@ impl S3 for Store {
         {
             return Err(s3_error!(NotImplemented));
         }
-        let o = self.read(i.bucket, i.key, false, i.range).await?;
+        let o = self
+            .read(i.bucket, i.key, false, i.range, i.checksum_mode.is_some())
+            .await?;
         Ok(S3Response::new(HeadObjectOutput {
             content_length: o.content_length,
+            checksum_crc32: o.checksum_crc32,
+            checksum_sha256: o.checksum_sha256,
             content_type: o.content_type,
             metadata: o.metadata,
             e_tag: o.e_tag,
