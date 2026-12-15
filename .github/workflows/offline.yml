@@ -1,0 +1,57 @@
+name: Offline Linux acceptance
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - 'init.sh'
+      - 'tools/offline_bundle.sh'
+      - 'tools/import_image.sh'
+      - 'tests/offline.py'
+      - 'tests/import_image.py'
+      - '.github/workflows/offline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the committed snapshot and prepare offline dependencies
+        run: |
+          python3 tests/import_image.py
+          python3 -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheels" botocore==1.45.0
+          ./tools/offline_bundle.sh
+      - name: Remove the test tag and unpack in a fresh directory
+        run: |
+          image="cutie-storage:0.1.0-$GITHUB_SHA"
+          docker image rm "$image"
+          test -z "$(docker image ls -q "$image")"
+          tar -xzf "dist/cutie-storage-0.1.0-linux-amd64-$GITHUB_SHA.tar.gz" -C "$RUNNER_TEMP"
+      - name: Verify import, restart and recovery without pulling images
+        run: |
+          cd "$RUNNER_TEMP/cutie-storage-0.1.0-linux-amd64-$GITHUB_SHA"
+          test "$(cat REVISION)" = "$GITHUB_SHA"
+          sha256sum -c SHA256SUMS
+          ./import_image.sh
+          ./import_image.sh
+          ./init.sh
+          image=$(docker compose config --images)
+          test "$image" = "cutie-storage:0.1.0-$GITHUB_SHA"
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
+          .venv/bin/python tests/offline.py "$image"
+      - name: Reject a damaged bundle
+        run: |
+          cd "$RUNNER_TEMP/cutie-storage-0.1.0-linux-amd64-$GITHUB_SHA"
+          printf 'corrupt' >> image.tar
+          if ./import_image.sh >check.log 2>&1; then exit 1; fi
+          grep 'image.tar: FAILED' check.log

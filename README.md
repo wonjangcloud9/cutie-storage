@@ -68,7 +68,7 @@ docker compose up -d
 curl -fsS http://127.0.0.1:9000/_health
 ```
 
-폐쇄망 반입 시 빌드 후 `./tools/offline_bundle.sh`를 실행하세요. 이미지, Compose 설정, 체크섬과 복구 테스트를 함께 묶습니다. [폐쇄망 반입과 복구 리허설](docs/offline.md)에서 현장 검증 절차를 확인하세요.
+폐쇄망 반입 시 Git 저장소에서 `./tools/offline_bundle.sh`를 실행하세요. 현재 HEAD 커밋을 빌드하고 커밋과 CPU를 패키지에 기록합니다. 이미지, Compose 설정, 체크섬과 복구 테스트를 함께 묶습니다. [폐쇄망 반입과 복구 리허설](docs/offline.md)에서 현장 검증 절차를 확인하세요.
 
 데이터는 `cutie-data` 볼륨에 남습니다. Compose 프로젝트 이름을 고정하고 볼륨을 삭제하는 `down -v`는 피하세요.
 
