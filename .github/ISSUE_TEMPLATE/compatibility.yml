@@ -1,0 +1,35 @@
+name: S3 호환성 문제
+description: SDK에서 재현되는 일반적인 호환성 문제를 알려 주세요.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        보안 문제는 [비공개 신고](https://github.com/wonjangcloud9/cutie-storage/security/advisories/new)를 이용하세요.
+        실제 키, 서명 URL, 전체 요청 로그, 고객 정보는 입력하지 마세요.
+  - type: input
+    id: environment
+    attributes:
+      label: 커밋, 운영체제, CPU, 배포 방식
+    validations:
+      required: true
+  - type: input
+    id: operation
+    attributes:
+      label: SDK 이름과 버전, S3 작업
+      placeholder: boto3 1.45.0, PutObject
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 가상 파일로 재현하는 절차
+      description: 파일 크기, 체크섬 알고리즘, 스트림 여부와 관련 설정을 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 예상 동작과 실제 동작
+      description: HTTP 상태와 S3 오류 코드, 관련 공식 문서가 있으면 적어 주세요.
+    validations:
+      required: true

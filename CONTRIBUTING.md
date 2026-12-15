@@ -1,0 +1,24 @@
+# 기여하기
+
+보안 문제는 [비공개 신고 절차](SECURITY.md)를 이용하세요. 일반적인 SDK 동작 차이는 [호환성 이슈 양식](https://github.com/wonjangcloud9/cutie-storage/issues/new?template=compatibility.yml)에서 공유할 수 있습니다.
+
+## 로컬 검증
+
+저장소 루트에서 Rust 1.96.0과 rustfmt, Clippy, C 컴파일러, Python 3.14, Node.js 22와 npm을 준비하세요. 최초 의존성 설치에는 인터넷이나 로컬 미러가 필요합니다.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install boto3==1.45.0 botocore==1.45.0
+npm --prefix tests/js ci --ignore-scripts
+./tools/check.sh
+```
+
+스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
+
+## 호환성 변경 예시
+
+1. [작업 목록](docs/s3.md)에서 작업과 SDK를 고르세요. AWS API 문서에서 해당 요청의 헤더, 응답과 오류 코드를 확인하세요.
+2. Python은 `tests/smoke.py`, JavaScript는 `tests/js/sdk.test.mjs`에 작은 가상 데이터로 실패하는 예를 추가하세요. 예를 들어 체크섬 오류는 반환 코드와 기존 객체 보존을 함께 검사합니다.
+3. 수정 전 실패와 수정 후 성공을 확인하세요. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
+4. 데이터 형식을 바꾸면 기존 DB를 읽는 방법과 복구 방법을 기록하세요. 컨테이너 관련 변경은 [폐쇄망 리허설](docs/offline.md) 결과도 첨부하세요.
+5. PR에 원인, 수정 범위, 실행한 테스트와 미검증 환경을 적어 주세요. 라이브러리 변경 시 잠금 파일과 `python3 tools/notices.py` 결과를 검토하세요. 로그에서 인증 정보와 고객 식별 정보를 제거하세요.

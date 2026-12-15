@@ -56,3 +56,23 @@
 - macOS ARM64에서 c1dc8c5가 만든 DB를 새 바이너리로 열어 기존 데이터와 메타데이터를 확인했다. 새 DB의 체크섬은 강제 종료 및 백업 복원 뒤에도 유지됐다. 기존 Linux 패키지는 2차 빌드이며 이 변경의 Linux 검증은 남아 있다.
 
 두 번째 SDK 검증은 위 범위에서 완료했다. 다음 RICE 순위는 신고 절차·기여 가이드 12점, 새 x86_64 호스트 검증 9.8점이다. 신규 후보인 SDK별 자동 회귀 검사는 두 SDK에서 발견한 차이와 현재 수동 실행 의존성을 근거로 R 7, I 2, C 80%, E 1일로 추정해 11.2점으로 평가했다. 두 SDK의 호출 수는 합산하지 않는다.
+
+## 2026-12-16 · 4차 검증
+
+[공개 사례](https://github.com/Tencent/LoopForge/issues/1617)에서는 신고 링크가 문서에 있었지만 실제 비공개 접수가 꺼져 있었다. 이 저장소도 초기 조회에서 비활성 상태였다. [GitHub 설정 안내](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)에 따라 저장소 단위로 활성화하고 API로 상태를 다시 확인했다. 실제 신고 제출과 알림 수신은 시험하지 않았다. [AWS 서명 URL 안내](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)에 따라 신고 양식과 기여 가이드에서 서명 URL을 공유하지 않도록 안내한다.
+
+- 보안 신고와 일반 SDK 호환성 이슈를 분리했다. 초기 평가 12점의 신고·기여 문서 작업을 마쳤다.
+- 11.2점의 SDK 자동 검사를 추가했다. macOS ARM64에서 공통 스크립트로 Python과 JavaScript의 동일한 9개 S3 작업과 목록 일치를 확인했다. 별도 실행한 c1dc8c5 데이터 전환 테스트도 통과했다. Rust 단위 테스트는 아직 0건이다.
+- [Ubuntu 검사](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)는 네트워크로 의존성을 설치한다. 테스트 서버는 루프백과 임시 데이터를 사용한다. 이 검사는 인터넷 차단 상태에서 패키지를 반입하고 복구하는 시험을 대신하지 않는다.
+
+### 다음 RICE 평가
+
+아래 점수는 작업 순서를 정하기 위한 가정이다. 실제 도입 팀 수와 문의 빈도는 미측정이다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linux x86_64 이미지 반입과 격리 복구 검사 | 7 | 3 | 70% | 1.5 | 9.8 |
+| 배포본에 빌드 커밋과 대상 CPU 기록 및 검증 | 7 | 1 | 60% | 0.5 | 8.4 |
+| 멀티파트와 대용량 스트리밍 | 8 | 3 | 80% | 4 | 4.8 |
+
+같은 버전 표시를 쓰는 로컬 빌드 간 기능 차이가 있어 빌드 식별 작업을 추가했다. 다음 검증에서는 이미지 반입과 실행 중 네트워크 격리를 구분해 기록한다.

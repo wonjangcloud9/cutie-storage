@@ -9,6 +9,8 @@
 객체당 최대 32 MiB이며, 저장소 전체에 권한을 가진 키 한 쌍을 사용합니다.
 실제 납품 전 고객사 SDK와 부하, 백업 복구, 보안 요구사항을 확인하세요.
 
+[보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
+
 ## 시작하기
 
 배포 압축을 풀고 터미널에서 해당 폴더로 이동합니다. 최초 한 번만 `./init.sh`를 실행하세요.
@@ -115,16 +117,10 @@ test -f data/cutie.db && sqlite3 data/cutie.db ".backup '$backup'" &&
 
 ## 개발 검증
 
+[기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md)에 따라 테스트 의존성을 준비하고 소스 폴더에서 `./tools/check.sh`를 실행하세요. 이전 버전에서 전환하는 경우 아래 명령으로 별도 확인합니다.
+
 ```sh
-cargo fmt --check
-cargo clippy --locked -- -D warnings
-cargo build --locked --release
-python3 -m venv .venv
-.venv/bin/python -m pip install boto3==1.45.0
-CUTIE_BIN=target/release/cutie-storage .venv/bin/python tests/smoke.py
-# Node.js 22
-npm --prefix tests/js ci --ignore-scripts
-npm --prefix tests/js test
+CUTIE_PREVIOUS_BIN=/path/to/previous/cutie-storage CUTIE_BIN=target/release/cutie-storage .venv/bin/python tests/smoke.py
 ```
 
 테스트는 임시 디렉터리와 임의의 로컬 포트에서 인증, SigV4, 목록, 한글 키, 부분 읽기, 체크섬 실패, 강제 종료 후 재기동, 백업 복원, 동시 덮어쓰기, 용량 경계 및 삭제를 확인합니다. 실제 정전이나 디스크 장애를 모사하지 않습니다.
