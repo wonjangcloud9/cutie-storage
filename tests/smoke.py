@@ -131,6 +131,10 @@ with tempfile.TemporaryDirectory() as directory:
             try:
                 with socket.create_connection(("127.0.0.1", conn.port), timeout=.2):
                     time.sleep(.01)
+            except ConnectionResetError:
+                # Linux can reset a probe queued just as the listener closes.
+                # Retry until a fresh connection is explicitly refused.
+                time.sleep(.01)
             except ConnectionRefusedError:
                 break
         else:
