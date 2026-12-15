@@ -15,10 +15,11 @@ docker build --build-arg "CUTIE_REVISION=$revision" -t "$image" "$src"
 platform=$(docker image inspect --format '{{.Os}}-{{.Architecture}}' "$image")
 bundle=cutie-storage-0.1.0-$platform-$revision
 dir=$stage/$bundle
-mkdir -p "$dir/tests" "$dir/docs"
+mkdir -p "$dir/tools" "$dir/tests" "$dir/docs"
 cp "$src"/init.sh "$src"/LICENSE "$src"/THIRD_PARTY.txt "$src"/README.md "$src"/SECURITY.md "$dir/"
 cp "$src"/docs/*.md "$dir/docs/"
 cp "$src/tests/offline.py" "$dir/tests/"
+cp "$src/tools/pending_uploads.py" "$dir/tools/"
 cp "$src/tools/import_image.sh" "$dir/"
 printf '%s\n' "$revision" > "$dir/REVISION"
 printf '%s\n' "$platform" > "$dir/PLATFORM"
@@ -30,7 +31,7 @@ resolved=$(docker compose -f "$dir/compose.yaml" config --images)
 docker save -o "$dir/image.tar" "$image"
 (
     cd "$dir"
-    set -- image.tar init.sh import_image.sh compose.yaml tests/offline.py docs/*.md README.md SECURITY.md LICENSE THIRD_PARTY.txt REVISION PLATFORM IMAGE_ID
+    set -- image.tar init.sh import_image.sh compose.yaml tools/pending_uploads.py tests/offline.py docs/*.md README.md SECURITY.md LICENSE THIRD_PARTY.txt REVISION PLATFORM IMAGE_ID
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$@"
     else

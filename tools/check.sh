@@ -18,6 +18,7 @@ cargo build --locked --release
 .venv/bin/python tests/downloads.py
 .venv/bin/python tests/backlog.py
 .venv/bin/python tests/upload_order.py
+.venv/bin/python tests/cleanup.py
 .venv/bin/python tests/recovery.py
 npm --prefix tests/js test
 

@@ -11,6 +11,7 @@ on:
       - 'init.sh'
       - 'tools/offline_bundle.sh'
       - 'tools/import_image.sh'
+      - 'tools/pending_uploads.py'
       - 'tests/offline.py'
       - 'tests/import_image.py'
       - '.github/workflows/offline.yml'
@@ -48,6 +49,7 @@ jobs:
           test "$image" = "cutie-storage:0.1.0-$GITHUB_SHA"
           python3 -m venv .venv
           .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
+          .venv/bin/python tools/pending_uploads.py --help
           .venv/bin/python tests/offline.py "$image"
       - name: Reject a damaged bundle
         run: |

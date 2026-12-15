@@ -14,8 +14,8 @@ binary = Path(os.environ.get("CUTIE_BIN", "target/release/cutie-storage")).resol
 
 
 @contextmanager
-def start(folder, executable=binary):
-    secret = secrets.token_hex(32)
+def start(folder, executable=binary, *, secret=None):
+    secret = secret or secrets.token_hex(32)
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE)
