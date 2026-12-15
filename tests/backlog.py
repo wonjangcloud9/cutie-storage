@@ -1,12 +1,16 @@
 """Measure real HTTP requests on a private synthetic backlog without timing gates."""
 from pathlib import Path
 import sqlite3
+import json
+import os
+import secrets
+import subprocess
 from statistics import median
 import tempfile
 from time import perf_counter
 from urllib.request import urlopen
 
-from local_store import start
+from local_store import binary, start
 
 bucket = "backlog"
 prefix = "한글/%_/"
@@ -80,3 +84,35 @@ with tempfile.TemporaryDirectory() as folder:
         html = measure("Console with 20k older versions", lambda: urlopen(request, timeout=10).read().decode())
         assert "Noncurrent versions · 20000 · 625.0 KiB" in html
         assert "<td>20000</td><td>625.0 KiB</td><td>1</td><td>0</td><td>0</td><td>20000</td><td>20000</td>" in html
+
+
+with tempfile.TemporaryDirectory() as folder:
+    # A separate unversioned bucket with multi-byte keys, small bodies and metadata.
+    with start(folder) as (client, _, _):
+        client.create_bucket(Bucket="migration")
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        db.execute("""INSERT INTO objects(bucket,key,updated,etag,mime,metadata,data)
+                      WITH RECURSIVE items(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM items WHERE n<?)
+                      SELECT 'migration','자료/'||printf('%040x',n),1700000000,'test','application/octet-stream',
+                             '{"label":"백업"}',zeroblob(32) FROM items""", (count,))
+    env = dict(os.environ, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32), CUTIE_DATA=folder)
+    env.pop("CUTIE_SECURITY_FILE", None)
+    cmd = [binary, "--check-versioning", "migration"]
+    plan = json.loads(subprocess.check_output(cmd, env=env, timeout=10))
+    assert plan["sufficient"] and plan["inventory"]["objects"] == count
+    assert plan["inventory"]["body_bytes"] == count * 32
+    assert plan["inventory"]["copy_bytes"] == count * (
+        32 + len('{"label":"백업"}'.encode()) + len("application/octet-stream")
+        + 3 * (len("migration") + len("자료/".encode()) + 40) + 256)
+    with start(folder) as (client, _, _):
+        database = Path(folder) / "cutie.db"
+        wal = Path(folder) / "cutie.db-wal"
+        before = database.stat().st_size + wal.stat().st_size
+        begin = perf_counter()
+        client.put_bucket_versioning(Bucket="migration", VersioningConfiguration={"Status": "Enabled"})
+        elapsed = 1000 * (perf_counter() - begin)
+        growth = database.stat().st_size + wal.stat().st_size - before
+        print(f"Versioning {count} objects: {elapsed:.2f} ms, estimated {plan['estimated_required_bytes']} B, "
+              f"DB + WAL growth at response {growth} B")
+    with sqlite3.connect(Path(folder) / "cutie.db") as db:
+        assert db.execute("SELECT count(*) FROM history WHERE bucket='migration' AND id='null'").fetchone() == (count,)

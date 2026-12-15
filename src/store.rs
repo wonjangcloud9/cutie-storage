@@ -11,6 +11,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub(crate) mod capacity;
 mod download;
 mod multipart;
 mod versions;

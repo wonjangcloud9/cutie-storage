@@ -1,5 +1,8 @@
 """Temporary S3 version history, delete recovery and retention tests."""
 import os
+import json
+import subprocess
+import secrets
 from pathlib import Path
 import tempfile
 from urllib.request import urlopen
@@ -28,18 +31,37 @@ with tempfile.TemporaryDirectory() as folder:
     bucket = dict(Bucket="versions")
     obj = dict(**bucket, Key="docs/file")
     data = os.urandom(600000)
+    def preflight(directory, name):
+        env = dict(os.environ, CUTIE_DATA=str(directory), CUTIE_ACCESS_KEY="test",
+                   CUTIE_SECRET_KEY=secrets.token_hex(32))
+        env.pop("CUTIE_SECURITY_FILE", None)
+        return subprocess.run([binary, "--check-versioning", name], env=env, capture_output=True, timeout=10)
+
+    assert preflight(root / "missing", "versions").returncode != 0
+    assert not (root / "missing").exists()
     with start(root, Path(os.getenv("CUTIE_PREVIOUS_BIN", binary)).resolve()) as (s3, _, _):
         s3.create_bucket(**bucket)
         s3.put_object(**obj, Body=data, Metadata={"test": "first"}, ChecksumAlgorithm="SHA256")
         session = dict(**obj, UploadId=s3.create_multipart_upload(**obj)["UploadId"])
         part = s3.upload_part(**session, PartNumber=1, Body=b"second")
     with start(root) as (s3, _, console):
-        assert "Version history" not in overview(console)
+        page = overview(console)
+        assert "Version history" not in page and "Estimate ·" in page
+        assert preflight(root, "absent").returncode != 0
+        report = preflight(root, "versions")
+        report.check_returncode()
+        assert b"docs/file" not in report.stdout
+        plan = json.loads(report.stdout)
+        assert plan["inventory"]["objects"] == 1 and plan["inventory"]["body_bytes"] == len(data)
+        assert plan["estimated_required_bytes"] > 2 * len(data) and plan["sufficient"]
+        assert not plan["inventory"]["versioned"]
         assert "Status" not in s3.get_bucket_versioning(**bucket)
         assert s3.list_object_versions(**bucket)["Versions"][0]["VersionId"] == "null"
         for _ in range(2):
             s3.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
         assert s3.get_bucket_versioning(**bucket)["Status"] == "Enabled"
+        assert json.loads(preflight(root, "versions").stdout)["estimated_required_bytes"] == 0
+        assert "<td>Enabled</td>" in overview(console)
         reject(501, s3.put_bucket_versioning, **bucket, VersioningConfiguration={"Status": "Suspended"})
         result = s3.complete_multipart_upload(**session, MultipartUpload={
             "Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})

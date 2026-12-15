@@ -60,12 +60,23 @@ async fn run(
         None => None,
     };
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
-    std::fs::create_dir_all(&dir)?;
     let path = std::path::Path::new(&dir).join("cutie.db");
     if let Some(arg) = args.next() {
+        if arg == "--check-versioning" {
+            if args.len() != 1 {
+                return Err("expected --check-versioning BUCKET".into());
+            }
+            let name = args
+                .next()
+                .unwrap()
+                .into_string()
+                .map_err(|_| "invalid bucket")?;
+            return store::capacity::report(&path, db_key.as_ref(), &name);
+        }
         if arg != "--encrypt-copy" || !(1..=2).contains(&args.len()) {
             return Err("expected --encrypt-copy SOURCE_DB [SOURCE_PROFILE]".into());
         }
+        std::fs::create_dir_all(&dir)?;
         return security::encrypt_copy(
             &std::path::PathBuf::from(args.next().unwrap()),
             match args.next() {
@@ -76,6 +87,7 @@ async fn run(
             db_key.ok_or("security profile required")?,
         );
     }
+    std::fs::create_dir_all(&dir)?;
     if path.with_extension("encrypting").try_exists()? {
         return Err("unfinished encrypted copy in data directory".into());
     }

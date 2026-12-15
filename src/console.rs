@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::store::{Store, capacity};
 use hyper::{Request, Response, body::Incoming};
 use s3s::Body;
 use subtle::ConstantTimeEq;
@@ -42,18 +42,33 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             let mut total = 0i64;
             let mut count = 0i64;
             let mut n = 0;
+            let space = capacity::Space::read(&db).ok();
+            let free = space
+                .as_ref()
+                .map(|s| units(s.available_bytes.min(i64::MAX as u64) as i64))
+                .unwrap_or_else(|| "Unavailable".into());
             let mut stmt = db
-                .prepare(
-                    "SELECT name,count(key),coalesce(sum(length(data)),0)
- FROM buckets LEFT JOIN objects ON name=bucket GROUP BY name
- ORDER BY name",
-                )
+                .prepare("SELECT name FROM buckets ORDER BY name")
                 .map_err(s3s::S3Error::internal_error)?;
             let mut rows = stmt.query([]).map_err(s3s::S3Error::internal_error)?;
             while let Some(row) = rows.next().map_err(s3s::S3Error::internal_error)? {
                 let name: String = row.get(0).map_err(s3s::S3Error::internal_error)?;
-                let c: i64 = row.get(1).map_err(s3s::S3Error::internal_error)?;
-                let size: i64 = row.get(2).map_err(s3s::S3Error::internal_error)?;
+                let usage =
+                    capacity::inventory(&db, &name).map_err(s3s::S3Error::internal_error)?;
+                let (c, size) = (usage.objects, usage.body_bytes);
+                let estimate = if usage.versioned {
+                    "Enabled".into()
+                } else if let Some(space) = &space {
+                    let need = space.required(&usage);
+                    let label = if need > space.available_bytes {
+                        "Low space"
+                    } else {
+                        "Estimate"
+                    };
+                    format!("{label} · {}", units(need.min(i64::MAX as u64) as i64))
+                } else {
+                    "Unavailable".into()
+                };
                 retention
                     .add(&mut history, &name, c, size, now)
                     .map_err(s3s::S3Error::internal_error)?;
@@ -61,7 +76,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
                 count += c;
                 n += 1;
                 buckets += &format!(
-                    "<tr><td>{}</td><td>{c}</td><td>{}</td></tr>",
+                    "<tr><td>{}</td><td>{c}</td><td>{}</td><td>{estimate}</td></tr>",
                     escape(&name),
                     units(size)
                 );
@@ -94,7 +109,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             }
             if n == 0 {
                 buckets =
-                    "<tr><td colspan=3>Create your first bucket with the S3 API.</td></tr>".into()
+                    "<tr><td colspan=4>Create your first bucket with the S3 API.</td></tr>".into()
             }
             if count == 0 {
                 recent = "<tr><td colspan=3>No objects yet.</td></tr>".into()
@@ -104,6 +119,7 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             Ok(format!(
                 include_str!("console.html"),
                 database_size = database_size,
+                free = free,
                 retention = retention.html(),
                 wal_size = wal_size,
                 n = n,

@@ -15,7 +15,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 [보안 프로필과 데이터 전환](docs/security.md)을 먼저 확인하세요. `CUTIE_SECURITY_FILE`을 지정하면 TLS 1.3, SQLCipher 저장 암호화, 사용자별 버킷 권한, JSON 감사 로그를 함께 사용합니다. 보호 버킷, 하이브리드 키 교환 강제 여부, 외부 키 제공자의 제한 시간과 Unix 감사 수집기 연결을 프로필에서 정합니다. 기존 평문 DB는 별도 경로에 암호화 사본을 만들어 전환합니다.
 
-[버전 관리와 삭제 복구](docs/versions.md)를 선택할 수 있습니다. Object Lock을 켜고 기본 보존 기간이나 법적 보존을 지정하세요. 버전 관리 활성화 후에는 구버전으로 되돌릴 수 없습니다. 전환 전 백업과 여유 공간을 확인하세요.
+[버전 관리와 삭제 복구](docs/versions.md)를 선택할 수 있습니다. Object Lock을 켜고 기본 보존 기간이나 법적 보존을 지정하세요. 버전 관리 활성화 후에는 구버전으로 되돌릴 수 없습니다. 전환 전 백업하고 Unix에서는 [콘솔이나 `./cutie-storage --check-versioning 버킷명`](docs/versions.md#전환-공간-점검)으로 여유 공간을 확인하세요.
 
 SDK에서 `ExpectedBucketOwner`를 보내는 경우 업그레이드 전에 [소유자 ID 설정](docs/security.md#버킷-소유자-확인)을 확인하세요. ID가 없거나 일치하지 않으면 403으로 거부합니다.
 

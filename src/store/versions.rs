@@ -147,6 +147,12 @@ fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
 }
 pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
     bucket(db, b)?;
+    // All callers already hold an immediate transaction. Recheck under the
+    // writer lock before installing triggers or changing the bucket state.
+    #[cfg(unix)]
+    if !enabled(db, b)? {
+        capacity::check(db, b)?;
+    }
     // A pre-versioning binary cannot maintain the live view and history together.
     // Install once per database on first opt-in. A legacy writer lacks the function.
     db.execute_batch(

@@ -1,5 +1,6 @@
 """Run only on a fresh, isolated 64 MiB test mount. Never fill the host filesystem."""
 import json
+from botocore.exceptions import ClientError
 import os
 import secrets
 import subprocess
@@ -18,6 +19,59 @@ MIB = 1024 * 1024
 def available(path):
     info = os.statvfs(path)
     return info.f_bavail * info.f_frsize
+
+
+def preflight(folder, security):
+    launch = partial(server, security=security)
+    bucket = dict(Bucket="preflight")
+    obj = dict(**bucket, Key="private-source")
+    payload = b"V" * (4 * MIB)
+    with launch(folder) as (client, _):
+        client.create_bucket(**bucket)
+        client.put_object(**obj, Body=payload)
+    env = dict(os.environ, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret,
+               CUTIE_DATA=str(folder))
+    env.pop("CUTIE_SECURITY_FILE", None)
+    if security:
+        env["CUTIE_SECURITY_FILE"] = str(security / "profile.json")
+    cmd = [release, "--check-versioning", bucket["Bucket"]]
+    plan = json.loads(subprocess.check_output(cmd, env=env, timeout=10))
+    assert plan["sufficient"] and plan["inventory"]["body_bytes"] == len(payload)
+    with launch(folder) as (client, _):
+        with tempfile.TemporaryFile(dir=folder) as reserve:
+            # Enough space for the body alone, insufficient for WAL and checkpoint.
+            chunk = b"R" * MIB
+            for _ in range(64):
+                if available(folder) < 8 * MIB:
+                    break
+                reserve.write(chunk)
+                reserve.flush()
+            os.fsync(reserve.fileno())
+            low = subprocess.run(cmd, env=env, capture_output=True, timeout=10)
+            assert low.returncode != 0 and b"private-source" not in low.stdout
+            report = json.loads(low.stdout)
+            free = report["space"]["available_bytes"]
+            assert len(payload) < free < report["estimated_required_bytes"]
+            assert not report["sufficient"] and report["shortfall_bytes"] == report["estimated_required_bytes"] - free
+            wal = folder / "cutie.db-wal"
+            before = wal.stat().st_size
+            try:
+                client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
+                raise AssertionError("versioning enabled below headroom threshold")
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "InvalidRequest", exc
+                assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert wal.stat().st_size == before
+            assert "Status" not in client.get_bucket_versioning(**bucket)
+            assert client.get_object(**obj)["Body"].read() == payload
+            print("Versioning refused before WAL growth", free, report["estimated_required_bytes"])
+    with launch(folder) as (client, _):
+        assert "Status" not in client.get_bucket_versioning(**bucket)
+        client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
+    with launch(folder) as (client, _):
+        assert client.get_object(**obj, VersionId="null")["Body"].read() == payload
+        assert client.get_bucket_versioning(**bucket)["Status"] == "Enabled"
+    print("Versioning retry after releasing reservation passed")
 
 
 def exercise(folder, security=None):
@@ -92,6 +146,8 @@ if __name__ == "__main__":
             available(root) < 55 * MIB):
         raise SystemExit("Requires a fresh isolated 64 MiB mount")
     with tempfile.TemporaryDirectory(dir=root) as directory:
+        preflight(Path(directory), None)
+    with tempfile.TemporaryDirectory(dir=root) as directory:
         exercise(Path(directory))
     with tempfile.TemporaryDirectory(dir=root) as directory, tempfile.TemporaryDirectory() as keys:
         security = Path(keys)
@@ -101,4 +157,6 @@ if __name__ == "__main__":
             certificate=str(security / "cert"), private_key=str(security / "private"),
             db_key_file=str(security / "key"), hybrid_only=False, users=[], protected_buckets=[])))
         print("Repeating on TLS 1.3 with SQLCipher")
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            preflight(Path(isolated), security)
         exercise(Path(directory), security)
