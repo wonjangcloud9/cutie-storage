@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run in the same way locally and on the Linux runner.
+set -eu
+cd "$(dirname "$0")/.."
+unset PYTHONOPTIMIZE CUTIE_PREVIOUS_BIN
+export CUTIE_BIN="$PWD/target/release/cutie-storage"
+export NO_PROXY=127.0.0.1,localhost
+export no_proxy="$NO_PROXY"
+export AWS_EC2_METADATA_DISABLED=true
+export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+unset AWS_REQUEST_CHECKSUM_CALCULATION AWS_RESPONSE_CHECKSUM_VALIDATION
+
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+.venv/bin/python tests/smoke.py
+npm --prefix tests/js test
+
+inventory=$(mktemp)
+trap 'rm -f "$inventory"' EXIT
+.venv/bin/python tools/s3_inventory.py > "$inventory"
+diff -u docs/s3.md "$inventory"
