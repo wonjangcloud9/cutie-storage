@@ -16,6 +16,7 @@ cargo test --locked
 cargo build --locked --release
 .venv/bin/python tests/security.py
 .venv/bin/python tests/audit_concurrency.py
+.venv/bin/python tests/audit_rotation.py
 .venv/bin/python tests/audit_backlog.py
 .venv/bin/python tests/versions.py
 .venv/bin/python tests/version_capacity.py

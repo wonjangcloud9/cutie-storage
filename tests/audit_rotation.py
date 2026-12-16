@@ -1,0 +1,95 @@
+"""Exercise closed audit journals with different keys and a request across rotation."""
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+
+tool = [sys.executable, "tools/audit_log.py"]
+
+
+def write_private(path, data):
+    path.write_bytes(data)
+    path.chmod(0o600)
+
+
+def record(root, number, events):
+    journal, key = root / f"log-{number}", root / f"key-{number}"
+    write_private(key, secrets.token_bytes(32))
+    path = str(root / "socket")
+    proc = subprocess.Popen([*tool, journal, "--key-file", key, "--socket", path, "--ack"],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        for event in events:
+            data = json.dumps(event).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(5)
+                client.connect(path)
+                client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+                assert client.makefile("rb").read(32) == hashlib.sha256(data).digest()
+            tip = proc.stdout.readline().strip()
+    finally:
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
+    return dict(journal=str(journal), key_file=str(key), checkpoint=tip)
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+    root = Path(folder)
+    path, server = root / "manifest", root / "stderr"
+    request = dict(event="s3_authenticated", id="11-2-3", request=dict(operation="PutObject"))
+    response = dict(request, event="s3", status=200)
+    second = dict(request, id="11-2-4")
+    reply = dict(second, event="s3", status=204)
+    first = record(root, 1, [request, second])
+    last = record(root, 2, [reply, response])
+    replay = record(root, 3, [request, response])
+    write_private(server, (json.dumps(response) + "\n" + json.dumps(reply) + "\n").encode())
+
+    def check(entries, *extra, trusted=None, success=False):
+        data = json.dumps(entries).encode()
+        write_private(path, data)
+        result = subprocess.run([*tool, "--reconcile", "--manifest", path, "--manifest-sha256",
+                                 trusted or hashlib.sha256(data).hexdigest(), "--work-dir", root,
+                                 *extra], capture_output=True, timeout=10)
+        assert result.returncode == (0 if success else 1), result
+        assert not list(root.glob("cutie-check-*"))
+        assert b"Traceback" not in result.stderr
+        return json.loads(result.stdout) if result.stdout else None
+
+    entries = [first, last]
+    summary = check(entries, "--server-log", server, "--max-index-mib", "1", success=True)
+    assert summary["journals"] == 2 and summary["records"] == 4
+    assert summary["matched"] == summary["responses"]["identical"] == 2
+    digest = summary["manifest_sha256"]
+    assert check([first])["missing_responses"] == 2
+    assert check([last])["missing_requests"] == 2
+    assert check([last, first])["missing_requests"] == 2
+    assert check([first, last, replay])["duplicate_responses"] == 1
+    assert check([last, first], trusted=digest) is None
+    assert check([first], trusted=digest) is None
+    assert check(entries, trusted="한" * 64) is None
+    assert check([]) is None
+    assert check([dict(first, journal="relative"), last]) is None
+    assert check([first, last, first]) is None
+    assert check([first, dict(last, key_file=first["key_file"])]) is None
+    # A prefix is valid for collector restart, never for a sealed segment.
+    log = Path(last["journal"])
+    original = log.read_bytes()
+    prefix = "1:" + original.split(b" ", 1)[0].decode()
+    assert check([first, dict(last, checkpoint=prefix)]) is None
+    log.write_bytes(original.splitlines(keepends=True)[0])
+    assert check(entries) is None
+    log.write_bytes(original.replace(b"204", b"205"))
+    assert check(entries) is None
+    log.write_bytes(original)
+    log.chmod(0o644)
+    assert check(entries) is None
+    log.chmod(0o600)
+    assert check(entries, trusted=digest, success=True)["matched"] == 2
+    print("Rotated audit journals, key change, cross-file pairs, replay and sealed tips passed")

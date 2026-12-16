@@ -568,3 +568,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [JavaScript SDK 3.1190.0 시험](../tests/js/hybrid.mjs)에서 8 KiB 입력 4,096개로 32 MiB를 전송했다. 일반 허용과 하이브리드 전용 TLS에서 각각 SHA256 PutObject, 전체 GET 해시, UploadPart를 확인했다. 1바이트 초과 요청은 EntityTooLarge로 거부되고 기존 본문과 파트의 ETag 및 길이가 유지됐다. 기존에는 하이브리드 조회 중 연결 오류도 시험을 통과할 수 있었다. CI는 하이브리드 전송 성공을 요구한다.
 - boto3 전용 모드 GetBucketVersioning은 로컬에서 통과했다. 같은 모드의 boto3 대형 전송, Java 및 Go SDK, 실제 프록시·방화벽과 인증서 교체는 미검증이다. 시험은 임시 인증서와 SQLCipher DB를 사용했다.
 - 분기 평가팀 10곳을 가정한 RICE에서 JavaScript 경계 검증(5.0)을 완료했다. 다음은 감사 저널 순환 경계 대조 R 4 × I 2 × C 60% ÷ E 2 = 2.4, 실제 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, boto3 전용 모드 대형 전송 3 × 2 × 70% ÷ 2 = 2.1이다. 시장 도달과 노력은 추정치다.
+
+## 2026-12-16 · 보안 17차 검증
+
+[AWS CloudTrail 검증 파일 구조](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-validation-digest-file-structure.html), [Fluent Bit 순환 방식 논의 #4839](https://github.com/fluent/fluent-bit/issues/4839)(2022-02-16), [Filebeat의 복사 후 잘라내기 위험](https://www.elastic.co/docs/reference/beats/filebeat/file-log-rotation)을 검토했다. 파일별 인증과 별도로 수집 순서와 검사 범위를 확인할 수 있도록 [교체 저널 대조](security.md#교체된-감사-저널을-함께-대조하기)를 추가했다.
+
+- [격리 시험](../tests/audit_rotation.py)에서 실제 수신 확인 수집기에 합성 요청 2건을 보낸 뒤 키와 파일을 교체해 역순 응답 2건을 기록했다. 단독 검사에서는 각각 응답 2건과 요청 2건이 누락으로 집계됐다. 결합 검사는 2쌍과 별도 서버 로그의 응답 2건을 모두 대조했다.
+- 외부 목록 해시와 다른 순서 및 파일 누락, 잘못된 키, 끝부분 삭제, 내용 변경, 중간 검증값, 중복된 파일과 다른 키로 다시 기록한 응답을 거부했다. 24,000건 대기열 및 실제 병렬 수신 회귀도 통과했다. 운영자 목록 최초 작성 전의 누락과 실환경 자동 순환은 미검증이다.
+- 분기 평가팀 10곳을 가정한 RICE에서 교체 경계 대조(2.4)를 완료했다. 다음은 감사 목록 작성 오류를 줄이는 검증값 기반 생성 도구 R 4 × I 2 × C 65% ÷ E 2 = 2.6, 실제 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, boto3 하이브리드 전용 대형 전송 3 × 2 × 70% ÷ 2 = 2.1이다. 팀 수와 확신도는 추정이며 실물 장비 검증은 별도다.

@@ -1,6 +1,6 @@
 """Collect or verify a local Cutie audit journal. Save checkpoints off-host."""
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -33,7 +33,7 @@ def checkpoint(sequence, digest):
 def unique_fields(fields):
     result = dict(fields)
     if len(result) != len(fields):
-        raise ValueError("repeated field in response record")
+        raise ValueError("repeated JSON field")
     return result
 
 
@@ -287,10 +287,95 @@ def collect(path, stream, key, sequence, previous, acknowledge):
             path.unlink(missing_ok=True)
 
 
+@contextmanager
+def private_file(path, *, append=False, create=False):
+    flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "a+b" if append else "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+            raise ValueError("expected a private regular file")
+        fcntl.flock(fd, (fcntl.LOCK_EX if append else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        stream.seek(0)
+        yield stream
+
+
+def read_key(path):
+    with private_file(path) as stream:
+        key = stream.read(33)
+    if len(key) != 32 or not any(key):
+        raise ValueError("invalid audit key")
+    return key
+
+
+def verify_manifest(path, expected, pairs):
+    # Authenticate the operator's ordered inventory before opening any listed path.
+    with private_file(path) as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if (len(data) > 1024 * 1024 or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected)):
+        raise ValueError("oversized manifest or untrusted manifest digest")
+    entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("expected a nonempty journal list")
+    seen = set()
+    total = 0
+    for number, entry in enumerate(entries, 1):
+        if (not isinstance(entry, dict) or set(entry) != {"journal", "key_file", "checkpoint"}
+                or not all(isinstance(value, str) for value in entry.values())
+                or not all(Path(entry[field]).is_absolute() for field in ("journal", "key_file"))):
+            raise ValueError(f"invalid manifest entry {number}")
+        tip = entry["checkpoint"]
+        if not re.fullmatch(r"[1-9][0-9]{0,19}:[0-9a-f]{64}", tip) or tip in seen:
+            raise ValueError(f"invalid or repeated checkpoint at entry {number}")
+        seen.add(tip)
+        key = read_key(entry["key_file"])
+        with private_file(entry["journal"]) as stream:
+            count, digest = verify(stream, key, None, pairs)
+        if checkpoint(count, digest) != tip:
+            raise ValueError(f"final checkpoint mismatch at entry {number}")
+        total += count
+    return dict(manifest_sha256=expected, journals=len(entries), records=total)
+
+
+def reconcile(args):
+    with ExitStack() as stack:
+        db, page_size = scratch_index(stack, args.work_dir, args.max_index_mib)
+        responses = Responses(db) if args.server_log or args.manifest else None
+        pairs = Pairs(db, responses)
+        if args.manifest:
+            source = verify_manifest(args.manifest, args.manifest_sha256, pairs)
+        else:
+            key = read_key(args.key_file)
+            with private_file(args.journal) as stream:
+                sequence, previous = verify(stream, key, args.anchor, pairs)
+            if not sequence:
+                raise ValueError("empty journal")
+            source = dict(checkpoint=checkpoint(sequence, previous))
+        summary = pairs.summary()
+        if args.manifest:
+            summary["duplicate_responses"] = responses.duplicates["journal"]
+        failed = any(value for field, value in summary.items() if field != "matched")
+        if args.server_log:
+            for path in args.server_log:
+                responses.load_server(path)
+            comparison = responses.summary()
+            summary["responses"] = comparison
+            failed |= any(value for field, value in comparison.items() if field != "identical")
+        summary["index_bytes"] = db.execute("PRAGMA page_count").fetchone()[0] * page_size
+        print(json.dumps(dict(**source, **summary)))
+        if failed:
+            raise ValueError("unpaired or inconsistent audit records")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("journal", type=Path)
-    parser.add_argument("--key-file", type=Path, required=True)
+    parser.add_argument("journal", type=Path, nargs="?")
+    parser.add_argument("--manifest", type=Path, help="ordered list of closed journals for reconciliation")
+    parser.add_argument("--manifest-sha256", help="trusted SHA-256 of the exact manifest bytes")
+    parser.add_argument("--key-file", type=Path)
     parser.add_argument("--anchor", help="previous trusted sequence:tag")
     parser.add_argument("--socket", type=Path, help="collect after verification (default: verify only)")
     parser.add_argument("--ack", action="store_true", help="use stream receipts after fsync")
@@ -300,6 +385,11 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="parent directory for a private reconciliation index")
     parser.add_argument("--max-index-mib", type=int, help="limit the SQLite comparison index in MiB")
     args = parser.parse_args()
+    if args.manifest:
+        if not args.reconcile or not args.manifest_sha256 or args.journal or args.key_file or args.anchor is not None:
+            parser.error("--manifest requires --manifest-sha256 and --reconcile without single journal arguments")
+    elif args.manifest_sha256 is not None or not args.journal or not args.key_file:
+        parser.error("supply a journal and --key-file or use --manifest with --manifest-sha256")
     if (args.work_dir is not None or args.max_index_mib is not None) and not args.reconcile:
         parser.error("work directory and index limit require --reconcile")
     if args.max_index_mib is not None and not 1 <= args.max_index_mib <= 1048576:
@@ -311,30 +401,11 @@ def main():
     if args.reconcile and args.socket:
         parser.error("--reconcile requires a stopped journal or copy")
     os.umask(0o077)
-    info = args.key_file.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size != 32:
-        raise ValueError("expected private regular 32-byte key file")
-    key = args.key_file.read_bytes()
-    if len(key) != 32 or not any(key):
-        raise ValueError("invalid audit key")
-    flags = os.O_RDWR | os.O_APPEND if args.socket else os.O_RDONLY
-    if args.socket and not args.anchor:
-        flags |= os.O_CREAT
-    fd = os.open(args.journal, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "a+b" if args.socket else "rb") as stream, ExitStack() as stack:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-            raise ValueError("journal must be a private regular file")
-        fcntl.flock(fd, (fcntl.LOCK_EX if args.socket else fcntl.LOCK_SH) | fcntl.LOCK_NB)
-        stream.seek(0)
-        responses = None
-        pairs = None
-        if args.reconcile:
-            db, page_size = scratch_index(stack, args.work_dir, args.max_index_mib)
-            if args.server_log:
-                responses = Responses(db)
-            pairs = Pairs(db, responses)
-        sequence, previous = verify(stream, key, args.anchor, pairs)
+    if args.reconcile:
+        return reconcile(args)
+    key = read_key(args.key_file)
+    with private_file(args.journal, append=bool(args.socket), create=args.socket and not args.anchor) as stream:
+        sequence, previous = verify(stream, key, args.anchor)
         if args.socket:
             if args.ack:
                 directory = os.open(args.journal.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -344,21 +415,7 @@ def main():
                     os.close(directory)
             collect(args.socket, stream, key, sequence, previous, args.ack)
         elif sequence:
-            if pairs is None:
-                print(checkpoint(sequence, previous))
-            else:
-                summary = pairs.summary()
-                failed = any(value for field, value in summary.items() if field != "matched")
-                if responses is not None:
-                    for path in args.server_log:
-                        responses.load_server(path)
-                    comparison = responses.summary()
-                    summary["responses"] = comparison
-                    failed |= any(value for field, value in comparison.items() if field != "identical")
-                summary["index_bytes"] = db.execute("PRAGMA page_count").fetchone()[0] * page_size
-                print(json.dumps(dict(checkpoint=checkpoint(sequence, previous), **summary)))
-                if failed:
-                    raise ValueError("unpaired or inconsistent audit records")
+            print(checkpoint(sequence, previous))
         else:
             raise ValueError("empty journal")
 
