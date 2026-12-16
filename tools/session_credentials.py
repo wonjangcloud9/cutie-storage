@@ -30,6 +30,8 @@ def issue(args):
             or url.path not in ("", "/") or url.query or url.fragment or url.port == 0
             or not args.ca_file.is_file() or not 900 <= args.duration <= 129600):
         raise ValueError
+    if args.role_arn is None and (args.external_id_file or args.role_session_name is not None):
+        raise ValueError
     session = get_session()
     session.set_config_variable("config_file", os.devnull)
     session.set_config_variable("credentials_file", os.devnull)
@@ -39,7 +41,14 @@ def issue(args):
         config=Config(signature_version="v4", proxies={}, connect_timeout=5,
                       read_timeout=10, retries={"max_attempts": 0}),
     )) as client:
-        issued = client.get_session_token(DurationSeconds=args.duration)["Credentials"]
+        if args.role_arn is None:
+            issued = client.get_session_token(DurationSeconds=args.duration)["Credentials"]
+        else:
+            request = dict(RoleArn=args.role_arn, RoleSessionName=args.role_session_name or "cutie-process",
+                           DurationSeconds=args.duration)
+            if args.external_id_file:
+                request["ExternalId"] = private_secret(args.external_id_file)
+            issued = client.assume_role(**request)["Credentials"]
     if issued["Expiration"] <= datetime.now(timezone.utc):
         raise ValueError
     result = {field: issued[field] for field in ("AccessKeyId", "SecretAccessKey", "SessionToken")}
@@ -54,6 +63,9 @@ if __name__ == "__main__":
     parser.add_argument("--secret-file", type=Path, required=True)
     parser.add_argument("--duration", type=int, default=3600)
     parser.add_argument("--region", default="us-east-1")
+    parser.add_argument("--role-arn")
+    parser.add_argument("--role-session-name")
+    parser.add_argument("--external-id-file", type=Path)
     options = parser.parse_args()
     try:
         if sys.stdout.isatty():

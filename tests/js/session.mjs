@@ -6,7 +6,12 @@ import assert from "node:assert/strict";
 
 const config = { endpoint: process.argv[2], region: "us-east-1", maxAttempts: 1 };
 const parent = new STS({ ...config, credentials: { accessKeyId: "issuer", secretAccessKey: readFileSync(0, "utf8") } });
-const { Credentials } = await parent.getSessionToken({ DurationSeconds: 900 });
+const delegated = process.argv[3] === "AssumeRole";
+const request = { RoleArn: "arn:aws:iam::123456789012:role/Archive", RoleSessionName: "client+job", DurationSeconds: 900 };
+if (delegated) await assert.rejects(parent.assumeRole(request), { name: "AccessDenied" });
+const { Credentials } = delegated
+  ? await parent.assumeRole({ ...request, ExternalId: "team+one:local/1" })
+  : await parent.getSessionToken({ DurationSeconds: 900 });
 assert.ok(Credentials.Expiration > new Date());
 const credentials = {
   accessKeyId: Credentials.AccessKeyId,
@@ -14,7 +19,9 @@ const credentials = {
   sessionToken: Credentials.SessionToken,
 };
 const session = new STS({ ...config, credentials });
-assert.equal((await session.getCallerIdentity({})).Account, "123456789012");
+const identity = await session.getCallerIdentity({});
+assert.equal(identity.Account, "123456789012");
+if (delegated) assert.equal(identity.Arn, "arn:aws:sts::123456789012:assumed-role/Archive/client+job");
 const s3 = new S3({ ...config, credentials, forcePathStyle: true });
 const obj = { Bucket: "archive", Key: "issued" };
 await s3.putObject({ ...obj, Body: "temporary" });

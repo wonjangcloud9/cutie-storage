@@ -24,7 +24,7 @@ def fixture(role):
                               secret_file=str(root / name), buckets=["reports"]))
         (root / "profile.json").write_text(json.dumps(dict(
             certificate=str(root / "cert"), private_key=str(root / "private"),
-            db_key_file=str(root / "key"), hybrid_only=True, protected_buckets=[], users=users)))
+            db_key_file=str(root / "key"), hybrid_only=True, protected_buckets=[], **workload_sessions.bindings(users))))
         yield root
 
 

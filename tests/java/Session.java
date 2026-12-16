@@ -8,6 +8,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.*;
 
 class Session {
     public static void main(String[] args) throws Exception {
@@ -16,14 +17,31 @@ class Session {
         var issuer = StaticCredentialsProvider.create(AwsBasicCredentials.create("issuer", password));
         try (var sts = StsClient.builder().endpointOverride(endpoint).region(Region.US_EAST_1)
                     .credentialsProvider(issuer).build()) {
-            var bundle = sts.getSessionToken(r -> r.durationSeconds(900)).credentials();
+            boolean delegated = args[1].equals("AssumeRole");
+            Credentials bundle;
+            if (delegated) {
+                var request = AssumeRoleRequest.builder().roleArn("arn:aws:iam::123456789012:role/Archive")
+                        .roleSessionName("client+job").durationSeconds(900);
+                try {
+                    sts.assumeRole(request.build());
+                    throw new AssertionError("missing external id");
+                } catch (StsException e) {
+                    if (!"AccessDenied".equals(e.awsErrorDetails().errorCode())) throw e;
+                }
+                bundle = sts.assumeRole(request.externalId("team+one:local/1").build()).credentials();
+            } else {
+                bundle = sts.getSessionToken(r -> r.durationSeconds(900)).credentials();
+            }
             var credentials = StaticCredentialsProvider.create(AwsSessionCredentials.create(
                 bundle.accessKeyId(), bundle.secretAccessKey(), bundle.sessionToken()));
             try (var child = StsClient.builder().endpointOverride(endpoint).region(Region.US_EAST_1)
                         .credentialsProvider(credentials).build();
                  var s3 = S3Client.builder().endpointOverride(endpoint).region(Region.US_EAST_1)
                         .forcePathStyle(true).credentialsProvider(credentials).build()) {
-                if (!"123456789012".equals(child.getCallerIdentity().account())) throw new AssertionError("account");
+                var identity = child.getCallerIdentity();
+                if (delegated && !"arn:aws:sts::123456789012:assumed-role/Archive/client+job".equals(identity.arn()))
+                    throw new AssertionError("role arn");
+                if (!"123456789012".equals(identity.account())) throw new AssertionError("account");
                 s3.putObject(r -> r.bucket("archive").key("issued"), RequestBody.fromString("temporary"));
                 if (!"temporary".equals(s3.getObjectAsBytes(r -> r.bucket("archive").key("issued")).asUtf8String()))
                     throw new AssertionError("session object");

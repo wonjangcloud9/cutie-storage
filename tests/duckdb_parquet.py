@@ -48,6 +48,6 @@ with fixture("writer") as root:
     events = audit(root)
     assert events and all(e["tls_group"] == "X25519MLKEM768" and e["status"] != 403 for e in events)
     calls = [(e["request"]["actor"], e["request"]["operation"], e["status"]) for e in events]
-    assert calls.count(("writer", "CompleteMultipartUpload", 200)) == 2
-    assert ("reader", "ListObjectsV2", 200) in calls and ("reader", "GetObject", 206) in calls
+    assert calls.count((workload_sessions.actor("writer"), "CompleteMultipartUpload", 200)) == 2
+    assert (workload_sessions.actor("reader"), "ListObjectsV2", 200) in calls and (workload_sessions.actor("reader"), "GetObject", 206) in calls
     print("DuckDB multipart Parquet export, restored partition scan and one million rows passed")

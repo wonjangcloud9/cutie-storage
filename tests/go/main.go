@@ -316,8 +316,8 @@ func main() {
 		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: secret}, nil
 		}))))
-	if len(os.Args) == 4 && os.Args[3] == "session" {
-		sessionTest(ctx, cfg, os.Args[1], secret)
+	if len(os.Args) == 4 && (os.Args[3] == "GetSessionToken" || os.Args[3] == "AssumeRole") {
+		sessionTest(ctx, cfg, os.Args[1], secret, os.Args[3])
 		return
 	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {

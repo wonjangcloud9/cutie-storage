@@ -127,7 +127,7 @@ def check(concurrent):
         events = audit(root)
         assert events and all(e["tls_group"] == "X25519MLKEM768" and e["status"] != 403 for e in events)
         deletes = [e for e in events if e["request"]["operation"] == "DeleteObjects"]
-        assert deletes and all(e["request"]["actor"] == "object_manager" and e["status"] == 200
+        assert deletes and all(e["request"]["actor"] == workload_sessions.actor("object_manager") and e["status"] == 200
                                and e["result"]["delete_count"] > 0 and e["result"]["delete_errors"] == 0 for e in deletes)
         if concurrent:
             print("Two processes committed from one initial snapshot, restored rows", len(current))

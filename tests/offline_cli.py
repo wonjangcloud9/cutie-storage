@@ -255,10 +255,15 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     extra = []
     if options.session:
         issuer_secret = secrets.token_hex(32)
-        extra.append(("reader", issuer_secret.encode()))
+        delegate_secret = secrets.token_hex(32)
+        extra.extend([("reader", issuer_secret.encode()), ("delegate", delegate_secret.encode())])
         profile["bucket_owner_id"] = "123456789012"
         profile["users"] = [dict(name="reader", access_key="reader", secret_file="/data/reader",
-                                 role="reader", buckets=["archive"], session_tokens=True)]
+                                 role="reader", buckets=["archive"], session_tokens=True),
+                            dict(name="delegate", access_key="delegate", secret_file="/data/delegate",
+                                 role="issuer", buckets=[])]
+        profile["assume_roles"] = [dict(name="Read", role="reader", buckets=["archive"],
+                                        trusted_access_keys=["delegate"])]
     if options.restore_point:
         point = host_snapshot(root, db_key)
         extra.append(("cutie.db", (root / "isolated" / "cutie.db").read_bytes()))
@@ -422,21 +427,33 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         aws("s3", "cp", "s3://archive/large", "s3://archive/copy")
         aws("s3", "sync", "s3://archive/", "/client/output")
         if options.session:
-            parent = dict(AWS_ACCESS_KEY_ID="reader", AWS_SECRET_ACCESS_KEY=issuer_secret)
-            issued = json.loads(aws("sts", "get-session-token", "--duration-seconds", "900",
-                                    credentials=parent))["Credentials"]
-            temporary = dict(AWS_ACCESS_KEY_ID=issued["AccessKeyId"],
-                             AWS_SECRET_ACCESS_KEY=issued["SecretAccessKey"],
-                             AWS_SESSION_TOKEN=issued["SessionToken"])
-
-            def reader(*args):
-                return aws(*args, credentials=temporary)
-
-            assert json.loads(reader("sts", "get-caller-identity"))["UserId"] == "reader"
             item = ["--bucket", "archive", "--key", "small"]
-            reader("s3api", "get-object", *item, "/client/temporary")
-            assert (shared / "temporary").read_bytes() == b"123456789"
-            require_denial(reader, ["s3api", "delete-object", *item])
+            materials = [issuer_secret, delegate_secret]
+            for key, password, action in (("reader", issuer_secret, "get-session-token"),
+                                           ("delegate", delegate_secret, "assume-role")):
+                parent = dict(AWS_ACCESS_KEY_ID=key, AWS_SECRET_ACCESS_KEY=password)
+                role_args = []
+                if key == "delegate":
+                    require_denial(lambda *args: aws(*args, credentials=parent), ["s3api", "head-object", *item])
+                    role_args = ["--role-arn", "arn:aws:iam::123456789012:role/Read", "--role-session-name", "local"]
+                issued = json.loads(aws("sts", action, "--duration-seconds", "900", *role_args,
+                                        credentials=parent))["Credentials"]
+                temporary = dict(AWS_ACCESS_KEY_ID=issued["AccessKeyId"],
+                                 AWS_SECRET_ACCESS_KEY=issued["SecretAccessKey"],
+                                 AWS_SESSION_TOKEN=issued["SessionToken"])
+                materials.extend(temporary.values())
+
+                def reader(*args):
+                    return aws(*args, credentials=temporary)
+
+                identity = json.loads(reader("sts", "get-caller-identity"))
+                if key == "delegate":
+                    assert identity["Arn"] == "arn:aws:sts::123456789012:assumed-role/Read/local"
+                else:
+                    assert identity["UserId"] == "reader"
+                reader("s3api", "get-object", *item, "/client/" + key)
+                assert (shared / key).read_bytes() == b"123456789"
+                require_denial(reader, ["s3api", "delete-object", *item])
         for key in ("small", "large", "copy"):
             assert (shared / "output" / key).read_bytes() == (
                 source / ("large" if key == "copy" else key)
@@ -501,13 +518,19 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures
         print("Encrypted upgrade preserved the previous tag policy, held object and pending upload")
     if options.session:
-        assert all(value not in line for line in lines for value in [issuer_secret, *temporary.values()])
-        session_events = [e for e in events if e["request"]["actor"] == "reader"]
-        assert [(e["request"]["operation"], e["status"]) for e in session_events] == [
-            ("GetSessionToken", 200), ("GetCallerIdentity", 200), ("GetObject", 200), ("DeleteObject", 403)]
-        fingerprint = session_events[0]["result"]["issued_access_key_sha256"]
-        assert all(e["request"]["access_key_sha256"] == fingerprint for e in session_events[1:])
-        print("Offline STS session, reader access, denied deletion and audit correlation passed")
+        assert all(value not in line for line in lines for value in materials)
+        for actor, method in (("reader", "GetSessionToken"), ("delegate", "AssumeRole")):
+            role = "assumed-role/123456789012/Read/delegate" if method == "AssumeRole" else actor
+            session_events = [e for e in events if e["request"]["actor"] in (actor, role)]
+            if role != actor:
+                denial = session_events.pop(0)
+                assert denial["request"]["operation"] == "HeadObject" and denial["status"] == 403
+            assert [(e["request"]["operation"], e["status"]) for e in session_events] == [
+                (method, 200), ("GetCallerIdentity", 200), ("GetObject", 200), ("DeleteObject", 403)]
+            fingerprint = session_events[0]["result"]["issued_access_key_sha256"]
+            assert all(e["request"]["access_key_sha256"] == fingerprint and e["request"]["actor"] == role
+                       for e in session_events[1:])
+        print("Offline STS session and role, reader access, denied deletion and audit correlation passed")
     reads = [e["status"] for e in events if e["request"]["operation"] == "GetPart"]
     expected = [200, 206]
     if options.copy_part:

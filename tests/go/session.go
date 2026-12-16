@@ -11,19 +11,32 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/aws-sdk-go-v2/service/sts/types"
 	"github.com/aws/smithy-go"
 )
 
-func sessionTest(ctx context.Context, cfg aws.Config, endpoint, password string) {
+func sessionTest(ctx context.Context, cfg aws.Config, endpoint, password, action string) {
 	cfg.BaseEndpoint = aws.String(endpoint)
 	cfg.Credentials = credentials.NewStaticCredentialsProvider("issuer", password, "")
-	bundle := must(sts.NewFromConfig(cfg).GetSessionToken(ctx, &sts.GetSessionTokenInput{
-		DurationSeconds: aws.Int32(900),
-	})).Credentials
+	var bundle *types.Credentials
+	stsClient := sts.NewFromConfig(cfg)
+	if action == "AssumeRole" {
+		req := &sts.AssumeRoleInput{RoleArn: aws.String("arn:aws:iam::123456789012:role/Archive"), RoleSessionName: aws.String("client+job"), DurationSeconds: aws.Int32(900)}
+		_, err := stsClient.AssumeRole(ctx, req)
+		var api smithy.APIError
+		require(errors.As(err, &api) && api.ErrorCode() == "AccessDenied", "external id required")
+		req.ExternalId = aws.String("team+one:local/1")
+		bundle = must(stsClient.AssumeRole(ctx, req)).Credentials
+	} else {
+		bundle = must(stsClient.GetSessionToken(ctx, &sts.GetSessionTokenInput{DurationSeconds: aws.Int32(900)})).Credentials
+	}
 	cfg.Credentials = credentials.NewStaticCredentialsProvider(aws.ToString(bundle.AccessKeyId),
 		aws.ToString(bundle.SecretAccessKey), aws.ToString(bundle.SessionToken))
 	identity := must(sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{}))
 	require(aws.ToString(identity.Account) == "123456789012", "session identity")
+	if action == "AssumeRole" {
+		require(aws.ToString(identity.Arn) == "arn:aws:sts::123456789012:assumed-role/Archive/client+job", "role arn")
+	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })
 	bucket, key := aws.String("archive"), aws.String("issued")
 	data := []byte("temporary")

@@ -28,9 +28,9 @@ with tempfile.TemporaryDirectory() as folder:
     hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
     (root / "profile.json").write_text(json.dumps(dict(certificate=str(root / "cert"),
         private_key=str(root / "private"), db_key_file=str(root / "key"),
-        hybrid_only=hybrid or workload_sessions.enabled, protected_buckets=[], users=[
+        hybrid_only=hybrid or workload_sessions.enabled, protected_buckets=[], **workload_sessions.bindings([
             dict(name="agent", access_key="agent", role="backup", session_tokens=workload_sessions.enabled, buckets=["archive"],
-                 secret_file=str(root / "agent"))])))
+                 secret_file=str(root / "agent"))]))))
     env = dict(PATH=os.environ["PATH"], HOME=str(root), AWS_DEFAULT_REGION="us-east-1",
                AWS_EC2_METADATA_DISABLED="true", RESTIC_PASSWORD=secrets.token_hex(32))
     source = root / "source"

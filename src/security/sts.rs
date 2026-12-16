@@ -18,8 +18,37 @@ const PER_KEY: usize = 64;
 const TOTAL: usize = 4096;
 pub(crate) const MAX_BODY: usize = 4096;
 
+// STS clients expect an AWS Query envelope, even for signature failures.
+// Never echo an untrusted parameter or a credential in an error.
+pub(crate) fn query_response(mut response: hyper::Response<Body>) -> hyper::Response<Body> {
+    use hyper::header::{self, HeaderValue};
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if response.status().is_success() {
+        return response;
+    }
+    let (kind, code) = match response.status().as_u16() {
+        400 | 413 => ("Sender", "ValidationError"),
+        401 | 403 => ("Sender", "AccessDenied"),
+        501 => ("Sender", "InvalidAction"),
+        503 => ("Receiver", "ServiceUnavailable"),
+        _ => ("Receiver", "InternalFailure"),
+    };
+    let xml = format!(
+        r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>{kind}</Type><Code>{code}</Code><Message>Request failed.</Message></Error></ErrorResponse>"#
+    );
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+    *response.body_mut() = Body::from(xml);
+    response
+}
+
 struct Session {
     parent: String,
+    assumed: Option<roles::Identity>,
     secret: SecretKey,
     token: [u8; 32],
     deadline: expiry::Deadline,
@@ -63,9 +92,9 @@ pub(crate) fn build(auth: SimpleAuth, policy: Option<&Policy>) -> (Keys, Option<
         permanent: Arc::new(auth),
         sessions: policy.map(|p| p.sessions.clone()).unwrap_or_default(),
     };
-    let Some(p) =
-        policy.filter(|p| p.archive.is_none() && p.users.values().any(|u| u.session_tokens))
-    else {
+    let Some(p) = policy.filter(|p| {
+        p.archive.is_none() && (!p.roles.is_empty() || p.users.values().any(|u| u.session_tokens))
+    }) else {
         return (keys, None);
     };
     let mut builder = S3ServiceBuilder::new(Endpoint(p.clone()));
@@ -137,14 +166,22 @@ impl Policy {
         if !bool::from(session.token.ct_eq(&supplied)) || !session.deadline.active() {
             return Err(s3_error!(AccessDenied));
         }
-        let parent = self
-            .users
-            .get(&session.parent)
-            .ok_or_else(|| s3_error!(AccessDenied))?;
-        Ok(Some(parent))
+        let subject = match &session.assumed {
+            Some(identity) => self
+                .roles
+                .get(&identity.role)
+                .and_then(|r| r.subject(&session.parent)),
+            None => self.users.get(&session.parent),
+        };
+        Ok(Some(subject.ok_or_else(|| s3_error!(AccessDenied))?))
     }
 
-    fn issue(&self, user: &User, seconds: u64) -> S3Result<String> {
+    fn issue(
+        &self,
+        user: &User,
+        seconds: u64,
+        assumed: Option<roles::Identity>,
+    ) -> S3Result<String> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let end = user
             .expires_at_unix
@@ -205,6 +242,7 @@ impl Policy {
             id,
             Session {
                 parent: user.access_key.clone(),
+                assumed,
                 secret,
                 token: Sha256::digest(value.as_bytes()).into(),
                 deadline,
@@ -218,6 +256,7 @@ impl Policy {
 struct Query {
     action: &'static str,
     duration: u64,
+    role: Option<roles::Request>,
 }
 
 fn parse(body: &[u8]) -> S3Result<Query> {
@@ -229,27 +268,38 @@ fn parse(body: &[u8]) -> S3Result<Query> {
         let (name, value) = field
             .split_once('=')
             .ok_or_else(|| s3_error!(InvalidArgument))?;
-        if !matches!(name, "Version" | "Action" | "DurationSeconds")
-            || fields.insert(name, value).is_some()
-        {
+        if fields.insert(name, value).is_some() {
             return Err(s3_error!(InvalidArgument));
         }
     }
-    if fields.get("Version") != Some(&"2011-06-15") {
+    if fields.remove("Version") != Some("2011-06-15") {
         return Err(s3_error!(InvalidArgument));
     }
-    let action = match fields.get("Action").copied() {
-        Some("GetSessionToken") => "GetSessionToken",
-        Some("GetCallerIdentity") if !fields.contains_key("DurationSeconds") => "GetCallerIdentity",
+    let (action, default_duration, role) = match fields.remove("Action") {
+        Some("GetSessionToken") => ("GetSessionToken", "43200", None),
+        Some("AssumeRole") => (
+            "AssumeRole",
+            "3600",
+            Some(roles::Request::parse(&mut fields)?),
+        ),
+        Some("GetCallerIdentity") if fields.is_empty() => ("GetCallerIdentity", "3600", None),
         _ => return Err(s3_error!(NotImplemented)),
     };
-    let duration = fields.get("DurationSeconds").unwrap_or(&"43200");
+    let duration = fields.remove("DurationSeconds").unwrap_or(default_duration);
+    // Unknown parameters could narrow delegated permissions. Never ignore them.
+    if !fields.is_empty() {
+        return Err(s3_error!(InvalidArgument));
+    }
     let duration = duration
         .parse::<u64>()
         .ok()
         .filter(|n| (900..=129600).contains(n) && duration.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| s3_error!(InvalidArgument))?;
-    Ok(Query { action, duration })
+    Ok(Query {
+        action,
+        duration,
+        role,
+    })
 }
 
 #[async_trait::async_trait]
@@ -297,17 +347,27 @@ impl S3Route for Endpoint {
             .ok_or_else(|| s3_error!(AccessDenied))?
             .access_key;
         let user = self.0.resolve(key, &req.headers, &req.uri)?;
-        let event = serde_json::json!({"actor":user.map(|u|u.name.as_str()),"operation":query.action,
+        let mut event = serde_json::json!({"actor":user.map(|u|u.name.as_str()),"operation":query.action,
             "access_key_sha256":format!("{:x}",Sha256::digest(key.as_bytes()))});
+        if let Some(role) = &query.role {
+            event["role_arn_sha256"] = format!("{:x}", Sha256::digest(&role.arn)).into();
+            event["role_session_sha256"] = format!("{:x}", Sha256::digest(&role.session)).into();
+        }
         crate::audit::CURRENT
             .with(|ctx| ctx.authenticated(event))
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
-        let user = user
-            .filter(|u| u.session_tokens)
-            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let user = user.ok_or_else(|| s3_error!(AccessDenied))?;
         user.check_deadline()?;
-        if query.action == "GetSessionToken" && key != &user.access_key {
+        let permanent = key == &user.access_key;
+        let issuer = matches!(user.role, Role::Issuer);
+        let allowed = match query.action {
+            "AssumeRole" => permanent && issuer,
+            "GetSessionToken" => permanent && user.session_tokens,
+            "GetCallerIdentity" => !permanent || issuer || user.session_tokens,
+            _ => false,
+        };
+        if !allowed {
             return Err(s3_error!(AccessDenied));
         }
         req.extensions.insert(query);
@@ -330,25 +390,49 @@ impl S3Route for Endpoint {
             .ok_or_else(|| s3_error!(AccessDenied))?;
         user.check_deadline()?;
         let action = query.action;
-        let content = if action == "GetSessionToken" {
-            self.0.issue(user, query.duration)?
+        let content = if let Some(role) = &query.role {
+            let binding = self
+                .0
+                .roles
+                .get(&role.arn)
+                .ok_or_else(|| s3_error!(AccessDenied))?;
+            let identity = binding.assume(role, key, query.duration)?;
+            let descriptor = format!(
+                "<AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>",
+                identity.user_id, identity.arn
+            );
+            let credentials = self.0.issue(user, query.duration, Some(identity))?;
+            format!("{credentials}{descriptor}")
+        } else if action == "GetSessionToken" {
+            self.0.issue(user, query.duration, None)?
         } else {
             let account = self
                 .0
                 .bucket_owner_id
                 .as_ref()
                 .ok_or_else(|| s3_error!(NotImplemented))?;
-            let name = &user.name;
-            if name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
-            {
-                return Err(s3_error!(NotImplemented));
-            }
-            format!(
-                "<UserId>{name}</UserId><Account>{account}</Account><Arn>arn:aws:iam::{account}:user/{name}</Arn>"
-            )
+            let assumed = self
+                .0
+                .sessions
+                .0
+                .lock()
+                .map_err(|_| s3_error!(ServiceUnavailable))?
+                .get(key)
+                .and_then(|s| s.assumed.clone());
+            let (id, arn) = if let Some(identity) = assumed {
+                (identity.user_id, identity.arn)
+            } else {
+                let name = &user.name;
+                if name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
+                {
+                    return Err(s3_error!(NotImplemented));
+                }
+                (name.clone(), format!("arn:aws:iam::{account}:user/{name}"))
+            };
+            format!("<UserId>{id}</UserId><Account>{account}</Account><Arn>{arn}</Arn>")
         };
         let body = format!(
             r#"<{action}Response xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><{action}Result>{content}</{action}Result></{action}Response>"#
@@ -357,10 +441,6 @@ impl S3Route for Endpoint {
         out.headers.insert(
             "content-type",
             hyper::header::HeaderValue::from_static("text/xml"),
-        );
-        out.headers.insert(
-            "cache-control",
-            hyper::header::HeaderValue::from_static("no-store"),
         );
         Ok(out)
     }

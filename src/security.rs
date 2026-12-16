@@ -1,4 +1,5 @@
 mod expiry;
+mod roles;
 pub(crate) mod sts;
 pub use expiry::MetricsTokens;
 mod compare;
@@ -59,6 +60,8 @@ pub struct Profile {
     db_key_command: Option<Vec<String>>,
     db_key_timeout_seconds: Option<u64>,
     users: Vec<User>,
+    #[serde(default)]
+    assume_roles: Vec<roles::Grant>,
     protected_buckets: HashSet<String>,
 }
 
@@ -79,6 +82,7 @@ struct User {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Role {
+    Issuer,
     Reader,
     Writer,
     Backup,
@@ -104,12 +108,14 @@ pub struct Policy {
     bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
     sessions: sts::Sessions,
+    roles: Arc<roles::Bindings>,
     protected: HashSet<String>,
 }
 
 impl Policy {
     pub fn shared(&self, bucket: &str) -> bool {
         self.users.values().any(|u| u.buckets.contains(bucket))
+            || self.roles.values().any(|r| r.shared(bucket))
     }
 }
 
@@ -196,17 +202,7 @@ impl Profile {
             }
             _ => return Err("specify one database key file or absolute provider command".into()),
         }
-        if bytes.iter().all(|b| *b == 0) {
-            return Err("database key must be 32 random binary bytes".into());
-        }
-        use std::fmt::Write;
-        let mut raw = Zeroizing::new(String::with_capacity(67));
-        raw.push_str("x'");
-        for byte in bytes.iter() {
-            write!(raw, "{byte:02x}")?;
-        }
-        raw.push('\'');
-        Ok(Arc::new(raw))
+        sqlcipher_key(&bytes)
     }
 
     pub fn tls(&self) -> Result<TlsAcceptor, Error> {
@@ -247,10 +243,16 @@ impl Profile {
         for user in self.users {
             let secret = Zeroizing::new(fs::read_to_string(&user.secret_file)?);
             let secret = secret.trim_end_matches(['\r', '\n']);
+            let valid_scope = if matches!(user.role, Role::Issuer) {
+                user.buckets.is_empty() && !user.session_tokens
+            } else {
+                !user.buckets.is_empty()
+            };
             if !super::valid_credentials(&user.access_key, secret)
                 || user.name.trim().is_empty()
                 || user.name == "admin"
-                || user.buckets.is_empty()
+                || user.name.starts_with("assumed-role/")
+                || !valid_scope
                 || auth
                     .register(user.access_key.clone(), secret.to_owned().into())
                     .is_some()
@@ -259,7 +261,13 @@ impl Profile {
             }
             users.insert(user.access_key.clone(), user);
         }
+        let roles = Arc::new(roles::compile(
+            self.assume_roles,
+            self.bucket_owner_id.as_deref(),
+            &users,
+        )?);
         Ok(Policy {
+            roles,
             sessions: sts::Sessions::default(),
             archive,
             admin,
@@ -639,6 +647,20 @@ impl Policy {
     }
 }
 
+pub(crate) fn sqlcipher_key(bytes: &[u8; 32]) -> Result<DbKey, Error> {
+    if bytes.iter().all(|b| *b == 0) {
+        return Err("database key must be 32 random binary bytes".into());
+    }
+    use std::fmt::Write;
+    let mut raw = Zeroizing::new(String::with_capacity(67));
+    raw.push_str("x'");
+    for byte in bytes.iter() {
+        write!(raw, "{byte:02x}")?;
+    }
+    raw.push('\'');
+    Ok(Arc::new(raw))
+}
+
 pub fn unlock(db: &rusqlite::Connection, key: Option<&DbKey>) -> rusqlite::Result<()> {
     if let Some(key) = key {
         db.pragma_update(None, "key", key.as_str())?;
@@ -901,6 +923,6 @@ pub(crate) async fn authorize_route(
         Role::Writer | Role::Backup | Role::ObjectManager => {
             Ok(PartAccess::Writer(user.name.clone()))
         }
-        Role::EventConsumer => Err(s3_error!(AccessDenied)),
+        Role::EventConsumer | Role::Issuer => Err(s3_error!(AccessDenied)),
     }
 }

@@ -584,7 +584,7 @@ async fn run(
                         {
                             req.body_mut()
                                 .set_limit(Some(security::sts::MAX_BODY as u64));
-                            return sts.call(req).await;
+                            return sts.call(req).await.map(security::sts::query_response);
                         }
                         let probe = db.probe();
                         if let Some(tracker) = &probe {

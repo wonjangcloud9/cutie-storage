@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as folder:
                           role="backup", buckets=["archive"], session_tokens=True))
     (root / "profile.json").write_text(json.dumps(dict(
         certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"),
-        hybrid_only=True, users=users, protected_buckets=[])))
+        hybrid_only=True, **workload_sessions.bindings(users), protected_buckets=[])))
     src = root / "source"
     src.mkdir()
     (src / "note 한글+.txt").touch()

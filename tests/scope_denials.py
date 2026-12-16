@@ -15,6 +15,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from local_store import test_certificate
+import workload_sessions
 from recovery import server
 
 
@@ -36,39 +37,41 @@ POSSIBLE = {
 
 
 def check(names, runner=None):
-    modes = [False, True] if os.getenv("CUTIE_SESSION_MATRIX") == "1" else [False]
-    for temporary in modes:
-        check_identity(names, runner, temporary)
+    modes = [None, "GetSessionToken", "AssumeRole"] if os.getenv("CUTIE_SESSION_MATRIX") == "1" else [None]
+    for method in modes:
+        check_identity(names, runner, method)
 
 
-def check_identity(names, runner, temporary):
-    exercise(names, runner, temporary)
+def check_identity(names, runner, method):
+    exercise(names, runner, method)
     if runner is None or os.getenv("CUTIE_ROLE_MATRIX") == "1":
         for role, possible in POSSIBLE.items():
             forbidden = [name for name in names if name not in possible and name not in ("ListBuckets", "CreateBucket")]
             if forbidden:
-                exercise(forbidden, runner, temporary, role)
+                exercise(forbidden, runner, method, role)
 
 
-def exercise(names, runner, temporary, role=None):
+def exercise(names, runner, method, role=None):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         test_certificate(root / "cert", root / "private")
         (root / "key").write_bytes(os.urandom(32))
         password = secrets.token_hex(32)
         (root / "manager").write_text(password)
-        identity = dict(session_tokens=temporary, name="limited", access_key="manager", role=role or "object_manager",
+        identity = dict(session_tokens=bool(method), name="limited", access_key="manager", role=role or "object_manager",
                         buckets=["allowed", "restricted"] if role else ["allowed"], secret_file=str(root / "manager"))
         (root / "profile.json").write_text(json.dumps(dict(certificate=str(root / "cert"),
-            private_key=str(root / "private"), db_key_file=str(root / "key"), users=[identity],
+            private_key=str(root / "private"), db_key_file=str(root / "key"),
+            **workload_sessions.bindings([identity], assume=method == "AssumeRole"),
             hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1", protected_buckets=[])))
         with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (admin, _):
             access, token = "manager", ""
-            if temporary:
+            if method:
                 with closing(boto3.client("sts", endpoint_url=admin.meta.endpoint_url, region_name="us-east-1",
                                   verify=str(root / "cert"), aws_access_key_id=access,
                                   aws_secret_access_key=password)) as sts:
-                    bundle = sts.get_session_token(DurationSeconds=900)["Credentials"]
+                    bundle = (workload_sessions.assume_role(sts, access) if method == "AssumeRole" else
+                              sts.get_session_token(DurationSeconds=900)["Credentials"])
                 access, password, token = bundle["AccessKeyId"], bundle["SecretAccessKey"], bundle["SessionToken"]
             client = boto3.client("s3", endpoint_url=admin.meta.endpoint_url, region_name="us-east-1",
                 verify=str(root / "cert"), aws_access_key_id=access, aws_secret_access_key=password,
@@ -168,9 +171,9 @@ def exercise(names, runner, temporary, role=None):
 
         denied = Counter((canonical(name), 403) for name in names)
         admin_errors = Counter((canonical(name), error[0]) for name, _, _, error in cases)
-        if temporary:
+        if method:
             issued = [e["result"]["issued_access_key_sha256"] for e in records
-                      if (e.get("request") or {}).get("operation") == "GetSessionToken"]
+                      if (e.get("request") or {}).get("operation") == method]
             assert issued == [hashlib.sha256(access.encode()).hexdigest()]
             assert not failures(b"manager")
         for identity, wanted in ((access.encode(), denied), (b"test", admin_errors)):
@@ -180,8 +183,8 @@ def exercise(names, runner, temporary, role=None):
         if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
             assert records and all(e["tls_group"] == "X25519MLKEM768" for e in records)
         scope = f"assigned bucket ({role})" if role else "out-of-scope bucket"
-        if temporary:
-            scope = "temporary " + scope
+        if method:
+            scope = method + " " + scope
         print(f"Verified {scope} denials and admin errors for {len(names)} SDK operations via {len(denied)} server operations")
 
 
