@@ -39,6 +39,21 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           java -version
           .venv/bin/python tests/java_hybrid.py
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Check Go SDK transfers and conditional completion over hybrid TLS
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          test -z "$(gofmt -l tests/go/main.go)"
+          go -C tests/go mod download
+          go -C tests/go mod verify
+          go -C tests/go vet -mod=readonly ./...
+          GOPROXY=off .venv/bin/python tests/go_hybrid.py
       - name: Recover a multipart upload after a full Linux tmpfs
         run: |
           set -eu

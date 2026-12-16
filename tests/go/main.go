@@ -1,0 +1,111 @@
+// Exercise the unmodified Go SDK over the hybrid-only test endpoint.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+func must[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+func require(ok bool, msg string) {
+	if !ok {
+		panic(msg)
+	}
+}
+
+func read(out *s3.GetObjectOutput) []byte {
+	defer out.Body.Close()
+	return must(io.ReadAll(out.Body))
+}
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	roots := x509.NewCertPool()
+	require(roots.AppendCertsFromPEM(must(os.ReadFile(os.Args[2]))), "missing test CA")
+	secret := string(must(io.ReadAll(os.Stdin)))
+	cfg := must(config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"),
+		config.WithHTTPClient(&http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}),
+		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: secret}, nil
+		}))))
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(os.Args[1])
+		o.UsePathStyle = true
+	})
+	bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
+	data := make([]byte, 32<<20)
+	must(rand.Read(data))
+	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
+	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(data)}))
+	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
+	require(aws.ToString(put.ChecksumCRC32) == expected, "default CRC32")
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key,
+		Body: bytes.NewReader([]byte("reject")), ChecksumCRC32: aws.String("AAAAAA=="),
+	})
+	var api smithy.APIError
+	require(errors.As(err, &api) && api.ErrorCode() == "BadDigest", "expected BadDigest")
+	get := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, ChecksumMode: types.ChecksumModeEnabled}))
+	require(aws.ToString(get.ChecksumCRC32) == expected && bytes.Equal(read(get), data), "original data after rejected overwrite")
+	upload := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key,
+		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+	}))
+	parts := []types.CompletedPart{}
+	composite := sha256.New()
+	tail := []byte("end")
+	for i, block := range [][]byte{data, tail} {
+		n := aws.Int32(int32(i + 1))
+		part := must(client.UploadPart(ctx, &s3.UploadPartInput{Bucket: bucket, Key: key, UploadId: upload.UploadId,
+			PartNumber: n, Body: bytes.NewReader(block), ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+		}))
+		digest := sha256.Sum256(block)
+		composite.Write(digest[:])
+		require(aws.ToString(part.ChecksumSHA256) == base64.StdEncoding.EncodeToString(digest[:]), "part digest")
+		parts = append(parts, types.CompletedPart{PartNumber: n, ETag: part.ETag, ChecksumSHA256: part.ChecksumSHA256})
+	}
+	complete := &s3.CompleteMultipartUploadInput{
+		Bucket: bucket, Key: key, UploadId: upload.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}, IfMatch: aws.String(`"stale"`),
+	}
+	_, err = client.CompleteMultipartUpload(ctx, complete)
+	require(errors.As(err, &api) && api.ErrorCode() == "PreconditionFailed", "expected stale ETag rejection")
+	original := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key}))
+	require(aws.ToString(original.ETag) == aws.ToString(put.ETag), "old object replaced")
+	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: key, UploadId: upload.UploadId}))
+	require(len(listed.Parts) == 2, "part inventory after rejected completion")
+	complete.IfMatch = put.ETag
+	must(client.CompleteMultipartUpload(ctx, complete))
+
+	// The SDK skips composite checksum validation. Compare both the digest and the payload.
+	full := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, ChecksumMode: types.ChecksumModeEnabled}))
+	require(aws.ToString(full.ChecksumSHA256) == base64.StdEncoding.EncodeToString(composite.Sum(nil))+"-2", "composite digest")
+	require(bytes.Equal(read(full), append(data, tail...)), "multipart body")
+	partial := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String("bytes=-3")}))
+	require(bytes.Equal(read(partial), tail), "range body")
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
+	must(client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}))
+}

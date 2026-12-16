@@ -15,6 +15,19 @@ npm --prefix tests/js ci --ignore-scripts
 
 스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
 
+## Go SDK 하이브리드 TLS 검사
+
+릴리스 빌드와 Python 환경을 준비한 뒤 Go 1.26에서 실행합니다. 첫 의존성 다운로드에는 인터넷이나 로컬 모듈 프록시가 필요합니다. Go 모듈은 테스트 전용입니다.
+
+```sh
+go -C tests/go mod download
+go -C tests/go mod verify
+go -C tests/go vet -mod=readonly ./...
+GOPROXY=off .venv/bin/python tests/go_hybrid.py
+```
+
+시험용 바이너리와 서버는 각각 임시 디렉터리를 사용합니다. 멀티파트 체크섬 자동 검증을 생략한다는 SDK 경고가 발생할 수 있습니다. [시험 코드](tests/go/main.go)가 합성 체크섬과 실제 본문을 별도로 비교합니다.
+
 ## Java SDK 하이브리드 TLS 검사
 
 SDK CI에서 릴리스 빌드 후 별도 단계로 실행합니다. 로컬에서는 X25519MLKEM768을 지원하는 JDK(검증 환경은 Temurin 25.0.5.1)와 Maven 3.9를 준비하고 `JAVA_HOME`, `java`, `keytool`이 같은 JDK를 가리키는지 확인하세요.

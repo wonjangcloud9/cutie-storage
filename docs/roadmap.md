@@ -617,3 +617,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [Java 시험](../tests/java_hybrid.py)을 기존 SDK CI에 추가했다. 로컬 macOS의 Temurin 25.0.5.1과 AWS SDK for Java 2.61.1에서 동기 API 9개를 호출했다. 하이브리드 전용 TLS와 암호화 DB에서 14개 응답 모두 X25519MLKEM768이었다. 32 MiB 기본 CRC32 PUT, 잘못된 체크섬 거부와 기존 본문 보존, SHA256 멀티파트 완료 및 범위 읽기를 확인했다. 의존성을 받은 뒤 Maven 오프라인 모드로도 재실행했다.
 - [작업 목록](s3.md)에 Java 열을 추가했다. 호출 수는 전체 호환율이 아니다. 비동기 SDK와 CRT, 구형 JDK 및 실제 고객사 인증서 환경은 미검증이다. Maven과 Java 의존성은 시험 전용이다.
 - 분기 평가팀 10곳 기준 RICE 추정에서 Java 하이브리드 전송(1.65)을 완료했다. 실물 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 장비와 시험 자격증명이 필요하다. 다음 로컬 과제는 Go SDK 하이브리드 전송 3 × 2 × 50% ÷ 2 = 1.5, Java 비동기 스트림 전송 2 × 2 × 60% ÷ 2 = 1.2다. 도달과 확신도는 추정치다.
+
+## 2026-12-16 · 보안 23차 검증
+
+[AWS Go SDK 기본 CRC32](https://docs.aws.amazon.com/sdk-for-go/v2/developer-guide/s3-checksums.html), [S3 조건부 완료](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html), [Go SDK 전송 관리자의 체크섬 이슈 #3469](https://github.com/aws/aws-sdk-go-v2/issues/3469)(2026-07-03)와 [SDK의 합성 체크섬 검증 생략 처리](https://github.com/aws/aws-sdk-go-v2/blob/32a04c6505238a92bfca54d93c8f028d7c14759b/service/internal/checksum/middleware_validate_output.go#L120)를 검토했다.
+
+- [Go SDK 기본 클라이언트 시험](security.md#go-sdk-검증-범위)을 추가했다. 로컬 Go 1.26.12와 S3 모듈 v1.119.1에서 직접 구성한 옵션의 기본 CRC32 확인이 실패했다. 표준 설정 로더로 초기화한 뒤 체크섬 알고리즘을 별도 지정하지 않은 32 MiB PUT에서 CRC32가 일치했다. 멀티파트는 SHA256을 명시했다.
+- [작업 목록](s3.md)에 Go 10개 작업을 추가했다. 하이브리드 전용 TLS와 SQLCipher 환경에서 응답 15건 모두 X25519MLKEM768이었다. 잘못된 체크섬으로 인한 400과 오래된 ETag로 인한 412 이후 원본 보존 및 완료 재시도를 확인했다. 모듈 다운로드 후 GOPROXY=off로 재검증했고 공통 서버 시험 환경으로 Java도 재검증했다.
+- 분기 평가팀 10곳 기준 RICE 추정에서 Go SDK 전송(1.5)을 완료했다. 실물 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 환경이 필요하다. 로컬에서는 초기화별 차이를 확인한 Go 전송 관리자 기본 체크섬 3 × 2 × 65% ÷ 2 = 1.95, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2 순으로 검증한다. 팀 수와 확신도는 시장 실측값이 아니다.

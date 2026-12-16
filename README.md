@@ -107,6 +107,8 @@ PutObject와 CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성�
 
 boto3의 HTTPS PutObject와 UploadPart에서 SHA256 트레일러를 포함해 본문 32 MiB까지 확인했습니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 최대 32 MiB + 64 KiB입니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
 
+AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파트 완료를 확인했습니다. [초기화 방식과 합성 체크섬 검증 범위](docs/security.md#go-sdk-검증-범위)를 참고하세요.
+
 AWS SDK for Java 2.61.1 동기 클라이언트로 하이브리드 TLS 전용 서버에서 32 MiB PUT의 기본 CRC32 검사와 SHA256 멀티파트 업로드를 확인했습니다. [검증 범위와 실행 환경](docs/security.md#java-sdk-검증-범위)을 참고하세요.
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
