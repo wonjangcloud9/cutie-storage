@@ -192,3 +192,38 @@ with tempfile.TemporaryDirectory() as directory:
             raise AssertionError("Expected part checksum rejection")
         assert s3.list_parts(**dest)["Parts"][0]["ETag"] == before["ETag"]
     print("Corrupted CRC32 rejected during full source part copy, staged part retained")
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    bucket = dict(Bucket="range-copy")
+    source = dict(**bucket, Key="live")
+    payload = b"z" * (6 * 1024**2)
+    with start(root) as (s3, _, _):
+        s3.create_bucket(**bucket)
+        s3.put_object(**source, Body=payload, ChecksumAlgorithm="SHA256")
+        archive = dict(Bucket="held-copy")
+        s3.create_bucket(**archive, ObjectLockEnabledForBucket=True)
+        history = dict(**archive, Key="retained")
+        held = s3.put_object(**history, Body=payload, ObjectLockLegalHoldStatus="ON")["VersionId"]
+        s3.put_object(**history, Body=b"next")
+        destination = dict(**bucket, Key="resume")
+        dest = dict(**destination, UploadId=s3.create_multipart_upload(**destination)["UploadId"])
+        prior = s3.upload_part(**dest, PartNumber=1, Body=b"retained part")
+    with sqlite3.connect(root / "cutie.db") as conn:
+        for table, key in (("objects", "live"), ("history", "retained")):
+            row, = conn.execute(f"SELECT rowid FROM {table} WHERE key=? AND length(data)=?",
+                                (key, len(payload))).fetchone()
+            with conn.blobopen(table, "data", row) as blob:
+                blob.write(b"x")
+    with start(root) as (s3, _, _):
+        for damaged in (source, dict(**history, VersionId=held)):
+            try:
+                s3.upload_part_copy(**dest, PartNumber=1, CopySource=damaged, CopySourceRange="bytes=0-99")
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "BadDigest", exc
+            else:
+                raise AssertionError("range copied from a damaged object")
+            assert s3.list_parts(**dest)["Parts"][0]["ETag"] == prior["ETag"]
+            assert s3.get_part(**dest, PartNumber=1)["Body"].read() == b"retained part"
+        assert s3.get_object_legal_hold(**history, VersionId=held)["LegalHold"]["Status"] == "ON"
+    print("Damaged live and held source ranges rejected without replacing the pending part")

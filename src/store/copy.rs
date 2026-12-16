@@ -78,6 +78,35 @@ impl Source {
         } else {
             "objects"
         };
+        // Verify the original before assigning a new digest to a subrange.
+        // Both reads use the same transaction and bounded scratch buffers.
+        let sizes = if let Some((_, count)) = self.tag.split_once('-') {
+            let seq = self.version.as_ref().map(|v| v.seq);
+            Some(download::copy_parts(
+                db, bucket, key, seq, self.size, count,
+            )?)
+        } else {
+            None
+        };
+        let (whole, composite) = transfer(
+            db,
+            table,
+            self.row,
+            None,
+            self.size,
+            sizes.as_deref(),
+            (self.crc.as_ref().map(Crc::algorithm), self.sha.is_some()),
+        )?;
+        let checked = composite.as_ref().unwrap_or(&whole);
+        if checked.etag != self.tag
+            || self
+                .crc
+                .as_ref()
+                .is_some_and(|c| !c.verified(&whole, checked))
+            || self.sha.as_ref().is_some_and(|s| *s != checked.sha)
+        {
+            return Err(s3_error!(BadDigest));
+        }
         let blob = db
             .blob_open("main", table, "data", self.row, true)
             .map_err(internal)?;
@@ -85,46 +114,6 @@ impl Source {
         if !data.is_empty() {
             blob.read_at_exact(&mut data, span.start)
                 .map_err(internal)?;
-        }
-        if span.len() == self.size {
-            let mut hashes = Hashes::default();
-            let checked = if let Some((_, count)) = self.tag.split_once('-') {
-                let seq = self.version.as_ref().map(|v| v.seq);
-                let sizes = download::copy_parts(db, bucket, key, seq, self.size, count)?;
-                let mut offset = 0;
-                for expected in sizes {
-                    let len = expected.size;
-                    let mut part = Hashes::default();
-                    part.update(&data[offset..offset + len]);
-                    hashes.include_part(
-                        part,
-                        &expected,
-                        (self.crc.as_ref().map(Crc::algorithm), self.sha.is_some()),
-                    )?;
-                    offset += len;
-                }
-                hashes.finish(&format!("-{count}"))
-            } else {
-                hashes.update(&data);
-                hashes.finish("")
-            };
-            let invalid_crc = match &self.crc {
-                Some(c) if !c.composite() && self.tag.contains('-') => {
-                    // Part digests cannot verify a full-object checksum.
-                    let mut hash =
-                        crc::Stream::new(c.algorithm()).ok_or_else(|| s3_error!(BadDigest))?;
-                    hash.update(&data);
-                    &hash.finish() != c
-                }
-                Some(c) => !c.matches(&checked.crc, &checked.castagnoli, checked.nvme),
-                None => false,
-            };
-            if self.tag != checked.etag
-                || invalid_crc
-                || self.sha.as_ref().is_some_and(|s| s != &checked.sha)
-            {
-                return Err(s3_error!(BadDigest));
-            }
         }
         Ok(data)
     }

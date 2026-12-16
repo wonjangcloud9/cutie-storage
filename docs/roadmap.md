@@ -1018,3 +1018,10 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [AWS 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)와 [s3fs 오류 변환](https://github.com/fsspec/s3fs/blob/main/s3fs/errors.py)을 확인했다. 기존 412는 s3fs에서 잘못된 인자를 뜻하는 errno 22가 됐다. 대상의 조건부 생성 충돌에서만 XML에 Condition을 추가했다. 복사 원본 조건 실패와 구분한다.
 - [통합 시험](../tests/analytics_s3fs.py)에서 대형 파트 503 세 건이 기본 재시도로 복구됐다. 횟수는 스케줄에 따라 달라진다. 성공한 파트 아홉 건, 완료 두 건, 중복 생성 412 두 건, 미완료 세션 중단 한 건과 복구 후 바이트를 확인했다. [복사 경쟁](../tests/copy_object.py)과 [완료 경쟁](../tests/multipart_race.py)도 조건을 대조한다.
 - RICE 가정은 도달 6 × 영향 2 × 확신 0.9 ÷ 노력 1 = 10.8이다. 두 차수는 기존 작업의 데이터·오류 검증을 확장했다. 119개 작업 중 직접 호출 수는 그대로다.
+
+## 2026-12-17 · 83차 부분 복사 시 원본 손상 전파 방지
+
+- [AWS UploadPartCopy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html)의 범위 지정과 원본 조건을 확인했다. 범위 복사 전 원본 전체 재검증은 이 제품의 보존 정책이다.
+- fb786f0의 격리된 SQLite에서 서버가 정지한 동안 80 MiB 본문의 첫 바이트를 변경했다. 첫 8 MiB를 다시 복사하자 이전 파트가 교체됐다. 변경 후에는 BadDigest로 거부되고 이전 파트가 유지됐다. [회귀 시험](../tests/rotation_integrity.py)은 현재 객체와 법적 보존 중인 과거 버전 각각에서 이전 파트의 ETag와 본문, 보존 상태를 대조한다.
+- macOS ARM64 로컬에서 80 MiB 단일 PUT 원본을 8 MiB씩 순서대로 10회 복사했다. 한 번씩 관측한 소요 시간은 변경 전 0.73초, 변경 후 3.22초다. [원본 반복 검증 비용](versions.md#큰-객체를-여러-파트로-복사하기)을 줄이기 위한 파트별 검증과 대규모 쓰기 경합 시험이 남아 있다.
+- RICE 가정은 도달 7 × 영향 3 × 확신 0.9 ÷ 노력 2 = 9.45다. 손상 전파를 막는 일을 전송 속도 최적화보다 먼저 처리했다.

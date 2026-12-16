@@ -38,6 +38,7 @@ target/analytics/bin/python tests/analytics_s3fs.py
 - [DuckDB](../tests/duckdb_parquet.py)는 writer로 파티션 2개에 각각 50만 행을 멀티파트로 쓴다. 서버를 정지하고 DB 사본에서 다시 기동한다. reader로 목록과 범위 읽기를 거쳐 각 파티션의 행 수, 합계와 모든 해시를 대조한다.
 - [s3fs](../tests/analytics_s3fs.py) 2026.9.0의 기본 블록은 50 MiB다. 서버에서 `CUTIE_PUT_MIB=100`과 `CUTIE_PART_MIB=64`를 함께 설정했다. 파일 스트림에 1 MiB씩 쓸 때 49 MiB는 단일 PUT, 101 MiB는 3개 파트로 전송됐다. `put_file`에서는 99 MiB가 단일 PUT, 101 MiB가 3개 파트였다. 대형 파트가 겹치면 503 SlowDown이 발생할 수 있다. 이 시험에서 기본 재시도로 완료했다. 재시도를 끈 클라이언트와 임의 크기의 쓰기는 미검증이다.
 - 같은 키에 `mode="create"`로 다시 쓰면 단일 PUT과 멀티파트 완료 모두 412에 대응하는 FileExistsError가 발생했다. s3fs가 실패한 업로드를 중단해 미완료 세션은 남지 않았다. 암호화 DB를 정지 복사하고 기본 한도로 재기동한 뒤 reader로 네 본문의 SHA256과 복사본의 50 MiB 경계 범위를 대조했다.
+- s3fs 파일 추가 모드(`ab`)는 기존 객체를 한 파트로 복사할 수 있다. 파트 한도 64 MiB에서 기존 4·5·33·64 MiB 객체에 추가한 바이트를 확인했다. 65 MiB에서는 EntityTooLarge로 실패했고 원본은 유지됐지만 미완료 세션이 한 개 남았다. 실패한 작업의 UploadId를 확인한 뒤 해당 세션만 중단한다.
 - [PyIceberg](../tests/iceberg_catalog.py)는 별도 SQLite 카탈로그와 S3의 메타데이터·Parquet 파일을 함께 사용한다. 이전 상태에서 시작한 추가 작업을 재시도하고 불필요한 매니페스트를 일괄 삭제한다. 이를 위해 **전용 버킷에만** [object_manager](security.md#권한과-보호-정책)를 지정한다. 쓰기를 멈춘 시점의 카탈로그와 S3 사본을 함께 복원한 뒤 reader로 세 스냅샷의 10,000행, 10,123행, 10,579행을 대조한다. 커밋 충돌 조정은 카탈로그와 클라이언트가 담당한다. 운영 중인 두 저장소의 동시 백업은 별도로 설계해야 한다.
 
 ## restic 백업과 복원
