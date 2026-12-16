@@ -248,7 +248,7 @@ url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
 
 ## 백업과 분석 클라이언트의 임시 키
 
-`CUTIE_WORKLOAD_SESSIONS=role`은 장기 키의 직접 S3 접근을 차단하고 AssumeRole로 임시 키를 발급한다. 이 모드에서도 restic의 전체·증분 복원, rclone 40 MiB 복사와 재기동, DuckDB 100만 행, PyIceberg 두 프로세스의 동시 커밋과 복원이 통과했다. 기존 장기 키 및 GetSessionToken 검사도 함께 실행했다. 아래 201 MiB 결과는 GetSessionToken에 한정한다.
+`CUTIE_WORKLOAD_SESSIONS=role`은 장기 키의 직접 S3 접근을 차단하고 AssumeRole로 임시 키를 발급한다. 이 모드에서도 restic의 전체·증분 복원, rclone 40 MiB와 201 MiB 복사와 재기동, DuckDB 100만 행, PyIceberg 두 프로세스의 동시 커밋과 복원이 통과했다. 기존 장기 키 및 GetSessionToken 검사도 함께 실행했다. 201 MiB의 AssumeRole 재검증에서는 세션 2개, 클라이언트 요청 74건을 확인했다.
 
 상단의 각 설치 절차에서 준비한 실행 파일과 라이브러리를 사용한다. 기존 시험 명령 앞에 `CUTIE_WORKLOAD_SESSIONS=1`을 추가하면 [테스트 도우미](../tests/workload_sessions.py)가 로컬 STS에서 발급하고 새 서버 연결 시 다시 발급한다. 서버 재시작 후 만료된 키를 클라이언트가 자동으로 갱신하는 기능은 검증하지 않았다.
 
@@ -261,3 +261,14 @@ url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
 | PyIceberg 0.12.0 | 4 | 89 | 두 프로세스 동시 커밋과 재시도, 세 시점 복구 및 최종 10,579행 대조 |
 
 요청 수는 이 실행에서 발급 요청과 관리자 준비 작업을 제외한 역할별 감사 건수다. 재시도와 클라이언트 버전에 따라 달라질 수 있다. 각 발급 지문으로 성공 요청이 있었고 모든 해당 역할의 S3 요청이 발급 지문과 일치했다. rclone 임시 키 시험에서는 관리자가 버킷을 준비하며 backup 역할로 객체를 정리한다. 버킷 자체의 생성·삭제는 기존 관리자 시험에서 확인한다. 클라이언트의 인증 설정과 만료 전 재발급은 배포자가 관리한다.
+
+### s3fs의 복원 전후 자격증명
+
+[기본 스트리밍 시험](../tests/analytics_s3fs.py)은 정적 키, GetSessionToken과 AssumeRole을 각각 사용한다. 아래 명령은 위에서 준비한 분석용 Python 환경에서 실행한다.
+
+```sh
+CUTIE_WORKLOAD_SESSIONS=1 target/analytics/bin/python tests/analytics_s3fs.py
+CUTIE_WORKLOAD_SESSIONS=role target/analytics/bin/python tests/analytics_s3fs.py
+```
+
+복원 전 object_manager가 단일 PUT, 멀티파트, 조건부 충돌, 서버 복사와 추가 쓰기를 수행한다. 암호화 DB 사본으로 다시 기동한 뒤 이전 임시 키로 첫 바이트 조회가 거부되는지 확인한다. 새 reader가 덮어쓰기를 시도하면 403이 발생하고 기존 파일의 내용이 유지돼야 한다. 감사 로그에서 인증 전에 거부된 요청과 인증된 reader의 쓰기 거부를 구분한다. 새 키는 시험 코드가 명시적으로 발급한다.
