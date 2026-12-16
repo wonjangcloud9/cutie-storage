@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import boto3
 from botocore.config import Config
@@ -33,6 +33,18 @@ secret = secrets.token_hex(32)
 obj = {"Bucket": "recovery", "Key": "archive"}
 old = b"previous version"
 blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
+
+
+def tls_workers(stack, admin, root, count):
+    """Construct independent sessions before parallel use to isolate TLS contexts."""
+    clients = []
+    for _ in range(count):
+        client = boto3.session.Session().client(
+            "s3", endpoint_url=admin.meta.endpoint_url, verify=str(root / "cert"),
+            region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key=secret,
+            config=Config(signature_version="s3v4", read_timeout=15, retries={"max_attempts": 0}))
+        clients.append(stack.enter_context(closing(client)))
+    return clients
 
 
 @contextmanager

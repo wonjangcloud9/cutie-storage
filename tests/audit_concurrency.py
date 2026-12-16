@@ -14,7 +14,7 @@ import threading
 
 from botocore.exceptions import ClientError
 from local_store import test_certificate
-from recovery import server
+from recovery import server, tls_workers
 
 
 @contextmanager
@@ -74,10 +74,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
         stderr = root / "server.log"
         log = stack.enter_context(stderr.open("wb"))
         client, _ = stack.enter_context(server(root / "data", security=root, error_log=log))
+        workers = tls_workers(stack, client, root, 4)
         client.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
 
         def write(n):
-            return client.put_object(**bucket, Key=str(n), Body=bytes([n]), IfNoneMatch="*")["VersionId"]
+            return workers[n % 4].put_object(**bucket, Key=str(n), Body=bytes([n]), IfNoneMatch="*")["VersionId"]
 
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as partial:
             partial.connect(path)
@@ -94,11 +95,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
             assert not malformed.recv(32)
         initial.close()
         assert len(tips) == 11
-        burst(pool, lambda n: refused(503, client.put_object, **bucket,
+        burst(pool, lambda n: refused(503, workers[n].put_object, **bucket,
                                      Key=str(n), Body=b"unconfirmed"))
         with collector(collect, tips):
             def read(n):
-                result = client.get_object(**bucket, Key=str(n))
+                result = workers[n].get_object(**bucket, Key=str(n))
                 assert result["VersionId"] == ids[n] and result["Body"].read() == bytes([n])
             burst(pool, read)
             assert len(client.list_object_versions(**bucket)["Versions"]) == 4

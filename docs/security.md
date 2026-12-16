@@ -139,6 +139,12 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
 - 중복 응답 검사를 위해 임시 인덱스에 응답 ID와 해시를 저장한다. `--server-log`를 생략하면 저널에 도착하지 않은 응답은 비교할 수 없다. 누락을 확인하려면 같은 기간의 별도 서버 기록을 대조한다.
 - 이 결과는 검사한 구간에 기록된 요청에만 해당한다. 핸드셰이크 실패, 접속하지 않은 클라이언트, 프록시 앞단은 별도 검증한다. 전용 모드 설정 자체나 인증서 서명 방식도 별도로 확인한다.
 
+### Python 병렬 TLS 연결
+
+2026-12-17 macOS ARM64에서 Python 3.14.9, OpenSSL 3.5.9, boto3 1.45.0, urllib3 2.8.1로 시험했다. 하나의 클라이언트를 스레드 8개가 공유해 재시도 없이 GET을 반복하면 간헐적으로 TLS 연결이 실패했다. 서버 진단 빌드에서 9,600회 중 2건이 S3 요청 전에 실패했다. 추가 추적에서 ClientHello의 ALPN 프로토콜 이름 길이와 남은 바이트 수가 맞지 않았다. [CPython #141012](https://github.com/python/cpython/issues/141012)에 보고된 공유 SSLContext 동시 변경과 증상이 유사하다. 원인 확정과 공유 모드 호환 검증은 남아 있다.
+
+병렬 처리는 작업자마다 별도의 boto3 Session과 S3 클라이언트를 미리 생성하고 인증서 검증을 유지한다. 이 구성에서는 같은 요청 수와 동시성으로 릴리스 빌드 9,600회가 성공했다. `CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/tls_parallel.py`는 임시 서버에서 8개 세션으로 800회 읽고 재시도 횟수, 본문과 감사 로그의 X25519MLKEM768 및 HTTP 200을 확인한다. TLS 연결 중 실패한 요청은 S3 감사 로그에 없으므로 클라이언트 실패 수도 함께 확인한다.
+
 ### Go SDK 검증 범위
 
 Go 1.26.12와 AWS SDK for Go v2의 S3 모듈 v1.119.1을 사용했다. [Go 시험](../tests/go/main.go)은 임시 CA와 시험 키로 `config.LoadDefaultConfig` 및 `s3.NewFromConfig`를 사용하고 경로 방식으로 접속한다. TLS 그룹은 SDK 런타임에서 선택하며 전용 모드 서버의 실제 응답 로그를 확인한다.

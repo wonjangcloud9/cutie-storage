@@ -18,6 +18,7 @@ cargo build --locked --release
 .venv/bin/python tests/kms_recovery.py
 .venv/bin/python tests/pkcs11_publish.py
 .venv/bin/python tests/audit_concurrency.py
+.venv/bin/python tests/tls_parallel.py
 .venv/bin/python tests/audit_rotation.py
 .venv/bin/python tests/audit_backlog.py
 .venv/bin/python tools/s3_inventory.py --verify
