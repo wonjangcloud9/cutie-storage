@@ -4,9 +4,9 @@
 
 | 사용 환경 | 확인한 동작 | 도입 전에 남은 검증과 개발 |
 | --- | --- | --- |
-| 단일 노드 문서·증적 보관 | [보존 설정 체크섬과 접근 통제](security.md#보존-설정-변경), [버전별 법적 보존과 삭제 제한](versions.md), [암호화 사본과 보존 상태 대조](security.md#원본과-복원-사본-대조), 키 교체, [보존 정보 손상 16종 거부](security.md#보존-정보-검사), 감사 로그 | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
+| 단일 노드 문서·증적 보관 | [버킷 내부 역할별 거부](security.md#버킷이-지정된-사용자의-역할-검사), [보존 설정 체크섬과 접근 통제](security.md#보존-설정-변경), [버전별 법적 보존과 삭제 제한](versions.md), [암호화 사본과 보존 상태 대조](security.md#원본과-복원-사본-대조), 키 교체, [보존 정보 손상 16종 거부](security.md#보존-정보-검사), 감사 로그 | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
 | 애플리케이션 첨부파일 | [SDK 4종의 하위 도메인 요청](security.md#버킷-하위-도메인), [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, [768 MiB 멀티파트 복원](#멀티파트-용량-설정), [Prometheus 수집과 요청 지표](bucket-controls.md#요청-지표), [진행 중·완료 파트 읽기](versions.md#getpart), [전체·합성 체크섬](#체크섬-형식과-업그레이드), Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 태그 기반 정책, 세분화된 버킷 정책, STS, 외부 메시지 서비스와 객체별 암호화 요청 |
-| 백업 대상 | [rclone 기본 전송과 재기동 복원](#단일-put-용량과-rclone-복구), [키 3개로 순차 복원](../tests/part_recovery.py), [알림 대기열 증분 복원](../tests/snapshot.py), [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 원격 매체 복구 |
+| 백업 대상 | [전송 키 교체와 최신 세대 복원](standby.md#전송-인증-키의-계획-교체), [rclone 기본 전송과 재기동 복원](#단일-put-용량과-rclone-복구), [키 3개로 순차 복원](../tests/part_recovery.py), [알림 대기열 증분 복원](../tests/snapshot.py), [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 원격 매체 복구 |
 | 데이터레이크·AI | [이전 버전·삭제 마커 CSV 인벤토리](bucket-controls.md#객체-인벤토리), [DuckDB 파티션 조회와 PyIceberg 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 다중 클라이언트 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | [단일 Unix 호스트에서 서로 다른 DB 간 쓰기 권한 이전](standby.md#단일-호스트의-쓰기-권한-이전), [전체·증분 전송과 읽기 전용 S3 복구](standby.md) | 실제 별도 호스트 간 전송, 외부 쓰기 차단, 자동 장애 전환, 현장 복구 시점과 복구 시간 측정 |
 
@@ -142,6 +142,18 @@ CORS 도입 이전 DB를 열면 정책 테이블을 추가한다. 기존 버킷�
 
 Linux ARM64의 CLI 2.44.1 컨테이너에서 자동 선택과 classic 모두 하이브리드 전용 TLS로 통과했다. 9바이트와 17 MiB 파일 동기화, 17 MiB 분할 복사, 다운로드 후 본문 및 CRC64NVME 대조를 포함한다. 같은 업로드 ID로 진행 중 파트의 SHA256과 실제 바이트를 대조하고 완료한 뒤 세 바이트를 읽었다. 각 실행의 감사 이벤트 31건 중 GetPart 상태는 200과 206이며 TLS 협상 실패는 없었다. 자동 선택 결과는 호스트에 따라 달라질 수 있어 특정 전송 엔진이 선택됐다고 가정하지 않는다.
 
+### 용량 경계와 쓰기 실패
+
+아래 추가 시험은 각각 새 컨테이너에서 실행한다. 서버 이미지 이름을 실제 반입한 태그로 바꾸고 여유 디스크 4 GiB 이상을 확보한다. 두 시험은 기본 동기화와 GetPart 회귀도 실행한다.
+
+```sh
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --disk-full
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --large-put
+```
+
+- `--disk-full`은 전용 384 MiB tmpfs에 한해 여유 공간을 줄인다. 36 MiB PUT과 서버 복사에서 의도한 두 InternalError, 감사 상태 500과 SQLITE_FULL, 기존 버전 보존, 공간 반환 후 복사와 두 버전의 내용을 확인한다.
+- `--large-put`은 단일 PUT 한도를 256 MiB로 올린다. 최대 크기의 파일을 업로드하고 원본 ETag를 지정해 복사한다. 양쪽의 법적 보존과 내려받은 복사본의 SHA256을 대조한다.
+
 ## 체크섬 형식과 업그레이드
 
 - 단일 PUT에 SDK 체크섬이 없거나 복사할 원본에 체크섬이 없고 별도 알고리즘을 지정하지 않으면 CRC64NVME를 계산한다. 멀티파트에서 알고리즘을 지정하지 않고 모든 선택 파트에 체크섬이 없으면 완료할 때 파트별 CRC64NVME와 전체 CRC64NVME를 함께 계산한다. 일부 파트에만 클라이언트 체크섬이 있는 경우 개별 값을 유지하며 새 전체 체크섬은 생성하지 않는다. 서버가 단독으로 계산한 값은 전송 전 원본과의 일치를 증명하지 않는다.
@@ -150,3 +162,16 @@ Linux ARM64의 CLI 2.44.1 컨테이너에서 자동 선택과 classic 모두 하
 - 전환 전에 쓰기를 중단하고 종료한 DB와 보안 설정 및 키를 별도로 백업한다. 복제본에서 새 바이너리로 `--check-all`을 실행하고 기존 보존 버전과 미완료 세션을 대조한다. `CUTIE_PRE_CRC64_BIN=/path/to/old .venv/bin/python tests/crc64.py`로 임시 DB를 사용한 전환 시험을 재현할 수 있다. f55bdb7의 CRC32 보존 버전과 SHA256 미완료 세션을 확인했다.
 - 기존 CRC32는 TEXT로 유지한다. 같은 열에서 CRC64NVME는 8바이트 BLOB, CRC32C는 알고리즘 접두사를 붙인 BLOB으로 구분한다. CRC32·CRC32C의 FULL_OBJECT 세션은 알고리즘 문자열에 형식을 함께 저장한다. **새 체크섬이나 세션이 있는 DB에 구버전 바이너리를 사용하지 않는다.** 롤백은 전환 전 사본으로 수행하고 전환 이후 쓰기는 별도 보전 및 재처리한다.
 - Java와 Go의 하이브리드 TLS 시험은 CRC64NVME 객체의 PUT·GET, CRC32C 변환 복사, UploadPartCopy, ListParts, AbortMultipartUpload 후 이전 객체의 본문과 체크섬 유지를 확인했다. JavaScript에서 길이를 아는 스트림의 두 CRC 트레일러를 확인했다. 각 SDK의 [직접 호출 수](s3.md)와 전체 조합의 검증 범위는 다르다.
+
+## 다운로드 응답 헤더
+
+전체 객체의 GET과 HEAD에 서명할 때 `ResponseContentDisposition`, `ResponseContentType`, `ResponseContentLanguage`, `ResponseContentEncoding`, `ResponseCacheControl`, `ResponseExpires`를 지정할 수 있다. 예를 들어 문서를 저장할 때의 파일명은 유지하면서 다운로드용 이름만 바꿀 수 있다. 서명 후 URL을 바꾸면 서명이 일치하지 않는다.
+
+```python
+params = dict(Bucket="archive", Key="report", ResponseCacheControl="no-store",
+              ResponseContentDisposition='attachment; filename="report.pdf"')
+head = s3.head_object(**params)
+url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
+```
+
+이 옵션은 본문을 변환하지 않는다. 실제 데이터와 일치하는 Content-Encoding을 지정한다. 부분 GET의 206에도 지정한 값이 반영되므로 범위 다운로드를 사용하는 클라이언트는 별도로 검증한다.

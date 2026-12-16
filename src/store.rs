@@ -1159,6 +1159,30 @@ impl S3 for Store {
                 },
             )
             .await?;
+        // The SDK adapter maps GET overrides itself. For HEAD validate the
+        // signed values before serializing and keep stored metadata untouched.
+        for value in [
+            &i.response_content_type,
+            &i.response_content_language,
+            &i.response_content_encoding,
+            &i.response_content_disposition,
+            &i.response_cache_control,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            hyper::header::HeaderValue::from_bytes(value.as_bytes())
+                .map_err(|_| s3_error!(InvalidArgument))?;
+        }
+        let expires = if let Some(timestamp) = i.response_expires {
+            let mut date = Vec::new();
+            timestamp
+                .format(TimestampFormat::HttpDate, &mut date)
+                .map_err(|_| s3_error!(InvalidArgument))?;
+            Some(String::from_utf8(date).map_err(internal)?)
+        } else {
+            o.expires
+        };
         Ok(S3Response::new(HeadObjectOutput {
             tag_count: o.tag_count,
             version_id: o.version_id,
@@ -1173,9 +1197,12 @@ impl S3 for Store {
             checksum_crc32: o.checksum_crc32,
             checksum_crc32c: o.checksum_crc32c,
             checksum_sha256: o.checksum_sha256,
-            content_type: o.content_type,
-            cache_control: o.cache_control,
-            content_disposition: o.content_disposition,
+            content_type: i.response_content_type.or(o.content_type),
+            content_language: i.response_content_language.or(o.content_language),
+            content_encoding: i.response_content_encoding.or(o.content_encoding),
+            expires,
+            cache_control: i.response_cache_control.or(o.cache_control),
+            content_disposition: i.response_content_disposition.or(o.content_disposition),
             metadata: o.metadata,
             e_tag: o.e_tag,
             last_modified: o.last_modified,

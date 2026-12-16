@@ -1,4 +1,5 @@
 """S3 attachment compatibility and integrity on disposable stores."""
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import tempfile
@@ -35,6 +36,34 @@ def inconsistent(request, **kwargs):
     request.headers["x-amz-sdk-checksum-algorithm"] = "SHA256"
 
 
+def response_headers(s3, obj, version):
+    expires = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    expected = dict(ContentDisposition='attachment; filename="view + 1.txt"', ContentType="text/plain",
+                    ContentLanguage="fr", CacheControl="no-store", ContentEncoding="identity", Expires=expires)
+    params = dict(**obj, VersionId=version["VersionId"], **{"Response" + k: v for k, v in expected.items()})
+    for call in (s3.head_object, s3.get_object):
+        result = call(**params)
+        assert result["ETag"] == version["ETag"] and result["VersionId"] == version["VersionId"]
+        assert all(result[k] == v for k, v in expected.items())
+        if "Body" in result:
+            assert result["Body"].read() == b"one"
+    url = s3.generate_presigned_url("head_object", Params=params)
+    with urlopen(Request(url, method="HEAD"), timeout=5) as response:
+        assert response.headers["Content-Disposition"] == expected["ContentDisposition"]
+        assert response.headers["Expires"] == "Tue, 01 Jan 2030 00:00:00 GMT"
+    try:
+        urlopen(Request(url.replace("no-store", "public"), method="HEAD"), timeout=5)
+    except HTTPError as error:
+        assert error.code == 403
+        error.close()
+    else:
+        raise AssertionError("modified presigned response accepted")
+    reject("400", s3.head_object, **obj, ResponseContentDisposition="bad\r\nX-Test: 1")
+    stored = s3.head_object(**obj)
+    assert all(stored[k] == v for k, v in headers.items())
+    assert not any(k in stored for k in ("ContentLanguage", "ContentEncoding", "Expires"))
+
+
 bucket = dict(Bucket="attachments")
 obj = dict(**bucket, Key="doc")
 headers = dict(CacheControl="private, max-age=30", ContentDisposition='attachment; filename="report.pdf"',
@@ -62,6 +91,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert not s3.list_objects(**bucket, MaxKeys=0).get("Contents")
         s3.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
         first = s3.put_object(**obj, Body=b"one", **headers)
+        response_headers(s3, obj, first)
         copied = dict(**bucket, Key="copied")
         s3.copy_object(**copied, CopySource=obj)
         assert s3.head_object(**copied)["ContentDisposition"] == headers["ContentDisposition"]

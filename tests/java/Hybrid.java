@@ -316,6 +316,10 @@ class Hybrid {
             } catch (S3Exception error) {
                 require("BadDigest".equals(error.awsErrorDetails().errorCode()), "expected BadDigest");
             }
+            var preview = s3.headObject(b -> b.bucket(bucket).key(key).responseCacheControl("no-store")
+                    .responseContentDisposition("attachment").responseContentLanguage("fr"));
+            require("no-store".equals(preview.cacheControl()) && "attachment".equals(preview.contentDisposition())
+                    && "fr".equals(preview.contentLanguage()), "HEAD overrides");
             require(put.eTag().equals(s3.headObject(b -> b.bucket(bucket).key(key)).eTag()), "overwrite");
             require(Arrays.equals(data, s3.getObjectAsBytes(b -> b.bucket(bucket).key(key)).asByteArray()),
                     "bad checksum replaced the body");

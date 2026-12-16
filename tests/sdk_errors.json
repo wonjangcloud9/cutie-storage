@@ -85,6 +85,7 @@
     "404"
   ],
   "HeadObject": [
+    "400",
     "412"
   ],
   "ListBucketInventoryConfigurations": [

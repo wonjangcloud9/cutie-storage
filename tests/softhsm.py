@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +10,7 @@ import tempfile
 import pkcs11
 from botocore.exceptions import ClientError
 from local_store import binary, test_certificate
+from provider_archive import ProviderArchive
 from recovery import secret, server
 
 
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory() as directory:
         version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
         held = dict(**target, VersionId=version)
         client.put_object(**target, Body=b"latest")
-    shutil.copytree(source, copy)
+    archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(profile)))
     damaged = root / "damaged"
     damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
     for label in ("wrapping", "missing", "short", "exportable", "duplicate"):
@@ -88,6 +88,12 @@ with tempfile.TemporaryDirectory() as directory:
     manage(old_cmd, "--rewrap", "next", wrapped, success=False)
     assert wrapped.read_bytes() == ciphertext and rotated.read_bytes() == saved
 
+    configure(command("wrapping", damaged))
+    archive.restore(root / "bad-archive", refuse=True)
+    configure(new_cmd)
+    wrapped.rename(root / "offline-wrapped")
+    archive.restore(copy)
+    (root / "offline-wrapped").rename(wrapped)
     env = dict(os.environ, CUTIE_SECURITY_FILE=str(profile), CUTIE_DATA=str(copy),
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret, CUTIE_BIND="127.0.0.1:0")
     for bad in (command("wrapping", damaged), command("wrapping", rotated), command("next", wrapped)):
@@ -111,4 +117,4 @@ with tempfile.TemporaryDirectory() as directory:
     assert [e["status"] for e in events if e["status"] >= 400] == [403, 403]
     if hybrid:
         assert all(e["tls_group"] == "X25519MLKEM768" for e in events)
-    print("SoftHSM seal, rewrap, policy checks, tamper rejection, version restore and rollback passed")
+    print("SoftHSM seal, rewrap, policy checks, tamper rejection, signed archive restore and rollback passed")

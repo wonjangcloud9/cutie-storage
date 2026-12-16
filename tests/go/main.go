@@ -393,7 +393,11 @@ func main() {
 	}
 	_, err = client.CompleteMultipartUpload(ctx, complete)
 	require(errors.As(err, &api) && api.ErrorCode() == "PreconditionFailed", "expected stale ETag rejection")
+	preview := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key,
+		ResponseCacheControl: aws.String("no-store"), ResponseContentDisposition: aws.String("attachment")}))
+	require(aws.ToString(preview.CacheControl) == "no-store" && aws.ToString(preview.ContentDisposition) == "attachment", "HEAD overrides")
 	original := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key}))
+	require(original.CacheControl == nil && original.ContentDisposition == nil, "persisted overrides")
 	require(aws.ToString(original.ETag) == aws.ToString(put.ETag), "old object replaced")
 	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: key, UploadId: upload.UploadId}))
 	require(len(listed.Parts) == 2, "part inventory after rejected completion")

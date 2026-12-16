@@ -1,4 +1,4 @@
-"""Stream full or incremental encrypted snapshots over a trusted pipe. Never start a server."""
+"""Transfer, verify and restore encrypted snapshot generations. Never start a server."""
 import argparse
 import fcntl
 import hashlib
@@ -107,15 +107,19 @@ def parse(record, key, stream):
     return generation, size, previous, expected, magic
 
 
-def check_chain(root, key, stream, *, scrub=False):
+def check_chain(root, key, stream, *, scrub=False, staging=False):
     previous = ZERO
     seen = set()
     count = 0
     for path in sorted(root.iterdir()):
+        if staging and path.name == ".rotating":
+            continue
         if path.name.startswith(".incoming-") or path.name == ".lock":
             continue
         count += 1
         require(path.name == f"{count:016d}" and stat.S_ISDIR(path.lstat().st_mode), "unexpected generation")
+        if scrub:
+            require(set(os.listdir(path)) == {"cutie.snapshot", "cutie.db"}, "unexpected archive sidecar")
         with private_file(path / "cutie.snapshot") as f:
             generation, size, parent, current, _ = parse(f.read(HEADER.size+33), key, stream)
         info = (path / "cutie.db").lstat()
@@ -146,13 +150,99 @@ def archive_root(path):
     return root
 
 
+def transfer_key(path):
+    with private_file(path) as f:
+        key = f.read(33)
+    require(len(key) == 32 and key != ZERO, "invalid transfer key")
+    return key
+
+
+def fresh_path(path, root):
+    dest = path.parent.resolve(strict=True) / path.name
+    require(path.name not in ("", ".", "..") and not dest.is_relative_to(root),
+            "expected a new directory outside the archive")
+    require(not os.path.lexists(dest), "destination already exists")
+    return dest
+
+
+def rotate_transport(args, root, key, stream, chain):
+    # A planned MAC key change only. Keep the source intact, including every
+    # older generation. No SQLCipher keys or S3 credentials are needed here.
+    new = transfer_key(args.new_key_file)
+    require(not hmac.compare_digest(new, key), "expected a different transfer key")
+    dest = fresh_path(args.dest, root)
+    dest.mkdir(mode=0o700)
+    sync_dir(dest.parent)
+    with private_file(dest / ".lock", append=True, create=True):
+        require(set(os.listdir(dest)) == {".lock"}, "destination is not empty")
+        marker = dest / ".rotating"
+        marker.touch(exist_ok=False)
+        sync_dir(dest)
+        for number in range(1, chain[0] + 1):
+            source = root / f"{number:016d}"
+            folder = dest / source.name
+            folder.mkdir(mode=0o700)
+            with private_file(source / "cutie.snapshot") as manifest:
+                record = manifest.read(HEADER.size + 33)
+            generation, size, _, expected, _ = parse(record, key, stream)
+            require(generation == number, "unexpected source generation")
+            with private_file(source / "cutie.db") as db, (folder / "cutie.db").open("xb") as out:
+                copy(db, out, size, expected)
+                out.flush()
+                os.fsync(out.fileno())
+            header = record[:HEADER.size]
+            with (folder / "cutie.snapshot").open("xb") as out:
+                out.write(header + hmac.digest(new, header, "sha256"))
+                out.flush()
+                os.fsync(out.fileno())
+            sync_dir(folder)
+        sync_dir(dest)
+        require(check_chain(dest, new, stream, scrub=True, staging=True) == chain,
+                "rotated archive mismatch")
+        # Until all independent copies have been verified and synced, this
+        # marker makes ordinary verify, restore and receive reject the archive.
+        marker.unlink()
+        sync_dir(dest)
+
+
+def restore_latest(args, root, count, latest, lock):
+    # Never take a source path or a digest from a separately selected generation.
+    # The native restore creates a fresh directory and verifies the copied bytes
+    # and logical data under the recovery key before publishing cutie.db.
+    require(os.environ.get("CUTIE_SECURITY_FILE"), "standby security profile required")
+    require(0 < args.timeout <= 86400, "invalid restore timeout")
+    dest = fresh_path(args.dest, root)
+    source = root / f"{count:016d}" / "cutie.db"
+    env = dict(os.environ, CUTIE_DATA=str(dest))
+    env.pop("CUTIE_ACCESS_KEY", None)
+    env.pop("CUTIE_SECRET_KEY", None)
+    result = subprocess.check_output(
+        [args.binary.resolve(strict=True), "--restore-snapshot", source, latest.hex()],
+        env=env, stdin=subprocess.DEVNULL, pass_fds=(lock.fileno(),), timeout=args.timeout)
+    lines = result.splitlines()
+    require(len(lines) == 2 and json.loads(lines[0])["verified"] is True, "missing data verification")
+    receipt = json.loads(lines[1])
+    require(receipt == dict(snapshot_sha256=latest.hex(), bytes=source.stat().st_size),
+            "restore receipt mismatch")
+    return receipt["bytes"]
+
+
 def verify(args, key, stream):
     root = archive_root(args.root)
-    with private_file(root / ".lock"):
-        count, latest, _ = check_chain(root, key, stream, scrub=True)
+    with private_file(root / ".lock") as lock:
+        chain = check_chain(root, key, stream, scrub=True)
+        count, latest, _ = chain
         require(count > 0 and count == args.generation and latest == digest(args.sha256),
                 "archive differs from external checkpoint")
-    print(json.dumps(dict(verified_generations=count, snapshot_sha256=latest.hex())))
+        report = dict(verified_generations=count, snapshot_sha256=latest.hex())
+        if args.mode == "restore":
+            # Keep the shared archive lock through publication. Receivers use
+            # the same lock exclusively when installing a new generation.
+            report["restored_bytes"] = restore_latest(args, root, count, latest, lock)
+        elif args.mode == "rotate-transport":
+            rotate_transport(args, root, key, stream, chain)
+            report["rotated_generations"] = count
+    print(json.dumps(report))
 
 
 def receive(args, key, stream):
@@ -216,16 +306,22 @@ def main():
     receiver.add_argument("--binary", type=Path, required=True)
     receiver.add_argument("--max-bytes", type=int, required=True)
     receiver.add_argument("--timeout", type=int, default=3600, help="timeout in seconds for transfer and separately for verification")
-    verifier = modes.add_parser("verify")
-    verifier.add_argument("--root", type=Path, required=True)
-    verifier.add_argument("--generation", type=int, required=True)
-    verifier.add_argument("--sha256", required=True)
+    restore = modes.add_parser("restore", help="verify the complete archive and restore its pinned tip")
+    restore.add_argument("--dest", type=Path, required=True)
+    restore.add_argument("--binary", type=Path, required=True)
+    restore.add_argument("--timeout", type=int, default=3600, help="seconds for the native restore after verification")
+    rotation = modes.add_parser("rotate-transport", help="copy the entire verified chain with a new transfer MAC key")
+    rotation.add_argument("--new-key-file", type=Path, required=True)
+    rotation.add_argument("--dest", type=Path, required=True)
+    for command in (modes.add_parser("verify"), restore, rotation):
+        command.add_argument("--root", type=Path, required=True)
+        command.add_argument("--generation", type=int, required=True)
+        command.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    with private_file(args.key_file) as f:
-        key = f.read(33)
-    require(len(key) == 32 and key != ZERO and args.stream, "invalid stream or transfer key")
+    key = transfer_key(args.key_file)
+    require(args.stream, "invalid stream")
     stream = hashlib.sha256(args.stream.encode()).digest()
-    {"send":send, "receive":receive, "verify":verify}[args.mode](args, key, stream)
+    {"send": send, "receive": receive, "verify": verify, "restore": verify, "rotate-transport": verify}[args.mode](args, key, stream)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Online encrypted generations, separate recovery keys and cold promotion drill."""
+import fcntl
 import hashlib
 import boto3
 import json
@@ -113,11 +114,36 @@ def transfer(root, standby, file, second, digest, following):
     assert not list(archive.glob(".incoming-*"))
     verify = [*tool, "verify", "--root", archive, "--generation", "2", "--sha256", following]
     assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
+
+    def restore(dest, *, number=2, expected=following, config=standby, fail=True, command=tool, vault=archive):
+        cmd = [*command, "restore", "--root", vault, "--generation", str(number), "--sha256", expected,
+               "--dest", dest, "--binary", binary]
+        settings = dict(os.environ, CUTIE_SECURITY_FILE=str(config))
+        result = subprocess.run(cmd, env=settings, capture_output=True, timeout=60)
+        if fail:
+            assert result.returncode and not result.stdout, result.stdout
+        else:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout) == dict(verified_generations=2, snapshot_sha256=following,
+                                                    restored_bytes=second.stat().st_size)
+
+    recovered = root / "recovered"
+    restore(recovered, number=1, expected=digest)
+    restore(recovered, expected=digest)
+    restore(archive / "restored")
+    assert not (archive / "restored").exists()
+    with (archive / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        restore(recovered)
+    assert not recovered.exists()
+
     def invalid():
         return subprocess.run(verify, capture_output=True, timeout=30).returncode != 0
     tail = archive / "0000000000000002"
     tail.rename(root / "hidden")
     assert invalid()
+    restore(recovered)
+    assert not recovered.exists()
     (root / "hidden").rename(tail)
     with (first / "cutie.db").open("r+b") as db:
         byte = db.read(1)
@@ -125,9 +151,61 @@ def transfer(root, standby, file, second, digest, following):
         db.write(bytes([byte[0]^1]))
         db.flush()
         assert invalid()
+        restore(recovered)
+        assert not recovered.exists()
         db.seek(0)
         db.write(byte)
     assert json.loads(subprocess.check_output(verify, timeout=30))["snapshot_sha256"] == following
+    sidecar = first / "cutie.db-wal"
+    sidecar.touch()
+    assert invalid()
+    restore(recovered)
+    sidecar.unlink()
+    assert not recovered.exists()
+    restore(root / "wrong-dr", config=root / "unrelated" / "profile.json")
+    assert not (root / "wrong-dr" / "cutie.db").exists()
+    rotated = root / "rotated"
+    replacement = root / "new-transport"
+    replacement.write_bytes(os.urandom(32))
+    replacement.chmod(0o600)
+    new_tool = [*tool[:3], replacement, *tool[4:]]
+    pin = ["--generation", "2", "--sha256", following]
+    rotate = [*tool, "rotate-transport", "--root", archive, *pin, "--dest", rotated, "--new-key-file"]
+
+    def rejected(cmd):
+        result = subprocess.run(cmd, capture_output=True, timeout=30)
+        assert result.returncode and not result.stdout
+
+    rejected([*rotate, key])
+    assert not rotated.exists()
+    # Fail the writing subprocess only. Never fill a shared filesystem.
+    interrupted = root / "interrupted-rotation"
+    limited = ["-c", "import resource, os, sys; resource.setrlimit(resource.RLIMIT_FSIZE, (8192,8192)); "
+               "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"]
+    rejected([sys.executable, *limited, *rotate[1:-2], interrupted, "--new-key-file", replacement])
+    assert (interrupted / ".rotating").exists()
+    rejected([*new_tool, "verify", "--root", interrupted, *pin])
+    assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
+    report = json.loads(subprocess.check_output([*rotate, replacement], timeout=60))
+    assert report == dict(verified_generations=2, rotated_generations=2, snapshot_sha256=following)
+    rejected([*rotate, replacement])
+    rejected([*tool, "verify", "--root", rotated, *pin])
+    rejected([*new_tool, "verify", "--root", archive, *pin])
+    for directory in (first, tail):
+        replica = rotated / directory.name
+        assert not (replica / "cutie.db").samefile(directory / "cutie.db")
+        assert (replica / "cutie.snapshot").read_bytes() != (directory / "cutie.snapshot").read_bytes()
+    marker = rotated / ".rotating"
+    marker.touch()
+    restore(recovered, command=new_tool, vault=rotated)
+    assert not recovered.exists()
+    marker.unlink()
+    restore(recovered, command=new_tool, vault=rotated, fail=False)
+    restore(recovered)
+    assert json.loads(subprocess.check_output(verify, timeout=30))["snapshot_sha256"] == following
+    print("Transfer key rotation, interrupted copy, separate generations and old key rejection passed")
+    assert hashlib.sha256((recovered / "cutie.db").read_bytes()).hexdigest() == following
+    print("Locked latest restore rejected stale tips, sidecars, corruption, wrong key and overwrite")
     print("Two signed generations, replay, framing, chain, digest, rollback and key checks passed")
     return first / "cutie.db", archive / "0000000000000002" / "cutie.db"
 
@@ -281,7 +359,7 @@ with tempfile.TemporaryDirectory() as folder:
     inbound = root / "transfer"
     shutil.copyfile(delivered, inbound)
     recovered = root / "recovered"
-    assert run(recovered, standby, "--restore-snapshot", latest, generation["snapshot_sha256"]) == generation
+    assert run(recovered, standby, "--check-all")["verified"]
     with (root / "log").open("ab") as log, recovery.server(recovered, security=standby.parent, error_log=log) as (s3, _):
         assert s3.get_object(**later)["Body"].read() == b"after pin"
         assert not s3.list_multipart_uploads(**b).get("Uploads")
@@ -294,6 +372,34 @@ with tempfile.TemporaryDirectory() as folder:
         assert s3.list_object_versions(**b)["DeleteMarkers"][0]["VersionId"] == marker["VersionId"]
         assert s3.get_object_legal_hold(**obj, VersionId=old["VersionId"])["LegalHold"]["Status"] == "ON"
         s3.put_object(**b, Key="post-fence", Body=b"recovered")
+    # Continue the same stream after the transfer credential changes.
+    rotated = root / "rotated"
+    base = rotated / "0000000000000002" / "cutie.db"
+    third = root / "third"
+    tip = run(third, standby, "--snapshot", recovered / "cutie.db", standby, base, archive_hash)
+    assert tip["snapshot_sha256"] != archive_hash
+    rotated_tool = [sys.executable, "tools/standby.py", "--key-file", root / "new-transport", "--stream", "site-one"]
+    packet = subprocess.check_output([*rotated_tool, "send", third / "cutie.db", "--generation", "3",
+                                      "--previous", archive_hash, "--sha256", tip["snapshot_sha256"],
+                                      "--base", base], timeout=30)
+    assert len(packet) < tip["bytes"]
+    settings = dict(os.environ, CUTIE_SECURITY_FILE=str(standby))
+    result = subprocess.run([*rotated_tool, "receive", "--root", rotated, "--binary", binary,
+                             "--max-bytes", str(128 * 1024**2)], input=packet, capture_output=True,
+                            env=settings, timeout=60, check=True)
+    assert json.loads(result.stdout)["generation"] == 3
+    promoted = root / "third-restored"
+    command = [*rotated_tool, "restore", "--root", rotated, "--binary", binary, "--dest", promoted]
+    stale = subprocess.run([*command, "--generation", "2", "--sha256", archive_hash],
+                           env=settings, capture_output=True, timeout=60)
+    assert stale.returncode and not promoted.exists()
+    latest_report = json.loads(subprocess.check_output(
+        [*command, "--generation", "3", "--sha256", tip["snapshot_sha256"]], env=settings, timeout=60))
+    assert latest_report["verified_generations"] == 3
+    with (root / "log").open("ab") as log, recovery.server(promoted, security=standby.parent, error_log=log) as (s3, _):
+        assert s3.get_object(**b, Key="post-fence")["Body"].read() == b"recovered"
+        assert s3.get_object_legal_hold(**obj, VersionId=old["VersionId"])["LegalHold"]["Status"] == "ON"
+    print("New signed delta after transfer rotation, stale tip refusal and retained history passed")
     restore = ["--restore-snapshot", inbound, digest]
     run(root / "bad-key", profile(root / "wrong-key"), *restore, fail=True)
     run(root / "stale", standby, *restore[:-1], generation["snapshot_sha256"], fail=True)

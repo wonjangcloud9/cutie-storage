@@ -250,6 +250,11 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.equal(mixed.Errors[0].Code, "PreconditionFailed");
     assert.equal(mixed.Errors[0].Key, Key);
     assert.equal(mixed.Deleted[0].Key, "absent");
+    const preview = await s3.headObject({ Bucket, Key, ResponseCacheControl: "no-store",
+      ResponseContentDisposition: "attachment", ResponseContentLanguage: "fr" });
+    assert.equal(preview.ContentDisposition, "attachment");
+    assert.equal(preview.ContentLanguage, "fr");
+    assert.equal(preview.CacheControl, "no-store");
     assert.equal((await s3.headObject({ Bucket, Key })).ETag, ETag);
     const quiet = await s3.deleteObjects({ Bucket, Delete: { Objects: [{ Key, ETag }], Quiet: true } });
     assert.equal(quiet.Errors, undefined);

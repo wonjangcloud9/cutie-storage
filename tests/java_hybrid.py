@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory() as directory:
                        input=secret + "\n", env=env, text=True, check=True, timeout=90)
 
     def scope_command(endpoint, cert):
-        trust = root / "scope.p12"
+        trust = cert.parent / "scope.p12"
         subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
                         "-storepass", "changeit"], check=True, timeout=15)
         return ["java", "-Djavax.net.ssl.trustStore=" + str(trust),

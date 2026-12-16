@@ -981,3 +981,27 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [확장 검사](../CONTRIBUTING.md#sdk별-응답과-권한-대조)는 네 SDK의 공통 74개 작업에 각각 범위 밖 키와 관리자 요청을 보낸다. Python은 구형 호출 네 개도 검사한다. 총 300개 SDK·작업 조합에 대해 오류 요청 600건의 HTTP 상태와 키별 감사 기록을 대조하고 기존 본문·주석·버전·미완료 파트를 확인한다. 직접 호출 분모는 119개로 유지한다. 전체 필드와 모든 권한 조합의 호환성은 미검증이다.
 - 분기 10팀을 가정한 RICE는 공통 권한 회귀 9 × 3 × 0.9 ÷ 2 = 12.15다. 고객 도달과 노력은 추정이며 새 서버 API를 추가하지 않았다. 다음은 암호화 사본의 보존과 복구 세대 대조, 이중 쓰기 방지다.
 - [같은 호스트의 쓰기 전환](standby.md#전환-중-모니터링-자격증명) 중 3개 프로필의 지표 토큰을 분리했다. 승인 이전 16회 중 한 건이 성공했다. 스냅샷과 복귀 서버의 외부 토큰 거부, 보존 버전과 미완료 업로드 복구를 확인했다. 전환 시 권한 회귀 시험의 RICE 가정은 6 × 3 × 0.9 ÷ 1.5 = 10.8이다.
+
+## 2026-12-17 · 77차 지정된 버킷 내 최소 권한
+
+- [AWS S3 작업별 정책 권한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)을 참고해 범위 밖 버킷 검사에 [버킷 내부 역할 검사](security.md#버킷이-지정된-사용자의-역할-검사)를 추가했다. 로컬 역할 모델은 AWS IAM 정책 전체를 구현하지 않는다.
+- 임시 서버에서 Python 286건, JavaScript·Go·Java 각각 266건으로 총 1,084개 역할·SDK·작업 조합에서 403과 별도 관리자 오류를 확인했다. 감사 기록과 데이터 보존을 대조했다. Java 시험은 역할마다 고유 인증서 저장소를 사용한다. SDK 직접 호출 작업 수에는 변화가 없다.
+- 분기 10팀을 기준으로 추정한 RICE는 도달 9 × 영향 3 × 확신 0.9 ÷ 노력 2인일 = 12.15다. 오류 재현 횟수는 실측이며 도입 팀 수와 노력은 가정이다.
+
+## 2026-12-17 · 78차 복원 시점 고정과 전송 키 교체
+
+- [restic 검사 문서](https://restic.readthedocs.io/en/stable/045_working_with_repos.html)와 [손상 검출 후 운영 절차 이슈](https://github.com/restic/restic/issues/4801)를 확인했다. [AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)과 [KMS 키 교체](https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html)를 함께 검토했다. 보관소 전송 HMAC, DB 키와 보존 상태를 구분해 확인한다.
+- [전수 검사와 복원](standby.md#3-전수-검사와-전환)을 같은 잠금에서 수행한다. [회귀 시험](../tests/snapshot.py)은 이전 세대 손상, 최신 세대 누락, 잘못된 해시·키, 불필요한 파일, 수신 잠금 경합, 기존 목적지, 키 교체 도중 파일 크기 제한에 따른 실패를 확인했다. 새 전송 키로 2세대를 복원한 뒤 3세대 변경분을 수신했다. 이전 시점으로의 복원을 거절하고 최신 쓰기와 보존 버전을 대조했다.
+- [로컬 키 공급자](security.md#전송-키와-db-키의-복구-검증) 두 종에서 복원과 오류를 재현했다. 물리 장비 및 다중 호스트 쓰기 차단은 미검증이다. RICE 가정은 복원 시점 고정 8 × 3 × 0.9 ÷ 2 = 10.8, 전송 키 교체 6 × 3 × 0.85 ÷ 2 = 7.65다.
+
+## 2026-12-17 · 79차 Linux 용량 경계와 보존 복원
+
+- [AWS PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html)와 [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)의 체크섬과 조건을 기준으로 [격리 시험](../tests/offline_cli.py)을 추가했다. Linux ARM64와 AWS CLI 2.44.1에서 256 MiB PUT과 조건부 복사 후 두 법적 보존 및 SHA256을 대조했다.
+- 전용 tmpfs에 약 20 MiB만 남겼을 때 36 MiB PUT과 CopyObject가 각각 500을 반환했다. 두 번 모두 기존 보존 버전 한 개만 남았다. 공간 확보 후 복사 재시도와 두 본문·보존 상태 대조에 성공했다. 실제 디스크 고장과 정전 시험은 남아 있다. RICE 가정은 8 × 3 × 0.9 ÷ 2 = 10.8이다. 다음은 외부 본문 보존과 복구 시점별 회수 기준, 다중 호스트 쓰기 차단이다.
+
+## 2026-12-17 · 80차 서명한 첨부파일 HEAD 응답
+
+- [AWS HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)와 [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)의 응답 헤더 지정 방식을 확인했다. d9c775b에서 같은 서명 옵션을 보냈을 때 전체 GET은 여섯 값을 반환했지만 HEAD는 저장된 값만 반환했다.
+- HEAD에서 요청별로 Content-Disposition, Content-Type, Content-Encoding, Content-Language, Cache-Control, Expires를 반영한다. [버전별 회귀](../tests/attachments.py)는 원래 헤더·메타데이터와 ETag 유지, 서명 URL의 쿼리 변경 거부, 개행 문자를 포함한 값의 400을 검사한다. JavaScript·Java·Go에서도 헤더 지정을 확인했다. Range GET 206에서도 지정한 값이 적용되는 차이는 남아 있다.
+- RICE 가정은 8 × 2 × 0.9 ÷ 1.5 = 9.6이다. 기존 HeadObject의 동작 범위를 확장했다. 검증 목록의 전체 작업 수는 그대로다.
+- c4084d9가 만든 임시 저장소를 현재 빌드에서 열어 첨부파일, 서명 응답, 증분 보관소와 보존 버전 복구를 확인했다. DB 스키마 변경은 없다. AWS CLI 2.44.1 classic, rclone 1.76.1, restic 0.20.0과 DuckDB·Iceberg 복구 시험도 통과했다.

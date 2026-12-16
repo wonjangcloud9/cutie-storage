@@ -17,15 +17,41 @@ from local_store import test_certificate
 from recovery import server
 
 
+# Independent expectations for a bucket explicitly assigned to each role.
+# Operations with narrower resource checks (e.g. GetPart) need their own fixtures.
+READ = set("""HeadBucket GetBucketLocation GetBucketVersioning ListObjects ListObjectsV2
+    HeadObject GetObject GetObjectTagging GetObjectAnnotation ListObjectAnnotations
+    GetObjectAttributes GetPart""".split())
+WRITE = READ | set("""PutObjectAnnotation DeleteObjectAnnotation PutObjectTagging
+    DeleteObjectTagging PutObject CopyObject CreateMultipartUpload UploadPart UploadPartCopy
+    CompleteMultipartUpload ListParts ListMultipartUploads AbortMultipartUpload""".split())
+POSSIBLE = {
+    "reader": READ,
+    "writer": WRITE,
+    "backup": WRITE | {"DeleteObject"},
+    "object_manager": WRITE | {"DeleteObject", "DeleteObjects"},
+    "event_consumer": {"GetObject", "HeadObject", "ListObjectsV2", "DeleteObject"},
+}
+
+
 def check(names, runner=None):
+    exercise(names, runner)
+    if runner is None or os.getenv("CUTIE_ROLE_MATRIX") == "1":
+        for role, possible in POSSIBLE.items():
+            forbidden = [name for name in names if name not in possible and name not in ("ListBuckets", "CreateBucket")]
+            if forbidden:
+                exercise(forbidden, runner, role)
+
+
+def exercise(names, runner, role=None):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         test_certificate(root / "cert", root / "private")
         (root / "key").write_bytes(os.urandom(32))
         password = secrets.token_hex(32)
         (root / "manager").write_text(password)
-        identity = dict(name="limited", access_key="manager", role="object_manager",
-                        buckets=["allowed"], secret_file=str(root / "manager"))
+        identity = dict(name="limited", access_key="manager", role=role or "object_manager",
+                        buckets=["allowed", "restricted"] if role else ["allowed"], secret_file=str(root / "manager"))
         (root / "profile.json").write_text(json.dumps(dict(certificate=str(root / "cert"),
             private_key=str(root / "private"), db_key_file=str(root / "key"), users=[identity],
             hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1", protected_buckets=[])))
@@ -35,8 +61,11 @@ def check(names, runner=None):
                 config=Config(signature_version="s3v4", retries={"max_attempts":0}, s3={"addressing_style":"path"}))
             admin.create_bucket(Bucket="allowed")
             permitted = dict(Bucket="allowed", Key="source")
-            client.put_object(**permitted, Body=b"allowed")
-            assert client.get_object(**permitted)["Body"].read() == b"allowed"
+            (admin if role else client).put_object(**permitted, Body=b"allowed")
+            if role == "event_consumer":
+                assert client.list_objects_v2(Bucket="allowed")["KeyCount"] == 0
+            else:
+                assert client.get_object(**permitted)["Body"].read() == b"allowed"
             bucket = dict(Bucket="restricted")
             obj = dict(**bucket, Key="report")
             admin.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
@@ -130,7 +159,8 @@ def check(names, runner=None):
         assert negative == {name: str(error[0]) for name, _, _, error in cases}
         if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
             assert records and all(e["tls_group"] == "X25519MLKEM768" for e in records)
-        print(f"Verified client errors and signed scope denials for {len(names)} SDK operations via {len(denied)} server operations")
+        scope = f"assigned bucket ({role})" if role else "out-of-scope bucket"
+        print(f"Verified {scope} denials and admin errors for {len(names)} SDK operations via {len(denied)} server operations")
 
 
 if __name__ == "__main__":

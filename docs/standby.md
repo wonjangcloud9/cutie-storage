@@ -47,7 +47,7 @@ CUTIE_SECURITY_FILE=/secure/dr.json \
 
 - 헤더에는 형식 버전, 스트림 이름 해시, 세대 번호, 바이트 길이, 이전 및 현재 DB의 SHA256이 담긴다. HMAC-SHA256으로 인증한다. 수신자는 순서와 이전 해시를 대조하고, 지정 길이만큼 기록해 해시와 입력 종료를 확인한 후 `--check-all`을 실행한다. 전송과 DB 검사에 각각 제한 시간을 적용한다. 파일과 디렉터리를 동기화하고 새 번호로 공개한다. 수신 결과의 번호, 해시와 크기를 원본 기록과 대조해 독립된 장소에 보관한다.
 - 다음 전송은 같은 스트림에 `--generation 2 --previous "$G1_SHA256" --sha256 "$G2_SHA256"`을 사용한다. 수신 명령은 입력 파일만 바꾼다. 수신 중 기존 DB의 길이와 인증된 목록을 검사한다. 이전 본문은 아래 전수 검사를 통해 확인한다. 번호 누락, 동일 DB 재전송, 다른 키나 스트림, 변조, 길이 불일치는 거부한다. 성공 응답이 유실됐으면 먼저 전수 검사한다.
-- 세대는 자동 삭제하지 않는다. 중단된 `.incoming-*` 디렉터리는 기동하거나 다음 세대로 사용하지 않는다. 저장 공간과 보존 기간을 별도로 관리한다. 인증 키 교체 시 새 스트림과 새 디렉터리로 시작하고 이전 자료 검증용 키는 분리 보관한다. 디스크 권한이 있는 관리자나 공유 키 유출에 대비해 별도 불변 매체도 유지한다.
+- 세대는 자동 삭제하지 않는다. 중단된 `.incoming-*` 디렉터리는 기동하거나 다음 세대로 사용하지 않는다. 저장 공간과 보존 기간을 별도로 관리한다. 전송 키를 계획 교체할 때는 아래 절차로 새 디렉터리를 만들거나 새 스트림으로 시작한다. 디스크 권한이 있는 관리자나 공유 키 유출에 대비해 별도 불변 매체도 유지한다.
 
 ### 이전 세대로부터 변경분 전송
 
@@ -71,6 +71,24 @@ python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
 - 64 KiB씩 같은 위치의 암호문을 비교한다. 블록별 한 바이트로 재사용 또는 새 데이터 전송을 표시한다. 송수신 양쪽이 이전 DB의 해시와 전체 결과 해시를 대조한다. 블록이 바뀐 위치와 파일 크기는 관측할 수 있으므로 전송 경로도 보호한다.
 - 전체 세대 형식 CUTIEDR1을 계속 지원한다. 변경분 형식 CUTIEDD1을 받기 전에 수신 측을 먼저 업그레이드한다. 구버전 도구는 변경분 이력이 있는 보관 목록을 검증하지 못한다. 수신자는 매번 독립된 전체 DB를 저장한다. **디스크 사용량과 전수 읽기 비용은 여전히 전체 크기에 비례한다.** 변경이 많으면 전체 전송보다 커질 수 있다. 이 경우 `--base`만 생략해 같은 번호의 전체 사본을 전송한다.
 
+### 전송 인증 키의 계획 교체
+
+기존 전송 인증 키와 전체 세대를 계속 신뢰할 수 있을 때만 사용한다. 수신을 중단하고 별도로 보관한 최신 세대 번호와 SHA256을 준비한다. DB 암호화 키와 전송 인증 키는 각각 독립적으로 보관한다. 새 디렉터리의 상위 경로는 운영자만 변경할 수 있어야 하고, 원본 전체를 복사할 여유 공간이 필요하다.
+
+```sh
+# 기존 키를 덮어쓰지 않고, 새 키를 보호된 경로에 한 번만 생성한다.
+(umask 077 && set -C && openssl rand 32 > /secure/transfer-next.key) || exit 1
+python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
+  rotate-transport --root /vault/site-a --generation 2 --sha256 "$G2_SHA256" \
+  --new-key-file /secure/transfer-next.key --dest /vault/site-a-next || exit 1
+python3 tools/standby.py --key-file /secure/transfer-next.key --stream site-a \
+  verify --root /vault/site-a-next --generation 2 --sha256 "$G2_SHA256"
+```
+
+- 기존 아카이브를 전수 검사하고 DB 파일을 세대별로 독립 복사한다. 스트림, 세대 번호, 암호문과 SHA256은 그대로 유지하고 각 매니페스트의 HMAC을 새 키로 계산한다. 결과를 다시 읽어 확인한 후에만 `.rotating` 표시를 제거한다. 기존 아카이브는 변경하지 않는다.
+- 중단되거나 검증이 실패한 경로는 격리한다. 표시를 직접 제거하지 않는다. 새 목적지로 다시 시도한다. 교체 도구는 전송 키의 폐기, DB 재암호화 또는 KMS 키 교체를 수행하지 않는다.
+- 새 사본의 검증이 성공하면 송신과 수신 양쪽을 새 전송 키로 바꾸고 수신 대상을 새 디렉터리로 변경한다. 3세대는 같은 스트림과 검증된 2세대 해시를 사용한다. 이전 사본과 검증용 키는 분리 보관한다. 이전 키 유출이 의심되면 독립적으로 신뢰할 수 있는 백업과 외부 기록으로 검증하기 전까지 그 키가 인증한 내역을 새로 인증하지 않는다.
+
 ## 3. 전수 검사와 전환
 
 검사 시점의 보관 디렉터리에서 최신 해시를 다시 구하면 마지막 세대 삭제를 놓칠 수 있다. 외부에서 보관한 최신 번호와 해시를 사용한다. 아래는 두 세대가 수신된 경우다.
@@ -78,9 +96,14 @@ python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
 ```sh
 python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
   verify --root /vault/site-a --generation 2 --sha256 "$G2_SHA256"
-CUTIE_DATA=/srv/recovered-g2 CUTIE_SECURITY_FILE=/secure/dr.json \
-  ./cutie-storage --restore-snapshot /vault/site-a/0000000000000002/cutie.db "$G2_SHA256"
+CUTIE_SECURITY_FILE=/secure/dr.json python3 tools/standby.py \
+  --key-file /secure/transfer.key --stream site-a restore --root /vault/site-a \
+  --generation 2 --sha256 "$G2_SHA256" --binary ./cutie-storage --dest /srv/recovered-g2
 ```
+
+위 예시는 키 교체 전 경로다. 교체했다면 새 키와 새 경로를 함께 사용한다. `verify`는 단독 점검용이다. `restore`도 전수 검사를 하고 복원 종료까지 공유 잠금을 유지해 같은 보관소의 수신 도구가 그 사이 다음 세대를 공개할 수 없게 한다. 수신이 잠금 충돌로 실패하면 복원 종료 후 재시도한다. DB 옆에 예상하지 않은 파일이 있으면 전수 검사를 거부한다. 이전 보관소에서 이 오류가 발생하면 원본을 보존하고 별도 사본에서 원인을 조사한다.
+
+`restore`는 외부 기록과 일치하는 최신 세대만 보관소 밖 새 디렉터리에 복원한다. 성공 시 `verified_generations`, `snapshot_sha256`, `restored_bytes`를 확인한다. 시간 제한은 전수 검사 이후 실행 파일의 복원에 적용한다. 실패한 디렉터리는 자동으로 사용하지 않는다. 이전 세대를 직접 복구해야 할 때는 독립 검증한 해당 세대 해시로 `--restore-snapshot`을 격리 환경에서 실행한다. 두 명령 모두 서비스 기동이나 원본 쓰기 차단을 수행하지 않는다.
 
 ### 격리된 읽기 전용 점검
 

@@ -1,6 +1,8 @@
 """Run a preloaded Linux CLI on an isolated server's loopback, no host ports."""
 
 import argparse
+import base64
+import hashlib
 from contextlib import ExitStack
 import json
 import os
@@ -16,7 +18,77 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("server")
 parser.add_argument("cli")
 parser.add_argument("--classic", action="store_true")
+capacity = parser.add_mutually_exclusive_group()
+capacity.add_argument("--disk-full", action="store_true", help="exercise rollback on an isolated 384 MiB tmpfs")
+capacity.add_argument("--large-put", action="store_true", help="exercise a 256 MiB retained PUT and copy")
 options = parser.parse_args()
+
+
+def full_disk(aws, cid, shared):
+    # Reserve space only on our private, size-limited tmpfs, never on the host.
+    def inside(command):
+        return docker("exec", cid, "/bin/bash", "-ec", command)
+
+    aws("s3api", "create-bucket", "--bucket", "retained", "--object-lock-enabled-for-bucket")
+    payload = secrets.token_bytes(36 * 1024**2)
+    (shared / "single").write_bytes(payload)
+    aws("s3api", "put-object", "--bucket", "archive", "--key", "direct", "--body", "/client/single")
+    dest = ["--bucket", "retained", "--key", "held"]
+    hold = ["--object-lock-legal-hold-status", "ON"]
+    prior = json.loads(aws("s3api", "put-object", *dest, "--body", "/client/input/small", *hold))
+    put = ["s3api", "put-object", *dest, "--body", "/client/single", *hold]
+    copy = ["s3api", "copy-object", *dest, "--copy-source", "archive/direct", *hold]
+    if inside("stat -fc %T /limited").strip() != b"tmpfs":
+        raise RuntimeError("expected isolated tmpfs")
+    available = int(inside("df -kP /limited | tail -1 | awk '{print $4}'"))
+    if not 128 * 1024 < available < 384 * 1024:
+        raise RuntimeError("unexpected scratch capacity")
+    reserve = (available - 20 * 1024) * 1024
+    inside(f"set -C; head -c {reserve} /dev/zero >/limited/reserve")
+    for args in (put, copy):
+        try:
+            aws(*args)
+        except subprocess.CalledProcessError as error:
+            assert error.returncode == 254
+        else:
+            raise AssertionError("write succeeded on full volume")
+        head = json.loads(aws("s3api", "head-object", *dest))
+        assert head["VersionId"] == prior["VersionId"] and head["ObjectLockLegalHoldStatus"] == "ON"
+        versions = json.loads(aws("s3api", "list-object-versions", "--bucket", "retained"))
+        assert len(versions["Versions"]) == 1
+    inside(": >/limited/reserve")
+    latest = json.loads(aws(*copy))
+    assert latest["VersionId"] != prior["VersionId"]
+    for version, expected in ((latest, payload), (prior, b"123456789")):
+        args = [*dest, "--version-id", version["VersionId"]]
+        lock = json.loads(aws("s3api", "get-object-legal-hold", *args))
+        assert lock["LegalHold"]["Status"] == "ON"
+        aws("s3api", "get-object", *args, "/client/restored")
+        assert (shared / "restored").read_bytes() == expected
+
+
+def large_put(aws, shared):
+    aws("s3api", "create-bucket", "--bucket", "retained", "--object-lock-enabled-for-bucket")
+    digest = hashlib.sha256()
+    with (shared / "single").open("wb") as stream:
+        for _ in range(256):
+            block = secrets.token_bytes(1024**2)
+            stream.write(block)
+            digest.update(block)
+    args = ["--bucket", "retained", "--object-lock-legal-hold-status", "ON"]
+    original = json.loads(aws("s3api", "put-object", *args, "--key", "direct",
+                              "--body", "/client/single", "--checksum-algorithm", "SHA256"))
+    assert original["ChecksumSHA256"] == base64.b64encode(digest.digest()).decode()
+    copied = json.loads(aws("s3api", "copy-object", *args, "--key", "copied",
+                            "--copy-source", "retained/direct", "--copy-source-if-match", original["ETag"]))
+    for key, result in (("direct", original), ("copied", copied)):
+        lock = json.loads(aws("s3api", "get-object-legal-hold", "--bucket", "retained",
+                              "--key", key, "--version-id", result["VersionId"]))
+        assert lock["LegalHold"]["Status"] == "ON"
+    aws("s3api", "get-object", "--bucket", "retained", "--key", "copied", "--checksum-mode", "ENABLED",
+        "/client/result")
+    with (shared / "result").open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").digest() == digest.digest()
 
 
 def image_id(name):
@@ -71,6 +143,12 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             name,
             data=payload,
         )
+    storage = ["-e", "CUTIE_DATA=/data/store"]
+    if options.disk_full:
+        storage = ["--tmpfs", "/limited:rw,nodev,nosuid,noexec,size=384m,mode=1777",
+                   "-e", "CUTIE_DATA=/limited/store", "-e", "CUTIE_PUT_MIB=40"]
+    elif options.large_put:
+        storage.extend(["-e", "CUTIE_PUT_MIB=256"])
     cid = (
         docker(
             "run",
@@ -79,8 +157,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             *mounts,
             "-e",
             "CUTIE_SECURITY_FILE=/data/profile",
-            "-e",
-            "CUTIE_DATA=/data/store",
+            *storage,
             "-e",
             "CUTIE_ACCESS_KEY",
             "-e",
@@ -126,6 +203,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "AWS_DEFAULT_REGION=us-east-1",
             "-e",
             "AWS_EC2_METADATA_DISABLED=true",
+            *(["-e", "AWS_MAX_ATTEMPTS=1"] if options.disk_full else []),
             "-e",
             "HOME=/tmp",
             cli,
@@ -171,6 +249,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         done = json.loads(aws("s3api", "get-part", *number, "--range", "bytes=1-3", "/client/complete"))
         assert done["MultipartUploadStatus"] == "COMPLETED" and done["ContentRange"] == "bytes 1-3/9"
         assert (shared / "complete").read_bytes() == b"234"
+        if options.disk_full:
+            full_disk(aws, cid, shared)
+        elif options.large_put:
+            large_put(aws, shared)
     finally:
         docker("stop", cid)
         lines = (
@@ -191,4 +273,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
     assert [e["status"] for e in events if e["request"]["operation"] == "GetPart"] == [200, 206]
+    if options.disk_full:
+        assert [e["request"]["operation"] for e in events if e["status"] == 500] == ["PutObject", "CopyObject"]
+        assert sum("SQLITE_FULL" in line for line in lines) >= 2
+        print("Isolated disk exhaustion preserved both held versions after retry")
+    if options.large_put:
+        print("256 MiB PUT, conditional copy, SHA256 and both legal holds passed")
     print("Offline hybrid CLI round trip and GetPart passed", len(events))

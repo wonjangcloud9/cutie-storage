@@ -11,6 +11,7 @@ import tempfile
 import boto3
 from moto.server import create_backend_app
 from werkzeug.serving import make_server
+from provider_archive import ProviderArchive
 from local_store import binary, test_certificate
 
 region = "us-east-1"
@@ -42,9 +43,14 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         result = subprocess.run(action, env=env, check=True, stdout=subprocess.PIPE, timeout=15)
         assert result.stdout == b""
         profile = dict(certificate=str(root / "cert"), private_key=str(root / "private"),
-                       hybrid_only=False, users=[], protected_buckets=[], db_key_command=cmd,
+                       hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1",
+                       users=[], protected_buckets=[], db_key_command=cmd,
                        db_key_timeout_seconds=8)
         Path(env["CUTIE_SECURITY_FILE"]).write_text(json.dumps(profile))
+        if n:
+            Path(wrapped[0]).unlink()
+            archive.restore(root / "restored")
+            env["CUTIE_DATA"] = str(root / "restored")
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
         try:
             line = proc.stdout.readline().decode()
@@ -61,9 +67,12 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         finally:
             proc.terminate()
             proc.wait(timeout=12)
+        if not n:
+            archive = ProviderArchive(root, root / "data", env)
     server.shutdown()
     thread.join(timeout=5)
     server.server_close()
+    archive.restore(root / "offline", refuse=True)
     failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)
     assert failure.returncode != 0 and b"HTTPS " not in failure.stdout
-    print("Loopback KMS issue, rewrap, historical object restore and outage refusal passed")
+    print("Loopback KMS issue, rewrap, signed historical archive restore and outage refusal passed")
