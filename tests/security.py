@@ -4,6 +4,7 @@ from base64 import b64encode
 import ssl
 from urllib.request import Request, urlopen
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -253,10 +254,60 @@ with tempfile.TemporaryDirectory() as folder:
                        input=json.dumps(dict(endpoint=url, secretAccessKey=admin,
                                              hybridOnly=profile["hybrid_only"])))
 
+    def python_boundary(client):
+        # Exercise the pinned SDK's managed transfer defaults, including ranged GETs.
+        target = dict(Bucket="python-hybrid", Key="archive")
+        size = 32 * 1024 * 1024
+        content = secrets.token_bytes(size + 123)
+        begin = log.stat().st_size
+        client.create_bucket(Bucket=target["Bucket"])
+        saved = client.put_object(**target, Body=content[:size], ChecksumAlgorithm="SHA256")
+        assert saved["ChecksumSHA256"] == b64encode(hashlib.sha256(content[:size]).digest()).decode()
+        try:
+            client.put_object(**target, Body=content[:size + 1], ChecksumAlgorithm="SHA256")
+        except ClientError as exc:
+            assert exc.response["Error"]["Code"] == "EntityTooLarge", exc
+        else:
+            raise AssertionError("oversize hybrid PUT succeeded")
+        assert client.get_object(**target)["Body"].read() == content[:size]
+        client.upload_fileobj(io.BytesIO(content), target["Bucket"], target["Key"],
+                              ExtraArgs={"ChecksumAlgorithm": "SHA256"})
+        head = client.head_object(**target, ChecksumMode="ENABLED")
+        chunk = 8 * 1024 * 1024
+        hashes = b"".join(hashlib.sha256(content[i:i + chunk]).digest()
+                          for i in range(0, len(content), chunk))
+        composite = b64encode(hashlib.sha256(hashes).digest()).decode() + "-5"
+        assert head["ChecksumType"] == "COMPOSITE" and head["ChecksumSHA256"] == composite
+        with tempfile.TemporaryFile(dir=root) as downloaded:
+            client.download_fileobj(target["Bucket"], target["Key"], downloaded)
+            downloaded.flush()
+            downloaded.seek(0)
+            assert downloaded.read() == content
+        assert not client.list_multipart_uploads(Bucket=target["Bucket"]).get("Uploads")
+        client.delete_object(**target)
+        client.delete_bucket(Bucket=target["Bucket"])
+        records = [json.loads(line) for line in log.read_bytes()[begin:].splitlines()
+                   if line.startswith(b"{")]
+        assert records and all(row["tls_group"] == "X25519MLKEM768" for row in records)
+        assert sum(row["request"]["operation"] == "UploadPart" for row in records) == 5
+        assert sum(row["status"] == 206 for row in records) == 5
+        print("Hybrid-only boto3 32 MiB PUT, oversize refusal, 5 parts and 5 ranges passed",
+              len(records), "X25519MLKEM768 audit events", ssl.OPENSSL_VERSION)
+
     wrong_ca = root / "wrong-ca"
     test_certificate(wrong_ca, root / "wrong-private")
     with secure() as url:
         js_boundary(url)
+        start_offset = log.stat().st_size
+        classic = subprocess.run(["openssl", "s_client", "-quiet", "-connect", urlsplit(url).netloc,
+                                  "-tls1_3", "-groups", "X25519", "-CAfile", cert,
+                                  "-verify_return_error", "-verify_ip", "127.0.0.1"],
+                                 input=b"GET /_cutie/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                                 capture_output=True, timeout=10)
+        assert classic.stdout.startswith(b"HTTP/1.1 401"), classic.stderr
+        rows = [json.loads(line) for line in log.read_bytes()[start_offset:].splitlines()
+                if line.startswith(b"{")]
+        assert len(rows) == 1 and rows[0]["tls_group"] == "X25519", rows
     profile["hybrid_only"] = True
     with secure() as url:
         def handshake(group):
@@ -264,12 +315,16 @@ with tempfile.TemporaryDirectory() as folder:
                                    "-tls1_3", "-groups", group, "-CAfile", cert, "-verify_return_error"],
                                   input=b"", capture_output=True, timeout=10)
         assert handshake("X25519").returncode != 0
+        hybrid_client = sdk(url, "admin", admin)
         try:
-            reply = sdk(url, "admin", admin).get_bucket_versioning(Bucket="archive")
-            assert reply["Status"] == "Enabled"
-            print("Hybrid-only Python S3 SDK request passed")
+            reply = hybrid_client.get_bucket_versioning(Bucket="archive")
         except (SSLError, ConnectionClosedError):
+            if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1" or ssl.OPENSSL_VERSION_INFO >= (3, 5):
+                raise
             print("Hybrid-only TLS unavailable to this Python runtime", ssl.OPENSSL_VERSION)
+        else:
+            assert reply["Status"] == "Enabled"
+            python_boundary(hybrid_client)
         js_boundary(url)
         groups = subprocess.run(["openssl", "list", "-tls-groups"], capture_output=True)
         if b"x25519mlkem768" in groups.stdout.lower():
@@ -374,6 +429,7 @@ with tempfile.TemporaryDirectory() as folder:
                     assert client.get_object(**obj)["Body"].read() == payload
                     before, after = [json.loads(collector.recv(8192)) for _ in range(2)]
                     assert before["id"] == after["id"]
+                    assert before["tls_group"] and before["tls_group"] == after["tls_group"]
                     assert before["event"] == "s3_authenticated"
                     assert before["request"]["operation"] == "GetObject"
                     assert after["status"] == 200

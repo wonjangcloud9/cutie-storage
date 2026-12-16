@@ -584,3 +584,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [목록 생성 명령](security.md#교체된-감사-저널을-함께-대조하기)은 독립적으로 보관한 마지막 검증값과 각 HMAC 체인을 대조하고 입력 순서대로 목록을 만든다. 생성된 목록의 SHA-256과 파일 수 및 기록 수를 출력한다. 외부 검증값을 저널에서 자동으로 추출하지 않는다.
 - [임시 저널 시험](../tests/audit_rotation.py)에서 같은 출력 경로에 생성 프로세스 2개를 실행해 1개만 성공했다. 결과 파일 권한은 0600이며 저널 2개, 기록 4건, 서버 응답과 일치하는 2쌍을 확인했다. 중간 검증값, 키 불일치, 중복, 상대 경로, 기존 파일과 심볼릭 링크를 거부했다. 실제 정전과 네트워크 파일시스템의 내구성은 미검증이다.
 - 분기 평가팀 10곳을 가정한 RICE에서 목록 생성(2.6)을 완료했다. 실제 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 장비와 별도 시험 자격증명이 필요하다. 다음 로컬 과제는 boto3 하이브리드 전용 대형 전송 3 × 2 × 70% ÷ 2 = 2.1, 감사 목록 저장 중단과 복구 3 × 2 × 60% ÷ 2 = 1.8이다. 시장 도달과 노력은 추정이다.
+
+## 2026-12-16 · 보안 19차 검증
+
+[AWS boto3 관리형 다운로드](https://docs.aws.amazon.com/boto3/latest/reference/services/s3/client/download_fileobj.html), [S3 합성 체크섬](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html), [boto3 병렬 다운로드 파일 위치 이슈 #1304](https://github.com/boto/boto3/issues/1304)(2017-10-10)를 검토했다. 다운로드 후 임시 파일을 동기화하고 처음부터 다시 읽어 원문과 대조했다.
+
+- [이전 SDK CI](https://github.com/wonjangcloud9/cutie-storage/actions/runs/49705660663)는 Ubuntu 24.04의 Python(OpenSSL 3.0.13)에서 하이브리드 전용 조회가 실패해도 통과했다. [Ubuntu 26.04 실행 환경](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2604-Readme.md)으로 SDK 작업을 옮기고 `CUTIE_REQUIRE_HYBRID_PYTHON=1`을 설정해 연결 실패를 CI 실패로 처리한다. 오프라인 설치 검증은 Ubuntu 24.04를 유지한다.
+- [격리 시험](../tests/security.py)에서 로컬 boto3 1.45.0과 OpenSSL 3.5.9로 하이브리드 전용 서버에 32 MiB 단일 PUT을 실행했다. 1바이트 초과 시 거부와 원본 보존을 확인했다. 32 MiB + 123바이트 관리형 전송은 5개 파트의 SHA256 합성값, 5회 범위 요청과 다운로드 본문을 대조했다. 이 구간의 응답 기록 21건 모두 [협상 그룹](security.md#실제-sdk-연결의-키-교환-확인)이 X25519MLKEM768이었다. 일반 허용 모드에서 X25519 단독 연결도 별도 확인했다.
+- 새 감사 필드의 요청·응답 불일치를 탐지하고 구버전 저널을 대조했다. 실제 TLS 종료 프록시, Java 및 Go SDK, 실물 KMS·HSM은 미검증이다.
+- 분기 평가팀 10곳 기준 RICE 추정으로 boto3 전용 모드 전송(2.1)을 완료했다. 실제 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 환경이 필요하다. 다음 로컬 과제는 기존 로그에 하이브리드 사용 근거가 없던 점을 반영한 키 교환 그룹별 감사 집계 4 × 2 × 70% ÷ 2 = 2.8, 감사 목록 저장 중단 복구 3 × 2 × 60% ÷ 2 = 1.8이다. 팀 수와 확신도는 시장 실측값이 아니다.

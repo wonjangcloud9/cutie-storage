@@ -89,11 +89,12 @@ pub struct Context {
     sink: Sink,
     request: RefCell<Value>,
     peer: Option<SocketAddr>,
+    tls_group: Option<&'static str>,
     id: String,
 }
 
 impl Context {
-    pub fn new(sink: Sink, peer: Option<SocketAddr>) -> Self {
+    pub fn new(sink: Sink, peer: Option<SocketAddr>, tls_group: Option<&'static str>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = format!(
             "{}-{}-{}",
@@ -108,6 +109,7 @@ impl Context {
             sink,
             request: RefCell::new(Value::Null),
             peer,
+            tls_group,
             id,
         }
     }
@@ -119,7 +121,7 @@ impl Context {
         let record = sink.path.as_ref().map(|_| {
             json!({
                 "event":"s3_authenticated","id":self.id,"time":now(),
-                "peer":self.peer,"request":*self.request.borrow()
+                "peer":self.peer,"tls_group":self.tls_group,"request":*self.request.borrow()
             })
         });
         async move {
@@ -134,7 +136,7 @@ impl Context {
 
     pub fn response(&self, console: bool, status: u16) -> impl Future<Output = ()> + use<> {
         let record = json!({
-            "event":if console {"console"} else {"s3"}, "id": self.id, "peer":self.peer,
+            "event":if console {"console"} else {"s3"}, "id": self.id, "peer":self.peer,"tls_group":self.tls_group,
             "status":status, "time":now(), "request":self.request.take()
         });
         eprintln!("{record}");

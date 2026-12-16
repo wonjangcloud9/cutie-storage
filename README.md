@@ -103,6 +103,8 @@ GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면
 
 PutObject와 CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
 
+[감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
+
 boto3의 HTTPS PutObject와 UploadPart에서 SHA256 트레일러를 포함해 본문 32 MiB까지 확인했습니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 최대 32 MiB + 64 KiB입니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.

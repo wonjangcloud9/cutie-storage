@@ -67,6 +67,9 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     assert summary["journals"] == 2 and summary["records"] == 4
     assert summary["matched"] == summary["responses"]["identical"] == 2
     digest = summary["manifest_sha256"]
+    changed = record(root, 4, [dict(request, tls_group="X25519MLKEM768"),
+                               dict(response, tls_group="X25519")])
+    assert check([changed])["mismatched_requests"] == 1
     assert check([first])["missing_responses"] == 2
     assert check([last])["missing_requests"] == 2
     assert check([last, first])["missing_requests"] == 2

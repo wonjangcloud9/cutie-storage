@@ -132,7 +132,7 @@ class Pairs:
         if kind == "s3_authenticated":
             if not isinstance(event.get("request"), dict):
                 raise ValueError("missing authenticated request details")
-            params = (request_id(event), fingerprint(event["request"]))
+            params = (request_id(event), fingerprint((event["request"], event.get("tls_group"))))
             if not self.db.execute("INSERT OR IGNORE INTO pending VALUES(?,?)", params).rowcount:
                 self.duplicates += 1
                 self.db.execute("UPDATE pending SET digest=?2 WHERE id=?1", params)
@@ -143,7 +143,7 @@ class Pairs:
                 self.unexpected += 1
                 return
             self.db.execute("DELETE FROM pending WHERE id=?", ident)
-            if original[0] != fingerprint(event["request"]):
+            if original[0] != fingerprint((event["request"], event.get("tls_group"))):
                 self.changed += 1
             else:
                 self.matched += 1

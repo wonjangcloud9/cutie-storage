@@ -142,15 +142,20 @@ async fn run(
             let _permit = permit;
             let peer = socket.peer_addr().ok();
             let secure = tls.is_some();
-            let socket: Box<dyn Transport> = if let Some(acceptor) = tls {
+            let (socket, tls_group): (Box<dyn Transport>, _) = if let Some(acceptor) = tls {
                 let Ok(Ok(stream)) =
                     tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await
                 else {
                     return;
                 };
-                Box::new(stream)
+                let group = stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .and_then(|kx| kx.name().as_str());
+                (Box::new(stream), group)
             } else {
-                Box::new(socket)
+                (Box::new(socket), None)
             };
             let svc = service_fn(move |req: Request<Incoming>| {
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
@@ -197,7 +202,7 @@ async fn run(
                         return serve.await;
                     }
                     audit::CURRENT
-                        .scope(audit::Context::new(audit, peer), async move {
+                        .scope(audit::Context::new(audit, peer, tls_group), async move {
                             let result = serve.await;
                             let status =
                                 result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
