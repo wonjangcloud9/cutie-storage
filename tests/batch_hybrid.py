@@ -26,7 +26,7 @@ def prepare_batch(root):
 def verify_batch(root, events, last_algorithm):
     batches = [e for e in events if e["request"]["operation"] == "DeleteObjects"]
     assert [e["status"] for e in batches] == [200, 200, 200, 403]
-    results = [e["request"] for e in batches[:3]]
+    results = [e["result"] for e in batches[:3]]
     assert [(r["delete_checksum"], r["delete_count"], r["delete_errors"]) for r in results] == [
         ("CRC32", 3, 2), ("CRC32C", 2, 1), (last_algorithm, 1, 0)], results
     assert all(len(e["request"]["delete_body_sha256"]) == 64 for e in batches)

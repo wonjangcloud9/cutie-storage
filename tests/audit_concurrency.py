@@ -144,3 +144,14 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
     bad = subprocess.run([*verify, "--reconcile", "--server-log", early], capture_output=True)
     assert bad.returncode and not bad.stdout and b"not-for-output" not in bad.stderr
     print("Server log comparison found all four absent responses, rotations, duplicates and changed status")
+
+    # Committed result fields must not change the authenticated request fingerprint.
+    with collector(collect, tips), stderr.open("ab") as log, server(
+            root / "data", security=root, error_log=log) as (client, _):
+        batch = client.delete_objects(**bucket, Delete={"Objects": [
+            {"Key": "0", "ETag": "stale"}, {"Key": "1", "VersionId": ids[1]}]})
+        assert len(batch["Errors"]) == len(batch["Deleted"]) == 1
+    report = json.loads(subprocess.check_output([*verify, "--anchor", tips[-1], "--reconcile"]))
+    assert report["matched"] == 16 and report["mismatched_requests"] == 0, report
+    assert compare(stderr)["identical"] == 16
+    print("Partial batch deletion reconciled with the authenticated journal")

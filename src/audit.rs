@@ -88,6 +88,7 @@ tokio::task_local! {
 pub struct Context {
     sink: Sink,
     request: RefCell<Value>,
+    result: RefCell<Option<Value>>,
     peer: Option<SocketAddr>,
     tls_group: Option<&'static str>,
     id: String,
@@ -108,6 +109,7 @@ impl Context {
         Self {
             sink,
             request: RefCell::new(Value::Null),
+            result: RefCell::new(None),
             peer,
             tls_group,
             id,
@@ -135,17 +137,20 @@ impl Context {
     }
 
     pub fn batch(&self, count: usize, failed: usize, algorithm: &str) {
-        let mut request = self.request.borrow_mut();
-        request["delete_checksum"] = algorithm.into();
-        request["delete_count"] = count.into();
-        request["delete_errors"] = failed.into();
+        // The collector pairs the immutable request with its authenticated event.
+        self.result.replace(Some(json!({
+            "delete_checksum": algorithm, "delete_count": count, "delete_errors": failed
+        })));
     }
 
     pub fn response(&self, console: bool, status: u16) -> impl Future<Output = ()> + use<> {
-        let record = json!({
+        let mut record = json!({
             "event":if console {"console"} else {"s3"}, "id": self.id, "peer":self.peer,"tls_group":self.tls_group,
             "status":status, "time":now(), "request":self.request.take()
         });
+        if let Some(result) = self.result.take() {
+            record["result"] = result;
+        }
         eprintln!("{record}");
         let sink = self.sink.clone();
         let id = self.id.clone();

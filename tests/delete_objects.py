@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory() as folder:
     batches = [e for e in events if e["request"]["operation"] == "DeleteObjects"]
     assert [e["status"] for e in batches] == [403, 403, 403, 200, 200, 200]
     assert all(len(e["request"]["delete_body_sha256"]) == 64 for e in batches)
-    assert [(e["request"]["delete_count"], e["request"]["delete_errors"]) for e in batches[3:]] == [
+    assert [(e["result"]["delete_count"], e["result"]["delete_errors"]) for e in batches[3:]] == [
         (5, 3), (3, 2), (1, 0)]
     assert key not in json.dumps(events, ensure_ascii=False)
     if hybrid:
