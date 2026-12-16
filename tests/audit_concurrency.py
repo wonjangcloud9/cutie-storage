@@ -71,7 +71,9 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
     with ExitStack() as stack:
         initial = stack.enter_context(ExitStack())
         initial.enter_context(collector(collect, tips))
-        client, _ = stack.enter_context(server(root / "data", security=root))
+        stderr = root / "server.log"
+        log = stack.enter_context(stderr.open("wb"))
+        client, _ = stack.enter_context(server(root / "data", security=root, error_log=log))
         client.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
 
         def write(n):
@@ -106,3 +108,39 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
     report = json.loads(subprocess.check_output([*verify, "--anchor", tips[-1], "--reconcile"]))
     assert report["matched"] == 15 and len(tips) == 31, report
     print("Parallel audit receipts, four rejected overwrites, live restart and 15 verified pairs passed")
+
+    def compare(*files, success=False):
+        args = [*verify, "--anchor", tips[-1], "--reconcile"]
+        for file in files:
+            args.extend(["--server-log", file])
+        result = subprocess.run(args, capture_output=True, timeout=10)
+        assert (result.returncode == 0) == success, result
+        assert b"access_key_sha256" not in result.stdout and b"journal.sock" not in result.stdout
+        return json.loads(result.stdout)["responses"]
+
+    # The stopped collector missed both sides of four requests. The journal
+    # alone still has a complete MAC chain and no unmatched authenticated events.
+    records = [json.loads(line) for line in stderr.read_bytes().splitlines() if line.startswith(b"{")]
+    refused_ids = {r["id"] for r in records if r["status"] == 503}
+    assert len(refused_ids) == 4
+    gaps = compare(stderr)
+    assert gaps["identical"] == 15 and gaps["missing_from_journal"] == 4
+    assert set(gaps["sample_ids"]) == refused_ids
+    delivered = [r for r in records if r["id"] not in refused_ids]
+    early, late = root / "early.log", root / "late.log"
+
+    def write_log(path, rows):
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    write_log(early, delivered[:6])
+    write_log(late, delivered[6:])
+    assert compare(late, early, success=True)["identical"] == 15
+    assert compare(late)["missing_from_server"] == 6
+    assert compare(late, early, early)["duplicate_server"] == 6
+    write_log(early, [dict(delivered[0], status=500), *delivered[1:6]])
+    altered = compare(early, late)
+    assert altered["different"] == 1 and altered["sample_ids"] == [delivered[0]["id"]]
+    early.write_bytes(b'{"event":"s3","private":"not-for-output"')
+    bad = subprocess.run([*verify, "--reconcile", "--server-log", early], capture_output=True)
+    assert bad.returncode and not bad.stdout and b"not-for-output" not in bad.stderr
+    print("Server log comparison found all four absent responses, rotations, duplicates and changed status")

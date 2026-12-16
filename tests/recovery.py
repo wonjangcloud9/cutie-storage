@@ -36,7 +36,7 @@ blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
 
 
 @contextmanager
-def server(folder, fault=None, *, capture_errors=False, security=None):
+def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None):
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
@@ -51,7 +51,7 @@ def server(folder, fault=None, *, capture_errors=False, security=None):
         args = [test_binary(), "--ignored", "--exact", "recovery::server", "--nocapture"]
         env["CUTIE_TEST_FAULT"] = fault
     proc = subprocess.Popen(args, env=env, stdout=subprocess.PIPE, text=True,
-                            stderr=subprocess.PIPE if capture_errors or fault == "full" else None)
+                            stderr=subprocess.PIPE if capture_errors or fault == "full" else error_log)
     try:
         for line in proc.stdout:
             address = re.search(scheme.upper() + r" (127\.0\.0\.1:\d+)", line)

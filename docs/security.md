@@ -212,3 +212,18 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
 ```
 
 정상 쌍은 matched, 응답 누락은 missing_responses, 처리 전 기록 누락은 missing_requests에 집계한다. 응답 대기 중 같은 요청 ID가 반복되면 duplicate_requests, 두 기록의 요청 정보가 다르면 mismatched_requests에 포함한다. 이상이 있으면 0이 아닌 코드로 종료한다. 콘솔과 인증 이전 거부는 대조 대상에서 제외한다. 양쪽이 모두 누락되면 이 검사만으로 탐지할 수 없다. 로그 파일 경계에서 끊긴 요청도 누락으로 표시될 수 있으므로 서버 표준 오류 및 인접 파일과 함께 확인한다.
+
+### 서버 표준 오류와 저널 대조
+
+수집기 중단 중에는 요청과 응답이 모두 저널에서 빠져도 저널 내부의 쌍 검사만으로는 발견할 수 없다. 같은 서버의 같은 구간에 대한 원본 표준 오류 파일을 별도로 보관하고 대조한다. 수집기를 멈춘 뒤 검증용 사본을 준비한다.
+
+```sh
+python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
+  --anchor "$TRUSTED_TIP" --reconcile \
+  --server-log /separate/server.log.1 --server-log /separate/server.log
+```
+
+- 파일이 여러 개면 --server-log를 반복한다. 순서는 자유롭다. 심볼릭 링크나 압축 파일 대신 일반 파일을 지정한다. 한 줄에 JSON 한 건인 UTF-8 원본을 사용한다. 서비스 진단용 일반 텍스트는 건너뛴다. 시간이나 컨테이너 이름이 접두어로 붙은 로그는 먼저 원래 형식으로 복원한다.
+- 저널 HMAC과 지정한 외부 검증값을 확인한 뒤 서버 기록을 읽는다. S3와 콘솔의 응답 전체를 JSON 키 순서와 공백을 정규화해 비교한다. 인증 전 거부된 요청도 응답이 기록되면 포함한다. 임시 SQLite 인덱스에는 요청 ID와 응답 해시가 들어간다. 별도 작업 공간의 여유를 확인한다.
+- 결과의 responses에는 일치 건수 identical, 저널 누락 missing_from_journal, 서버 누락 missing_from_server, 내용 차이 different, 각 입력의 중복 duplicate_server 및 duplicate_journal이 표시된다. 누락 및 내용 차이의 요청 ID는 sample_ids에 최대 10건만 표시한다. 응답 데이터나 자격 증명은 출력하지 않는다.
+- 불일치, 중복 또는 입력 오류 시 종료 코드가 0이 아니다. 두 파일의 수집 기간, 교체 경계 및 원본 보존 상태를 확인한다. 서버 표준 오류 자체는 인증되지 않으며 두 자료에서 동시에 사라진 응답은 탐지할 수 없다. 요청 처리 성공 여부는 버전 ID와 실제 객체 상태도 함께 대조한다.

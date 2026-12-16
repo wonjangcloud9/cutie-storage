@@ -1,14 +1,17 @@
 """Collect or verify a local Cutie audit journal. Save checkpoints off-host."""
 import argparse
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import signal
 import socket
+import sqlite3
 import stat
 import sys
 import time
@@ -26,16 +29,76 @@ def checkpoint(sequence, digest):
     return f"{sequence}:{digest.hex()}"
 
 
+def unique_fields(fields):
+    result = dict(fields)
+    if len(result) != len(fields):
+        raise ValueError("repeated field in response record")
+    return result
+
+
+class Responses:
+    """Index only request IDs and digests. Stream both input sources in any order."""
+    def __init__(self, db):
+        self.db = db
+        self.duplicates = {"journal": 0, "server": 0}
+        db.execute("""CREATE TABLE responses(
+            id TEXT PRIMARY KEY, journal BLOB, server BLOB) WITHOUT ROWID""")
+
+    def add(self, event, source):
+        ident = event.get("id")
+        if (not isinstance(ident, str) or not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,10}-[0-9]{1,20}", ident)
+                or not isinstance(event.get("status"), int) or "request" not in event):
+            raise ValueError("invalid response fields")
+        digest = hashlib.sha256(json.dumps(event, sort_keys=True, allow_nan=False,
+                                           separators=(",", ":")).encode()).digest()
+        # The column names are internal constants, never taken from record data.
+        cur = self.db.execute(f"""INSERT INTO responses(id, {source}) VALUES(?, ?)
+            ON CONFLICT(id) DO UPDATE SET {source}=excluded.{source}
+            WHERE responses.{source} IS NULL""", (ident, digest))
+        if not cur.rowcount:
+            self.duplicates[source] += 1
+
+    def load_server(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("expected regular server log")
+            while line := stream.readline(LIMIT + 2):
+                if len(line) > LIMIT + 1 or not line.endswith(b"\n"):
+                    raise ValueError("oversized or truncated server log line")
+                if not line.lstrip().startswith(b"{"):
+                    continue  # Plain-text service diagnostics share stderr.
+                event = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
+                if event.get("event") not in ("s3", "console"):
+                    raise ValueError("unexpected server log event")
+                self.add(event, "server")
+
+    def summary(self):
+        counts = self.db.execute("""SELECT count(*) FILTER (WHERE journal=server),
+            count(*) FILTER (WHERE journal IS NULL), count(*) FILTER (WHERE server IS NULL),
+            count(*) FILTER (WHERE journal<>server) FROM responses""").fetchone()
+        examples = [row[0] for row in self.db.execute(
+            "SELECT id FROM responses WHERE journal IS NOT server ORDER BY id LIMIT 10")]
+        return dict(identical=counts[0], missing_from_journal=counts[1], missing_from_server=counts[2],
+                    different=counts[3], duplicate_server=self.duplicates["server"],
+                    duplicate_journal=self.duplicates["journal"], sample_ids=examples)
+
+
 class Pairs:
     """Compare authenticated requests with their responses in a complete journal."""
-    def __init__(self):
+    def __init__(self, responses):
+        self.responses = responses
         self.pending = {}
         self.matched = self.unexpected = self.duplicates = self.changed = 0
 
     def observe(self, payload):
-        event = json.loads(payload)
+        event = json.loads(payload, object_pairs_hook=unique_fields)
         kind = event["event"]
+        if self.responses is not None and kind in ("s3", "console"):
+            self.responses.add(event, "journal")
         if kind == "s3_authenticated":
+            if not isinstance(event.get("request"), dict):
+                raise ValueError("missing authenticated request details")
             if event["id"] in self.pending:
                 self.duplicates += 1
             self.pending[event["id"]] = event["request"]
@@ -195,7 +258,11 @@ def main():
     parser.add_argument("--socket", type=Path, help="collect after verification (default: verify only)")
     parser.add_argument("--ack", action="store_true", help="use stream receipts after fsync")
     parser.add_argument("--reconcile", action="store_true", help="verify request and response pairs")
+    parser.add_argument("--server-log", type=Path, action="append",
+                        help="compare against raw service stderr, repeat for rotated files")
     args = parser.parse_args()
+    if args.server_log and not args.reconcile:
+        parser.error("--server-log requires --reconcile")
     if args.ack and not args.socket:
         parser.error("--ack requires --socket")
     if args.reconcile and args.socket:
@@ -211,13 +278,16 @@ def main():
     if args.socket and not args.anchor:
         flags |= os.O_CREAT
     fd = os.open(args.journal, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "a+b" if args.socket else "rb") as stream:
+    with os.fdopen(fd, "a+b" if args.socket else "rb") as stream, ExitStack() as stack:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
             raise ValueError("journal must be a private regular file")
         fcntl.flock(fd, (fcntl.LOCK_EX if args.socket else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         stream.seek(0)
-        pairs = Pairs() if args.reconcile else None
+        responses = None
+        if args.server_log:
+            responses = Responses(stack.enter_context(closing(sqlite3.connect(""))))
+        pairs = Pairs(responses) if args.reconcile else None
         sequence, previous = verify(stream, key, args.anchor, pairs)
         if args.socket:
             if args.ack:
@@ -232,8 +302,15 @@ def main():
                 print(checkpoint(sequence, previous))
             else:
                 summary = pairs.summary()
+                failed = any(value for field, value in summary.items() if field != "matched")
+                if responses is not None:
+                    for path in args.server_log:
+                        responses.load_server(path)
+                    comparison = responses.summary()
+                    summary["responses"] = comparison
+                    failed |= any(value for field, value in comparison.items() if field != "identical")
                 print(json.dumps(dict(checkpoint=checkpoint(sequence, previous), **summary)))
-                if any(value for key, value in summary.items() if key != "matched"):
+                if failed:
                     raise ValueError("unpaired or inconsistent audit records")
         else:
             raise ValueError("empty journal")
@@ -242,5 +319,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error, RecursionError) as exc:
         sys.exit(str(exc))
