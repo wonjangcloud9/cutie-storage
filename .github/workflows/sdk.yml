@@ -33,10 +33,22 @@ jobs:
           npm --prefix tests/js ci --ignore-scripts
       - name: Run both SDK suites and check the inventory
         run: ./tools/check.sh
-      - name: Check Java SDK uploads and downloads over hybrid TLS
+      - name: Cache the isolated Java SDK test repository
+        id: java-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cutie-maven
+          key: maven-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/java/pom.xml', 'tests/java_hybrid.py') }}
+      - name: Check Java SDK transfers and deletes over hybrid TLS
+        env:
+          JAVA_CACHE_HIT: ${{ steps.java-cache.outputs.cache-hit }}
         run: |
           export JAVA_HOME="$JAVA_HOME_25_X64"
           export PATH="$JAVA_HOME/bin:$PATH"
+          export MAVEN_OPTS="-Dmaven.repo.local=$RUNNER_TEMP/cutie-maven"
+          if [ "$JAVA_CACHE_HIT" = true ]; then
+            export MAVEN_ARGS=-o
+          fi
           java -version
           .venv/bin/python tests/java_hybrid.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
