@@ -31,3 +31,19 @@ pub(super) fn limit_pages(db: &Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+// Let the isolated-volume test consume free space after a successful estimate.
+#[cfg(unix)]
+pub(super) fn pause_after_capacity_check() {
+    if env::var("CUTIE_TEST_FAULT").as_deref() == Ok("version-space") {
+        let marker = std::path::PathBuf::from(env::var_os("CUTIE_DATA").unwrap()).join("checked");
+        std::fs::File::create_new(&marker).unwrap();
+        for _ in 0..1000 {
+            if !marker.try_exists().unwrap() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("test did not release capacity check");
+    }
+}

@@ -152,6 +152,8 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
     #[cfg(unix)]
     if !enabled(db, b)? {
         capacity::check(db, b)?;
+        #[cfg(test)]
+        crate::recovery::pause_after_capacity_check();
     }
     // A pre-versioning binary cannot maintain the live view and history together.
     // Install once per database on first opt-in. A legacy writer lacks the function.
@@ -501,6 +503,8 @@ pub fn put_versioning(
     }
     let tx = begin(db)?;
     enable(&tx, &i.bucket, false)?;
+    #[cfg(test)]
+    crate::recovery::interrupt("version-before-commit");
     tx.commit().map_err(write_error)?;
     Ok(Default::default())
 }

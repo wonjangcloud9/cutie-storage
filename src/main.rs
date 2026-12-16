@@ -166,7 +166,21 @@ async fn run(
                             return Ok(Response::new(Body::from("ok".to_string())));
                         }
                         let mut req = req.map(Body::from);
-                        req.body_mut().set_limit(Some(store::LIMIT as u64));
+                        // The decoder consumes framing and the checksum trailer from
+                        // this stream. checked_body still caps decoded objects and parts.
+                        let overhead = if req.method() == "PUT"
+                            && req.headers().contains_key("x-amz-trailer")
+                            && req
+                                .headers()
+                                .get("content-encoding")
+                                .is_some_and(|v| v == "aws-chunked")
+                        {
+                            64 * 1024
+                        } else {
+                            0
+                        };
+                        req.body_mut()
+                            .set_limit(Some((store::LIMIT + overhead) as u64));
                         let mut response = s3.call(req).await?;
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(

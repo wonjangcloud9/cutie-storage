@@ -1,5 +1,7 @@
 """Run only on a fresh, isolated 64 MiB test mount. Never fill the host filesystem."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+import time
 from botocore.exceptions import ClientError
 import os
 import secrets
@@ -72,6 +74,50 @@ def preflight(folder, security):
         assert client.get_object(**obj, VersionId="null")["Body"].read() == payload
         assert client.get_bucket_versioning(**bucket)["Status"] == "Enabled"
     print("Versioning retry after releasing reservation passed")
+
+
+def exhaust_after_check(folder, security):
+    from version_capacity import bucket, obj, enable, verify
+
+    launch = partial(server, security=security)
+    data = secrets.token_bytes(10 * MIB)
+    with launch(folder) as (client, _):
+        client.create_bucket(**bucket)
+        previous = client.put_object(**obj, Body=data, ChecksumAlgorithm="SHA256",
+                                     Metadata={"generation": "original"})
+    marker = folder / "checked"
+    wal = folder / "cutie.db-wal"
+    with launch(folder, "version-space", capture_errors=True) as (client, proc):
+        with tempfile.TemporaryFile(dir=folder) as reserve, ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(expect_full, client.put_bucket_versioning, **enable)
+            deadline = time.monotonic() + 6
+            while not marker.exists():
+                if task.done():
+                    task.result()
+                    raise AssertionError("capacity check was not reached")
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            before = wal.stat().st_size
+            for _ in range(64):
+                if available(folder) <= 2 * MIB:
+                    break
+                reserve.write(b"R" * MIB)
+                reserve.flush()
+            os.fsync(reserve.fileno())
+            assert 0 < available(folder) <= 2 * MIB
+            marker.unlink()
+            task.result(timeout=15)
+            assert available(folder) == 0 and wal.stat().st_size > before
+            verify(client, data, previous, False)
+            proc.kill()
+            proc.wait(timeout=10)
+    assert "storage error: SQLITE_FULL" in proc.stderr.read()
+    with launch(folder) as (client, _):
+        verify(client, data, previous, False)
+        client.put_bucket_versioning(**enable)
+    with launch(folder) as (client, _):
+        verify(client, data, previous, True)
+    print("Versioning WAL exhaustion after successful check, crash and retry passed")
 
 
 def exercise(folder, security=None):
@@ -148,6 +194,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=root) as directory:
         preflight(Path(directory), None)
     with tempfile.TemporaryDirectory(dir=root) as directory:
+        exhaust_after_check(Path(directory), None)
+    with tempfile.TemporaryDirectory(dir=root) as directory:
         exercise(Path(directory))
     with tempfile.TemporaryDirectory(dir=root) as directory, tempfile.TemporaryDirectory() as keys:
         security = Path(keys)
@@ -159,4 +207,6 @@ if __name__ == "__main__":
         print("Repeating on TLS 1.3 with SQLCipher")
         with tempfile.TemporaryDirectory(dir=root) as isolated:
             preflight(Path(isolated), security)
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            exhaust_after_check(Path(isolated), security)
         exercise(Path(directory), security)
