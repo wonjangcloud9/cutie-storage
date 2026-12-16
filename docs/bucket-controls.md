@@ -160,7 +160,7 @@ s3.put_bucket_metrics_configuration(Bucket="archive", Id=rule["Id"], MetricsConf
 print(s3.get_bucket_metrics_configuration(Bucket="archive", Id="monthly"))
 ```
 
-서버의 기본 호스트에서 관리자 콘솔과 같은 Basic 인증으로 `GET /_cutie/metrics`를 요청하면 Prometheus 텍스트 형식으로 응답한다. 운영 환경에서는 HTTPS와 신뢰할 CA를 사용한다. 별도 상태 점검 포트에는 노출하지 않는다. 로그 수집기에 관리자 키를 배포하면 전체 저장소 권한도 전달되므로 전용 읽기 권한이 필요한 환경에서는 직접 연결을 보류한다.
+서버의 기본 호스트에서 [지표 수집 전용 토큰](security.md#지표-수집-전용-토큰) 또는 관리자 Basic 인증으로 `GET /_cutie/metrics`를 요청하면 Prometheus 텍스트 형식으로 응답한다. 운영 환경에서는 HTTPS와 신뢰할 CA를 사용한다. 별도 상태 점검 포트에는 노출하지 않는다. 수집기에는 지표 전용 토큰만 제공한다.
 
 ```text
 cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
@@ -170,3 +170,21 @@ cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
 - 프로세스가 재시작되면 설정은 유지되고 카운터는 0부터 시작한다. 같은 설정을 재전송하면 집계를 유지한다. 필터 교체와 삭제 후 재생성은 새 집계를 시작한다. 변경 전 요청의 늦은 응답은 새 집계에 포함되지 않는다.
 - ListBucketMetricsConfigurations는 ID 순으로 최대 100개씩 반환한다. IsTruncated가 참이면 NextContinuationToken을 다음 요청의 ContinuationToken으로 전달한다. DeleteBucketMetricsConfiguration은 버킷과 ID를 받는다.
 - 버킷별 1,000개, 설치 전체 10,000개까지다. ID는 ASCII 영문·숫자·점·밑줄·하이픈 1~64자로 제한하고 점 하나나 두 개만 있는 값은 제외한다. 키 접두사는 1~1,024바이트다. 태그·복합 조건·액세스 포인트 필터, CloudWatch 전송, 장기 시계열 저장은 지원하지 않는다. [시험](../tests/metrics.py)은 실제 응답 수, 재시작, 암호화 이관과 설정 손상을 확인한다.
+
+Prometheus 설정의 예시다. 서버 인증서에 포함된 DNS 이름으로 접속하고 수집기 쪽에서 신뢰하는 CA와 전용 토큰 파일을 지정한다.
+
+```yaml
+scrape_configs:
+  - job_name: cutie
+    scheme: https
+    metrics_path: /_cutie/metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/cutie.token
+    tls_config:
+      ca_file: /etc/prometheus/cutie-ca.pem
+    static_configs:
+      - targets: ["storage.example.org:9000"]
+```
+
+`.venv/bin/python tests/prometheus_scrape.py /path/to/prometheus`는 임시 TLS 인증서와 DB를 만들고 루프백에서 실제 수집기를 실행한다. 2026-12-17에 macOS ARM64 Prometheus 3.17.0에서 X25519MLKEM768 연결과 PromQL 조회를 확인했다. 서버와 수집기 양쪽이 하이브리드 키 교환을 지원해야 이 시험이 통과한다.

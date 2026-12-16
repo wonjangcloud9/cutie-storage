@@ -136,6 +136,11 @@ impl Context {
         }
     }
 
+    pub fn metrics(&self, actor: &str) {
+        self.result
+            .replace(Some(json!({"operation":"ScrapeMetrics","actor":actor})));
+    }
+
     pub fn multipart(&self, phases: Value, deferred: bool) {
         self.result.replace(Some(
             json!({"multipart_ms":phases, "checkpoint_deferred":deferred}),

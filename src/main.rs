@@ -256,6 +256,11 @@ async fn run(
         profile.as_ref().and_then(|p| p.audit_ack_timeout_ms),
     )
     .await?;
+    let metrics_token = profile
+        .as_ref()
+        .map(security::Profile::metrics_token)
+        .transpose()?
+        .flatten();
     let auth = Arc::new(format!(
         "Basic {}",
         STANDARD.encode(format!("{key}:{secret}"))
@@ -449,7 +454,14 @@ async fn run(
                             let _ = held.set(permit);
                         }
                         if console {
-                            return Ok(console::render(req, db, &auth, read_only).await);
+                            return Ok(console::render(
+                                req,
+                                db,
+                                &auth,
+                                metrics_token.as_ref(),
+                                read_only,
+                            )
+                            .await);
                         }
                         if health {
                             return Ok(Response::new(Body::from("ok".to_string())));

@@ -950,3 +950,9 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [실제 집계 시험](../tests/metrics.py)에서 동시 요청, 다른 접두사 제외, 관리자 인증, 설정 교체, 101건 페이지, 암호화 이관과 손상 거부를 확인했다. Python, JavaScript, Go, Java 및 AWS CLI 2.44.1에서 설정과 조회·목록·삭제를 확인했다. 실제 Prometheus 장기 수집과 전용 권한은 미검증이다.
 - [119개 작업](s3.md) 중 Python 78개에서 정상 응답·범위 밖 접근 거절·기본 오류를 확인했다. 서버 작업은 74종이고 추가 오류 상태를 기록한 작업은 45개다. JavaScript 71개, Go·Java 각각 55개는 직접 호출 건수다. 5개 [도입 시나리오](adoption.md)에 모두 남은 항목이 있다.
 - RICE 가정은 분기 평가 팀 10곳 기준으로 보존 버전 메모리와 중단 복구 8 × 3 × 0.9 ÷ 2 = 10.8, 멀티파트 상한 조정 7 × 3 × 0.8 ÷ 2 = 8.4, 버킷 지표 6 × 2 × 0.8 ÷ 2 = 4.8이다. 고객 조사나 실측 점수가 아니다. 다음은 보존 중인 외부 본문과 백업 세대의 안전한 회수, 다중 호스트 쓰기 차단, 지표 전용 읽기 권한을 검증한다.
+
+## 2026-12-17 · 72차 인벤토리 배달 감사와 지표 전용 인증
+
+- [AWS 인벤토리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html)의 예약 보고서와 외부 요청을 함께 실행했다. 기존 감사 도구가 서버 내부의 InventoryDelivery까지 TLS 그룹이 누락된 외부 응답으로 집계해 하이브리드 전용 시험이 실패했다. [동일 시험](../tests/metrics_security.py)에서 수정 후 배달 1건을 분리하고 네트워크의 인증된 S3 성공 5건과 서버 응답 로그를 대조했다. [변조 시험](../tests/audit_rotation.py)은 누락 필드, 잘못된 작업자·접속 정보와 내부 작업만 있는 저널을 거부한다.
+- 2026-12-17에 [Prometheus 인증 설정](https://prometheus.io/docs/prometheus/latest/configuration/configuration/), [Bearer 토큰 전송](https://www.rfc-editor.org/rfc/rfc6750), [Prometheus 3.17.0 배포본](https://github.com/prometheus/prometheus/releases/tag/v3.17.0)을 확인했다. [지표 전용 토큰](security.md#지표-수집-전용-토큰)을 적용해 관리자 자격증명 제공 없이 루프백 수집기에서 2xx와 4xx를 조회했다. 실제 하이브리드 TLS 수집은 짧은 단일 호스트 시험이며 다중 사이트와 장기 운영은 미검증이다.
+- RICE 가정은 감사 오판 수정 7 × 3 × 0.95 ÷ 1 = 19.95, 지표 전용 인증과 교체 6 × 2 × 0.9 ÷ 1.5 = 7.2다. 운영 수요는 추정이다. 이번 차수는 SDK 작업 수를 늘리지 않았다. 다음은 보존 본문 회수와 복구 세대 검증, 다중 호스트 쓰기 차단이다.

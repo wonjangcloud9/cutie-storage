@@ -6,6 +6,7 @@ pub async fn render(
     req: Request<Incoming>,
     db: Store,
     auth: &str,
+    metrics_token: Option<&[u8; 32]>,
     read_only: bool,
 ) -> Response<Body> {
     const POLICY: &str = concat!(
@@ -16,18 +17,41 @@ pub async fn render(
         .header("cache-control", "no-store")
         .header("content-security-policy", POLICY)
         .header("content-type", "text/html; charset=utf-8");
-    if !req
-        .headers()
-        .get("authorization")
-        .is_some_and(|v| bool::from(v.as_bytes().ct_eq(auth.as_bytes())))
-    {
+    use sha2::{Digest, Sha256};
+    let metrics = req.uri().path() == "/_cutie/metrics";
+    let mut headers = req.headers().get_all("authorization").iter();
+    let credential = headers
+        .next()
+        .filter(|_| headers.next().is_none())
+        .map(|h| h.as_bytes());
+    let admin = credential.is_some_and(|v| bool::from(v.ct_eq(auth.as_bytes())));
+    let monitor = metrics
+        && metrics_token.is_some_and(|expected| {
+            credential
+                .and_then(|v| v.strip_prefix(b"Bearer "))
+                .is_some_and(|raw| {
+                    let digest: [u8; 32] = Sha256::digest(raw).into();
+                    bool::from(digest.ct_eq(expected))
+                })
+        });
+    if metrics {
+        let actor = if admin {
+            "admin"
+        } else if monitor {
+            "monitor"
+        } else {
+            "unauthenticated"
+        };
+        let _ = crate::audit::CURRENT.try_with(|context| context.metrics(actor));
+    }
+    if !admin && !monitor {
         return builder
             .status(401)
             .header("www-authenticate", "Basic realm=\"Cutie Storage\"")
             .body(Body::empty())
             .unwrap();
     }
-    if req.uri().path() == "/_cutie/metrics" {
+    if metrics {
         return Response::builder()
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .header("cache-control", "no-store")

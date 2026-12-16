@@ -151,6 +151,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     assert not check([cleanup], strict)["hybrid_passed"]
     combined = check([start, cleanup, finish], strict, success=True)
     assert combined["lifecycle_responses"] == 1 and combined["matched_successes"] == 1
+    delivery = dict(internal, id="11-2-9", request=dict(actor="inventory", operation="InventoryDelivery"))
+    delivered = dict(delivery, event="s3", status=200)
+    job = record(root, 83, [delivery, delivered])
+    assert not check([job], strict)["hybrid_passed"]
+    combined = check([start, cleanup, job, finish], strict, success=True)
+    assert combined["inventory_responses"] == combined["lifecycle_responses"] == combined["matched_successes"] == 1
+    for n, invalid in enumerate((dict(delivered, peer="127.0.0.1:1234"),
+                                 {k:v for k,v in delivered.items() if k != "tls_group"},
+                                 dict(delivered, request=dict(actor="other", operation="InventoryDelivery")),
+                                 dict(delivered, request=dict(actor="inventory", operation="GetObject")))):
+        wrong_job = record(root, 84+n, [delivery, invalid])
+        assert not check([start, wrong_job, finish], strict)["hybrid_passed"]
+    invalid_transport = record(root, 88, [dict(delivery, tls_group=hybrid), dict(delivered, tls_group=hybrid)])
+    assert not check([invalid_transport], strict)["hybrid_passed"]
+    assert not check([start, invalid_transport, finish], strict)["hybrid_passed"]
     wrong = record(root, 82, [internal, dict(done, peer="127.0.0.1:1234")])
     assert not check([start, wrong, finish], strict)["hybrid_passed"]
     assert not check([start, finish], strict, "--server-log", server)["hybrid_passed"]

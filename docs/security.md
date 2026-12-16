@@ -143,7 +143,7 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
   --server-log /separate/server.log
 ```
 
-- 미완료 업로드 자동 정리는 네트워크 연결 없이 실행된다. 감사 도구는 원격 주소와 TLS 그룹이 명시적으로 비어 있는 lifecycle의 LifecycleAbortMultipartUpload 요청 및 응답을 대조하고 lifecycle_responses로 별도 집계한다. 내부 정리만으로 하이브리드 검사를 통과할 수 없다.
+- 미완료 업로드 정리와 인벤토리 배달은 네트워크 연결 없이 실행된다. 감사 도구는 원격 주소와 TLS 그룹이 모두 명시적으로 null이고 작업자와 작업 이름이 일치해야 내부 작업으로 인정한다. `lifecycle`의 `LifecycleAbortMultipartUpload`는 `lifecycle_responses`, `inventory`의 `InventoryDelivery`는 `inventory_responses`로 센다. 둘 모두 요청·응답 대조 대상이며 하이브리드 TLS 성공 건수에서 제외된다. 이 내부 작업에 네트워크 접속 정보가 기록되면 대조에 실패한다.
 - `--require-hybrid`는 저널의 모든 네트워크 응답이 X25519MLKEM768이고 인증된 S3 성공이 한 건 이상이며 대조 오류가 없어야 통과한다. 종료 코드 0과 `hybrid_passed: true`를 함께 확인한다. 단일 파일은 중간 검증값을 거부한다. [교체 저널](#교체된-감사-저널을-함께-대조하기)도 신뢰한 목록으로 같은 옵션을 사용할 수 있다.
 - 중복 응답 검사를 위해 임시 인덱스에 응답 ID와 해시를 저장한다. `--server-log`를 생략하면 저널에 도착하지 않은 응답은 비교할 수 없다. 누락을 확인하려면 같은 기간의 별도 서버 기록을 대조한다.
 - 이 결과는 검사한 구간에 기록된 요청에만 해당한다. 핸드셰이크 실패, 접속하지 않은 클라이언트, 프록시 앞단은 별도 검증한다. 전용 모드 설정 자체나 인증서 서명 방식도 별도로 확인한다.
@@ -574,3 +574,15 @@ PutObjectLegalHold, PutObjectRetention, PutObjectLockConfiguration, PutBucketVer
 [요청 지표](bucket-controls.md#요청-지표)는 관리자 콘솔 경로에서만 읽는다. 지표에는 버킷 이름과 설정 ID가 포함되므로 ID에 고객명이나 자격 증명을 넣지 않는다. 접두사와 객체 키는 응답의 레이블에 넣지 않는다. 감사 저널이 필요한 환경에서는 별도로 보존한다. 지표는 재기동 시 초기화되며 작업자나 개별 객체를 식별할 수 없다.
 
 `--check-all`은 버킷의 지표 설정에서 중복 ID와 잘못된 필터를 거부한다. 기동이 거부되면 원본을 보존하고 마지막으로 검증한 백업에서 복구한다. 이전 버전에서는 이 설정을 처리하지 못한다. 이번 변경은 기존 설정 테이블을 사용하며 새 본문 형식이나 DB 스키마를 요구하지 않는다.
+
+### 지표 수집 전용 토큰
+
+보안 프로필의 선택 항목 `metrics_token_file`에 전용 파일 경로를 지정한다. 예를 들어 컨테이너 안에서 읽을 수 있는 경로가 `/run/cutie/metrics.token`이라면 프로필에 `"metrics_token_file": "/run/cutie/metrics.token"`을 추가한다. 기존 파일이 없는 비공개 설정 디렉터리에서 생성한다.
+
+```sh
+(umask 077 && set -C && openssl rand -hex 32 > metrics.token)
+```
+
+- 관리자·S3 사용자·DB·감사 키와 다른 난수를 사용한다. 파일은 64자리 16진수와 선택적인 마지막 LF 또는 CRLF만 허용한다. 대소문자를 구분한다. 경로가 지정됐는데 읽을 수 없거나 형식이 잘못되면 기동에 실패한다. 토큰은 기동 때 읽는다. 교체 시 새 파일을 배포하고 서버를 재기동한 뒤 수집기의 성공과 이전 토큰의 401을 확인한다.
+- Bearer 토큰은 TLS 기본 호스트의 `GET /_cutie/metrics`에만 쓴다. 모든 버킷 이름과 필터 ID를 볼 수 있다. 버킷별 가시성 분리, 무중단 토큰 중첩과 자동 만료는 미지원이다. 관리자 콘솔과 S3 호출 권한은 부여하지 않는다. 관리자 Basic 인증도 계속 허용한다. 이전 실행 파일은 새 프로필 필드를 거부하므로 되돌릴 때 해당 항목을 제거한 이전 프로필을 사용한다.
+- 감사 로그에서는 콘솔 응답의 `result.operation`이 `ScrapeMetrics`이며 `result.actor`는 `monitor`, `admin`, `unauthenticated` 중 하나다. 수집기는 토큰 파일만 읽고 서버의 프로필, DB 키, TLS 개인 키에는 접근할 수 없도록 분리한다. [인수 시험](../tests/metrics_security.py)은 토큰 교체, 접근 거부, 실제 인벤토리 배달과 감사 저널 대조를 다룬다.

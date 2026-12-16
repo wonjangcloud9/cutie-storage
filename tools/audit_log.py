@@ -125,7 +125,7 @@ class Pairs:
         self.db = db
         self.db.execute("CREATE TABLE pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID")
         self.tls_groups = dict.fromkeys((*TLS_GROUPS, "missing", "other"), 0)
-        self.matched_successes = self.lifecycle_responses = 0
+        self.matched_successes = self.lifecycle_responses = self.inventory_responses = 0
         self.matched = self.unexpected = self.duplicates = self.changed = 0
 
     def observe(self, payload):
@@ -134,10 +134,20 @@ class Pairs:
             raise ValueError("unexpected journal event")
         kind = event["event"]
         request = event.get("request")
-        internal = (kind in ("s3_authenticated", "s3") and isinstance(request, dict)
-                    and request.get("actor") == "lifecycle"
-                    and request.get("operation") == "LifecycleAbortMultipartUpload"
-                    and event.get("peer", False) is None and event.get("tls_group", False) is None)
+        # Only known local jobs with both transport fields explicitly null
+        # are exempt. Their request/response pairs still need to reconcile.
+        internal = None
+        if kind in ("s3_authenticated", "s3") and isinstance(request, dict):
+            operation = request.get("operation")
+            if operation in ("LifecycleAbortMultipartUpload", "InventoryDelivery"):
+                actor = "inventory" if operation == "InventoryDelivery" else "lifecycle"
+                if (request.get("actor") == actor and event.get("peer", False) is None
+                        and event.get("tls_group", False) is None):
+                    internal = actor
+                else:
+                    # An internal operation cannot prove an external TLS session,
+                    # even if both records report the same transport metadata.
+                    internal = "invalid"
         if kind in ("s3", "console"):
             if self.responses is not None:
                 self.responses.add(event, "journal")
@@ -145,8 +155,10 @@ class Pairs:
             group = event.get("tls_group")
             if group not in TLS_GROUPS:
                 group = "missing" if group is None else "other"
-            if internal:
+            if internal == "lifecycle":
                 self.lifecycle_responses += 1
+            elif internal == "inventory":
+                self.inventory_responses += 1
             else:
                 self.tls_groups[group] += 1
         if kind == "s3_authenticated":
@@ -163,7 +175,7 @@ class Pairs:
                 self.unexpected += 1
                 return
             self.db.execute("DELETE FROM pending WHERE id=?", ident)
-            if original[0] != fingerprint((event["request"], event.get("tls_group"), internal)):
+            if internal == "invalid" or original[0] != fingerprint((event["request"], event.get("tls_group"), internal)):
                 self.changed += 1
             else:
                 self.matched += 1
@@ -438,6 +450,7 @@ def reconcile(args):
             summary["responses"] = comparison
             failed |= any(value for field, value in comparison.items() if field != "identical")
         summary["lifecycle_responses"] = pairs.lifecycle_responses
+        summary["inventory_responses"] = pairs.inventory_responses
         summary["tls_groups"] = pairs.tls_groups
         summary["matched_successes"] = pairs.matched_successes
         if args.require_hybrid:

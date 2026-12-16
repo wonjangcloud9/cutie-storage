@@ -47,6 +47,7 @@ pub struct Profile {
     bucket_owner_id: Option<String>,
     pub audit_socket: Option<PathBuf>,
     pub audit_ack_timeout_ms: Option<u64>,
+    metrics_token_file: Option<PathBuf>,
     db_key_file: Option<PathBuf>,
     db_key_command: Option<Vec<String>>,
     db_key_timeout_seconds: Option<u64>,
@@ -110,6 +111,30 @@ impl Profile {
 
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    // Read only on TLS server startup. Offline recovery commands do not
+    // require the monitoring agent's credential.
+    pub fn metrics_token(&self) -> Result<Option<[u8; 32]>, Error> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let Some(path) = &self.metrics_token_file else {
+            return Ok(None);
+        };
+        let meta = path.metadata()?;
+        if !meta.is_file() || !(64..=66).contains(&meta.len()) {
+            return Err("expected a metrics token file with 64 hexadecimal characters".into());
+        }
+        let mut token = Zeroizing::new(Vec::with_capacity(67));
+        fs::File::open(path)?.take(67).read_to_end(&mut token)?;
+        let raw = token
+            .strip_suffix(b"\r\n")
+            .or_else(|| token.strip_suffix(b"\n"))
+            .unwrap_or(&token);
+        if raw.len() != 64 || !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid metrics token".into());
+        }
+        Ok(Some(Sha256::digest(raw).into()))
     }
 
     pub async fn key(&self) -> Result<DbKey, Error> {
