@@ -165,6 +165,13 @@ with tempfile.TemporaryDirectory() as folder:
     audit = log.read_text()
     assert not any(v in audit for v in (admin, obj["Key"], "X-Amz-Signature", "Authorization"))
     events = [json.loads(line) for line in audit.splitlines() if line.startswith("{")]
+    completions = [e for e in events if (e["request"] or {}).get("operation") == "CompleteMultipartUpload"]
+    success, = [e for e in completions if e["status"] == 200]
+    phases = success["result"]["multipart_ms"]
+    assert set(phases) == {"queue", "validation", "allocation", "assembly", "index", "history", "cleanup", "commit", "total"}
+    assert all(isinstance(t, int) and t >= 0 for t in phases.values())
+    assert 0 <= phases["total"] - sum(v for k, v in phases.items() if k != "total") < 8
+    assert all("result" not in e for e in completions if e["status"] != 200)
     assert any(e["status"] == 403 and (e["request"] or {}).get("actor") == "reader" for e in events)
     assert any(e["status"] == 200 and (e["request"] or {}).get("actor") == "writer" for e in events)
     keyfile.write_bytes(secrets.token_bytes(32))

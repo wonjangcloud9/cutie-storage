@@ -494,6 +494,20 @@ pub(super) async fn list_multipart_uploads(
         .await
 }
 
+// Stored part ETags are raw lowercase MD5 hex. Derive the composite before
+// allocating the object so an ETag update cannot rewrite the assembled BLOB.
+// The copy loop still checks each part against the requested ETag.
+fn part_digest(tag: &str) -> S3Result<[u8; 16]> {
+    if tag.len() != 32 || !tag.is_ascii() {
+        return Err(s3_error!(BadDigest));
+    }
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&tag[2 * i..2 * i + 2], 16).map_err(|_| s3_error!(BadDigest))?;
+    }
+    Ok(bytes)
+}
+
 pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
@@ -521,8 +535,11 @@ pub(super) async fn complete_multipart_upload(
         .ok_or_else(|| s3_error!(MalformedXML))?;
     #[cfg(test)]
     let db_key = store.key.clone();
-    store
+    use std::time::Instant;
+    let start = Instant::now();
+    let (output, phases) = store
         .run(move |db| {
+            let acquired = Instant::now();
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
@@ -532,6 +549,7 @@ pub(super) async fn complete_multipart_upload(
             let mut previous = 0;
             let count = parts.len();
             let mut layout = Vec::new();
+            let mut tags = Md5::new();
             for (idx, p) in parts.iter().enumerate() {
                 let number = p.part_number.ok_or_else(|| s3_error!(InvalidPart))?;
                 if number <= previous || (algorithm.is_some() && number != idx as i32 + 1) {
@@ -556,6 +574,7 @@ pub(super) async fn complete_multipart_upload(
                     .optional()
                     .map_err(internal)?
                     .ok_or_else(|| s3_error!(InvalidPart))?;
+                tags.update(part_digest(&tag)?);
                 if p.e_tag.as_ref() != Some(&ETag::Strong(tag))
                     || (p.checksum_crc32.is_some() && p.checksum_crc32 != crc)
                     || (p.checksum_sha256.is_some() && p.checksum_sha256 != sha)
@@ -586,15 +605,17 @@ pub(super) async fn complete_multipart_upload(
                 return Err(s3_error!(InvalidRequest));
             }
 
+            let tag = format!("{:x}-{count}", tags.finalize());
+            let validated = Instant::now();
             // No reader can see the placeholder or a partially assembled object.
             tx.execute(
                 "INSERT OR REPLACE INTO objects(bucket,key,updated,etag,mime,metadata,data)
-              SELECT bucket,key,unixepoch(),'',mime,metadata,zeroblob(?) FROM uploads WHERE id=?",
-                params![total, i.upload_id],
+              SELECT bucket,key,unixepoch(),?,mime,metadata,zeroblob(?) FROM uploads WHERE id=?",
+                params![tag, total, i.upload_id],
             )
             .map_err(write_error)?;
+            let allocated = Instant::now();
             let rowid = tx.last_insert_rowid();
-            let mut tags = Md5::new();
             let mut checksums = Vec::new();
             {
                 let mut blob = tx
@@ -640,7 +661,6 @@ pub(super) async fn complete_multipart_upload(
                     {
                         return Err(s3_error!(BadDigest));
                     }
-                    tags.update(md5);
                     match algorithm.as_deref() {
                         Some("CRC32") if crc.is_some() => checksums.extend(crc_bytes),
                         Some("SHA256") if sha.is_some() => checksums.extend(sha_bytes),
@@ -654,7 +674,6 @@ pub(super) async fn complete_multipart_upload(
                 }
                 blob.close().map_err(write_error)?;
             }
-            let tag = format!("{:x}-{count}", tags.finalize());
             let crc = (algorithm.as_deref() == Some("CRC32")).then(|| {
                 format!(
                     "{}-{count}",
@@ -672,11 +691,7 @@ pub(super) async fn complete_multipart_upload(
             {
                 return Err(s3_error!(BadDigest));
             }
-            tx.execute(
-                "UPDATE objects SET etag=? WHERE rowid=?",
-                params![tag, rowid],
-            )
-            .map_err(write_error)?;
+            let assembled = Instant::now();
             if algorithm.is_some() {
                 tx.execute(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256)
@@ -693,6 +708,7 @@ pub(super) async fn complete_multipart_upload(
                 )
                 .map_err(write_error)?;
             }
+            let indexed = Instant::now();
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             let tags = tags::staged(&tx, &i.upload_id)?;
@@ -706,23 +722,42 @@ pub(super) async fn complete_multipart_upload(
             )
             .map_err(internal)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
+            let recorded = Instant::now();
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(write_error)?;
             #[cfg(test)]
             crate::recovery::interrupt("before-commit");
+            let cleaned = Instant::now();
             tx.commit().map_err(write_error)?;
+            let committed = Instant::now();
             #[cfg(test)]
             crate::recovery::interrupt("after-commit");
-            Ok(CompleteMultipartUploadOutput {
-                version_id,
-                bucket: Some(i.bucket),
-                key: Some(i.key),
-                e_tag: Some(ETag::Strong(tag)),
-                checksum_crc32: crc,
-                checksum_sha256: sha,
-                checksum_type: algorithm.map(|_| ChecksumType::from_static("COMPOSITE")),
-                ..Default::default()
-            })
+            let phases = serde_json::json!({
+                "queue":(acquired-start).as_millis(),
+                "validation":(validated-acquired).as_millis(),
+                "allocation":(allocated-validated).as_millis(),
+                "assembly":(assembled-allocated).as_millis(),
+                "index":(indexed-assembled).as_millis(),
+                "history":(recorded-indexed).as_millis(),
+                "cleanup":(cleaned-recorded).as_millis(),
+                "commit":(committed-cleaned).as_millis(),
+                "total":(committed-start).as_millis(),
+            });
+            Ok((
+                CompleteMultipartUploadOutput {
+                    version_id,
+                    bucket: Some(i.bucket),
+                    key: Some(i.key),
+                    e_tag: Some(ETag::Strong(tag)),
+                    checksum_crc32: crc,
+                    checksum_sha256: sha,
+                    checksum_type: algorithm.map(|_| ChecksumType::from_static("COMPOSITE")),
+                    ..Default::default()
+                },
+                phases,
+            ))
         })
-        .await
+        .await?;
+    let _ = crate::audit::CURRENT.try_with(|event| event.multipart(phases));
+    Ok(output)
 }

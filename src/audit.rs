@@ -136,6 +136,10 @@ impl Context {
         }
     }
 
+    pub fn multipart(&self, phases: Value) {
+        self.result.replace(Some(json!({"multipart_ms":phases})));
+    }
+
     pub fn batch(&self, count: usize, failed: usize, algorithm: &str) {
         // The collector pairs the immutable request with its authenticated event.
         self.result.replace(Some(json!({

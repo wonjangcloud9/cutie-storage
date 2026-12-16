@@ -26,6 +26,7 @@
 - [AWS CLI 1.46.3](../tests/cli_attachments.py)에서 sync, 단일 복사, 40 MiB 분할 복사, V1 페이지 순회와 일괄 삭제를 확인했다. 기본 분할 복사 시 Cache-Control과 Content-Disposition이 누락됐다. 두 속성이 필요하면 `--metadata-directive REPLACE`에 `--cache-control`과 `--content-disposition`을 함께 지정하고 유지할 다른 메타데이터도 전달한다. CLI v2의 동일 경로는 미검증이다.
 - [본문 검사](../tests/check_bodies.py)는 평문과 암호화 사본의 집계 일치 및 본문 손상, 체크섬 변경, 파트 정보와 현재 행 누락, 미완료 파트 손상 등 8개 오류를 검사한다. `CUTIE_PRE_BODIES_BIN`에 이전 실행 파일 경로를 지정하면 이전 서버에서 만든 버킷을 검사한 뒤 새 서버로 연다.
 - [암호화 복원](../tests/attachment_restore.py)은 기본 boto3 전송 설정으로 300 MiB를 올린 뒤 현재 객체를 교체한다. 서버를 종료하고 복사한 DB에서 기동 전 본문 검사 후 이전 버전의 SHA256, 법적 보존과 다운로드 헤더를 확인한다. [용량 시험](../tests/multipart_limit.py)은 512 MiB 분할 업로드와 범위 복사, 1바이트 초과 거부를 검사한다. 단일 PUT과 개별 파트는 32 MiB까지다.
+- [완료 시간 초과 시험](../tests/completion_timeout.py)은 시험용 서버를 커밋 직전에 멈추고 SDK가 2초 후 응답 대기를 중단하게 한다. 그 시점에는 이전 버전이 보인다. 커밋 재개 후 사용자 메타데이터의 식별자가 새 버전에 나타나고, 같은 UploadId로 재시도하면 NoSuchUpload가 반환된다. 재기동 후 보존 버전이 정확히 2개이고 두 본문이 일치함을 확인한다. 실제 클라이언트의 자동 재시도나 프록시에서 같은 순서가 보장되지는 않는다.
 - [연결 시험](../tests/health.py)은 32 MiB 다운로드 16건을 일시 정지하고 기본·별도 포트 상태 확인, HEAD와 PUT, 추가 GET 거부와 슬롯 반환을 확인한다. 호스트 전체의 CPU·메모리·디스크 고갈과 프록시의 연결 제한은 별도 시험이 필요하다.
 
 ## 데이터 형식과 복구

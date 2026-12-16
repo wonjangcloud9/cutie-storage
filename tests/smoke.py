@@ -299,7 +299,10 @@ with tempfile.TemporaryDirectory() as directory:
         expect("PreconditionFailed", s3.get_object, **big, IfMatch=old["ETag"], Range="bytes=0-2")
         tail_read = s3.get_object(**big, IfMatch=done["ETag"], Range="bytes=-3")
         assert tail_read["Body"].read() == b"end"
-        assert done["ETag"].endswith('-2"')
+        digests = b"".join(hashlib.md5(chunk, usedforsecurity=False).digest()
+                           for chunk in [content[:5*1024*1024], b"end"])
+        tag = hashlib.md5(digests, usedforsecurity=False).hexdigest()
+        assert done["ETag"] == f'"{tag}-2"'
         assert s3.get_object(**big)["Body"].read() == content[:5*1024*1024] + b"end"
         expect("NoSuchUpload", s3.list_parts, **session)
         s3.delete_object(**big)

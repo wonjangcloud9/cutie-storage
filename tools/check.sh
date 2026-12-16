@@ -40,6 +40,7 @@ cargo build --locked --release
 .venv/bin/python tests/multipart_race.py
 .venv/bin/python tests/part_integrity.py
 .venv/bin/python tests/multipart_mirror.py
+.venv/bin/python tests/completion_timeout.py
 .venv/bin/python tests/cleanup.py
 .venv/bin/python tests/recovery.py
 npm --prefix tests/js test
