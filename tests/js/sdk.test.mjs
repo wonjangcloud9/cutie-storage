@@ -48,6 +48,18 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await s3.deleteBucket({ Bucket: "sdk-tests-two" });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
 
+  await t.test("bucket discovery and missing-bucket errors", async () => {
+    assert.equal((await s3.getBucketAbac({ Bucket })).AbacStatus.Status, "Disabled");
+    assert.equal((await s3.getBucketRequestPayment({ Bucket })).Payer, "BucketOwner");
+    const acceleration = await s3.getBucketAccelerateConfiguration({ Bucket });
+    assert.equal(acceleration.$metadata.httpStatusCode, 200);
+    assert.equal(acceleration.Status, undefined);
+    const absent = { Bucket: "missing" };
+    await assert.rejects(s3.getBucketAbac(absent), { name: "NoSuchBucket" });
+    await assert.rejects(s3.getBucketRequestPayment(absent), { name: "NoSuchBucket" });
+    await assert.rejects(s3.getBucketAccelerateConfiguration(absent), { name: "NoSuchBucket" });
+  });
+
   await t.test("owner-controlled access log delivery", async () => {
     const target = { Bucket: "node-logs" };
     await s3.createBucket(target);

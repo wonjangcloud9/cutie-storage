@@ -6,7 +6,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
-단일 PUT은 최대 32 MiB, 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
+단일 PUT은 [기본 32 MiB, 설정 시 최대 256 MiB](docs/adoption.md#단일-put-용량과-rclone-복구), 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
 [시나리오별 도입 점검표](docs/adoption.md)에서 검증된 범위와 남은 제약을 확인할 수 있습니다. 운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
@@ -120,7 +120,7 @@ CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 �
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 
-boto3의 HTTPS PutObject와 UploadPart에서 SHA256 트레일러를 포함해 본문 32 MiB까지 확인했습니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 최대 32 MiB + 64 KiB입니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
+boto3의 HTTPS PutObject와 UploadPart에서 SHA256 트레일러를 포함해 본문 32 MiB까지 확인했습니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 기본 32 MiB + 64 KiB입니다. 단일 PUT은 서버 설정 한도에 64 KiB를 더한 크기까지 받습니다. 개별 파트의 디코딩된 크기는 계속 최대 32 MiB입니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
 
 AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파트 완료를 확인했습니다. [초기화 방식과 합성 체크섬 검증 범위](docs/security.md#go-sdk-검증-범위)를 참고하세요.
 

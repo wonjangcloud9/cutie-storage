@@ -1,0 +1,86 @@
+"""Optional offline rclone test with default S3 transfer thresholds and fresh credentials."""
+
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from local_store import test_certificate
+from recovery import secret, server
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", type=Path)
+parser.add_argument("--mib", type=int, choices=(40, 199, 200, 201), default=40)
+args = parser.parse_args()
+exe = args.binary.resolve(strict=True)
+remote = "cutie:archive"
+
+
+def run(*command):
+    start = time.monotonic()
+    result = subprocess.run(
+        [exe, "--config", root / "config", "--ca-cert", root / "cert",
+         "--low-level-retries", "1", "--retries", "1", *command],
+        env=env, capture_output=True, timeout=90,
+    )
+    print(command[0], round(time.monotonic() - start, 2), "s", flush=True)
+    if result.returncode:
+        raise RuntimeError(f"rclone {command[0]} exited with {result.returncode}")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    test_certificate(root / "cert", root / "private")
+    (root / "key").write_bytes(os.urandom(32))
+    (root / "profile.json").write_text(json.dumps(dict(
+        certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"),
+        hybrid_only=True, users=[], protected_buckets=[])))
+    src = root / "source"
+    src.mkdir()
+    (src / "note 한글+.txt").touch()
+    (src / "small.txt").write_bytes(b"small")
+    with (src / "parts.bin").open("wb") as output:
+        for _ in range(args.mib):
+            output.write(os.urandom(1024**2))
+    expected = {p.name: digest(p) for p in src.iterdir()}
+    env = dict(HOME=folder, PATH=os.environ["PATH"], RCLONE_CONFIG_CUTIE_TYPE="s3",
+               RCLONE_CONFIG_CUTIE_PROVIDER="Other", RCLONE_CONFIG_CUTIE_REGION="us-east-1",
+               RCLONE_CONFIG_CUTIE_ACCESS_KEY_ID="test", RCLONE_CONFIG_CUTIE_SECRET_ACCESS_KEY=secret)
+    with (root / "audit").open("wb") as log:
+        os.environ["CUTIE_PUT_MIB"] = "200"
+        with server(root / "db", security=root, error_log=log) as (client, _):
+            env["RCLONE_CONFIG_CUTIE_ENDPOINT"] = client.meta.endpoint_url
+            run("mkdir", remote)
+            run("copy", src, remote)
+            run("check", src, remote, "--download")
+            run("copyto", remote + "/parts.bin", remote + "/copy.bin")
+            with closing(client.get_object(Bucket="archive", Key="copy.bin")["Body"]) as body:
+                sha = hashlib.sha256()
+                for chunk in body.iter_chunks(1024**2):
+                    sha.update(chunk)
+                assert sha.digest() == expected["parts.bin"]
+            run("deletefile", remote + "/copy.bin")
+            run("sync", src, remote)
+        del os.environ["CUTIE_PUT_MIB"]
+        with server(root / "db", security=root, error_log=log) as (client, _):
+            env["RCLONE_CONFIG_CUTIE_ENDPOINT"] = client.meta.endpoint_url
+            run("copy", remote, root / "restore")
+            assert {p.name: digest(p) for p in (root / "restore").iterdir()} == expected
+            run("purge", remote)
+    rows = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
+    assert rows and all(row["tls_group"] == "X25519MLKEM768" for row in rows)
+    ok = [row["request"]["operation"] for row in rows if row["status"] == 200]
+    assert ok.count("CopyObject") == 1
+    assert ("CompleteMultipartUpload" in ok) == (args.mib >= 200)
+    assert ok.count("PutObject") == (2 if args.mib >= 200 else 3)
+    print(f"Verified {args.mib} MiB, server copy, cold restore and {len(rows)} hybrid requests")

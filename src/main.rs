@@ -277,6 +277,17 @@ async fn run(
     {
         return Err("expected an administrator-only inventory destination".into());
     }
+    let put_limit = match env::var_os("CUTIE_PUT_MIB") {
+        None => store::LIMIT,
+        Some(raw) => {
+            raw.to_str()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| (32..=256).contains(n))
+                .ok_or("CUTIE_PUT_MIB must be an integer from 32 to 256")?
+                * 1024
+                * 1024
+        }
+    };
     let multipart_mib = match env::var_os("CUTIE_MULTIPART_MIB") {
         None => store::DEFAULT_MULTIPART_MIB,
         Some(raw) => raw
@@ -295,6 +306,7 @@ async fn run(
     } else {
         store::Store::open(path, db_key)?
     };
+    db.put_limit = put_limit;
     db.multipart_limit = multipart_mib * 1024 * 1024;
     db.inventory_target = target.map(Into::into);
     let mut builder = S3ServiceBuilder::new(db.clone());
@@ -484,8 +496,16 @@ async fn run(
                         } else {
                             0
                         };
+                        // Only an authenticated PutObject may use the extra decoded
+                        // capacity. UploadPart and configuration handlers retain their
+                        // own lower bounds even with an oversized transport body.
+                        let wire_limit = if req.method() == "PUT" {
+                            put_limit
+                        } else {
+                            store::LIMIT
+                        };
                         req.body_mut()
-                            .set_limit(Some((store::LIMIT + overhead) as u64));
+                            .set_limit(Some((wire_limit + overhead) as u64));
                         // Preserve exact XML bytes before s3s consumes the body.
                         let has_query = |key: &str| {
                             req.uri().query().is_some_and(|q| {

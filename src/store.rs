@@ -38,10 +38,14 @@ mod versions;
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
+// One large allocation at a time, including any queued blocking transaction.
+// A client disconnect must not free this slot while its detached write runs.
+static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) put_limit: usize,
     pub(crate) multipart_limit: i64,
     pub(crate) inventory_target: Option<Arc<str>>,
     metrics: metrics::Index,
@@ -125,6 +129,7 @@ impl Store {
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
             inventory_target: None,
+            put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
             metrics: metrics::Index::load(&db)?,
             logs: access_log::Index::load(&db)?,
@@ -149,6 +154,7 @@ impl Store {
         }
         Ok(Self {
             inventory_target: None,
+            put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
             metrics: metrics::Index::load(&db)?,
             logs: access_log::Index::default(),
@@ -963,24 +969,42 @@ impl S3 for Store {
         }) {
             return Err(s3_error!(NotImplemented));
         }
-        self.run(move |db| copy::execute(db, r.input)).await
+        let source_store = self.clone();
+        self.run(move |db| copy::execute(db, r.input, &source_store))
+            .await
     }
     async fn put_object(
         &self,
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
-        let (mut i, data, etag) = checked_body(r).await?;
-        // A server-generated digest protects subsequent reads and copies. It
-        // cannot validate what the sender intended to transmit.
-        if i.checksum_crc32.is_none()
-            && i.checksum_crc32c.is_none()
-            && i.checksum_crc64nvme.is_none()
-            && i.checksum_sha256.is_none()
-        {
-            i.checksum_crc64nvme = Some(crc::nvme(&data));
+        let length = r.input.content_length.unwrap_or_default();
+        if length > self.put_limit as i64 {
+            return Err(s3_error!(EntityTooLarge));
         }
+        let large = if length > LIMIT as i64 {
+            Some(LARGE_PUT.try_acquire().map_err(|_| s3_error!(SlowDown))?)
+        } else {
+            None
+        };
+        // Unknown sizes cannot silently upgrade to a larger allocation.
+        let limit = if large.is_some() {
+            length as usize
+        } else {
+            LIMIT
+        };
+        let (mut i, data, etag) = bounded_body(r, limit).await?;
         self.run(move |db| {
+            let _admission = large;
+            // A server-generated digest protects subsequent reads and copies. It
+            // cannot validate what the sender intended to transmit.
+            if i.checksum_crc32.is_none()
+                && i.checksum_crc32c.is_none()
+                && i.checksum_crc64nvme.is_none()
+                && i.checksum_sha256.is_none()
+            {
+                i.checksum_crc64nvme = Some(crc::nvme(&data));
+            }
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -988,18 +1012,41 @@ impl S3 for Store {
             bucket(&tx, &i.bucket)?;
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
-                params![
-                    i.bucket,
-                    i.key,
-                    etag,
-                    i.content_type,
-                    encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?,
-                    data
-                ],
-            )
-            .map_err(write_error)?;
+            let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
+            if data.len() > LIMIT {
+                tx.execute(
+                    "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(?))",
+                    params![
+                        i.bucket,
+                        i.key,
+                        etag,
+                        i.content_type,
+                        metadata,
+                        data.len() as i64
+                    ],
+                )
+                .map_err(write_error)?;
+                let mut output = tx
+                    .blob_open("main", "objects", "data", tx.last_insert_rowid(), false)
+                    .map_err(write_error)?;
+                for (index, chunk) in data.chunks(download::CHUNK).enumerate() {
+                    output
+                        .write_at(chunk, index * download::CHUNK)
+                        .map_err(write_error)?;
+                    #[cfg(test)]
+                    if index == 0 {
+                        crate::recovery::interrupt("large-put");
+                    }
+                }
+                output.close().map_err(write_error)?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
+                    params![i.bucket, i.key, etag, i.content_type, metadata, data],
+                )
+                .map_err(write_error)?;
+            }
+            drop(data);
             // REPLACE cascades deletion of the previous object's checksum row.
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
@@ -1570,6 +1617,10 @@ async fn bounded_body(
         return Err(s3_error!(NotImplemented));
     }
     let mut data = Vec::new();
+    if limit > LIMIT {
+        data.try_reserve_exact(limit)
+            .map_err(|_| s3_error!(SlowDown))?;
+    }
     if let Some(mut stream) = i.body.take() {
         while let Some(part) = stream
             .try_next()
@@ -1609,35 +1660,45 @@ async fn bounded_body(
             i.checksum_sha256 = Some(value);
         }
     }
-    let md5 = Md5::digest(&data);
-    let sha = sha2::Sha256::digest(&data);
-    if i.content_md5
-        .as_ref()
-        .is_some_and(|v| v != &STANDARD.encode(md5))
-        || i.checksum_crc32c
+    // Hash large buffers away from the async worker pool. Keep ownership
+    // of the allocation and its admission permit together through cancellation.
+    let large = data.len() > LIMIT;
+    let verify = || {
+        let md5 = Md5::digest(&data);
+        let sha = sha2::Sha256::digest(&data);
+        if i.content_md5
             .as_ref()
-            .is_some_and(|v| *v != crc::castagnoli(&data))
-        || i.checksum_crc64nvme
-            .as_ref()
-            .is_some_and(|v| *v != crc::nvme(&data))
-        || i.checksum_crc32
-            .as_ref()
-            .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
-        || i.checksum_sha256
-            .as_ref()
-            .is_some_and(|v| v != &STANDARD.encode(sha))
-    {
-        return Err(s3_error!(BadDigest));
+            .is_some_and(|v| v != &STANDARD.encode(md5))
+            || i.checksum_crc32c
+                .as_ref()
+                .is_some_and(|v| *v != crc::castagnoli(&data))
+            || i.checksum_crc64nvme
+                .as_ref()
+                .is_some_and(|v| *v != crc::nvme(&data))
+            || i.checksum_crc32
+                .as_ref()
+                .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
+            || i.checksum_sha256
+                .as_ref()
+                .is_some_and(|v| v != &STANDARD.encode(sha))
+        {
+            return Err(s3_error!(BadDigest));
+        }
+        if let Some(h) = r.headers.get("x-amz-content-sha256")
+            && trailer.is_none()
+            && h != "UNSIGNED-PAYLOAD"
+            && h.as_bytes() != format!("{sha:x}").as_bytes()
+        {
+            return Err(s3_error!(BadDigest));
+        }
+        let etag = format!("{md5:x}");
+        Ok((i, data, etag))
+    };
+    if large {
+        tokio::task::block_in_place(verify)
+    } else {
+        verify()
     }
-    if let Some(h) = r.headers.get("x-amz-content-sha256")
-        && trailer.is_none()
-        && h != "UNSIGNED-PAYLOAD"
-        && h.as_bytes() != format!("{sha:x}").as_bytes()
-    {
-        return Err(s3_error!(BadDigest));
-    }
-    let etag = format!("{md5:x}");
-    Ok((i, data, etag))
 }
 fn check_write(
     tx: &Connection,

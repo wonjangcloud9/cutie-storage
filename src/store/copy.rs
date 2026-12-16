@@ -130,9 +130,55 @@ impl Source {
     }
 }
 
+// Resolve directory aliases (including macOS /var), never a symlink for
+// the database itself. Pin and check the committed source before allocating
+// the destination. transfer() also verifies the data against writer digests.
+fn live_reader(
+    store: &Store,
+    writer: &Connection,
+    bucket: &str,
+    key: &str,
+    row: i64,
+    size: usize,
+    tag: &str,
+) -> S3Result<Connection> {
+    let dir = store
+        .path
+        .parent()
+        .ok_or_else(|| s3_error!(InternalError))?;
+    let path = dir.canonicalize().map_err(internal)?.join(
+        store
+            .path
+            .file_name()
+            .ok_or_else(|| s3_error!(InternalError))?,
+    );
+    let reader = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(internal)?;
+    crate::security::unlock(&reader, store.key.as_ref()).map_err(internal)?;
+    reader.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cache_size=-1024; BEGIN DEFERRED").map_err(internal)?;
+    let owner: String = writer
+        .query_row("SELECT id FROM owner_identity WHERE singleton=1", [], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let matches: bool = reader.query_row(
+        "SELECT EXISTS(SELECT 1 FROM owner_identity WHERE singleton=1 AND id=?) AND
+         EXISTS(SELECT 1 FROM objects WHERE rowid=? AND bucket=? AND key=? AND length(data)=? AND etag=?)",
+        params![owner, row, bucket, key, size as i64, tag], |r| r.get(0)
+    ).map_err(internal)?;
+    if !matches {
+        return Err(s3_error!(InternalError));
+    }
+    Ok(reader)
+}
+
 pub(super) fn execute(
     db: &mut Connection,
     i: CopyObjectInput,
+    store: &Store,
 ) -> S3Result<S3Response<CopyObjectOutput>> {
     let CopySource::Bucket {
         bucket: source,
@@ -240,32 +286,62 @@ pub(super) fn execute(
     )?;
     // A versioned source lives in history even when the two names coincide.
     let in_place = same && seq.is_none();
-    let dest = if in_place {
-        row
-    } else {
-        tx.execute(
-            "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),'',?,?,zeroblob(?))",
-            params![i.bucket, i.key, mime, metadata, size as i64],
-        )
-        .map_err(write_error)?;
-        tx.last_insert_rowid()
-    };
     let sizes = tag
         .split_once('-')
         .map(|(_, count)| download::copy_parts(&tx, &source, &key, seq, size, count))
         .transpose()?;
     let table = if seq.is_some() { "history" } else { "objects" };
+    // Writes to another row in objects can invalidate the source BLOB's
+    // overflow-page cache. Read that table through an independent WAL snapshot
+    // under the existing IMMEDIATE writer lock. History has a separate tree.
+    let reader = if !in_place && seq.is_none() && size > download::CHUNK {
+        Some(live_reader(store, &tx, &source, &key, row, size, &tag)?)
+    } else {
+        None
+    };
+    let input = reader.as_ref().unwrap_or(&tx);
+    // Publishing the final ETag via UPDATE would rewrite the entire BLOB.
+    // A multipart source needs a whole-body MD5 rather than its composite tag.
+    let destination_tag = if !in_place && sizes.is_some() {
+        let mut blob = input
+            .blob_open("main", table, "data", row, true)
+            .map_err(internal)?;
+        let mut hash = Md5::new();
+        std::io::copy(&mut blob, &mut hash).map_err(internal)?;
+        format!("{:x}", hash.finalize())
+    } else {
+        tag.clone()
+    };
+    let dest = if in_place {
+        row
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(?))",
+            params![
+                i.bucket,
+                i.key,
+                destination_tag,
+                mime,
+                metadata,
+                size as i64
+            ],
+        )
+        .map_err(write_error)?;
+        tx.last_insert_rowid()
+    };
     let (full, composite) = transfer(
-        &tx,
+        input,
         table,
         row,
-        (!in_place).then_some(dest),
+        (!in_place).then_some((&tx, dest)),
         size,
         sizes.as_deref(),
         (crc.as_ref().map(Crc::algorithm), sha.is_some()),
     )?;
+    drop(reader);
     let checked = composite.as_ref().unwrap_or(&full);
-    if checked.etag != tag
+    if (!in_place && destination_tag != full.etag)
+        || checked.etag != tag
         || crc.is_some_and(|c| !c.verified(&full, checked))
         || sha.is_some_and(|s| s != checked.sha)
     {
@@ -290,10 +366,17 @@ pub(super) fn execute(
         )
         .map_err(write_error)?;
     }
-    let updated = tx.query_row(
-        "UPDATE objects SET updated=unixepoch(),etag=?,mime=?,metadata=? WHERE rowid=? RETURNING updated",
-        params![etag, mime, metadata, dest], |r| r.get(0)
-    ).map_err(write_error)?;
+    let updated = if in_place {
+        tx.query_row(
+            "UPDATE objects SET updated=unixepoch(),etag=?,mime=?,metadata=? WHERE rowid=? RETURNING updated",
+            params![etag, mime, metadata, dest], |r| r.get(0)
+        ).map_err(write_error)?
+    } else {
+        tx.query_row("SELECT updated FROM objects WHERE rowid=?", [dest], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?
+    };
     let crc = match algorithm {
         "CRC32" => Some(Crc::Crc32(full_crc)),
         "CRC32C" => Some(Crc::Castagnoli(castagnoli)),
@@ -432,7 +515,7 @@ pub(super) fn transfer(
     db: &Connection,
     table: &str,
     row: i64,
-    destination: Option<i64>,
+    destination: Option<(&Connection, i64)>,
     size: usize,
     sizes: Option<&[download::StoredPart]>,
     required: (Option<&str>, bool),
@@ -441,7 +524,7 @@ pub(super) fn transfer(
         .blob_open("main", table, "data", row, true)
         .map_err(internal)?;
     let mut output = destination
-        .map(|dest| db.blob_open("main", "objects", "data", dest, false))
+        .map(|(writer, dest)| writer.blob_open("main", "objects", "data", dest, false))
         .transpose()
         .map_err(write_error)?;
     let mut whole = Hashes::default();

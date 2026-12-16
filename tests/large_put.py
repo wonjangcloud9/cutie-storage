@@ -1,0 +1,130 @@
+"""Exercise opt-in single PUT capacity, admission, checksum and commit boundaries."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+
+from botocore.exceptions import ClientError, ConnectionClosedError
+from local_store import binary, test_certificate
+from recovery import server
+
+MIB = 1024**2
+bucket = dict(Bucket="put-limit")
+obj = dict(**bucket, Key="held")
+hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
+
+
+def reject(code, call, **params):
+    try:
+        call(**params)
+    except ClientError as exc:
+        assert exc.response["Error"]["Code"] == code, exc
+    else:
+        raise AssertionError(f"missing {code}")
+
+
+def stalled(client, length):
+    # 100 Continue is emitted when the handler actually polls the upload.
+    url = urlsplit(client.generate_presigned_url("put_object", Params=obj))
+    raw = socket.create_connection((url.hostname, url.port), timeout=5)
+    conn = context.wrap_socket(raw, server_hostname=url.hostname)
+    conn.sendall((f"PUT {url.path}?{url.query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                  f"Content-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").encode())
+    return conn
+
+
+def status(conn):
+    with conn.makefile("rb") as stream:
+        return int(stream.readline().split()[1])
+
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    test_certificate(root / "cert", root / "private")
+    context = ssl.create_default_context(cafile=str(root / "cert"))
+    (root / "key").write_bytes(secrets.token_bytes(32))
+    profile = root / "profile.json"
+    profile.write_text(json.dumps(dict(
+        certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"),
+        hybrid_only=hybrid, users=[], protected_buckets=[])))
+    folder = root / "db"
+    env = dict(os.environ, CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32),
+               CUTIE_DATA=str(folder), CUTIE_SECURITY_FILE=str(profile), CUTIE_BIND="127.0.0.1:0")
+    for bad in ("", "31", "257", "256MB"):
+        result = subprocess.run([binary], env=dict(env, CUTIE_PUT_MIB=bad), capture_output=True, timeout=5)
+        assert result.returncode and b"CUTIE_PUT_MIB" in result.stderr
+
+    os.environ["CUTIE_PUT_MIB"] = "33"
+    data = os.urandom(33 * MIB)
+    checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()
+    params = dict(**obj, Body=data, ObjectLockLegalHoldStatus="ON", ChecksumAlgorithm="SHA256",
+                  Metadata={"attempt": "new"})
+    with (root / "audit").open("wb") as log:
+        with server(folder, security=root, error_log=log) as (s3, _):
+            s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
+            prior = s3.put_object(**obj, Body=b"old", ObjectLockLegalHoldStatus="ON")
+            with stalled(s3, len(data)) as first:
+                assert status(first) == 100
+                with stalled(s3, len(data)) as second:
+                    assert status(second) == 503
+                assert s3.get_object(**obj)["Body"].read() == b"old"
+                s3.put_object(**bucket, Key="small", Body=b"ok")
+            session = dict(**obj, UploadId=s3.create_multipart_upload(**obj)["UploadId"])
+            reject("EntityTooLarge", s3.upload_part, **session, PartNumber=1, Body=data)
+            s3.abort_multipart_upload(**session)
+            reject("EntityTooLarge", s3.put_object, **obj, Body=data + b"x")
+            reject("BadDigest", s3.put_object, **params, ChecksumSHA256=base64.b64encode(bytes(32)).decode())
+            reject("PreconditionFailed", s3.put_object, **params, IfNoneMatch="*")
+            assert s3.head_object(**obj)["VersionId"] == prior["VersionId"]
+        with server(folder, "large-put", security=root, error_log=log) as (s3, proc):
+            try:
+                s3.put_object(**params, IfMatch=prior["ETag"])
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError("write did not stop at injected interruption")
+        with server(folder, security=root, error_log=log) as (s3, _):
+            assert s3.get_object(**obj)["Body"].read() == b"old"
+            result = s3.put_object(**params, IfMatch=prior["ETag"])
+            assert result["ChecksumSHA256"] == checksum
+            assert result["ETag"] == '"' + hashlib.md5(data).hexdigest() + '"'
+            source = dict(Bucket="live-source", Key="plain")
+            s3.create_bucket(Bucket=source["Bucket"])
+            src = s3.put_object(**source, Body=data, ChecksumAlgorithm="SHA256")
+            copy = dict(**bucket, Key="restore", CopySource=source, CopySourceIfMatch=src["ETag"],
+                        ObjectLockLegalHoldStatus="ON")
+            previous = s3.put_object(**bucket, Key="restore", Body=b"original", ObjectLockLegalHoldStatus="ON")
+        del os.environ["CUTIE_PUT_MIB"]
+        with server(folder, "copy-object", security=root, error_log=log) as (s3, proc):
+            try:
+                s3.copy_object(**copy)
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError("copy did not stop at injected interruption")
+        with server(folder, security=root, error_log=log) as (s3, _):
+            dest = dict(**bucket, Key=copy["Key"])
+            assert s3.get_object(**dest)["Body"].read() == b"original"
+            reject("PreconditionFailed", s3.copy_object, **dict(copy, CopySourceIfMatch=previous["ETag"]))
+            restored = s3.copy_object(**copy)
+            assert restored["CopyObjectResult"]["ETag"] == src["ETag"]
+            assert s3.get_object(**dest)["Body"].read() == data
+            assert len(s3.list_object_versions(**bucket, Prefix=dest["Key"])["Versions"]) == 2
+            for version in (restored, previous):
+                reject("AccessDenied", s3.delete_object, **dest, VersionId=version["VersionId"])
+            reject("EntityTooLarge", s3.put_object, **params)
+            saved = s3.get_object(**obj, ChecksumMode="ENABLED")
+            assert saved["Body"].read() == data and saved["ChecksumSHA256"] == checksum
+            assert saved["Metadata"] == {"attempt": "new"}
+            assert len(s3.list_object_versions(**bucket, Prefix=obj["Key"])["Versions"]) == 2
+            for version in (result, prior):
+                reject("AccessDenied", s3.delete_object, **obj, VersionId=version["VersionId"])
+    assert json.loads(subprocess.check_output([binary, "--check-all"], env=env))["verified"]
+    print("Large PUT admission, part limit, checksum, preconditions, crash rollback and retained restart passed")

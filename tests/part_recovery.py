@@ -16,7 +16,9 @@ from local_store import binary, test_certificate
 from recovery import server
 
 hybrid = os.environ.get("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
-size = 32 if "--large" in sys.argv else 5
+extended = "--extended" in sys.argv
+count = 17 if extended else 3
+size = 32 if extended or "--large" in sys.argv else 5
 
 
 def profile(dir):
@@ -82,21 +84,28 @@ with tempfile.TemporaryDirectory() as folder:
         assert r["ChecksumSHA256"] == base64.b64encode(hashlib.sha256(data).digest()).decode()
         assert r["MultipartUploadStatus"] == ("COMPLETED" if version else "IN_PROGRESS")
 
-    data = [os.urandom(size * 1024**2) for _ in range(3)]
+    data = [os.urandom(size * 1024**2) for _ in range(count)]
     with (root / "audit").open("wb") as audit:
-        with server(src, security=old, error_log=audit) as (s3, _):
+        if extended:
+            os.environ["CUTIE_MULTIPART_MIB"] = "768"
+        with server(src, security=old, error_log=audit, read_timeout=60) as (s3, _):
             s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
             up = start(s3)
             v = complete(s3, up, [write(s3, up, i, d) for i, d in enumerate(data, 1)])
             s3.delete_object(**obj)
             pending = start(s3)
             part = write(s3, pending, 1, data[0])
+        if extended:
+            del os.environ["CUTIE_MULTIPART_MIB"]
         offline(dst, new, "--encrypt-copy", src / "cutie.db", old / "profile.json")
         offline(dst, new, "--verify-copy", src / "cutie.db", old / "profile.json")
         offline(dst, old, "--check-all", fail=True)
         with server(dst, security=new, error_log=audit) as (s3, _):
             assert s3.get_object_legal_hold(**obj, VersionId=v)["LegalHold"]["Status"] == "ON"
             receipt = json.loads(offline(snap, dr, "--snapshot", dst / "cutie.db", new / "profile.json"))
+        with server(snap, security=dr, error_log=audit, snapshot=receipt["snapshot_sha256"]) as (s3, _):
+            verify(s3, up, count, data[-1], v)
+            assert s3.get_object_legal_hold(**obj, VersionId=v)["LegalHold"]["Status"] == "ON"
         offline(ready, dr, "--restore-snapshot", snap / "cutie.db", receipt["snapshot_sha256"])
         assert json.loads(offline(ready, dr, "--check-all"))["verified"]
         with server(ready, security=dr, error_log=audit) as (s3, _):
@@ -114,5 +123,5 @@ with tempfile.TemporaryDirectory() as folder:
                     raise AssertionError("held version lost")
     events = [json.loads(x) for x in (root / "audit").read_text().splitlines() if x.startswith("{")]
     assert events and (not hybrid or all(x["tls_group"] == "X25519MLKEM768" for x in events))
-    assert sum(x["request"]["operation"] == "GetPart" for x in events) == 5
-    print(f"Three keys, {3 * size} MiB held history, {size} MiB staged resume and five GetPart reads passed")
+    assert sum(x["request"]["operation"] == "GetPart" for x in events) == count + 3
+    print(f"Three keys, {count * size} MiB held history, {size} MiB staged resume and {count + 3} GetPart reads passed")

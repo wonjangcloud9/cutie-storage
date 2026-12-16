@@ -166,6 +166,69 @@ class Hybrid {
         }
     }
 
+    // Leave a locked object for a second SDK to inspect after offline restore.
+    static void checkRetention(S3Client s3) {
+        var bucket = "retention-sdk";
+        var key = "records/receipt";
+        s3.createBucket(b -> b.bucket(bucket).objectLockEnabledForBucket(true));
+        s3.headBucket(b -> b.bucket(bucket));
+        var buckets = s3.listBuckets(b -> b.prefix(bucket)).buckets();
+        require(buckets.size() == 1 && bucket.equals(buckets.get(0).name()), "bucket listing");
+        var region = s3.getBucketLocation(b -> b.bucket(bucket)).locationConstraintAsString();
+        require(region == null || region.isEmpty(), "default location");
+        require("Disabled".equals(s3.getBucketAbac(b -> b.bucket(bucket)).abacStatus().statusAsString()), "ABAC");
+        require("BucketOwner".equals(s3.getBucketRequestPayment(b -> b.bucket(bucket)).payerAsString()), "payer");
+        require(s3.getBucketAccelerateConfiguration(b -> b.bucket(bucket)).status() == null, "acceleration");
+
+        var rule = LifecycleRule.builder().id("pending").status("Enabled").filter(f -> f.prefix("records/"))
+                .abortIncompleteMultipartUpload(a -> a.daysAfterInitiation(7)).build();
+        s3.putBucketLifecycleConfiguration(b -> b.bucket(bucket).lifecycleConfiguration(c -> c.rules(rule)));
+        var rules = s3.getBucketLifecycleConfiguration(b -> b.bucket(bucket)).rules();
+        require(rules.size() == 1 && rule.equals(rules.get(0)), "lifecycle rule");
+        s3.deleteBucketLifecycle(b -> b.bucket(bucket));
+        try {
+            s3.getBucketLifecycleConfiguration(b -> b.bucket(bucket));
+            throw new AssertionError("lifecycle survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchLifecycleConfiguration".equals(e.awsErrorDetails().errorCode()), "deleted lifecycle");
+        }
+
+        s3.putBucketVersioning(b -> b.bucket(bucket).versioningConfiguration(c -> c.status("Enabled")));
+        require("Enabled".equals(s3.getBucketVersioning(b -> b.bucket(bucket)).statusAsString()), "versioning");
+        var lock = ObjectLockConfiguration.builder().objectLockEnabled("Enabled")
+                .rule(r -> r.defaultRetention(d -> d.mode("COMPLIANCE").days(1))).build();
+        s3.putObjectLockConfiguration(b -> b.bucket(bucket).objectLockConfiguration(lock));
+        require(lock.equals(s3.getObjectLockConfiguration(b -> b.bucket(bucket)).objectLockConfiguration()), "lock");
+        var version = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString("receipt")).versionId();
+        require(version != null && !version.isEmpty(), "version");
+        var current = s3.listObjects(b -> b.bucket(bucket)).contents();
+        require(current.size() == 1 && key.equals(current.get(0).key()) && current.get(0).size() == 7, "objects");
+        var versions = s3.listObjectVersions(b -> b.bucket(bucket)).versions();
+        require(versions.size() == 1 && version.equals(versions.get(0).versionId()) && versions.get(0).isLatest(), "versions");
+        var get = GetObjectRetentionRequest.builder().bucket(bucket).key(key).versionId(version).build();
+        require("COMPLIANCE".equals(s3.getObjectRetention(get).retention().modeAsString()), "inherited retention");
+        var until = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(172800);
+        var retention = ObjectLockRetention.builder().mode("COMPLIANCE").retainUntilDate(until).build();
+        s3.putObjectRetention(b -> b.bucket(bucket).key(key).versionId(version).retention(retention));
+        try {
+            s3.putObjectRetention(b -> b.bucket(bucket).key(key).versionId(version).bypassGovernanceRetention(true)
+                    .retention(r -> r.mode("COMPLIANCE").retainUntilDate(until.minusSeconds(3600))));
+            throw new AssertionError("shortened compliance retention");
+        } catch (S3Exception e) {
+            require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "compliance bypass");
+        }
+        require(retention.equals(s3.getObjectRetention(get).retention()), "retention extension");
+        s3.putObjectLegalHold(b -> b.bucket(bucket).key(key).versionId(version).legalHold(h -> h.status("ON")));
+        var hold = s3.getObjectLegalHold(b -> b.bucket(bucket).key(key).versionId(version)).legalHold();
+        require("ON".equals(hold.statusAsString()), "hold");
+        try {
+            s3.deleteObject(b -> b.bucket(bucket).key(key).versionId(version).bypassGovernanceRetention(true));
+            throw new AssertionError("lost retained version");
+        } catch (S3Exception e) {
+            require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "retention bypass");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var input = new BufferedReader(new InputStreamReader(System.in));
         var credentials = AwsBasicCredentials.create("test", input.readLine());
@@ -184,6 +247,7 @@ class Hybrid {
                 inventory(s3, bucket);
                 return;
             }
+            checkRetention(s3);
             var logs = "java-logs";
             s3.createBucket(b -> b.bucket(logs));
             s3.putBucketLogging(b -> b.bucket(bucket).bucketLoggingStatus(l ->

@@ -17,6 +17,10 @@ try {
   const expected = { ExpectedBucketOwner: "012345678901" };
   const wrong = { ExpectedBucketOwner: "012345678902" };
   const denied = { name: "AccessDenied" };
+  const restricted = { Bucket: "restricted" };
+  await assert.rejects(read.getBucketAbac(restricted), denied);
+  await assert.rejects(read.getBucketRequestPayment(restricted), denied);
+  await assert.rejects(read.getBucketAccelerateConfiguration(restricted), denied);
   await assert.rejects(read.getObject({ ...obj, ...wrong }), denied);
   await assert.rejects(read.listObjectsV2({ Bucket: obj.Bucket, ...wrong }), denied);
   await assert.rejects(write.listParts({ ...session, ...wrong }), denied);

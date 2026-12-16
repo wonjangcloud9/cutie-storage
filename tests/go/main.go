@@ -209,7 +209,11 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 	require(errors.As(missing, &policyError) && policyError.ErrorCode() == "NoSuchBucketPolicy", "deleted policy")
 	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
 	require(len(listed.Parts) == 1 && aws.ToString(listed.Parts[0].ChecksumCRC64NVME) == "rosUhgp5mIg=", "list checksums")
+	query := &s3.ListMultipartUploadsInput{Bucket: bucket, Prefix: dest}
+	pending := must(client.ListMultipartUploads(ctx, query)).Uploads
+	require(len(pending) == 1 && aws.ToString(pending[0].Key) == *dest && aws.ToString(pending[0].UploadId) == *stage.UploadId, "pending copy")
 	must(client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
+	require(len(must(client.ListMultipartUploads(ctx, query)).Uploads) == 0, "aborted upload still listed")
 	checkError("NoSuchUpload")
 	kept := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: dest, ChecksumMode: types.ChecksumModeEnabled}))
 	defer kept.Body.Close()
@@ -318,6 +322,7 @@ func main() {
 	data := make([]byte, 32<<20)
 	must(rand.Read(data))
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
+	checkRetention(ctx, client)
 	logs := aws.String("go-logs")
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: logs}))
 	logging := &types.BucketLoggingStatus{LoggingEnabled: &types.LoggingEnabled{TargetBucket: logs, TargetPrefix: aws.String("s3/")}}

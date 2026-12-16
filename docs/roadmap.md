@@ -956,3 +956,20 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [AWS 인벤토리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html)의 예약 보고서와 외부 요청을 함께 실행했다. 기존 감사 도구가 서버 내부의 InventoryDelivery까지 TLS 그룹이 누락된 외부 응답으로 집계해 하이브리드 전용 시험이 실패했다. [동일 시험](../tests/metrics_security.py)에서 수정 후 배달 1건을 분리하고 네트워크의 인증된 S3 성공 5건과 서버 응답 로그를 대조했다. [변조 시험](../tests/audit_rotation.py)은 누락 필드, 잘못된 작업자·접속 정보와 내부 작업만 있는 저널을 거부한다.
 - 2026-12-17에 [Prometheus 인증 설정](https://prometheus.io/docs/prometheus/latest/configuration/configuration/), [Bearer 토큰 전송](https://www.rfc-editor.org/rfc/rfc6750), [Prometheus 3.17.0 배포본](https://github.com/prometheus/prometheus/releases/tag/v3.17.0)을 확인했다. [지표 전용 토큰](security.md#지표-수집-전용-토큰)을 적용해 관리자 자격증명 제공 없이 루프백 수집기에서 2xx와 4xx를 조회했다. 실제 하이브리드 TLS 수집은 짧은 단일 호스트 시험이며 다중 사이트와 장기 운영은 미검증이다.
 - RICE 가정은 감사 오판 수정 7 × 3 × 0.95 ÷ 1 = 19.95, 지표 전용 인증과 교체 6 × 2 × 0.9 ÷ 1.5 = 7.2다. 운영 수요는 추정이다. 이번 차수는 SDK 작업 수를 늘리지 않았다. 다음은 보존 본문 회수와 복구 세대 검증, 다중 호스트 쓰기 차단이다.
+
+## 2026-12-17 · 73차 서버 복사와 중단 복구
+
+- [AWS CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)와 [SQLite WAL 격리](https://www.sqlite.org/isolation.html)를 확인했다. c4084d9에서 rclone 1.76.1로 201 MiB를 올리고 같은 버킷의 다른 키로 복사할 때 시험 도구의 80초 제한을 넘겼다. 완료 여부는 불명확했다. 1초 표본에서 SQLite 오버플로 페이지 접근과 SQLCipher 검증을 관찰했다.
+- 현재 객체 테이블의 256 KiB 초과 원본을 다른 키로 복사할 때 쓰기 잠금 안에서 읽기 전용 연결의 소유자·원본 행·크기·ETag를 대조한다. 대상의 ETag를 먼저 정하고 전송 도중 다시 계산한다. 검증 실패 시 롤백한다. 같은 키의 메타데이터 교체와 과거 버전은 기존 연결을 사용한다. [중단 시험](../tests/large_put.py)에서 보존된 이전 대상과 재시도 후 버전을 확인했다.
+- 같은 호스트에서 변경 후 201 MiB copyto 한 번에 3.97초가 걸렸고 복사본 SHA256이 일치했다. 단일 관측으로 처리량이나 개선 비율을 보장하지 않는다. 분기 10팀 가정의 RICE는 도달 8 × 영향 3 × 확신 0.9 ÷ 2인일 = 10.8이다.
+
+## 2026-12-17 · 74차 단일 PUT과 백업 도구
+
+- [AWS PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [rclone S3 전송 설정](https://rclone.org/s3/)과 [동시 멀티파트 메모리 제보](https://github.com/rclone/rclone/issues/9616)를 확인했다. 제보는 외부 도구의 사례다. c4084d9에서 기본 전송의 40 MiB가 EntityTooLarge로 실패하고 전환 기준을 32 MiB로 낮추면 통과했다.
+- 서버에만 200 MiB를 설정해 [기본 전송과 복구](adoption.md#단일-put-용량과-rclone-복구)를 검증했다. 40·199·200·201 MiB에서 하이브리드 TLS 요청은 각각 35·35·77·78건이다. 별도 256 MiB 버전 전환과 544 MiB 보존 사본의 세 키 복구도 통과했다. AWS 단일 복사와 PUT의 5 GB 범위, 디스크를 통한 스트리밍 쓰기와 실물 백업 장비는 남아 있다.
+- RICE 가정은 단일 PUT과 복원 8 × 3 × 0.85 ÷ 2.5 = 8.16, 보존 사본 대기 서버 검증 6 × 3 × 0.9 ÷ 1.5 = 10.8이다. 도입 팀 수와 노력은 추정이다.
+
+## 2026-12-17 · 75차 SDK 간 보존 회귀
+
+- [AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html), [보존 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectRetention.html), [미완료 업로드 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html)을 확인했다. [Go와 Java 보존 시험](security.md#sdk-간-보존-검증), V1과 버전 목록, 수명주기 설정과 삭제 후 오류를 추가했다. Go는 업로드 취소 전후 목록과 ID를 대조한다. JavaScript는 ABAC 비활성, 소유자 지불, 가속 미설정과 없는 버킷·범위 밖 오류를 검사한다.
+- [직접 호출](s3.md)은 Python 78, JavaScript·Java·Go 각각 74다. 기준은 119개다. Python의 구형 수명주기·알림 네 호출은 기존 경로와 겹친다. 다른 SDK의 전 작업별 권한과 오류, 실행 효과는 추가 검증이 필요하다. RICE 가정은 7 × 3 × 0.9 ÷ 2 = 9.45다. 다음은 보존된 외부 본문 회수, 복구 세대 검증과 다중 호스트 쓰기 차단이다.
