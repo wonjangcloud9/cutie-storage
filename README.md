@@ -92,7 +92,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, CopyObject, DeleteObject, 단일 Range 읽기 |
-| 멀티파트 | CreateMultipartUpload, UploadPart, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
+| 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
 | 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
@@ -103,7 +103,7 @@ GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면
 
 PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
 
-CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. UploadPartCopy와 파트 경계가 없는 구버전 멀티파트 객체의 서버 측 복사는 지원하지 않습니다.
+CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 파트당 최대 32 MiB, 합계 최대 256 MiB입니다.
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 
@@ -115,7 +115,7 @@ AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
-UploadPartCopy, 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, IAM 정책 문서, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, IAM 정책 문서, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
 
 ## 멀티파트 업로드

@@ -251,6 +251,14 @@ impl S3 for Store {
             .await
             .map(S3Response::new)
     }
+    async fn upload_part_copy(
+        &self,
+        r: S3Request<UploadPartCopyInput>,
+    ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        multipart::upload_part_copy(self, r)
+            .await
+            .map(S3Response::new)
+    }
     async fn upload_part(
         &self,
         r: S3Request<UploadPartInput>,

@@ -70,6 +70,24 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(source);
   });
 
+  await t.test("part copy checks source ETag and returns the session checksum", async () => {
+    const src = { Bucket, Key: "part-source" };
+    const dest = { Bucket, Key: "part-copy" };
+    const { ETag } = await s3.putObject({ ...src, Body: "123456789" });
+    const { UploadId } = await s3.createMultipartUpload({ ...dest, ChecksumAlgorithm: "CRC32" });
+    const pending = { ...dest, UploadId };
+    const input = { ...pending, PartNumber: 1, CopySource: Bucket + "/" + src.Key };
+    const { CopyPartResult: part } = await s3.uploadPartCopy({ ...input, CopySourceIfMatch: ETag });
+    assert.equal(part.ChecksumCRC32, "y/Q5Jg==");
+    await assert.rejects(s3.uploadPartCopy({ ...input, CopySourceIfMatch: '"stale"' }),
+      e => e.$metadata.httpStatusCode === 412);
+    const Parts = [{ PartNumber: 1, ETag: part.ETag, ChecksumCRC32: part.ChecksumCRC32 }];
+    await s3.completeMultipartUpload({ ...pending, MultipartUpload: { Parts } });
+    assert.equal(await (await s3.getObject(dest)).Body.transformToString(), "123456789");
+    await s3.deleteObject(dest);
+    await s3.deleteObject(src);
+  });
+
   await t.test("conditional GET and HEAD revalidate a cached object", async () => {
     const obj = { Bucket, Key: "cache.bin" };
     const first = await s3.putObject({ ...obj, Body: "original" });

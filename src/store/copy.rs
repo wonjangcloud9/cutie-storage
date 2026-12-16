@@ -1,6 +1,116 @@
-//! Single-object copy. Resolve both keys under the same write lock so neither
+//! Server-side copies. Resolve both keys under the same write lock so neither
 //! the source snapshot nor the destination precondition can change mid-copy.
 use super::*;
+
+pub(super) struct Source {
+    row: i64,
+    pub version: Option<versions::Version>,
+    tag: String,
+    mime: Option<String>,
+    metadata: String,
+    pub size: usize,
+    crc: Option<String>,
+    sha: Option<String>,
+}
+
+pub(super) fn resolve(
+    tx: &Connection,
+    source: &str,
+    key: &str,
+    version_id: Option<&str>,
+    conditions: download::Conditions,
+) -> S3Result<Source> {
+    bucket(tx, source)?;
+    let version = versions::resolve(tx, source, key, version_id)?;
+    let seq = version.as_ref().map(|v| v.seq);
+    let sql = if seq.is_some() {
+        "SELECT seq,updated,etag,mime,metadata,length(data),crc32,sha256
+         FROM history WHERE bucket=? AND key=? AND seq=?"
+    } else {
+        "SELECT objects.rowid,updated,etag,mime,metadata,length(data),crc32,sha256
+         FROM objects LEFT JOIN object_checksums USING(bucket,key)
+         WHERE bucket=? AND key=? AND ? IS NULL"
+    };
+    let (row, updated, tag, mime, metadata, size, crc, sha) = tx
+        .query_row(sql, params![source, key, seq], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| s3_error!(NoSuchKey))?;
+    conditions.check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
+    Ok(Source {
+        row,
+        version,
+        tag,
+        mime,
+        metadata,
+        size: usize::try_from(size).map_err(internal)?,
+        crc,
+        sha,
+    })
+}
+
+impl Source {
+    pub(super) fn read_part(
+        &self,
+        db: &Connection,
+        bucket: &str,
+        key: &str,
+        span: std::ops::Range<usize>,
+    ) -> S3Result<Vec<u8>> {
+        if span.len() > LIMIT {
+            return Err(s3_error!(EntityTooLarge));
+        }
+        let table = if self.version.is_some() {
+            "history"
+        } else {
+            "objects"
+        };
+        let blob = db
+            .blob_open("main", table, "data", self.row, true)
+            .map_err(internal)?;
+        let mut data = vec![0; span.len()];
+        if !data.is_empty() {
+            blob.read_at_exact(&mut data, span.start)
+                .map_err(internal)?;
+        }
+        if span.len() == self.size {
+            let mut hashes = Hashes::default();
+            let full = if let Some((_, count)) = self.tag.split_once('-') {
+                let seq = self.version.as_ref().map(|v| v.seq);
+                let sizes = download::copy_sizes(db, bucket, key, seq, self.size, count)?;
+                let mut offset = 0;
+                for len in sizes {
+                    let mut part = Hashes::default();
+                    part.update(&data[offset..offset + len]);
+                    hashes.include_part(part);
+                    offset += len;
+                }
+                hashes.finish(&format!("-{count}"))
+            } else {
+                hashes.update(&data);
+                hashes.finish("")
+            };
+            if self.tag != full.etag
+                || self.crc.as_ref().is_some_and(|c| c != &full.crc)
+                || self.sha.as_ref().is_some_and(|s| s != &full.sha)
+            {
+                return Err(s3_error!(BadDigest));
+            }
+        }
+        Ok(data)
+    }
+}
 
 pub(super) fn execute(
     db: &mut Connection,
@@ -49,43 +159,31 @@ pub(super) fn execute(
         _ => return Err(s3_error!(InvalidArgument)),
     };
     let tx = versions::begin(db)?;
-    bucket(&tx, &source)?;
     bucket(&tx, &i.bucket)?;
-    let version = versions::resolve(&tx, &source, &key, version_id.as_deref())?;
+    let Source {
+        row,
+        version,
+        tag,
+        mut mime,
+        mut metadata,
+        size,
+        crc,
+        sha,
+    } = resolve(
+        &tx,
+        &source,
+        &key,
+        version_id.as_deref(),
+        download::Conditions {
+            if_match: i.copy_source_if_match,
+            if_none_match: i.copy_source_if_none_match,
+            if_modified_since: i.copy_source_if_modified_since,
+            if_unmodified_since: i.copy_source_if_unmodified_since,
+            part_number: None,
+            version_id: None,
+        },
+    )?;
     let seq = version.as_ref().map(|v| v.seq);
-    let sql = if seq.is_some() {
-        "SELECT seq,updated,etag,mime,metadata,length(data),crc32,sha256
-         FROM history WHERE bucket=? AND key=? AND seq=?"
-    } else {
-        "SELECT objects.rowid,updated,etag,mime,metadata,length(data),crc32,sha256
-         FROM objects LEFT JOIN object_checksums USING(bucket,key)
-         WHERE bucket=? AND key=? AND ? IS NULL"
-    };
-    let (row, updated, tag, mut mime, mut metadata, size, crc, sha) = tx
-        .query_row(sql, params![source.as_ref(), key.as_ref(), seq], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })
-        .optional()
-        .map_err(internal)?
-        .ok_or_else(|| s3_error!(NoSuchKey))?;
-    download::Conditions {
-        if_match: i.copy_source_if_match,
-        if_none_match: i.copy_source_if_none_match,
-        if_modified_since: i.copy_source_if_modified_since,
-        if_unmodified_since: i.copy_source_if_unmodified_since,
-        part_number: None,
-        version_id: None,
-    }
-    .check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
     if same && !replace && (version_id.is_none() || seq.is_none()) {
@@ -123,12 +221,11 @@ pub(super) fn execute(
     } else {
         tx.execute(
             "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),'',?,?,zeroblob(?))",
-            params![i.bucket, i.key, mime, metadata, size],
+            params![i.bucket, i.key, mime, metadata, size as i64],
         )
         .map_err(write_error)?;
         tx.last_insert_rowid()
     };
-    let size = usize::try_from(size).map_err(internal)?;
     let sizes = tag
         .split_once('-')
         .map(|(_, count)| download::copy_sizes(&tx, &source, &key, seq, size, count))
@@ -216,6 +313,12 @@ impl Hashes {
         self.sha.update(data);
     }
 
+    fn include_part(&mut self, part: Self) {
+        self.md5.update(part.md5.finalize());
+        self.crc.update(&part.crc.finalize().to_be_bytes());
+        self.sha.update(part.sha.finalize());
+    }
+
     fn finish(self, suffix: &str) -> Digests {
         Digests {
             etag: format!("{:x}{suffix}", self.md5.finalize()),
@@ -266,9 +369,7 @@ fn transfer(
             }
         }
         if sizes.is_some() {
-            composite.md5.update(part.md5.finalize());
-            composite.crc.update(&part.crc.finalize().to_be_bytes());
-            composite.sha.update(part.sha.finalize());
+            composite.include_part(part);
         }
     }
     if let Some(out) = output {

@@ -157,7 +157,41 @@ result = s3.copy_object(
 - 기본 COPY는 Content-Type과 사용자 메타데이터를 유지한다. REPLACE는 전달한 값으로 교체하므로 유지할 항목도 모두 명시한다. 같은 키의 현재 값을 같은 키로 복사하려면 MetadataDirective="REPLACE"를 지정한다. 관리자는 과거 버전을 같은 키에 복사해 새 버전을 만들 수 있다. 이때 기존 버전과 삭제 마커는 남는다.
 - 원본 버전의 보존 기간과 법적 보존은 원본에 유지한다. 사본에는 대상 버킷의 기본 정책과 관리자가 복사 요청에 지정한 보존 설정을 적용한다. 원본과 같은 보존이 필요하면 대상 설정과 새 VersionId의 상태를 확인한다. 보호 버킷은 관리자도 IfNoneMatch="*"가 필요하다.
 - 원본 ETag와 저장된 CRC32 또는 SHA256을 검증한다. 멀티파트 원본은 파트별 길이를 이용해 합성값을 재계산한다. 사본은 단일 객체로 기록하므로 ETag와 체크섬이 달라질 수 있다. 알고리즘을 생략하면 원본에 저장된 알고리즘을 사용한다. 파트 경계가 없는 구버전 원본은 501로 거부한다. 이 경우 전체 GET으로 내려받아 원본 해시를 검증한 뒤 새 키에 업로드한다.
-- 256 KiB씩 읽고 쓰는 동안 다른 쓰기는 대기한다. 대상 버전 이력과 WAL까지 고려해 여유 공간을 확보한다. UploadPartCopy, 액세스 포인트 ARN, ACL, 별도 SSE 요청과 태그 교체는 지원하지 않는다. SDK 고수준 복사 함수는 크기에 따라 UploadPartCopy를 선택할 수 있다.
+- 256 KiB씩 읽고 쓰는 동안 다른 쓰기는 대기한다. 대상 버전 이력과 WAL까지 고려해 여유 공간을 확보한다. 액세스 포인트 ARN, ACL, 별도 SSE 요청과 태그 교체는 지원하지 않는다.
+
+### 큰 객체를 여러 파트로 복사하기
+
+일반 버킷에서는 boto3의 `s3.copy(source, "archive", "reports/결산 + 1.csv")`로 크기에 따라 자동 분할할 수 있다. 대상 키가 이미 있으면 교체될 수 있다. 보호 버킷에는 완료 조건을 직접 지정하는 아래 방식을 사용한다. 예제는 8 MiB 초과, 256 MiB 이하의 원본에 사용한다.
+
+```python
+dest = {"Bucket": "archive", "Key": "reports/결산 + 1.csv"}
+head = s3.head_object(**source)
+step = 8 * 1024 * 1024
+size = head["ContentLength"]
+if not step < size <= 256 * 1024 * 1024:
+    raise ValueError("Source outside example size range")
+upload = s3.create_multipart_upload(**dest, ChecksumAlgorithm="SHA256",
+                                    Metadata=head["Metadata"], ContentType=head.get("ContentType", "application/octet-stream"))
+session = dict(**dest, UploadId=upload["UploadId"])
+parts = []
+try:
+    for number, start in enumerate(range(0, size, step), 1):
+        result = s3.upload_part_copy(
+            **session, PartNumber=number, CopySource=source, CopySourceIfMatch=head["ETag"],
+            CopySourceRange=f"bytes={start}-{min(start + step, size) - 1}",
+        )["CopyPartResult"]
+        parts.append(dict(PartNumber=number, ETag=result["ETag"],
+                          ChecksumSHA256=result["ChecksumSHA256"]))
+    s3.complete_multipart_upload(**session, MultipartUpload={"Parts": parts}, IfNoneMatch="*")
+except Exception:
+    s3.abort_multipart_upload(**session)
+    raise
+```
+
+- 요청마다 원본을 다시 연다. 같은 ETag 조건을 모든 파트에 적용하거나 관리자가 같은 VersionId를 지정한다. 원본이 바뀌어 412가 발생하면 해당 UploadId만 취소한다. 완료 요청의 응답을 받지 못했다면 재시도 전에 대상과 미완료 목록을 확인한다.
+- 5 MiB를 초과하는 원본에서만 양 끝을 포함한 단일 범위 `bytes=시작-끝`을 지정할 수 있다. 범위를 생략하면 원본 전체가 한 파트가 된다. 파트당 최대 32 MiB, 업로드당 최대 256 MiB다.
+- 전체 원본을 한 파트로 복사할 때는 CopyObject와 같이 저장된 해시를 검사한다. 일부 범위만 읽을 때는 선택한 데이터로 새 파트의 ETag와 요청한 체크섬을 계산한다. 원본 전체의 무결성이 중요하면 복사 후 신뢰하는 SHA256과 대조한다.
+- 메타데이터는 업로드를 시작할 때 지정한다. 대상의 보존 정책과 최초 생성 조건은 완료할 때 적용된다.
 
 ## 삭제 복구
 

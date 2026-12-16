@@ -694,3 +694,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [boto3 시험](../tests/copy_object.py)에서 동시 최초 생성 4건 중 1건 성공, 소유자 불일치와 권한 누락 거부, 메타데이터 교체, 삭제 마커 아래의 보존 버전 복구와 대상 COMPLIANCE 정책을 확인했다. SQLCipher 사본의 하이브리드 TLS 복원과 32 MiB + 37바이트 멀티파트 원본의 전체 SHA256 변환을 각각 시험했다. 파트 경계가 없는 이전 객체는 501로 거부한다.
 - [장애 시험](../tests/recovery.py)에서 복사 도중 프로세스를 종료하거나 SQLite 페이지를 제한해도 이전 대상과 버전 이력이 유지됐고 재시도에 성공했다. [JavaScript](../tests/js/sdk.test.mjs)로도 조건부 복사와 SHA256을 확인했다. Python과 JavaScript의 직접 호출 목록은 각각 25개다. Java와 Go의 기존 회귀는 통과했고 CopyObject 직접 호출은 미검증이다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 조건부 복사(1.95)를 완료했다. 다음은 SDK 고수준 복사를 위한 UploadPartCopy의 범위 처리와 양쪽 버킷 권한·업로드 소유권 검증 R 4 × I 3 × C 65% ÷ E 3 = 2.6, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치다.
+
+## 2026-12-16 · 보안 32차 검증
+
+[AWS UploadPartCopy 권한·범위·응답](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html), [boto3 분할 복사 이슈 #4326](https://github.com/boto/boto3/issues/4326)(2024-11-02), [s3transfer 0.19.4의 범위와 ETag 전달](https://github.com/boto/s3transfer/blob/0.19.4/s3transfer/copies.py#L272-L281)을 확인했다. 원본과 대상이 같은 서버에 있는 경우를 검증했다. 다른 엔드포인트 사이의 복사는 지원하지 않는다.
+
+- [UploadPartCopy](versions.md#큰-객체를-여러-파트로-복사하기)에 양쪽 버킷 권한·소유자 ID, 업로드 소유권과 원본 조건 검사를 적용했다. [boto3 시험](../tests/part_copy.py)에서 17 MiB + 19바이트를 자동으로 세 파트에 복사했다. 첫 파트 직후 원본 교체 시 복사가 실패했고 기존 대상과 다른 UploadId가 유지됐다.
+- 하이브리드 TLS에서 다른 writer, 읽기 전용 계정과 버킷 한쪽 권한만 있는 계정의 복사를 거부했다. 보호 버킷의 조건부 완료 후 암호화 사본을 복원해 원본 법적 보존, 대상 COMPLIANCE, 전체 본문과 두 번째 파트를 확인했다. 범위 복사 시 원본 전체 해시는 검증하지 않는다.
+- [프로세스 종료 및 SQLite 용량 부족](../tests/recovery.py) 후 기존 파트가 유지됐고 재시도에 성공했다. [로컬 용량 시험](../tests/multipart_limit.py)에서 32 MiB씩 8개를 복사하고 마지막 파트를 교체한 뒤 1바이트 초과를 거부하고 전체 SHA256을 대조했다. [SDK 직접 호출](s3.md)은 Python·JavaScript 각각 26개다. Java·Go의 기존 회귀는 통과했고 두 SDK의 UploadPartCopy는 미검증이다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 분할 복사(2.6)를 완료했다. 다음은 DeleteObjects의 항목별 보존·권한 검사와 부분 실패 응답 R 4 × I 3 × C 65% ÷ E 3 = 2.6, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치다. 장비와 외부 계정이 필요한 인수 시험은 남아 있다.

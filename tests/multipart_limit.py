@@ -35,6 +35,31 @@ def check(client):
     for chunk in client.get_object(**obj)["Body"].iter_chunks(1024 * 1024):
         actual.update(chunk)
     assert actual.digest() == expected.digest()
+    dst = dict(Bucket=obj["Bucket"], Key="copy")
+    upload = client.create_multipart_upload(**dst, ChecksumAlgorithm="SHA256")
+    session = dict(**dst, UploadId=upload["UploadId"])
+    step = len(block)
+    parts = []
+    for number in [*range(1, 9), 8]:
+        span = f"bytes={(number-1)*step}-{number*step-1}"
+        result = client.upload_part_copy(**session, PartNumber=number, CopySource=obj,
+                                         CopySourceRange=span)["CopyPartResult"]
+        if len(parts) == 8:
+            assert result["ETag"] == parts[-1]["ETag"]
+        else:
+            parts.append(dict(PartNumber=number, ETag=result["ETag"], ChecksumSHA256=result["ChecksumSHA256"]))
+    for args in ({}, {"CopySourceRange": f"bytes=0-{step}"}, {"CopySourceRange": "bytes=0-0"}):
+        try:
+            client.upload_part_copy(**session, PartNumber=9, CopySource=obj, **args)
+        except ClientError as err:
+            assert err.response["Error"]["Code"] == "EntityTooLarge", err
+        else:
+            raise AssertionError("Accepted oversized part copy")
+    client.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
+    actual = hashlib.sha256()
+    for chunk in client.get_object(**dst)["Body"].iter_chunks(1024 * 1024):
+        actual.update(chunk)
+    assert actual.digest() == expected.digest()
     print("256 MiB SHA256 verified and extra byte rejected")
 
 

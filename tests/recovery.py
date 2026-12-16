@@ -201,7 +201,40 @@ def check_copy(folder, fault):
     print(f"CopyObject recovery passed: {fault}")
 
 
+def check_part_copy(folder, fault):
+    source = dict(Bucket=obj["Bucket"], Key="source")
+    with server(folder) as (client, _):
+        client.create_bucket(Bucket=obj["Bucket"])
+        client.put_object(**source, Body=blocks[0])
+        upload = client.create_multipart_upload(**obj, ChecksumAlgorithm="CRC32")
+        session = dict(**obj, UploadId=upload["UploadId"])
+        prior = client.upload_part(**session, PartNumber=1, Body=b"prior")
+    request = dict(**session, CopySource=source, PartNumber=1)
+    with server(folder, fault) as (client, proc):
+        if fault == "full":
+            expect_full(client.upload_part_copy, **request)
+        else:
+            try:
+                client.upload_part_copy(**request)
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError("part copy was not interrupted")
+    with server(folder) as (client, _):
+        part, = client.list_parts(**session)["Parts"]
+        assert part["ETag"] == prior["ETag"] and part["Size"] == 5
+        result = client.upload_part_copy(**request)["CopyPartResult"]
+        part = dict(PartNumber=1, ETag=result["ETag"], ChecksumCRC32=result["ChecksumCRC32"])
+        client.complete_multipart_upload(**session, MultipartUpload={"Parts": [part]})
+        assert client.get_object(**obj)["Body"].read() == blocks[0]
+    check_integrity(folder)
+    print(f"UploadPartCopy recovery passed: {fault}")
+
+
 if __name__ == "__main__":
+    for point in ("part-copy", "full"):
+        with tempfile.TemporaryDirectory() as directory:
+            check_part_copy(directory, point)
     for point in ("copy-object", "full"):
         with tempfile.TemporaryDirectory() as directory:
             check_copy(directory, point)

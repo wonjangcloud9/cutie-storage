@@ -176,28 +176,162 @@ pub(super) async fn upload_part(
             {
                 return Err(s3_error!(InvalidRequest));
             }
-            let held: i64 = tx
-                .query_row(
-                    "SELECT coalesce(sum(length(data)),0) FROM upload_parts
- WHERE upload=? AND number<>?",
-                    params![id, number],
-                    |r| r.get(0),
-                )
-                .map_err(internal)?;
-            if held + data.len() as i64 > MAX_OBJECT {
-                return Err(s3_error!(EntityTooLarge));
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO upload_parts
- VALUES(?,?,unixepoch(),?,?,?,?)",
-                params![id, number, etag, i.checksum_crc32, i.checksum_sha256, data],
-            )
-            .map_err(write_error)?;
+            save_part(
+                &tx,
+                &id,
+                number,
+                &etag,
+                &i.checksum_crc32,
+                &i.checksum_sha256,
+                &data,
+            )?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
                 checksum_sha256: i.checksum_sha256,
+                ..Default::default()
+            })
+        })
+        .await
+}
+
+fn save_part(
+    tx: &Connection,
+    id: &str,
+    number: i32,
+    etag: &str,
+    crc: &Option<String>,
+    sha: &Option<String>,
+    data: &[u8],
+) -> S3Result<i64> {
+    let held: i64 = tx
+        .query_row(
+            "SELECT coalesce(sum(length(data)),0) FROM upload_parts
+ WHERE upload=? AND number<>?",
+            params![id, number],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if held + data.len() as i64 > MAX_OBJECT {
+        return Err(s3_error!(EntityTooLarge));
+    }
+    let updated = tx
+        .query_row(
+            "INSERT OR REPLACE INTO upload_parts
+ VALUES(?,?,unixepoch(),?,?,?,?) RETURNING updated",
+            params![id, number, etag, crc, sha, data],
+            |r| r.get(0),
+        )
+        .map_err(write_error)?;
+    Ok(updated)
+}
+
+fn copy_range(range: Option<&str>, size: usize) -> S3Result<std::ops::Range<usize>> {
+    let Some(range) = range else {
+        return Ok(0..size);
+    };
+    let invalid = || s3_error!(InvalidArgument);
+    let (first, last) = range
+        .strip_prefix("bytes=")
+        .and_then(|r| r.split_once('-'))
+        .ok_or_else(invalid)?;
+    let parse = |value: &str| {
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        value.parse::<usize>().map_err(|_| invalid())
+    };
+    let (first, last) = (parse(first)?, parse(last)?);
+    if first > last || last >= size {
+        return Err(invalid());
+    }
+    if size <= MIN_PART as usize {
+        return Err(s3_error!(InvalidRequest));
+    }
+    Ok(first..last + 1)
+}
+
+pub(super) async fn upload_part_copy(
+    store: &Store,
+    r: S3Request<UploadPartCopyInput>,
+) -> S3Result<UploadPartCopyOutput> {
+    let owner = principal(store, &r)?;
+    let i = r.input;
+    if !(1..=10000).contains(&i.part_number)
+        || r.headers.get_all("x-amz-copy-source").iter().count() != 1
+        || r.headers.get_all("x-amz-copy-source-range").iter().count() > 1
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    if i.request_payer.is_some()
+        || i.sse_customer_algorithm.is_some()
+        || i.sse_customer_key.is_some()
+        || i.sse_customer_key_md5.is_some()
+        || i.copy_source_sse_customer_algorithm.is_some()
+        || i.copy_source_sse_customer_key.is_some()
+        || i.copy_source_sse_customer_key_md5.is_some()
+        || r.headers.keys().any(|h| {
+            h.as_str().starts_with("x-amz-server-side-encryption")
+                || h.as_str().starts_with("x-amz-object-lock-")
+        })
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    let CopySource::Bucket {
+        bucket,
+        key,
+        version_id,
+    } = i.copy_source
+    else {
+        return Err(s3_error!(NotImplemented));
+    };
+    store
+        .run(move |db| {
+            let tx = versions::begin(db)?;
+            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let source = copy::resolve(
+                &tx,
+                &bucket,
+                &key,
+                version_id.as_deref(),
+                download::Conditions {
+                    if_match: i.copy_source_if_match,
+                    if_none_match: i.copy_source_if_none_match,
+                    if_modified_since: i.copy_source_if_modified_since,
+                    if_unmodified_since: i.copy_source_if_unmodified_since,
+                    part_number: None,
+                    version_id: None,
+                },
+            )?;
+            let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
+            let data = source.read_part(&tx, &bucket, &key, range)?;
+            let tag = format!("{:x}", Md5::digest(&data));
+            let checksum_crc32 = (algorithm.as_deref() == Some("CRC32"))
+                .then(|| STANDARD.encode(crc32fast::hash(&data).to_be_bytes()));
+            let checksum_sha256 = (algorithm.as_deref() == Some("SHA256"))
+                .then(|| STANDARD.encode(sha2::Sha256::digest(&data)));
+            let updated = save_part(
+                &tx,
+                &i.upload_id,
+                i.part_number,
+                &tag,
+                &checksum_crc32,
+                &checksum_sha256,
+                &data,
+            )?;
+            #[cfg(test)]
+            crate::recovery::interrupt("part-copy");
+            tx.commit().map_err(write_error)?;
+            Ok(UploadPartCopyOutput {
+                copy_source_version_id: source.version.map(|v| v.id),
+                copy_part_result: Some(CopyPartResult {
+                    e_tag: Some(ETag::Strong(tag)),
+                    last_modified: Some(time(updated)),
+                    checksum_crc32,
+                    checksum_sha256,
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
         })

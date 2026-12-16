@@ -4,6 +4,7 @@ use s3s::{
     auth::SimpleAuth,
     dto::{
         CompleteMultipartUploadInput, CopyObjectInput, CopySource, ETagCondition, PutObjectInput,
+        UploadPartCopyInput,
     },
     s3_error,
 };
@@ -253,7 +254,7 @@ impl S3Access for Policy {
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
                 });
-                if op == "CopyObject"
+                if matches!(op, "CopyObject" | "UploadPartCopy")
                     && let Some(CopySource::Bucket { bucket, key, .. }) = cx
                         .headers()
                         .get("x-amz-copy-source")
@@ -296,6 +297,7 @@ impl S3Access for Policy {
             | "CopyObject"
             | "CreateMultipartUpload"
             | "UploadPart"
+            | "UploadPartCopy"
             | "CompleteMultipartUpload"
             | "ListParts"
             | "ListMultipartUploads"
@@ -320,9 +322,26 @@ impl S3Access for Policy {
     async fn copy_object(&self, req: &mut S3Request<CopyObjectInput>) -> S3Result<()> {
         let input = &req.input;
         self.require_create(&input.bucket, input.if_none_match.as_ref())?;
+        self.check_copy_source(req, &input.copy_source)
+    }
+    async fn upload_part_copy(&self, req: &mut S3Request<UploadPartCopyInput>) -> S3Result<()> {
+        self.check_copy_source(req, &req.input.copy_source)
+    }
+    async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
+        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
+    }
+    async fn complete_multipart_upload(
+        &self,
+        req: &mut S3Request<CompleteMultipartUploadInput>,
+    ) -> S3Result<()> {
+        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
+    }
+}
+impl Policy {
+    fn check_copy_source<T>(&self, req: &S3Request<T>, source: &CopySource) -> S3Result<()> {
         let CopySource::Bucket {
             bucket, version_id, ..
-        } = &input.copy_source
+        } = source
         else {
             return Err(s3_error!(NotImplemented));
         };
@@ -343,17 +362,6 @@ impl S3Access for Policy {
             _ => Err(s3_error!(AccessDenied)),
         }
     }
-    async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
-        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
-    }
-    async fn complete_multipart_upload(
-        &self,
-        req: &mut S3Request<CompleteMultipartUploadInput>,
-    ) -> S3Result<()> {
-        self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
-    }
-}
-impl Policy {
     fn check_version(id: Option<&String>, extensions: &hyper::http::Extensions) -> S3Result<()> {
         if id.is_some() && !matches!(extensions.get::<Principal>(), Some(Principal::Admin)) {
             return Err(s3_error!(AccessDenied));
