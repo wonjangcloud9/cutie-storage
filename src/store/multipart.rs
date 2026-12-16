@@ -58,7 +58,9 @@ pub(super) async fn create_multipart_upload(
         || i.checksum_type
             .as_ref()
             .is_some_and(|t| t.as_str() != "COMPOSITE")
-        || i.acl.is_some()
+        || i.acl
+            .as_ref()
+            .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
         || i.content_encoding.is_some()

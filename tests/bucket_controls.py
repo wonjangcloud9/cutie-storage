@@ -60,9 +60,39 @@ with tempfile.TemporaryDirectory() as directory:
         acl = s3.get_bucket_acl(**bucket)
         canonical = acl["Owner"]["ID"]
         assert len(canonical) == 64
+        for name in ("finance-test", "finance-test2", "zeta"):
+            s3.create_bucket(Bucket=name)
+        page = s3.list_buckets(Prefix="finance", MaxBuckets=1, BucketRegion="us-east-1")
+        assert page["Prefix"] == "finance" and page["Owner"]["ID"] == canonical
+        assert [v["Name"] for v in page["Buckets"]] == ["finance"]
+        assert page["Buckets"][0]["BucketRegion"] == "us-east-1"
+        token = page["ContinuationToken"]
+        reject("InvalidArgument", s3.list_buckets, Prefix="zeta", ContinuationToken=token)
+        reject("InvalidArgument", s3.list_buckets, MaxBuckets=10001)
+        reject("InvalidArgument", s3.list_buckets, ContinuationToken="invalid")
+        end = s3.list_buckets(Prefix="finance", ContinuationToken=token)
+        assert "ContinuationToken" not in end
+        assert [v["Name"] for v in end["Buckets"]] == ["finance-test", "finance-test2"]
+        for name in ("finance-test", "finance-test2", "zeta"):
+            s3.delete_bucket(Bucket=name)
         assert acl["Grants"] == [dict(Grantee=dict(Type="CanonicalUser", ID=canonical), Permission="FULL_CONTROL")]
         assert s3.get_object_acl(**obj)["Grants"] == acl["Grants"]
         reject("NoSuchKey", s3.get_object_acl, **other)
+        canned = "bucket-owner-full-control"
+        s3.put_object(**other, ACL=canned, Body=b"private")
+        for options in (dict(ACL="public-read"), dict(ACL="private"), dict(GrantRead='id="'+canonical+'"')):
+            reject("AccessControlListNotSupported", s3.put_object, **other, Body=b"bad", **options)
+            reject("AccessControlListNotSupported", s3.copy_object, **other, CopySource=obj, **options)
+            reject("AccessControlListNotSupported", s3.create_multipart_upload, **other, **options)
+        assert not s3.list_multipart_uploads(**bucket).get("Uploads")
+        assert s3.get_object(**other)["Body"].read() == b"private"
+        s3.copy_object(**other, CopySource=obj, ACL=canned)
+        assert s3.get_object_acl(**other)["Grants"] == acl["Grants"]
+        session = dict(**other, UploadId=s3.create_multipart_upload(**other, ACL=canned)["UploadId"])
+        last = s3.upload_part(**session, PartNumber=1, Body=b"part")
+        s3.complete_multipart_upload(**session, MultipartUpload={"Parts":[dict(PartNumber=1, ETag=last["ETag"])]})
+        assert s3.get_object_acl(**other)["Grants"] == acl["Grants"]
+        s3.delete_object(**other)
         assert s3.get_bucket_request_payment(**bucket)["Payer"] == "BucketOwner"
         assert s3.get_bucket_abac(**bucket)["AbacStatus"]["Status"] == "Disabled"
         assert "LoggingEnabled" not in s3.get_bucket_logging(**bucket)
@@ -240,6 +270,8 @@ with tempfile.TemporaryDirectory() as directory:
         s3.put_object(**obj, Body=b"replacement")
         s3.put_bucket_policy(**bucket, Policy=json.dumps(policy))
         reject("AccessDenied", user.put_object, **obj, Body=b"blocked")
+        reject("AccessDenied", user.put_object, **obj, ACL="bucket-owner-full-control", Body=b"blocked")
+        reject("AccessDenied", user.create_multipart_upload, **obj, ACL="bucket-owner-full-control")
         reject("AccessDenied", agent.delete_object, **obj)
         manager.put_object(**other, Body=b"new")
         outcome = manager.delete_objects(**bucket, Delete=dict(Objects=[dict(Key=obj["Key"]), dict(Key="outside")]))

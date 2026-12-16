@@ -831,3 +831,17 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [주석 이름과 제한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/annotations-overview.html), [PutObjectAnnotation](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectAnnotation.html), [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)를 검토했다. 네 SDK에서 주석 생성·조회·목록·삭제를 시험하고 [Python 시험](../tests/annotations.py)에서 권한, 보존, 원본 손상 시 복사 중단, 1000건 경계, da73825 저장소 전환과 키 교체를 확인했다. 전용 IAM 동작과 객체별 암호화는 남았다.
 - 분기 평가팀 10곳을 가정한 RICE는 도달 팀 수 × 영향 × 확신 ÷ 개발 인주로 계산했다. 완료 지연은 5 × 3 × 70% ÷ 3 = 3.5, 주석은 4 × 2 × 70% ÷ 2 = 2.8이다. 수요와 노력은 추정이다. 다음은 동시 쓰기 중 완료 및 후속 쓰기 지연 분포, 객체별 키와 복구(2.7), 독립 서버 복원 및 복제(2.1)다.
 - 두 변경을 합친 릴리스 빌드에서 300 MiB 완료 6.064초, 후속 PUT 1.829초를 한 번 관측했다. 512 MiB SHA256 대조와 1바이트 초과 거부, restic 복원, DuckDB 100만 행과 Iceberg 스냅샷 세 개의 복원도 통과했다. 기존 CLI 기본 멀티파트 복사의 헤더 두 개 동시 보존 실패는 재현됐다. [직접 호출 목록](s3.md)에서 Python 66개에 오류 없는 성공 응답을 확인했다. 기준 119개 중 53개는 Python 성공 기록이 없고 호출된 작업도 세부 호환 검증이 남아 있다.
+
+## 2026-12-17 · 48차 온라인 백업과 대기 서버 복구
+
+- [SQLite의 WAL 격리](https://www.sqlite.org/isolation.html), [SQLCipher 내보내기](https://www.zetetic.net/sqlcipher/sqlcipher-api/), [SQLCipher #609](https://github.com/sqlcipher/sqlcipher/issues/609)(2026-08-18)의 부분 내보내기 사례를 검토했다. 고정 스키마와 읽기 전용 원본을 사용하고 같은 트랜잭션에서 원본 대조를 마친 뒤, 새 키로 다시 열어 본문을 검사한다. [Litestream의 WAL 처리](https://litestream.io/how-it-works/)와 [S3 복제 대상 및 보존 정보](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-what-is-isnot-replicated.html)도 비교했다. 이번 [대기 서버 절차](standby.md)는 독립 복구용 전체 세대 전송이다. 증분 전송과 S3 복제 규칙은 남아 있다.
+- 분기 평가팀 10곳을 놓고 운영 중 전체 사본과 독립 복구 도달 7팀 × 영향 3 × 확신 75% ÷ 4인주 = 3.9375로 가정했다. 이전의 복제·복구 종합 추정 2.1에서 합의와 자동 전환을 분리했다. 실제 고객 수와 장애 복구 시간은 측정하지 않았다.
+- [두 세대 시험](../tests/snapshot.py)에서 2c82c2d의 암호화 DB 읽기 시점을 고정한 채 원본에 새 쓰기와 미완료 업로드 취소를 커밋했다. 이전 시점의 파트 재개와 다음 세대의 취소를 각각 확인했다. 원본과 운영 키가 사라진 조건에서 보존 버전의 본문과 삭제 거부, 주석, 태그를 검사했다. 전송 키 오류, 인증 목록과 본문 변조, 순서 역전, 마지막 세대 누락은 거부했다. 외부 보관한 번호·해시가 필요하다. 실제 서버 간 전송, 정전과 자동 전환은 미검증이다.
+- 네트워크를 끈 Linux ARM64 컨테이너의 1 MiB 시험에서 암호화 사본 생성부터 전송, 원본 종료와 별도 볼륨 복구 검사까지 두 번에 걸쳐 0.58초와 0.64초를 관측했다. 이 구간은 인증된 전송 도구와 실제 트래픽 전환 시간을 포함하지 않는다. 실제 장비와 독립 디스크에서 다시 측정한다.
+- [동시 쓰기 시험](../tests/completion_latency.py)은 암호화 저장소에서 32 MiB 완료 20회, 각 완료 시작 약 50 ms 뒤 1바이트 쓰기 3개, 응답 직후 쓰기 1개를 수행한다. da73825와 48차 빌드의 로컬 p95는 완료 737→615 ms, 동시 쓰기 687→646 ms, 후속 쓰기 5→95 ms였다. SHA256과 법적 보존을 매번 대조했다. 클라이언트 지연이 다른 쓰기로 옮겨갈 수 있으므로 혼합 부하와 장기 WAL 증가를 계속 확인한다.
+
+## 2026-12-17 · 49차 객체 소유권과 SDK별 오류 검증
+
+- [S3 소유권과 ACL](https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html), [AWS CLI #2681](https://github.com/aws/aws-cli/issues/2681)(2017-06-26, 패키지 업로드에 소유자 권한 인자가 필요한 사례), [ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html)를 확인했다. 기존 업로드 도구의 소유자 전용 ACL 처리와 버킷 페이지 조회는 5 × 2 × 80% ÷ 2 = 4, [범위 밖의 키와 오류 회귀](../tests/scope_denials.py)는 8 × 3 × 85% ÷ 2 = 10.2로 추정했다. 저장 데이터와 접근 경계 검사를 우선했다.
+- Python, JavaScript, Java와 Go에서 bucket-owner-full-control로 단일·멀티파트 쓰기, Python과 JavaScript에서 복사와 목록 페이지 이동을 시험했다. AWS CLI의 sync와 cp도 같은 ACL로 검증했다. 기존 CLI 기본 멀티파트 복사에서 응답 헤더 두 개를 함께 보존하지 못한 현상은 남았다. 범용 ACL 설정, 다중 소유자와 다중 리전은 미지원이다.
+- [119개 작업 목록](s3.md)에서 Python 직접 호출 66개 모두 오류 항목 없는 2xx, 허용되지 않은 범위의 유효한 키에 대한 403 및 감사 기록, 관리자 요청의 별도 4xx를 확인했다. 수명주기·알림의 이전 명칭 세 개가 같은 서버 경로를 써서 감사 작업명은 63개다. 추가 개별 4xx를 33개 작업에서 관찰했다. 직접 호출 수는 그대로이며 미검증 53개, 다른 SDK별 거부와 세부 옵션 검사가 남는다. 다음은 복구 세대별 WAL 공간과 지연 측정, 객체별 키 복구(2.7), 별도 노드의 증분 복제와 쓰기 차단 검증이다.

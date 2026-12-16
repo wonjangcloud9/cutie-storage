@@ -71,7 +71,7 @@ class Hybrid {
             var rules = s3.getBucketCors(b -> b.bucket(bucket)).corsRules();
             require(rules.size() == 1 && rule.equals(rules.get(0)), "CORS round trip");
             s3.deleteBucketCors(b -> b.bucket(bucket));
-            var put = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromBytes(data));
+            var put = s3.putObject(b -> b.bucket(bucket).key(key).acl("bucket-owner-full-control"), RequestBody.fromBytes(data));
             require(put.checksumCRC32() != null, "missing default CRC32");
             var bucketTag = Tag.builder().key("team").value("storage").build();
             s3.putBucketTagging(b -> b.bucket(bucket).tagging(t -> t.tagSet(bucketTag)));
@@ -110,7 +110,7 @@ class Hybrid {
             require(put.eTag().equals(s3.headObject(b -> b.bucket(bucket).key(key)).eTag()), "overwrite");
             require(Arrays.equals(data, s3.getObjectAsBytes(b -> b.bucket(bucket).key(key)).asByteArray()),
                     "bad checksum replaced the body");
-            var upload = s3.createMultipartUpload(b -> b.bucket(bucket).key(key)
+            var upload = s3.createMultipartUpload(b -> b.bucket(bucket).key(key).acl("bucket-owner-full-control")
                     .checksumAlgorithm(ChecksumAlgorithm.SHA256));
             var parts = new CompletedPart[2];
             var composite = MessageDigest.getInstance("SHA-256");

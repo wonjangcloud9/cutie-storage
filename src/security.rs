@@ -1,4 +1,5 @@
 mod compare;
+pub mod snapshot;
 use s3s::{
     S3Request, S3Result,
     access::{S3Access, S3AccessContext},
@@ -221,6 +222,27 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
 }
 
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
+    if matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload") {
+        if headers.get_all("x-amz-acl").iter().count() > 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if headers
+            .keys()
+            .any(|h| h.as_str().starts_with("x-amz-grant-"))
+            || headers
+                .get("x-amz-acl")
+                .is_some_and(|acl| acl != "bucket-owner-full-control")
+        {
+            return Err(s3_error!(AccessControlListNotSupported));
+        }
+    } else if op != "CreateBucket"
+        && (headers.contains_key("x-amz-acl")
+            || headers
+                .keys()
+                .any(|h| h.as_str().starts_with("x-amz-grant-")))
+    {
+        return Err(s3_error!(AccessControlListNotSupported));
+    }
     // Whole-database encryption cannot honor per-object SSE or customer keys.
     // Reject even partial headers, including requests whose DTO omits them.
     if headers.keys().any(|h| {
@@ -568,6 +590,18 @@ pub fn encrypt_copy(
     dest: &std::path::Path,
     key: DbKey,
 ) -> Result<(), Error> {
+    export(source, source_key.as_ref(), dest, &key, false)?;
+    println!("Encrypted copy verified");
+    Ok(())
+}
+
+fn export(
+    source: &std::path::Path,
+    source_key: Option<&DbKey>,
+    dest: &std::path::Path,
+    key: &DbKey,
+    online: bool,
+) -> Result<(), Error> {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use rusqlite::{Connection, OpenFlags, params};
     let path = source.canonicalize()?;
@@ -591,18 +625,40 @@ pub fn encrypt_copy(
             &staging,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        unlock(&copy, Some(&key))?;
+        unlock(&copy, Some(key))?;
         let previous = source_key.as_ref().map(|k| k.as_str()).unwrap_or("");
         copy.execute(
             "ATTACH DATABASE ?1 AS original KEY ?2",
             params![uri, previous],
         )?;
+        if online {
+            copy.execute_batch(
+                "PRAGMA trusted_schema=OFF; PRAGMA main.synchronous=FULL; BEGIN DEFERRED",
+            )?;
+            let mode: String =
+                copy.query_row("PRAGMA original.journal_mode", [], |row| row.get(0))?;
+            if mode != "wal" {
+                return Err("online snapshot requires WAL".into());
+            }
+            // Keep this read transaction through export and logical comparison.
+            copy.query_row("SELECT EXISTS(SELECT 1 FROM original.buckets)", [], |_| {
+                Ok(())
+            })?;
+            eprintln!("Snapshot read view pinned");
+        }
         copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
+        if online {
+            compare::attached(&copy)?;
+            copy.execute_batch("COMMIT")?;
+        }
     }
-    compare::verify(&path, source_key.as_ref(), &staging, Some(&key))?;
-    publish_copy(&staging, dest)?;
-    println!("Encrypted copy verified");
-    Ok(())
+    if online {
+        snapshot::finish(&staging, dest, key, None)
+    } else {
+        compare::verify(&path, source_key, &staging, Some(key))?;
+        publish_copy(&staging, dest)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

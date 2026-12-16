@@ -130,7 +130,9 @@ pub(super) fn execute(
     else {
         return Err(s3_error!(NotImplemented));
     };
-    if i.acl.is_some()
+    if i.acl
+        .as_ref()
+        .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || i.bucket_key_enabled.is_some()
         || i.content_encoding.is_some()
         || i.content_language.is_some()

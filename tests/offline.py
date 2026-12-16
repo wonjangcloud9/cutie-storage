@@ -38,7 +38,66 @@ def request(container, creds, method, path, body=b"", headers=None):
     return result
 
 
-def run(image):
+
+def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
+    """Use separate volumes and transfer only an encrypted database through stdin."""
+    from pathlib import Path
+    import tempfile
+
+    def install(vol, name, payload):
+        docker("run", "-i", "--rm", *flags, "-v", f"{vol}:/data", "--entrypoint", "/bin/bash",
+               image, "-ec", 'umask 077; set -C; cat > "/data/$1"', "install", name, data=payload)
+
+    def provision(vol, key_name, db_key):
+        config = dict(certificate="/data/cert", private_key="/data/private",
+                      db_key_file="/data/" + key_name, users=[], protected_buckets=[], hybrid_only=True)
+        install(vol, key_name, db_key)
+        install(vol, key_name+".json", json.dumps(config).encode())
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-keyout", root / "private", "-out", root / "cert"],
+                       check=True, capture_output=True, timeout=30)
+        for name in ("cert", "private"):
+            install(primary, name, (root / name).read_bytes())
+    dr_key = secrets.token_bytes(32)
+    provision(primary, "live", secrets.token_bytes(32))
+    provision(primary, "dr", dr_key)
+    provision(standby, "dr", dr_key)
+    credentials = ["-e", "CUTIE_ACCESS_KEY", "-e", "CUTIE_SECRET_KEY"]
+    live = [*flags, *credentials, "-v", f"{primary}:/data", "-e", "CUTIE_SECURITY_FILE=/data/live.json"]
+    docker("run", "--rm", *live, "-v", f"{source}:/source", image,
+           "--encrypt-copy", "/source/cutie.db", env=env)
+    cid = docker("run", "-d", *live, image, env=env).decode().strip()
+    cleanup.callback(docker, "rm", "-f", cid)
+    ready = docker("exec", cid, "/bin/bash", "-ec",
+                   "for i in {1..80}; do if (echo >/dev/tcp/127.0.0.1/9000) "
+                   "2>/dev/null; then echo ready; exit; fi; sleep .1; done")
+    if ready.strip() != b"ready":
+        raise RuntimeError("Encrypted primary unavailable")
+    started = time.monotonic()
+    receipt = docker("exec", "-e", "CUTIE_SECURITY_FILE=/data/dr.json", "-e", "CUTIE_DATA=/data/g1",
+                     cid, "cutie-storage", "--snapshot", "/data/cutie.db", "/data/live.json")
+    manifest = json.loads(receipt.splitlines()[-1])
+    payload = docker("exec", cid, "cat", "/data/g1/cutie.db")
+    if hashlib.sha256(payload).hexdigest() != manifest["snapshot_sha256"]:
+        raise RuntimeError("Transport checksum mismatch")
+    docker("kill", cid)
+    install(standby, "transfer", payload)
+    # No source volume, service credentials, TLS private key or original DB key.
+    dr = ["run", "--rm", *flags, "-v", f"{standby}:/data", "-e", "CUTIE_DATA=/data/recovered",
+          "-e", "CUTIE_SECURITY_FILE=/data/dr.json", image]
+    result = docker(*dr, "--restore-snapshot", "/data/transfer", manifest["snapshot_sha256"])
+    if json.loads(result.splitlines()[-1]) != manifest:
+        raise RuntimeError("Standby receipt mismatch")
+    check = json.loads(docker(*dr, "--check-all"))
+    if not check["verified"] or check["verified_bytes"] != size or check["buckets"] != 1:
+        raise RuntimeError("Standby content check failed")
+    print(f"Offline encrypted snapshot, transfer, stop and isolated recovery: {time.monotonic()-started:.2f}s")
+
+
+def run(image, standby=False):
     image_id = docker("image", "inspect", "--format", "{{.Id}}", image).decode().strip()
     creds = Credentials("offline-test", secrets.token_hex(32))
     env = dict(os.environ, CUTIE_ACCESS_KEY=creds.access_key, CUTIE_SECRET_KEY=creds.secret_key)
@@ -112,9 +171,13 @@ def run(image):
         verify(start(restored))
         print(f"Restore + health + read: {time.monotonic()-t:.2f}s")
         print(f"Restart and restore passed: SHA256 {digest}")
+        if standby:
+            encrypted_drill(image_id, source, volume(), volume(), flags, env, cleanup, len(payload))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", nargs="?", default="cutie-storage:0.1.0")
-    run(parser.parse_args().image)
+    parser.add_argument("--standby", action="store_true", help="also exercise encrypted recovery, requires host openssl")
+    options = parser.parse_args()
+    run(options.image, options.standby)

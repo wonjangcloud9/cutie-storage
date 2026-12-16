@@ -660,26 +660,77 @@ impl S3 for Store {
     }
     async fn list_buckets(
         &self,
-        _: S3Request<ListBucketsInput>,
+        r: S3Request<ListBucketsInput>,
     ) -> S3Result<S3Response<ListBucketsOutput>> {
-        self.run(|db| {
+        let i = r.input;
+        let limit = i.max_buckets.unwrap_or(10000);
+        if !(1..=10000).contains(&limit)
+            || i.bucket_region.as_deref().is_some_and(|r| r != "us-east-1")
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let prefix = i.prefix.as_deref().unwrap_or("");
+        if prefix.contains('\0') {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let last = match i.continuation_token {
+            None => String::new(),
+            Some(token) => {
+                if token.len() > 1024 {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(token)
+                    .ok()
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .ok_or_else(|| s3_error!(InvalidArgument))?;
+                let (bound, name) = decoded
+                    .split_once('\0')
+                    .ok_or_else(|| s3_error!(InvalidArgument))?;
+                if bound != prefix
+                    || name.is_empty()
+                    || name.contains('\0')
+                    || !name.starts_with(prefix)
+                {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                name.to_owned()
+            }
+        };
+        self.snapshot(move |db| {
+            let prefix = i.prefix.as_deref().unwrap_or("");
             let mut stmt = db
-                .prepare("SELECT name,created FROM buckets ORDER BY name")
+                .prepare(
+                    "SELECT name,created FROM buckets
+                WHERE name>=?1 AND name>?2 AND instr(name,?1)=1 ORDER BY name LIMIT ?3",
+                )
                 .map_err(internal)?;
-            let buckets = stmt
-                .query_map([], |r| {
+            let mut buckets = stmt
+                .query_map(params![prefix, last, limit + 1], |r| {
                     Ok(Bucket {
                         name: Some(r.get(0)?),
                         creation_date: Some(time(r.get(1)?)),
+                        bucket_region: Some("us-east-1".into()),
                         ..Default::default()
                     })
                 })
                 .map_err(internal)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(internal)?;
+            let mut continuation_token = None;
+            if buckets.len() > limit as usize {
+                buckets.pop();
+                let name = buckets
+                    .last()
+                    .and_then(|b| b.name.as_deref())
+                    .ok_or_else(|| s3_error!(InternalError))?;
+                continuation_token = Some(URL_SAFE_NO_PAD.encode(format!("{prefix}\0{name}")));
+            }
             Ok(S3Response::new(ListBucketsOutput {
                 buckets: Some(buckets),
-                ..Default::default()
+                prefix: i.prefix,
+                continuation_token,
+                owner: Some(controls::private_acl(&db)?.0),
             }))
         })
         .await
@@ -1232,7 +1283,9 @@ async fn bounded_body(
     }
     if i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
-        || i.acl.is_some()
+        || i.acl
+            .as_ref()
+            .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
         || i.write_offset_bytes.is_some()

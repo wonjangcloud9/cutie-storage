@@ -23,6 +23,7 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 조건, 개별 Principal, Allow, 알 수 없는 작업은 거부한다. 목록과 태그 조회 권한은 별도로 유지된다.
 - s3:GetObject와 s3:GetObjectVersion은 각각 현재 객체와 명시한 버전의 GET, HEAD, 속성 조회, 복사 원본 읽기를 제한한다. 두 경로 모두 막으려면 두 작업을 지정한다.
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
+- PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다. PutBucketAcl과 PutObjectAcl은 미지원이다.
 - 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
 - 알림·로깅·전송 가속·ABAC·요청자 지불 조회는 비활성 또는 기본 상태를 알려 준다. 이 기능들을 켜거나 외부로 이벤트를 전송할 수 없다.
 
@@ -53,3 +54,7 @@ attrs = s3.get_object_attributes(
 ```
 
 reader와 writer는 현재 객체를 조회할 수 있다. 특정 VersionId는 관리자만 지정한다. 저장된 CRC32 또는 SHA256을 돌려주며 본문 무결성을 새로 검사하지 않는다. ObjectParts가 잘렸으면 NextPartNumberMarker를 다음 요청의 PartNumberMarker로 사용한다. 파트 경계가 없는 구형 멀티파트 객체에 ObjectParts를 요청하면 501을 반환한다.
+
+## 버킷 목록
+
+관리자 ListBuckets는 Prefix와 MaxBuckets(1~10000), ContinuationToken을 받는다. 한 페이지는 기본 최대 10000개다. 응답의 ContinuationToken이 있으면 같은 Prefix로 다음 요청에 전달한다. 각 페이지를 이름 순으로 읽으며 페이지 사이의 생성과 삭제를 고정하지 않는다. 단일 논리 리전 us-east-1과 설치 소유자 ID를 반환한다. 다른 BucketRegion, 잘못된 토큰과 접두어 변경은 거절한다. 일반 사용자는 버킷 전체 목록을 요청할 수 없다.

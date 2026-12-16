@@ -1,0 +1,112 @@
+{
+  "AbortMultipartUpload": [
+    "404"
+  ],
+  "CompleteMultipartUpload": [
+    "400",
+    "412"
+  ],
+  "CopyObject": [
+    "400",
+    "404",
+    "412"
+  ],
+  "CreateMultipartUpload": [
+    "400"
+  ],
+  "DeleteBucket": [
+    "409"
+  ],
+  "DeleteObject": [
+    "412"
+  ],
+  "DeleteObjectAnnotation": [
+    "412"
+  ],
+  "DeleteObjectTagging": [
+    "404"
+  ],
+  "DeleteObjects": [
+    "400"
+  ],
+  "GetBucketCors": [
+    "404"
+  ],
+  "GetBucketLifecycleConfiguration": [
+    "404"
+  ],
+  "GetBucketLocation": [
+    "404"
+  ],
+  "GetBucketLogging": [
+    "404"
+  ],
+  "GetBucketOwnershipControls": [
+    "404"
+  ],
+  "GetBucketPolicy": [
+    "404"
+  ],
+  "GetBucketTagging": [
+    "404"
+  ],
+  "GetObject": [
+    "404",
+    "405",
+    "412"
+  ],
+  "GetObjectAcl": [
+    "404"
+  ],
+  "GetObjectAnnotation": [
+    "404"
+  ],
+  "GetObjectTagging": [
+    "404"
+  ],
+  "GetPublicAccessBlock": [
+    "404"
+  ],
+  "HeadObject": [
+    "412"
+  ],
+  "ListBuckets": [
+    "400"
+  ],
+  "ListParts": [
+    "404"
+  ],
+  "PutBucketCors": [
+    "400"
+  ],
+  "PutBucketLifecycleConfiguration": [
+    "400"
+  ],
+  "PutBucketPolicy": [
+    "400"
+  ],
+  "PutBucketTagging": [
+    "400"
+  ],
+  "PutObject": [
+    "400",
+    "404",
+    "412"
+  ],
+  "PutObjectAnnotation": [
+    "400",
+    "412",
+    "415"
+  ],
+  "PutObjectTagging": [
+    "400"
+  ],
+  "UploadPart": [
+    "400"
+  ],
+  "UploadPartCopy": [
+    "400",
+    "404",
+    "412"
+  ]
+}

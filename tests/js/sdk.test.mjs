@@ -38,6 +38,14 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   const Bucket = "sdk-tests";
   await s3.createBucket({ Bucket });
   await s3.headBucket({ Bucket });
+  await s3.createBucket({ Bucket: "sdk-tests-two" });
+  const page = await s3.listBuckets({ Prefix: Bucket, MaxBuckets: 1 });
+  assert.deepEqual(page.Buckets.map(b => b.Name), [Bucket]);
+  assert.ok(page.ContinuationToken);
+  const next = await s3.listBuckets({ Prefix: Bucket, ContinuationToken: page.ContinuationToken });
+  assert.deepEqual(next.Buckets.map(b => b.Name), ["sdk-tests-two"]);
+  assert.equal(next.ContinuationToken, undefined);
+  await s3.deleteBucket({ Bucket: "sdk-tests-two" });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
 
   await t.test("private bucket configuration and object attributes", async () => {
@@ -136,8 +144,8 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await t.test("conditional copy preserves an existing destination", async () => {
     const source = { Bucket, Key: "문서/hello + world" };
     const dest = { Bucket, Key: "copied" };
-    const put = await s3.putObject({ ...source, Body: "copy me" });
-    const request = { ...dest, CopySource: Bucket + "/" + encodeURIComponent(source.Key),
+    const put = await s3.putObject({ ...source, ACL: "bucket-owner-full-control", Body: "copy me" });
+    const request = { ...dest, ACL: "bucket-owner-full-control", CopySource: Bucket + "/" + encodeURIComponent(source.Key),
       CopySourceIfMatch: put.ETag, IfNoneMatch: "*", ChecksumAlgorithm: "SHA256" };
     const { CopyObjectResult } = await s3.copyObject(request);
     assert.equal(CopyObjectResult.ChecksumSHA256, createHash("sha256").update("copy me").digest("base64"));
@@ -151,7 +159,7 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const src = { Bucket, Key: "part-source" };
     const dest = { Bucket, Key: "part-copy" };
     const { ETag } = await s3.putObject({ ...src, Body: "123456789" });
-    const { UploadId } = await s3.createMultipartUpload({ ...dest, ChecksumAlgorithm: "CRC32" });
+    const { UploadId } = await s3.createMultipartUpload({ ...dest, ACL: "bucket-owner-full-control", ChecksumAlgorithm: "CRC32" });
     const pending = { ...dest, UploadId };
     const input = { ...pending, PartNumber: 1, CopySource: Bucket + "/" + src.Key };
     const { CopyPartResult: part } = await s3.uploadPartCopy({ ...input, CopySourceIfMatch: ETag });

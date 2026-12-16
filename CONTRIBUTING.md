@@ -56,7 +56,7 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 
 1. [작업 목록](docs/s3.md)에서 작업과 SDK를 고르세요. AWS API 문서에서 해당 요청의 헤더, 응답과 오류 코드를 확인하세요.
 2. Python은 `tests/smoke.py`, JavaScript는 `tests/js/sdk.test.mjs`에 작은 가상 데이터로 실패하는 예를 추가하세요. 예를 들어 체크섬 오류는 반환 코드와 기존 객체 보존을 함께 검사합니다.
-3. 수정 전 실패와 수정 후 성공을 확인하세요. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
+3. 수정 전 실패와 수정 후 성공을 확인하세요. Python 작업을 추가하면 [권한 시험](tests/scope_denials.py)에서 허용되지 않은 키와 별도 오류 사례도 검증하세요. 개별 오류 상태를 추가할 때는 릴리스 빌드 후 `.venv/bin/python tools/s3_inventory.py --record-errors`로 [상태 목록](tests/sdk_errors.json)을 만들고 기존 검사 누락이 없는지 diff를 확인하세요. CI는 `--verify`로 저장된 상태의 재현을 확인합니다. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
 4. 데이터 형식을 바꾸면 기존 DB를 읽는 방법과 복구 방법을 기록하세요. 컨테이너 관련 변경은 [폐쇄망 리허설](docs/offline.md) 결과도 첨부하세요.
 5. PR에 원인, 수정 범위, 실행한 테스트와 미검증 환경을 적어 주세요. 라이브러리 변경 시 잠금 파일과 `python3 tools/notices.py` 결과를 검토하세요. 로그에서 인증 정보와 고객 식별 정보를 제거하세요.
 

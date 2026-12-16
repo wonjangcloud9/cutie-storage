@@ -1,5 +1,7 @@
 """Generate the operation inventory from the pinned SDK and observed smoke calls."""
 import ast
+import json
+import os
 import re
 import subprocess
 import sys
@@ -18,17 +20,34 @@ calls = {node.func.attr for node in ast.walk(tree)
          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
          and isinstance(node.func.value, ast.Name) and node.func.value.id == "s3"}
 covered = [name for name in model.operation_names if xform_name(name) in calls]
-if sys.argv[1:] == ["--verify"]:
+baseline = Path("tests/sdk_errors.json")
+if sys.argv[1:] in (["--verify"], ["--record-errors"]):
+    os.environ.setdefault("CUTIE_BIN", str(Path("target/release/cutie-storage").resolve()))
+    errors = {}
     observed = set()
     with tempfile.TemporaryDirectory() as directory:
         for index, script in enumerate(scripts):
             report = Path(directory) / str(index)
             subprocess.run([sys.executable, "tests/sdk_observer.py", script, report], check=True)
-            observed.update(report.read_text().splitlines())
+            for line in report.read_text().splitlines():
+                operation, result = line.split()
+                if result == "success":
+                    observed.add(operation)
+                elif result != "partial" and operation in covered:
+                    errors.setdefault(operation, set()).add(result)
     missing = set(covered) - observed
     if missing:
         sys.exit(f"No successful S3 response for {sorted(missing)}")
     print(f"Verified successful SDK responses for {len(covered)}/{len(model.operation_names)} S3 operations")
+    subprocess.run([sys.executable, "tests/scope_denials.py", *covered], check=True)
+    if sys.argv[1:] == ["--record-errors"]:
+        baseline.write_text(json.dumps({k: sorted(v) for k,v in errors.items()}, sort_keys=True, indent=2)+"\n")
+    expected = json.loads(baseline.read_text())
+    for name, statuses in expected.items():
+        absent = set(statuses) - errors.get(name, set())
+        if absent:
+            sys.exit(f"Missing negative responses for {name}: {sorted(absent)}")
+    print(f"Verified expected non-403 client errors for {len(expected)} operations")
     sys.exit(0)
 
 js = Path("tests/js/sdk.test.mjs").read_text()
@@ -44,14 +63,19 @@ java_covered = [name for name in model.operation_names if name[0].lower()+name[1
 go = "\n".join(p.read_text() for p in Path("tests/go").glob("*.go"))
 go_calls = set(re.findall(r"\bclient\.([A-Z][a-zA-Z0-9]+)\(", go))
 go_covered = [name for name in model.operation_names if name in go_calls]
+expected = json.loads(baseline.read_text())
 print("# S3 작업별 검증 목록\n")
 print(f"botocore {botocore.__version__}의 S3 작업 {len(model.operation_names)}개 중 "
       f"Python에서 {len(covered)}개, JavaScript에서 {len(js_covered)}개, Java에서 {len(java_covered)}개, Go에서 {len(go_covered)}개를 직접 호출합니다.\n")
-print("표는 직접 호출을 집계합니다. CI에서 Python 열의 각 작업에 오류 항목 없는 2xx 응답이 한 번 이상 있었는지 확인합니다. 비활성 설정 조회와 구형 API도 각각 포함합니다. "
-      "선택 인자, 오류 응답, SDK별 동작은 별도 검증 대상입니다. "
-      "이 표의 빈칸은 미검증을 뜻합니다.\n")
-print("갱신 명령은 `python3 tools/s3_inventory.py > docs/s3.md`입니다.\n")
-print("| 작업 | Python | JavaScript | Java | Go |\n| --- | --- | --- | --- | --- |")
+print("CI는 Python 직접 호출마다 오류 항목 없는 2xx, 허용 범위 밖의 유효한 키로 403과 감사 기록, 관리자 요청의 별도 오류를 확인합니다. "
+      "기본 오류는 버킷·업로드 부재(404), CreateBucket 중복(409), ListBuckets 토큰 오류(400)입니다. "
+      "이전 수명주기와 알림 API 세 개는 서버에서 신형 작업과 같은 경로를 사용합니다. "
+      "비활성 설정 조회도 포함하므로 성공 응답만으로 기능 완성을 판단할 수 없습니다.\n")
+print(f"추가 4xx 열은 [개별 시험](../tests/sdk_errors.json)에서 별도로 관측한 403 이외의 상태를 {len(expected)}개 작업에 대해 고정합니다. "
+      "기본 오류와 같은 상태가 나올 수 있습니다. 다른 SDK 열은 직접 호출만 집계합니다. 빈칸은 해당 시험에서 미검증입니다.\n")
+print("갱신 명령은 `python3 tools/s3_inventory.py > docs/s3.md`입니다. [기여 방법](../CONTRIBUTING.md)과 [권한·오류 시험](../tests/scope_denials.py)을 참고하세요.\n")
+print("| 작업 | Python | 추가 4xx | JavaScript | Java | Go |\n| --- | --- | --- | --- | --- | --- |")
 for name in sorted(model.operation_names):
     marks = ["✓" if name in group else "" for group in (covered, js_covered, java_covered, go_covered)]
+    marks.insert(1, ", ".join(expected.get(name, [])))
     print("| " + " | ".join([name, *marks]) + " |")

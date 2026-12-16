@@ -86,6 +86,17 @@ fn valid_credentials(key: &str, secret: &str) -> bool {
         && secret.bytes().all(|x| x.is_ascii_graphic())
 }
 
+// Advisory exclusion is local to this data directory. It cannot fence a
+// server using another copy of the same generation.
+#[cfg(unix)]
+fn lock_directory(dir: &str) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let guard = std::fs::File::open(dir)?;
+    guard
+        .try_lock()
+        .map_err(|_| "cannot lock data directory for exclusive use")?;
+    Ok(guard)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(env::args_os().skip(1)).await
@@ -94,28 +105,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run(
     mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = env::var_os("CUTIE_SECURITY_FILE")
+        .map(|p| security::Profile::load(p.into()))
+        .transpose()?;
+    let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
+    let path = std::path::Path::new(&dir).join("cutie.db");
+    let command = args.next();
+    // Recovery workers need the DB key, never admin credentials or the TLS private key.
+    if let Some(arg) = command.as_deref() {
+        if arg == "--snapshot" || arg == "--restore-snapshot" {
+            if args.len() != 2 {
+                return Err("expected --snapshot SOURCE_DB SOURCE_PROFILE or --restore-snapshot SNAPSHOT_DB SHA256".into());
+            }
+            let key = profile
+                .as_ref()
+                .ok_or("security profile required")?
+                .key()
+                .await?;
+            let source = std::path::PathBuf::from(args.next().unwrap());
+            let extra = args.next().unwrap();
+            if arg == "--snapshot" {
+                let previous = security::Profile::load(extra.into())?.key().await?;
+                return security::snapshot::create(&source, &previous, &path, &key);
+            }
+            return security::snapshot::restore(
+                &source,
+                extra.to_str().ok_or("invalid SHA256")?,
+                &path,
+                &key,
+            );
+        }
+        if arg == "--check-all" {
+            if args.len() != 0 {
+                return Err("expected --check-all without arguments".into());
+            }
+            let db_key = match &profile {
+                Some(p) => Some(p.key().await?),
+                None => None,
+            };
+            return store::bodies::all(&path, db_key.as_ref());
+        }
+    }
     let key = env::var("CUTIE_ACCESS_KEY")?;
     let secret = env::var("CUTIE_SECRET_KEY")?;
     if !valid_credentials(&key, &secret) {
         return Err("invalid admin credentials".into());
     }
-    let profile = env::var_os("CUTIE_SECURITY_FILE")
-        .map(|p| security::Profile::load(p.into()))
-        .transpose()?;
     let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
     let db_key = match &profile {
         Some(p) => Some(p.key().await?),
         None => None,
     };
-    let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
-    let path = std::path::Path::new(&dir).join("cutie.db");
-    if let Some(arg) = args.next() {
-        if arg == "--check-all" {
-            if args.len() != 0 {
-                return Err("expected --check-all without arguments".into());
-            }
-            return store::bodies::all(&path, db_key.as_ref());
-        }
+    if let Some(arg) = command {
         if arg == "--check-versioning" || arg == "--check-parts" || arg == "--check-bodies" {
             let name = args
                 .next()
@@ -157,6 +198,8 @@ async fn run(
             return security::verify_copy(&source, previous.as_ref(), &path, db_key.as_ref());
         }
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        let _lock = lock_directory(&dir)?;
         return security::encrypt_copy(
             &source,
             previous,
@@ -165,6 +208,11 @@ async fn run(
         );
     }
     std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    let _lock = lock_directory(&dir)?;
+    if path.with_extension("snapshot").try_exists()? {
+        return Err("archive directory cannot serve traffic, use --restore-snapshot".into());
+    }
     if path.with_extension("encrypting").try_exists()? {
         return Err("unfinished encrypted copy in data directory".into());
     }

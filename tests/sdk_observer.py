@@ -1,4 +1,4 @@
-"""Record only operation names for successful SDK calls in an isolated test."""
+"""Record operation names and non-sensitive status codes in an isolated test."""
 from pathlib import Path
 import runpy
 import sys
@@ -11,9 +11,15 @@ lock = Lock()
 
 
 def observe(http_response, parsed, model, **kwargs):
-    if 200 <= http_response.status_code < 300 and not ({"Error", "Errors"} & parsed.keys()):
-        with lock:
-            seen.add(model.name)
+    status = http_response.status_code
+    if 200 <= status < 300:
+        result = "success" if not ({"Error", "Errors"} & parsed.keys()) else "partial"
+    elif 400 <= status < 500 and status != 403:
+        result = str(status)
+    else:
+        return
+    with lock:
+        seen.add(f"{model.name} {result}")
 
 
 if __name__ == "__main__":

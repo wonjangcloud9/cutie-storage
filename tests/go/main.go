@@ -204,7 +204,7 @@ func main() {
 	must(rand.Read(data))
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
 	checkCors(ctx, client, bucket)
-	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(data)}))
+	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
 	checkControls(ctx, client, bucket, key, len(data))
 	require(aws.ToString(put.ChecksumCRC32) == expected, "default CRC32")
@@ -215,7 +215,7 @@ func main() {
 	require(errors.As(err, &api) && api.ErrorCode() == "BadDigest", "expected BadDigest")
 	get := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, ChecksumMode: types.ChecksumModeEnabled}))
 	require(aws.ToString(get.ChecksumCRC32) == expected && bytes.Equal(read(get), data), "original data after rejected overwrite")
-	upload := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key,
+	upload := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl,
 		ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
 	}))
 	parts := []types.CompletedPart{}

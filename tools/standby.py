@@ -1,0 +1,194 @@
+"""Stream full encrypted snapshots over a trusted pipe. Never start a server."""
+import argparse
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+from audit_log import private_file
+
+
+# Format, stream hash, generation, byte length, previous DB hash, this DB hash.
+HEADER = struct.Struct(">8s32sQQ32s32s")
+MAGIC = b"CUTIEDR1"
+ZERO = bytes(32)
+BLOCK = 1024 * 1024
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(value):
+    require(re.fullmatch("[0-9a-f]{64}", value), "expected lowercase SHA256")
+    return bytes.fromhex(value)
+
+
+def copy(source, target, size, expected):
+    actual = hashlib.sha256()
+    while size:
+        chunk = source.read(min(size, BLOCK))
+        require(chunk, "short snapshot")
+        actual.update(chunk)
+        target.write(chunk)
+        size -= len(chunk)
+    require(not source.read(1), "unexpected trailing data")
+    require(actual.digest() == expected, "snapshot digest mismatch")
+
+
+def send(args, key, stream):
+    previous = digest(args.previous) if args.previous else ZERO
+    require(0 < args.generation < 10**16 and (previous == ZERO) == (args.generation == 1),
+            "expected previous digest after first generation")
+    expected = digest(args.sha256)
+    with private_file(args.database) as source:
+        size = os.fstat(source.fileno()).st_size
+        require(size >= 4096 and source.read(16) != b"SQLite format 3\0", "expected encrypted snapshot")
+        source.seek(0)
+        header = HEADER.pack(MAGIC, stream, args.generation, size, previous, expected)
+        out = sys.stdout.buffer
+        out.write(header + hmac.digest(key, header, "sha256"))
+        copy(source, out, size, expected)
+        out.flush()
+
+
+def parse(record, key, stream):
+    header, mac = record[:HEADER.size], record[HEADER.size:]
+    require(hmac.compare_digest(hmac.digest(key, header, "sha256"), mac), "invalid manifest authentication")
+    magic, identity, generation, size, previous, expected = HEADER.unpack(header)
+    require(magic == MAGIC and identity == stream, "wrong format or stream")
+    return generation, size, previous, expected
+
+
+def check_chain(root, key, stream, *, scrub=False):
+    previous = ZERO
+    seen = set()
+    count = 0
+    for path in sorted(root.iterdir()):
+        if path.name.startswith(".incoming-") or path.name == ".lock":
+            continue
+        count += 1
+        require(path.name == f"{count:016d}" and stat.S_ISDIR(path.lstat().st_mode), "unexpected generation")
+        with private_file(path / "cutie.snapshot") as f:
+            generation, size, parent, current = parse(f.read(HEADER.size+33), key, stream)
+        info = (path / "cutie.db").lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_size == size and not info.st_mode & 0o077,
+                "missing or resized generation")
+        require(generation == count and parent == previous, "broken manifest chain")
+        require(current not in seen, "repeated snapshot")
+        if scrub:
+            with private_file(path / "cutie.db") as db:
+                require(hashlib.file_digest(db, "sha256").digest() == current, "damaged archive")
+        seen.add(current)
+        previous = current
+    return count, previous, seen
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def archive_root(path):
+    root = path.resolve(strict=True)
+    require(not path.is_symlink() and root.is_dir() and not root.stat().st_mode & 0o077
+            and root.stat().st_uid == os.geteuid(), "expected own private recovery directory")
+    return root
+
+
+def verify(args, key, stream):
+    root = archive_root(args.root)
+    with private_file(root / ".lock"):
+        count, latest, _ = check_chain(root, key, stream, scrub=True)
+        require(count > 0 and count == args.generation and latest == digest(args.sha256),
+                "archive differs from external checkpoint")
+    print(json.dumps(dict(verified_generations=count, snapshot_sha256=latest.hex())))
+
+
+def receive(args, key, stream):
+    root = archive_root(args.root)
+    require(os.environ.get("CUTIE_SECURITY_FILE"), "standby security profile required")
+    def timed_out(*_):
+        raise TimeoutError("transfer time exceeded")
+    require(0 < args.timeout <= 86400, "invalid timeout")
+    signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(args.timeout)
+    incoming = sys.stdin.buffer
+    record = incoming.read(HEADER.size + 32)
+    generation, size, previous, expected = parse(record, key, stream)
+    require(4096 <= size <= args.max_bytes, "snapshot size outside local limit")
+    with private_file(root / ".lock", append=True, create=True):
+        count, parent, seen = check_chain(root, key, stream)
+        require(generation == count + 1 and previous == parent, "out of sequence or wrong parent")
+        require(expected not in seen, "repeated snapshot")
+        final = root / f"{generation:016d}"
+        with tempfile.TemporaryDirectory(prefix=".incoming-", dir=root) as staging:
+            folder = Path(staging)
+            for name in ("cutie.db", "cutie.snapshot"):
+                with (folder / name).open("xb") as out:
+                    if name == "cutie.db":
+                        copy(incoming, out, size, expected)
+                    else:
+                        out.write(record)
+                    out.flush()
+                    os.fsync(out.fileno())
+            signal.alarm(0)
+            env = dict(os.environ, CUTIE_DATA=staging)
+            env.pop("CUTIE_ACCESS_KEY", None)
+            env.pop("CUTIE_SECRET_KEY", None)
+            report = subprocess.check_output([args.binary.resolve(strict=True), "--check-all"],
+                                             env=env, timeout=args.timeout)
+            require(json.loads(report)["verified"] is True, "standby verification failed")
+            require(set(os.listdir(folder)) == {"cutie.snapshot","cutie.db"}, "unexpected database sidecar")
+            sync_dir(folder)
+            folder.rename(final)
+            sync_dir(root)
+    print(json.dumps(dict(generation=generation, snapshot_sha256=expected.hex(), bytes=size)))
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--key-file", required=True, type=Path)
+    parser.add_argument("--stream", required=True)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    sender = modes.add_parser("send")
+    sender.add_argument("database", type=Path)
+    sender.add_argument("--sha256", required=True)
+    sender.add_argument("--generation", required=True, type=int)
+    sender.add_argument("--previous")
+    receiver = modes.add_parser("receive")
+    receiver.add_argument("--root", type=Path, required=True)
+    receiver.add_argument("--binary", type=Path, required=True)
+    receiver.add_argument("--max-bytes", type=int, required=True)
+    receiver.add_argument("--timeout", type=int, default=3600, help="timeout in seconds for transfer and separately for verification")
+    verifier = modes.add_parser("verify")
+    verifier.add_argument("--root", type=Path, required=True)
+    verifier.add_argument("--generation", type=int, required=True)
+    verifier.add_argument("--sha256", required=True)
+    args = parser.parse_args()
+    with private_file(args.key_file) as f:
+        key = f.read(33)
+    require(len(key) == 32 and key != ZERO and args.stream, "invalid stream or transfer key")
+    stream = hashlib.sha256(args.stream.encode()).digest()
+    {"send":send, "receive":receive, "verify":verify}[args.mode](args, key, stream)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError, struct.error, KeyError) as exc:
+        sys.exit(f"standby transfer failed: {exc}")

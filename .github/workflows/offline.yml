@@ -18,6 +18,7 @@ on:
       - 'tools/offline_bundle.sh'
       - 'tools/import_image.sh'
       - 'tools/pending_uploads.py'
+      - 'tools/standby.py'
       - 'tools/verified_download.py'
       - 'tests/offline.py'
       - 'tests/import_image.py'
@@ -61,10 +62,12 @@ jobs:
           .venv/bin/python tools/pending_uploads.py --help
           grep -q "  tools/verified_download.py$" SHA256SUMS
           .venv/bin/python tools/verified_download.py --help
+          grep -q "  tools/standby.py$" SHA256SUMS
+          .venv/bin/python tools/standby.py --help
           .venv/bin/python tools/kms_key.py --help
           .venv/bin/python tools/audit_log.py --help
           CUTIE_CONFIG_DIR="$PWD" docker compose -f compose.yaml -f compose.secure.yaml config --quiet
-          .venv/bin/python tests/offline.py "$image"
+          .venv/bin/python tests/offline.py --standby "$image"
       - name: Reject a damaged bundle
         run: |
           cd "$RUNNER_TEMP/cutie-storage-0.1.0-linux-amd64-$GITHUB_SHA"

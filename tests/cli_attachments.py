@@ -37,12 +37,12 @@ with tempfile.TemporaryDirectory() as folder:
         cli("s3api", "put-bucket-cors", "--bucket", "archive", "--cors-configuration", json.dumps(cors))
         assert json.loads(cli("s3api", "get-bucket-cors", "--bucket", "archive")) == cors
         cli("s3api", "delete-bucket-cors", "--bucket", "archive")
-        cli("s3", "sync", str(source), "s3://archive/docs/", "--cache-control", "private",
+        cli("s3", "sync", str(source), "s3://archive/docs/", "--acl", "bucket-owner-full-control", "--cache-control", "private",
             "--content-disposition", 'attachment; filename="document"')
         tags = {"TagSet": [{"Key": "team", "Value": "reports"}]}
         cli("s3api", "put-object-tagging", "--bucket", "archive", "--key", "docs/note.txt",
             "--tagging", json.dumps(tags))
-        cli("s3", "cp", "s3://archive/docs/note.txt", "s3://archive/copy")
+        cli("s3", "cp", "s3://archive/docs/note.txt", "s3://archive/copy", "--acl", "bucket-owner-full-control")
         target = ["--bucket", "archive", "--key", "copy"]
         attributes = json.loads(cli("s3api", "get-object-attributes", *target, "--object-attributes",
                                     "ETag", "ObjectSize", "StorageClass"))
