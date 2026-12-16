@@ -157,7 +157,7 @@ result = s3.copy_object(
 - 기본 COPY는 Content-Type, Cache-Control, Content-Disposition과 사용자 메타데이터를 유지한다. REPLACE는 전달한 값으로 교체하므로 유지할 항목도 모두 명시한다. 같은 키의 현재 값을 같은 키로 복사하려면 MetadataDirective="REPLACE"를 지정한다. 관리자는 과거 버전을 같은 키에 복사해 새 버전을 만들 수 있다. 이때 기존 버전과 삭제 마커는 남는다.
 - 원본 버전의 보존 기간과 법적 보존은 원본에 유지한다. 사본에는 대상 버킷의 기본 정책과 관리자가 복사 요청에 지정한 보존 설정을 적용한다. 원본과 같은 보존이 필요하면 대상 설정과 새 VersionId의 상태를 확인한다. 보호 버킷은 관리자도 IfNoneMatch="*"가 필요하다.
 - 원본 ETag와 저장된 CRC32 또는 SHA256을 검증한다. 멀티파트 원본은 파트별 길이를 이용해 합성값을 재계산한다. 사본은 단일 객체로 기록하므로 ETag와 체크섬이 달라질 수 있다. 알고리즘을 생략하면 원본에 저장된 알고리즘을 사용한다. 파트 경계가 없는 구버전 원본은 501로 거부한다. 이 경우 전체 GET으로 내려받아 원본 해시를 검증한 뒤 새 키에 업로드한다.
-- 256 KiB씩 읽고 쓰는 동안 다른 쓰기는 대기한다. 대상 버전 이력과 WAL까지 고려해 여유 공간을 확보한다. 액세스 포인트 ARN, ACL, 별도 SSE 요청과 태그 교체는 지원하지 않는다.
+- 256 KiB씩 읽고 쓰는 동안 다른 쓰기는 대기한다. 대상 버전 이력과 WAL까지 고려해 여유 공간을 확보한다. 액세스 포인트 ARN, ACL, 별도 SSE 요청은 지원하지 않는다.
 
 ### 큰 객체를 여러 파트로 복사하기
 
@@ -235,3 +235,18 @@ for page in s3.get_paginator("list_object_versions").paginate(**bucket, Prefix=k
 - 멀티파트는 시작할 때 지정한 개별 잠금을 완료 시 적용한다. 지정한 시각이 지나면 완료를 거부한다. 개별 기간을 생략하면 완료 시점의 버킷 기본값을 적용한다.
 - 이 기능은 S3 요청 경로에서 동작한다. 호스트 관리자, 시스템 시계 변경, DB 파일 삭제 및 과거 백업으로의 교체는 별도 통제가 필요하다. 규제 인증을 받지 않았다. 다른 관리 계정과 매체에 복구 가능한 오프라인 사본을 보관한다.
 - 버전 관리 중지, MFA Delete, 자동 만료는 지원하지 않는다. 대규모 기존 버킷의 전환 시간과 장기 보존 용량은 현장에서 측정한다.
+
+## 객체 태그
+
+```python
+from urllib.parse import urlencode
+
+obj = dict(Bucket="reports", Key="annual.pdf")
+s3.put_object(**obj, Body=data, Tagging=urlencode({"team": "finance", "year": "2026"}))
+print(s3.get_object_tagging(**obj)["TagSet"])
+```
+
+- PutObjectTagging은 전체 집합을 교체하고 DeleteObjectTagging은 전체를 비운다. 객체 본문과 ETag는 그대로 유지한다. 태그가 있으면 GET과 HEAD에서 `x-amz-tagging-count`를 반환한다. 버전 관리를 켜면 기존 태그는 null 버전에 남고 새 PUT은 새로 지정한 태그만 저장한다.
+- 키는 중복 없이 1~128, 값은 0~256 UTF-16 코드 단위로 제한한다. 최대 10개다. 문자와 숫자, 공백, `_.:/=+-@`를 허용한다. `aws:` 접두사는 대소문자에 관계없이 거부한다. URL 인코딩에서 더하기 기호는 `%2B`로 보낸다. 사전 서명 PUT에서는 실제 전송할 `x-amz-tagging` 헤더를 서명에 포함한다.
+- CopyObject는 기본적으로 원본 버전의 태그를 복사한다. 새 태그는 `TaggingDirective="REPLACE"`와 함께 보낸다. 이때 Tagging을 생략하면 빈 집합이다. MetadataDirective와 독립적으로 동작한다. 멀티파트 복사는 CreateMultipartUpload에서 태그를 지정한다. 개별 파트의 원본 태그는 상속하지 않는다.
+- 보호 버킷이나 보존 중인 버전은 최초 저장 후 태그 변경을 차단한다. 이는 이 서버의 추가 제한이다. 태그 기반 접근 정책과 자동 만료는 지원하지 않는다. [권한과 감사](security.md)를 참고한다.

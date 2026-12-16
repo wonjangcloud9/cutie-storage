@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS upload_locks(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
  hold INTEGER NOT NULL, mode TEXT, until_ms INTEGER);";
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 fn instant(ms: i64) -> Timestamp {
@@ -201,6 +201,9 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
             [b],
         )
         .map_err(write_error)?;
+        db.execute("INSERT INTO history_tags SELECT h.seq,t.tags FROM object_tags t JOIN history h USING(bucket,key) WHERE t.bucket=? AND h.id='null'",[b]).map_err(write_error)?;
+        db.execute("DELETE FROM object_tags WHERE bucket=?", [b])
+            .map_err(write_error)?;
     } else if locked {
         db.execute("UPDATE versioning SET locked=1 WHERE bucket=?", [b])
             .map_err(write_error)?;

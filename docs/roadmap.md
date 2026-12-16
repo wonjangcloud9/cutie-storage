@@ -742,3 +742,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [Chrome 159.0.8154.59 실험](../tests/browser_cors.py)에서 다른 루프백 출처의 사전 서명 PUT, ETag 읽기, GET이 성공했다. 허용하지 않은 헤더의 요청은 브라우저가 차단했고 원본이 유지됐다. 로컬 HTTP 시험이며 실제 프록시, 다른 브라우저, 브라우저에서의 하이브리드 TLS는 미검증이다.
 - Python·JavaScript·Go·Java와 AWS CLI 1.46.3에서 PutBucketCors, GetBucketCors, DeleteBucketCors를 확인했다. [직접 호출 수](s3.md)는 Python·JavaScript 각각 32개, Go·Java 각각 15개다. 하이브리드 TLS 전용 시험에서 Go 기본 39건, Java 동기 23건의 감사 이벤트를 확인했다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 버킷 CORS(4.0)를 완료했다. 다음은 버전별 객체 태그와 최소 권한 R 4 × I 2 × C 75% ÷ E 2 = 3.0, 대용량 본문 분리와 복구 설계 시험 5 × 3 × 60% ÷ 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25다. 도달 팀 수와 확신도는 가정이다. 외부 장비와 고객 환경의 인수 시험은 남아 있다.
+
+## 2026-12-16 · 보안 37차와 버전별 객체 태그
+
+[AWS 객체 태그 제한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html), [PutObjectTagging의 VersionId](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectTagging.html), [CopyObject의 태그 지시자](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html), [JavaScript SDK #3496](https://github.com/aws/aws-sdk-js-v3/issues/3496)(2022-03-30)의 사전 서명 PUT 태그 지정 사례를 확인했다.
+
+- [버전별 태그](versions.md#객체-태그)를 본문과 같은 트랜잭션에서 저장한다. [이전 바이너리](../tests/tags.py) 7c044eb에서 만든 객체를 연 뒤 태그를 지정하고 버전 관리를 켰다. null 버전의 태그 유지, 새 버전과의 분리, 과거 버전 복사, 멀티파트 재시작과 삭제 마커 이후의 버전 조회를 확인했다.
+- 사전 서명 PUT에서 서명에 포함한 태그 헤더만 허용했다. 보호 버킷, 법적 보존 및 GOVERNANCE·COMPLIANCE 기간 중 기존 태그 변경을 거부했다. SQLCipher 사본에서 태그와 법적 보존 차단을 확인했다. 태그 기반 정책, 자동 삭제와 복제는 남아 있다.
+- [SDK 호출 목록](s3.md)에 PutObjectTagging, GetObjectTagging, DeleteObjectTagging을 추가했다. AWS CLI 1.46.3의 단일 복사에서 태그가 유지됐다. 하이브리드 TLS에서 Go 기본 43건과 Java 동기 27건의 감사 이벤트를 확인했다.
+- 분기 평가팀 10곳을 가정한 RICE에서 버전별 태그(3.0)를 완료했다. 다음은 대용량 본문 분리와 복구 시험 R 5 × I 3 × C 60% ÷ E 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, 태그 기반 수명주기 대상 미리보기 3 × 2 × 70% ÷ 2 = 2.1이다. 외부 장비 없이 검증 가능한 본문 분리를 먼저 다룬다. 도달 팀 수와 확신도는 추정치다.

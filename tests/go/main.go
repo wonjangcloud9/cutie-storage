@@ -62,6 +62,13 @@ func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte
 	require(bytes.Equal(must(io.ReadAll(out.Body)), data), "managed download")
 	head := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key, PartNumber: aws.Int32(1)}))
 	require(aws.ToInt32(head.PartsCount) == 5 && aws.ToInt64(head.ContentLength) == 8<<20, "managed part layout")
+	tags := &types.Tagging{TagSet: []types.Tag{{Key: aws.String("team"), Value: aws.String("reports")}}}
+	must(client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, Tagging: tags}))
+	query := &s3.GetObjectTaggingInput{Bucket: bucket, Key: key}
+	got := must(client.GetObjectTagging(ctx, query)).TagSet
+	require(len(got) == 1 && aws.ToString(got[0].Value) == "reports", "managed tag")
+	must(client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key}))
+	require(len(must(client.GetObjectTagging(ctx, query)).TagSet) == 0, "managed tag delete")
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 }
 

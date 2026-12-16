@@ -2,7 +2,7 @@
 # Run in the same way locally and on the Linux runner.
 set -eu
 cd "$(dirname "$0")/.."
-unset PYTHONOPTIMIZE CUTIE_PRE_CORS_BIN CUTIE_HEALTH_BIND CUTIE_PRE_LAYOUT_BIN CUTIE_PREVIOUS_AUDIT CUTIE_PREVIOUS_BIN CUTIE_SECURITY_FILE
+unset PYTHONOPTIMIZE CUTIE_PRE_TAGS_BIN CUTIE_PRE_CORS_BIN CUTIE_HEALTH_BIND CUTIE_PRE_LAYOUT_BIN CUTIE_PREVIOUS_AUDIT CUTIE_PREVIOUS_BIN CUTIE_SECURITY_FILE
 export CUTIE_BIN="$PWD/target/release/cutie-storage"
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"
@@ -27,6 +27,7 @@ cargo build --locked --release
 .venv/bin/python tests/delete_objects.py
 .venv/bin/python tests/attachments.py
 .venv/bin/python tests/cors.py
+.venv/bin/python tests/tags.py
 .venv/bin/python tests/health.py
 .venv/bin/python tests/version_capacity.py
 .venv/bin/python tests/smoke.py

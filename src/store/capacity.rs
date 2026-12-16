@@ -73,6 +73,16 @@ pub(crate) struct Inventory {
 pub fn inventory(db: &Connection, bucket: &str) -> rusqlite::Result<Inventory> {
     // Key and bucket names are stored in the history row and both indexes.
     // Include the stored metadata and allow 256 bytes per row for IDs and checksums.
+    // Read-only reports can run before the first upgrade opens the DB.
+    let tag_bytes: i64 = if db.table_exists(None, "object_tags")? {
+        db.query_row(
+            "SELECT coalesce(sum(octet_length(tags)+64),0) FROM object_tags WHERE bucket=?",
+            [bucket],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=?1),
         count(*),coalesce(sum(length(data)),0),
@@ -85,7 +95,7 @@ pub fn inventory(db: &Connection, bucket: &str) -> rusqlite::Result<Inventory> {
             versioned: row.get(0)?,
             objects: row.get(1)?,
             body_bytes: row.get(2)?,
-            copy_bytes: row.get::<_, i64>(3)? as u64,
+            copy_bytes: (row.get::<_, i64>(3)? as u64).saturating_add(tag_bytes as u64),
         })
     })
 }

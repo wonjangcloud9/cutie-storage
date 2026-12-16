@@ -113,6 +113,12 @@ class Hybrid {
                     "multipart suffix mismatch");
             var tail = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3"));
             require(Arrays.equals(tail.asByteArray(), new byte[]{1, 2, 3}), "range mismatch");
+            var tag = Tag.builder().key("team").value("reports").build();
+            s3.putObjectTagging(b -> b.bucket(bucket).key(key).tagging(t -> t.tagSet(tag)));
+            var query = GetObjectTaggingRequest.builder().bucket(bucket).key(key).build();
+            require(s3.getObjectTagging(query).tagSet().equals(java.util.List.of(tag)), "object tag");
+            s3.deleteObjectTagging(b -> b.bucket(bucket).key(key));
+            require(s3.getObjectTagging(query).tagSet().isEmpty(), "object tag delete");
             s3.deleteObject(b -> b.bucket(bucket).key(key));
             s3.deleteBucket(b -> b.bucket(bucket));
             checkBatch(s3);

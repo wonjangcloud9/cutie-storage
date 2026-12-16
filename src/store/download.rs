@@ -347,6 +347,7 @@ impl Store {
             let include_checksum = checksum_mode && range.is_none();
             let content_range = ((range.is_some() || parts_count.is_some()) && !span.is_empty())
                 .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
+            let count = tags::load(&db, &b, &k, seq)?.len();
             let payload = if body {
                 Some(stream_blob(
                     db,
@@ -365,6 +366,7 @@ impl Store {
             let StoredMetadata(metadata, cache_control, content_disposition) =
                 decode_metadata(&metadata)?;
             Ok(GetObjectOutput {
+                tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
                 object_lock_legal_hold_status: lock.map(versions::Lock::legal),
                 object_lock_mode: lock.and_then(|l| l.mode.clone()).map(Into::into),

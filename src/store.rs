@@ -17,6 +17,7 @@ mod copy;
 pub(crate) mod cors;
 pub(crate) mod download;
 mod multipart;
+mod tags;
 mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
@@ -81,6 +82,7 @@ impl Store {
         db.execute_batch(cors::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
+        db.execute_batch(tags::SCHEMA)?;
         db.create_scalar_function(
             "cutie_history_writer",
             0,
@@ -423,6 +425,31 @@ impl S3 for Store {
         })
         .await
     }
+    async fn get_object_tagging(
+        &self,
+        r: S3Request<GetObjectTaggingInput>,
+    ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
+        self.read_tags(r.input).await.map(S3Response::new)
+    }
+    async fn put_object_tagging(
+        &self,
+        r: S3Request<PutObjectTaggingInput>,
+    ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        let version_id = self
+            .set_tags(i.bucket, i.key, i.version_id, i.tagging.tag_set)
+            .await?;
+        Ok(S3Response::new(PutObjectTaggingOutput { version_id }))
+    }
+    async fn delete_object_tagging(
+        &self,
+        r: S3Request<DeleteObjectTaggingInput>,
+    ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
+        let i = r.input;
+        let version_id = self.set_tags(i.bucket, i.key, i.version_id, vec![]).await?;
+        Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
+    }
     async fn copy_object(
         &self,
         r: S3Request<CopyObjectInput>,
@@ -442,6 +469,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let tags = tags::parse(r.input.tagging.as_deref())?;
         let (i, data, etag) = checked_body(r).await?;
         self.run(move |db| {
             // Reserve the write lock before checking the prior state.
@@ -476,6 +504,7 @@ impl S3 for Store {
                 i.object_lock_legal_hold_status,
             )?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 version_id,
@@ -534,6 +563,7 @@ impl S3 for Store {
             )
             .await?;
         Ok(S3Response::new(HeadObjectOutput {
+            tag_count: o.tag_count,
             version_id: o.version_id,
             object_lock_legal_hold_status: o.object_lock_legal_hold_status,
             object_lock_mode: o.object_lock_mode,
@@ -893,7 +923,6 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
     }
     if i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
-        || i.tagging.is_some()
         || i.acl.is_some()
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))

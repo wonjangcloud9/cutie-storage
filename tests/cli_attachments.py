@@ -39,7 +39,14 @@ with tempfile.TemporaryDirectory() as folder:
         cli("s3api", "delete-bucket-cors", "--bucket", "archive")
         cli("s3", "sync", str(source), "s3://archive/docs/", "--cache-control", "private",
             "--content-disposition", 'attachment; filename="document"')
+        tags = {"TagSet": [{"Key": "team", "Value": "reports"}]}
+        cli("s3api", "put-object-tagging", "--bucket", "archive", "--key", "docs/note.txt",
+            "--tagging", json.dumps(tags))
         cli("s3", "cp", "s3://archive/docs/note.txt", "s3://archive/copy")
+        target = ["--bucket", "archive", "--key", "copy"]
+        assert json.loads(cli("s3api", "get-object-tagging", *target)) == tags
+        cli("s3api", "delete-object-tagging", *target)
+        assert not json.loads(cli("s3api", "get-object-tagging", *target))["TagSet"]
         cli("s3", "cp", "s3://archive/docs/large.bin", "s3://archive/big-copy")
         initial = s3.head_object(Bucket="archive", Key="big-copy")
         print("Default multipart cp preserved both headers:",
@@ -60,4 +67,4 @@ with tempfile.TemporaryDirectory() as folder:
                                 "--delete", json.dumps({"Objects": [{"Key": v["Key"]} for v in page["Contents"]]})))
         assert not result.get("Errors") and len(result["Deleted"]) == 4
         assert not s3.list_objects_v2(Bucket="archive").get("Contents")
-        print("CLI CORS, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
+        print("CLI CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")

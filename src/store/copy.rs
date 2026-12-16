@@ -143,10 +143,8 @@ pub(super) fn execute(
         || i.ssekms_encryption_context.is_some()
         || i.ssekms_key_id.is_some()
         || i.server_side_encryption.is_some()
-        || i.tagging.is_some()
         || i.request_payer.is_some()
         || i.website_redirect_location.is_some()
-        || i.tagging_directive.is_some_and(|v| v.as_str() != "COPY")
         || i.storage_class.is_some_and(|v| v.as_str() != "STANDARD")
     {
         return Err(s3_error!(NotImplemented));
@@ -182,6 +180,11 @@ pub(super) fn execute(
         },
     )?;
     let seq = version.as_ref().map(|v| v.seq);
+    let tags = match i.tagging_directive.as_ref().map(|v| v.as_str()) {
+        None | Some("COPY") if i.tagging.is_none() => tags::load(&tx, &source, &key, seq)?,
+        Some("REPLACE") => tags::parse(i.tagging.as_deref())?,
+        _ => return Err(s3_error!(InvalidArgument)),
+    };
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
     if same && !replace && (version_id.is_none() || seq.is_none()) {
@@ -275,6 +278,13 @@ pub(super) fn execute(
         .map_err(write_error)?;
     }
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
+    tags::save(
+        &tx,
+        &i.bucket,
+        &i.key,
+        destination_version.as_deref(),
+        &tags,
+    )?;
     tx.commit().map_err(write_error)?;
     Ok(S3Response::new(CopyObjectOutput {
         copy_source_version_id: version.map(|v| v.id),

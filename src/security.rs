@@ -216,6 +216,21 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
     Ok(())
 }
 
+fn check_tag_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
+    for (header, allowed) in [
+        (
+            "x-amz-tagging",
+            matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload"),
+        ),
+        ("x-amz-tagging-directive", op == "CopyObject"),
+    ] {
+        if headers.get_all(header).iter().count() > usize::from(allowed) {
+            return Err(s3_error!(InvalidRequest));
+        }
+    }
+    Ok(())
+}
+
 pub struct DevelopmentAccess;
 
 #[async_trait::async_trait]
@@ -224,6 +239,7 @@ impl S3Access for DevelopmentAccess {
         if cx.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
+        check_tag_headers(cx.headers(), cx.s3_op().name())?;
         check_owner(cx.headers(), None)
     }
 }
@@ -255,11 +271,15 @@ impl S3Access for Policy {
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
                 });
+                if let Some(tags) = cx.headers().get("x-amz-tagging") {
+                    request["tagging_header_sha256"] =
+                        format!("{:x}", Sha256::digest(tags.as_bytes())).into();
+                }
                 if let Some(body) = xml_body {
-                    let field = if op == "PutBucketCors" {
-                        "cors_body_sha256"
-                    } else {
-                        "delete_body_sha256"
+                    let field = match op {
+                        "PutBucketCors" => "cors_body_sha256",
+                        "PutObjectTagging" => "tagging_body_sha256",
+                        _ => "delete_body_sha256",
                     };
                     request[field] = format!("{:x}", Sha256::digest(&body.0)).into();
                 }
@@ -279,8 +299,16 @@ impl S3Access for Policy {
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
+        check_tag_headers(cx.headers(), op)?;
         if bucket.is_some_and(|b| self.protected.contains(b))
-            && matches!(op, "DeleteObject" | "DeleteBucket" | "DeleteObjects")
+            && matches!(
+                op,
+                "DeleteObject"
+                    | "DeleteBucket"
+                    | "DeleteObjects"
+                    | "PutObjectTagging"
+                    | "DeleteObjectTagging"
+            )
         {
             return Err(s3_error!(AccessDenied));
         }
@@ -305,8 +333,11 @@ impl S3Access for Policy {
             | "ListObjects"
             | "ListObjectsV2"
             | "HeadObject"
-            | "GetObject" => Ok(()),
-            "PutObject"
+            | "GetObject"
+            | "GetObjectTagging" => Ok(()),
+            "PutObjectTagging"
+            | "DeleteObjectTagging"
+            | "PutObject"
             | "CopyObject"
             | "CreateMultipartUpload"
             | "UploadPart"
@@ -326,6 +357,24 @@ impl S3Access for Policy {
         Ok(())
     }
 
+    async fn get_object_tagging(
+        &self,
+        req: &mut S3Request<s3s::dto::GetObjectTaggingInput>,
+    ) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn put_object_tagging(
+        &self,
+        req: &mut S3Request<s3s::dto::PutObjectTaggingInput>,
+    ) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn delete_object_tagging(
+        &self,
+        req: &mut S3Request<s3s::dto::DeleteObjectTaggingInput>,
+    ) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
     async fn get_object(&self, req: &mut S3Request<s3s::dto::GetObjectInput>) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
     }

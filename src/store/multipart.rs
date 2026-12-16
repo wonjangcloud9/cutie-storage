@@ -62,7 +62,6 @@ pub(super) async fn create_multipart_upload(
         || i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
         || i.content_encoding.is_some()
-        || i.tagging.is_some()
         || i.storage_class
             .as_ref()
             .is_some_and(|c| c.as_str() != "STANDARD")
@@ -107,6 +106,14 @@ pub(super) async fn create_multipart_upload(
                     |r| r.get(0),
                 )
                 .map_err(write_error)?;
+            let tags = tags::parse(i.tagging.as_deref())?;
+            if !tags.is_empty() {
+                tx.execute(
+                    "INSERT INTO upload_tags VALUES(?,?)",
+                    params![id, serde_json::to_string(&tags).map_err(internal)?],
+                )
+                .map_err(write_error)?;
+            }
             if let Some(name) = owner {
                 tx.execute(
                     "INSERT INTO upload_owners(upload,principal) VALUES(?,?)",
@@ -663,6 +670,8 @@ pub(super) async fn complete_multipart_upload(
             }
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            let tags = tags::staged(&tx, &i.upload_id)?;
+            tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(write_error)?;
             #[cfg(test)]

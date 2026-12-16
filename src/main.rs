@@ -294,8 +294,9 @@ async fn run(
                         let xml_limit = if req.method() == "POST" && has_query("delete") {
                             Some(8 * 1024 * 1024)
                         } else if req.method() == "PUT"
-                            && has_query("cors")
-                            && !req.uri().path().trim_matches('/').contains('/')
+                            && (has_query("tagging")
+                                || (has_query("cors")
+                                    && !req.uri().path().trim_matches('/').contains('/')))
                         {
                             Some(64 * 1024)
                         } else {
