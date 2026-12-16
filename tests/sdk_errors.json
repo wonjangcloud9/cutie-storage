@@ -38,6 +38,9 @@
   "GetBucketCors": [
     "404"
   ],
+  "GetBucketDefaultStorageClass": [
+    "404"
+  ],
   "GetBucketInventoryConfiguration": [
     "404"
   ],

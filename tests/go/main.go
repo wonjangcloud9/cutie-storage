@@ -71,7 +71,17 @@ func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte
 	query := &s3.GetObjectTaggingInput{Bucket: bucket, Key: key}
 	got := must(client.GetObjectTagging(ctx, query)).TagSet
 	require(len(got) == 1 && aws.ToString(got[0].Value) == "reports", "managed tag")
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"reports"}}}]}`
+	must(client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: bucket, Policy: aws.String(policy)}))
+	probe := &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String("bytes=0-2")}
+	_, err := client.GetObject(ctx, probe)
+	var api smithy.APIError
+	require(errors.As(err, &api) && api.ErrorCode() == "AccessDenied", "tag condition")
 	must(client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key}))
+	after := must(client.GetObject(ctx, probe))
+	require(bytes.Equal(must(io.ReadAll(after.Body)), data[:3]), "tag transition")
+	after.Body.Close()
+	must(client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: bucket}))
 	require(len(must(client.GetObjectTagging(ctx, query)).TagSet) == 0, "managed tag delete")
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 }

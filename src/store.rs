@@ -37,6 +37,7 @@ mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
+pub const MAX_COPY_PART: usize = 768 * 1024 * 1024;
 pub const MAX_PART: usize = 64 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 // One large allocation at a time, including any queued blocking transaction.
@@ -46,6 +47,7 @@ static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) copy_part_limit: usize,
     pub(crate) part_limit: usize,
     pub(crate) put_limit: usize,
     pub(crate) multipart_limit: i64,
@@ -131,6 +133,7 @@ impl Store {
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
             inventory_target: None,
+            copy_part_limit: LIMIT,
             part_limit: LIMIT,
             put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
@@ -157,6 +160,7 @@ impl Store {
         }
         Ok(Self {
             inventory_target: None,
+            copy_part_limit: LIMIT,
             part_limit: LIMIT,
             put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
@@ -930,7 +934,7 @@ impl S3 for Store {
         verify_xml(&r)?;
         let i = r.input;
         let version_id = self
-            .set_tags(i.bucket, i.key, i.version_id, i.tagging.tag_set)
+            .set_tags(i.bucket, i.key, i.version_id, Some(i.tagging.tag_set))
             .await?;
         Ok(S3Response::new(PutObjectTaggingOutput { version_id }))
     }
@@ -939,7 +943,7 @@ impl S3 for Store {
         r: S3Request<DeleteObjectTaggingInput>,
     ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
         let i = r.input;
-        let version_id = self.set_tags(i.bucket, i.key, i.version_id, vec![]).await?;
+        let version_id = self.set_tags(i.bucket, i.key, i.version_id, None).await?;
         Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
     }
     async fn copy_object(
@@ -1000,6 +1004,7 @@ impl S3 for Store {
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
             if data.len() > LIMIT {
@@ -1341,6 +1346,7 @@ impl Store {
                     })
                 } else {
                     contents.push(Object {
+                        storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
                         key: Some(encode(&k)),
                         last_modified: Some(time(row.get(1).map_err(internal)?)),
                         e_tag: Some(ETag::Strong(row.get(2).map_err(internal)?)),

@@ -47,7 +47,8 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
             assert len(jobs) == 1 and jobs[0]["status"] == 200 and jobs[0]["peer"] is None
             events = [e for e in events if e not in jobs]
         assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
-        assert [e["status"] for e in events if e["status"] >= 400] == expected_errors
+        failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
+        assert [status for _, status in failures] == expected_errors, (runtime, failures)
         assert (
             sum(e["status"] == 206 and e["request"]["operation"] == "GetObject" for e in events)
             == partial_reads

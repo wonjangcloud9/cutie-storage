@@ -52,12 +52,14 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
 
   await t.test("bucket discovery and missing-bucket errors", async () => {
     assert.equal((await s3.getBucketAbac({ Bucket })).AbacStatus.Status, "Disabled");
+    assert.equal((await s3.getBucketDefaultStorageClass({ Bucket })).DefaultStorageClassConfiguration.DefaultStorageClass, "STANDARD");
     assert.equal((await s3.getBucketRequestPayment({ Bucket })).Payer, "BucketOwner");
     const acceleration = await s3.getBucketAccelerateConfiguration({ Bucket });
     assert.equal(acceleration.$metadata.httpStatusCode, 200);
     assert.equal(acceleration.Status, undefined);
     const absent = { Bucket: "missing" };
     await assert.rejects(s3.getBucketAbac(absent), { name: "NoSuchBucket" });
+    await assert.rejects(s3.getBucketDefaultStorageClass(absent), { name: "NoSuchBucket" });
     await assert.rejects(s3.getBucketRequestPayment(absent), { name: "NoSuchBucket" });
     await assert.rejects(s3.getBucketAccelerateConfiguration(absent), { name: "NoSuchBucket" });
   });
@@ -187,7 +189,14 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const TagSet = [{ Key: "team", Value: "reports" }];
     await s3.putObjectTagging({ ...obj, Tagging: { TagSet } });
     assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, TagSet);
+    await s3.putBucketPolicy({ Bucket, Policy: JSON.stringify({
+      Version: "2012-10-17", Statement: [{ Effect: "Deny", Principal: "*", Action: "s3:GetObject",
+        Resource: "arn:aws:s3:::" + Bucket + "/*", Condition: { StringEquals: { "s3:ExistingObjectTag/team": "reports" } } }]
+    }) });
+    await assert.rejects(s3.getObject({ ...obj, Range: "bytes=0-2" }), { name: "AccessDenied" });
     await s3.deleteObjectTagging(obj);
+    assert.equal(await (await s3.getObject({ ...obj, Range: "bytes=0-2" })).Body.transformToString(), "123");
+    await s3.deleteBucketPolicy({ Bucket });
     assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, []);
     await s3.deleteObject(obj);
   });

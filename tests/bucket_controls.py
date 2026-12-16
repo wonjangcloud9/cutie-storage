@@ -95,6 +95,23 @@ with tempfile.TemporaryDirectory() as directory:
         s3.delete_object(**other)
         assert s3.get_bucket_request_payment(**bucket)["Payer"] == "BucketOwner"
         assert s3.get_bucket_abac(**bucket)["AbacStatus"]["Status"] == "Disabled"
+        standard = {"DefaultStorageClass": "STANDARD"}
+        assert s3.get_bucket_default_storage_class(**bucket)["DefaultStorageClassConfiguration"] == standard
+        reject("AccessDenied", s3.get_bucket_default_storage_class, **bucket, ExpectedBucketOwner="012345678901")
+        reject("NoSuchBucket", s3.get_bucket_default_storage_class, Bucket="missing-class")
+        reject("NotImplemented", s3.put_bucket_default_storage_class, Bucket="missing-class",
+               DefaultStorageClassConfiguration={"DefaultStorageClass": "INTELLIGENT_TIERING"})
+        reject("NoSuchBucket", s3.get_bucket_default_storage_class, Bucket="missing-class")
+        s3.put_object(**other, Body=b"standard", StorageClass="STANDARD")
+        for call, args in ((s3.put_object, dict(Body=b"unsupported")),
+                           (s3.copy_object, dict(CopySource=obj)), (s3.create_multipart_upload, {})):
+            reject("NotImplemented", call, **other, **args, StorageClass="INTELLIGENT_TIERING")
+        assert not s3.list_multipart_uploads(**bucket).get("Uploads")
+        assert s3.get_object(**other)["Body"].read() == b"standard"
+        for result in (s3.list_objects(**bucket), s3.list_objects_v2(**bucket)):
+            assert {item["StorageClass"] for item in result["Contents"]} == {"STANDARD"}
+        assert s3.get_object_attributes(**other, ObjectAttributes=["StorageClass"])["StorageClass"] == "STANDARD"
+        s3.delete_object(**other)
         assert "LoggingEnabled" not in s3.get_bucket_logging(**bucket)
         assert "Status" not in s3.get_bucket_accelerate_configuration(**bucket)
         assert set(s3.get_bucket_notification_configuration(**bucket)) == {"ResponseMetadata"}

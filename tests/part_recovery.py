@@ -19,8 +19,9 @@ from recovery import server
 hybrid = os.environ.get("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
 extended = "--extended" in sys.argv
 wide = "--wide" in sys.argv
-assert not (wide and extended)
-count = 17 if extended else (1 if wide else 3)
+copy = "--copy" in sys.argv
+assert sum((wide, extended, copy)) <= 1
+count = 13 if copy else (17 if extended else (1 if wide else 3))
 size = 64 if wide else (32 if extended or "--large" in sys.argv else 5)
 
 
@@ -89,11 +90,13 @@ with tempfile.TemporaryDirectory() as folder:
 
     data = [os.urandom(size * 1024**2) for _ in range(count)]
     with (root / "audit").open("wb") as audit:
+        if copy:
+            os.environ["CUTIE_COPY_PART_MIB"] = "65"
         if wide:
             os.environ["CUTIE_PART_MIB"] = "64"
         if extended:
             os.environ["CUTIE_MULTIPART_MIB"] = "768"
-        previous = os.environ.get("CUTIE_PRE_WIDE_BIN") if wide else None
+        previous = os.environ.get("CUTIE_PRE_WIDE_BIN") if wide or copy else None
         if previous:
             with patch("recovery.release", Path(previous).resolve(strict=True)), server(
                 src, security=old, error_log=audit
@@ -108,7 +111,25 @@ with tempfile.TemporaryDirectory() as folder:
             v = complete(s3, up, [write(s3, up, i, d) for i, d in enumerate(data, 1)])
             s3.delete_object(**obj)
             pending = start(s3)
-            part = write(s3, pending, 1, data[0])
+            staged = data[0]
+            if copy:
+                staged = b"".join(data)
+                part_args = dict(**pending, PartNumber=1)
+                try:
+                    s3.upload_part(**part_args, Body=staged, ChecksumAlgorithm="SHA256")
+                except ClientError as exc:
+                    assert exc.response["Error"]["Code"] == "EntityTooLarge", exc
+                else:
+                    raise AssertionError("copy limit raised the network upload limit")
+                copied = s3.upload_part_copy(**part_args, CopySource=dict(**obj, VersionId=v))
+                assert copied["CopySourceVersionId"] == v
+                result = copied["CopyPartResult"]
+                assert result["ChecksumSHA256"] == base64.b64encode(hashlib.sha256(staged).digest()).decode()
+                part = dict(PartNumber=1, ETag=result["ETag"], ChecksumSHA256=result["ChecksumSHA256"])
+            else:
+                part = write(s3, pending, 1, staged)
+        if copy:
+            del os.environ["CUTIE_COPY_PART_MIB"]
         if wide:
             del os.environ["CUTIE_PART_MIB"]
         if extended:
@@ -127,9 +148,9 @@ with tempfile.TemporaryDirectory() as folder:
         with server(ready, security=dr, error_log=audit) as (s3, _):
             for i, d in enumerate(data, 1):
                 verify(s3, up, i, d, v)
-            verify(s3, pending, 1, data[0], None)
+            verify(s3, pending, 1, staged, None)
             v2 = complete(s3, pending, [part])
-            verify(s3, pending, 1, data[0], v2)
+            verify(s3, pending, 1, staged, v2)
             for version in (v, v2):
                 try:
                     s3.delete_object(**obj, VersionId=version)
@@ -140,4 +161,4 @@ with tempfile.TemporaryDirectory() as folder:
     events = [json.loads(x) for x in (root / "audit").read_text().splitlines() if x.startswith("{")]
     assert events and (not hybrid or all(x["tls_group"] == "X25519MLKEM768" for x in events))
     assert sum(x["request"]["operation"] == "GetPart" for x in events) == count + 3
-    print(f"Three keys, {count * size} MiB held history, {size} MiB staged resume and {count + 3} GetPart reads passed")
+    print(f"Three keys, {count * size} MiB held history, {len(staged) // 1024**2} MiB staged resume and {count + 3} GetPart reads passed")

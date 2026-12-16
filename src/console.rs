@@ -6,7 +6,7 @@ pub async fn render(
     req: Request<Incoming>,
     db: Store,
     auth: &str,
-    metrics_token: Option<&[u8; 32]>,
+    metrics_token: Option<&crate::security::MetricsTokens>,
     read_only: bool,
 ) -> Response<Body> {
     const POLICY: &str = concat!(
@@ -31,7 +31,7 @@ pub async fn render(
                 .and_then(|v| v.strip_prefix(b"Bearer "))
                 .is_some_and(|raw| {
                     let digest: [u8; 32] = Sha256::digest(raw).into();
-                    bool::from(digest.ct_eq(expected))
+                    expected.permits(&digest)
                 })
         });
     if metrics {

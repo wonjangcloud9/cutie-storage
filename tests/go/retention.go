@@ -21,6 +21,7 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	require(len(buckets.Buckets) == 1 && aws.ToString(buckets.Buckets[0].Name) == *bucket, "bucket listing")
 	require(must(client.GetBucketLocation(ctx, &s3.GetBucketLocationInput{Bucket: bucket})).LocationConstraint == "", "location")
 	require(must(client.GetBucketAbac(ctx, &s3.GetBucketAbacInput{Bucket: bucket})).AbacStatus.Status == "Disabled", "ABAC")
+	require(must(client.GetBucketDefaultStorageClass(ctx, &s3.GetBucketDefaultStorageClassInput{Bucket: bucket})).DefaultStorageClassConfiguration.DefaultStorageClass == "STANDARD", "default storage class")
 	require(must(client.GetBucketRequestPayment(ctx, &s3.GetBucketRequestPaymentInput{Bucket: bucket})).Payer == "BucketOwner", "payer")
 	require(must(client.GetBucketAccelerateConfiguration(ctx, &s3.GetBucketAccelerateConfigurationInput{Bucket: bucket})).Status == "", "acceleration")
 

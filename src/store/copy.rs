@@ -63,14 +63,15 @@ pub(super) fn resolve(
 }
 
 impl Source {
-    pub(super) fn read_part(
+    pub(super) fn verify_part(
         &self,
         db: &Connection,
         bucket: &str,
         key: &str,
-        span: std::ops::Range<usize>,
-    ) -> S3Result<Vec<u8>> {
-        if span.len() > MAX_PART {
+        span: &std::ops::Range<usize>,
+        algorithm: Option<&str>,
+    ) -> S3Result<PartDigest> {
+        if span.len() > MAX_COPY_PART {
             return Err(s3_error!(EntityTooLarge));
         }
         let table = if self.version.is_some() {
@@ -88,11 +89,17 @@ impl Source {
         } else {
             None
         };
+        let mut selected = Selection {
+            span: span.clone(),
+            md5: Md5::new(),
+            crc: algorithm.and_then(crc::Stream::new),
+            sha: (algorithm == Some("SHA256")).then(sha2::Sha256::new),
+        };
         let (whole, composite) = transfer(
             db,
             table,
             self.row,
-            None,
+            Some(Output::Part(&mut selected)),
             self.size,
             sizes.as_deref(),
             (self.crc.as_ref().map(Crc::algorithm), self.sha.is_some()),
@@ -107,16 +114,84 @@ impl Source {
         {
             return Err(s3_error!(BadDigest));
         }
-        let blob = db
+        Ok(PartDigest {
+            tag: format!("{:x}", selected.md5.finalize()),
+            crc: selected.crc.map(crc::Stream::finish),
+            sha: selected.sha.map(|h| STANDARD.encode(h.finalize())),
+        })
+    }
+
+    // The destination already has its final metadata. Updating the metadata
+    // after filling a large SQLite BLOB can materialize the entire row.
+    pub(super) fn fill_part(
+        &self,
+        db: &Connection,
+        span: std::ops::Range<usize>,
+        row: i64,
+    ) -> S3Result<()> {
+        let table = if self.version.is_some() {
+            "history"
+        } else {
+            "objects"
+        };
+        let input = db
             .blob_open("main", table, "data", self.row, true)
             .map_err(internal)?;
-        let mut data = vec![0; span.len()];
-        if !data.is_empty() {
-            blob.read_at_exact(&mut data, span.start)
-                .map_err(internal)?;
+        let mut output = db
+            .blob_open("main", "upload_parts", "data", row, false)
+            .map_err(write_error)?;
+        if output.len() != span.len() {
+            return Err(s3_error!(InternalError));
         }
-        Ok(data)
+        let mut buffer = vec![0; download::CHUNK];
+        for offset in (0..span.len()).step_by(download::CHUNK) {
+            let n = (span.len() - offset).min(download::CHUNK);
+            input
+                .read_at_exact(&mut buffer[..n], span.start + offset)
+                .map_err(internal)?;
+            output.write_at(&buffer[..n], offset).map_err(write_error)?;
+            #[cfg(test)]
+            if offset == 0 {
+                crate::recovery::interrupt("part-copy-chunk");
+            }
+        }
+        output.close().map_err(write_error)
     }
+}
+
+pub(super) struct PartDigest {
+    pub tag: String,
+    pub crc: Option<Crc>,
+    pub sha: Option<String>,
+}
+
+pub(super) struct Selection {
+    span: std::ops::Range<usize>,
+    md5: Md5,
+    crc: Option<crc::Stream>,
+    sha: Option<sha2::Sha256>,
+}
+
+impl Selection {
+    fn update(&mut self, offset: usize, block: &[u8]) {
+        let start = self.span.start.max(offset);
+        let end = self.span.end.min(offset + block.len());
+        if start < end {
+            let selected = &block[start - offset..end - offset];
+            self.md5.update(selected);
+            if let Some(hash) = &mut self.crc {
+                hash.update(selected);
+            }
+            if let Some(hash) = &mut self.sha {
+                hash.update(selected);
+            }
+        }
+    }
+}
+
+pub(super) enum Output<'a> {
+    Object(&'a Connection, i64),
+    Part(&'a mut Selection),
 }
 
 // Resolve directory aliases (including macOS /var), never a symlink for
@@ -242,12 +317,16 @@ pub(super) fn execute(
     )?;
     let seq = version.as_ref().map(|v| v.seq);
     let tags = match i.tagging_directive.as_ref().map(|v| v.as_str()) {
-        None | Some("COPY") if i.tagging.is_none() => tags::load(&tx, &source, &key, seq)?,
+        None | Some("COPY") if i.tagging.is_none() => {
+            policy::check(&tx, &source, &key, tags::read_action(version_id.as_deref()))?;
+            tags::load(&tx, &source, &key, seq)?
+        }
         Some("REPLACE") => tags::parse(i.tagging.as_deref())?,
         _ => return Err(s3_error!(InvalidArgument)),
     };
     policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+    tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
     if same && !replace && (version_id.is_none() || seq.is_none()) {
         return Err(s3_error!(InvalidRequest));
@@ -322,7 +401,7 @@ pub(super) fn execute(
         input,
         table,
         row,
-        (!in_place).then_some((&tx, dest)),
+        (!in_place).then_some(Output::Object(&tx, dest)),
         size,
         sizes.as_deref(),
         (crc.as_ref().map(Crc::algorithm), sha.is_some()),
@@ -451,6 +530,21 @@ impl Hashes {
         self.sha.update(data);
     }
 
+    fn verify_block(&mut self, data: &[u8], required: (Option<&str>, bool), etag: bool) {
+        if etag {
+            self.md5.update(data);
+        }
+        match required.0 {
+            Some("CRC32") => self.crc.update(data),
+            Some("CRC32C") => self.castagnoli.update(data),
+            Some("CRC64NVME") => self.nvme.update(data),
+            _ => {}
+        }
+        if required.1 {
+            self.sha.update(data);
+        }
+    }
+
     fn include_part(
         &mut self,
         part: Self,
@@ -504,7 +598,7 @@ pub(super) fn transfer(
     db: &Connection,
     table: &str,
     row: i64,
-    destination: Option<(&Connection, i64)>,
+    mut destination: Option<Output<'_>>,
     size: usize,
     sizes: Option<&[download::StoredPart]>,
     required: (Option<&str>, bool),
@@ -512,10 +606,14 @@ pub(super) fn transfer(
     let input = db
         .blob_open("main", table, "data", row, true)
         .map_err(internal)?;
-    let mut output = destination
-        .map(|(writer, dest)| writer.blob_open("main", "objects", "data", dest, false))
-        .transpose()
-        .map_err(write_error)?;
+    let mut output = match &destination {
+        Some(Output::Object(writer, dest)) => Some(
+            writer
+                .blob_open("main", "objects", "data", *dest, false)
+                .map_err(write_error)?,
+        ),
+        _ => None,
+    };
     let mut whole = Hashes::default();
     let mut composite = Hashes::default();
     let mut buffer = vec![0; 256 * 1024];
@@ -533,9 +631,23 @@ pub(super) fn transfer(
             let len = buffer.len().min(end - offset);
             let block = &mut buffer[..len];
             input.read_at_exact(block, offset).map_err(internal)?;
-            whole.update(block);
+            if let Some(Output::Part(selected)) = &mut destination {
+                selected.update(offset, block);
+                // For a range the destination has its own digest. Only source
+                // algorithms stored on disk are needed for verification.
+                whole.verify_block(block, required, sizes.is_none());
+            } else {
+                whole.update(block);
+            }
             if sizes.is_some() {
-                part.update(block);
+                part.verify_block(
+                    block,
+                    (
+                        expected.crc.as_ref().map(Crc::algorithm),
+                        expected.sha.is_some(),
+                    ),
+                    true,
+                );
             }
             if let Some(out) = &mut output {
                 out.write_at(block, offset).map_err(write_error)?;

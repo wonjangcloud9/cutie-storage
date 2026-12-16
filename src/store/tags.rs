@@ -139,12 +139,30 @@ pub(super) fn target(
     }
     Ok(version)
 }
+pub(super) fn read_action(version: Option<&str>) -> &'static str {
+    if version.is_some() {
+        "s3:GetObjectVersionTagging"
+    } else {
+        "s3:GetObjectTagging"
+    }
+}
+
+// A newly published object has no explicit version selector, even when the
+// destination bucket assigns it a new version ID.
+pub(super) fn check_new(db: &Connection, b: &str, k: &str, tags: &TagSet) -> S3Result<()> {
+    if !tags.is_empty() {
+        policy::check(db, b, k, "s3:PutObjectTagging")?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub(super) async fn read_tags(
         &self,
         i: GetObjectTaggingInput,
     ) -> S3Result<GetObjectTaggingOutput> {
         self.snapshot(move |db| {
+            policy::check(&db, &i.bucket, &i.key, read_action(i.version_id.as_deref()))?;
             let v = target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
             let tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
             Ok(GetObjectTaggingOutput {
@@ -159,11 +177,38 @@ impl Store {
         b: String,
         k: String,
         id: Option<String>,
-        tags: TagSet,
+        replacement: Option<TagSet>,
     ) -> S3Result<Option<String>> {
+        let replace = replacement.is_some();
+        let tags = replacement.unwrap_or_default();
         validate(&tags, 10)?;
         self.run(move |db| {
             let tx = versions::begin(db)?;
+            if replace {
+                policy::check(
+                    &tx,
+                    &b,
+                    &k,
+                    if id.is_some() {
+                        "s3:PutObjectVersionTagging"
+                    } else {
+                        "s3:PutObjectTagging"
+                    },
+                )?;
+            }
+            // An empty PUT also removes every existing tag.
+            if tags.is_empty() {
+                policy::check(
+                    &tx,
+                    &b,
+                    &k,
+                    if id.is_some() {
+                        "s3:DeleteObjectVersionTagging"
+                    } else {
+                        "s3:DeleteObjectTagging"
+                    },
+                )?;
+            }
             let v = target(&tx, &b, &k, id.as_deref())?;
             if v.as_ref()
                 .and_then(|v| v.lock.as_ref())

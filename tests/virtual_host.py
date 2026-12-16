@@ -113,6 +113,13 @@ with (
         base = f"{domain}:{port}"
         host = f"archive.{base}"
         virtual.create_bucket(**bucket)
+        deny(writer.get_bucket_default_storage_class, **bucket)
+        signed = urlsplit(virtual.generate_presigned_url("get_bucket_default_storage_class", Params=bucket))
+        lookup = signed.path + "?" + signed.query
+        status, _, xml = request(host, lookup)
+        assert status == 200 and b"<DefaultStorageClass>STANDARD</DefaultStorageClass>" in xml
+        assert request(f"private.{base}", lookup)[0] == 403
+        assert request(host, lookup.replace("default-storage-class", "location"))[0] == 403
         path.create_bucket(Bucket="private")
         path.put_object(**other, Body=b"isolated")
         writer.put_object(**obj, Body=b"report")

@@ -21,7 +21,7 @@ def filesystem(s3, role):
 with fixture("object_manager") as root:
     os.environ.update(AWS_CA_BUNDLE=str(root / "cert"), AWS_EC2_METADATA_DISABLED="true",
                       AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
-                      CUTIE_PART_MIB="64", CUTIE_PUT_MIB="100")
+                      CUTIE_PART_MIB="64", CUTIE_PUT_MIB="100", CUTIE_COPY_PART_MIB="128")
     data = os.urandom(101 * mib)
     with running(root, "db") as s3:
         s3.create_bucket(Bucket="reports")
@@ -47,11 +47,15 @@ with fixture("object_manager") as root:
                 raise AssertionError("conditional write replaced existing data")
         assert not s3.list_multipart_uploads(Bucket="reports").get("Uploads")
         uploader.copy(key, "reports/copied")
+        with uploader.open("reports/copied", "ab") as stream:
+            stream.write(b"next")
+        assert not s3.list_multipart_uploads(Bucket="reports").get("Uploads")
 
     shutil.copytree(root / "db", root / "replica")
-    del os.environ["CUTIE_PART_MIB"], os.environ["CUTIE_PUT_MIB"]
+    del os.environ["CUTIE_PART_MIB"], os.environ["CUTIE_PUT_MIB"], os.environ["CUTIE_COPY_PART_MIB"]
     with running(root, "replica") as s3:
         reader = filesystem(s3, "reader")
+        assert reader.cat_file("reports/copied") == data + b"next"
         boundary = 50 * mib
         assert reader.cat_file("reports/copied", start=boundary-1, end=boundary+11) == data[boundary-1:boundary+11]
         for path, size in (("reports/small", 49), (key, 101), ("reports/file-99", 99), ("reports/file-101", 101)):
@@ -60,10 +64,10 @@ with fixture("object_manager") as root:
     events = audit(root)
     assert events and all(x["tls_group"] == "X25519MLKEM768" for x in events)
     calls = Counter((x["request"]["operation"], x["status"]) for x in events)
-    for op, count in (("PutObject", 2), ("UploadPart", 9), ("CompleteMultipartUpload", 2), ("CopyObject", 1)):
+    for op, count in (("PutObject", 2), ("UploadPart", 10), ("UploadPartCopy", 1), ("CompleteMultipartUpload", 3), ("CopyObject", 1)):
         assert calls[op, 200] == count, calls
     assert calls["GetObject", 206] > 0
     assert calls["PutObject", 412] == 1
     assert calls["CompleteMultipartUpload", 412] == 1
     assert calls["AbortMultipartUpload", 204] == 1
-    print("s3fs stream and put_file, cold copy, range, 412 and SHA256 passed. UploadPart retries", calls["UploadPart", 503])
+    print("s3fs append, stream and put_file, cold copy, range, 412 and SHA256 passed. UploadPart retries", calls["UploadPart", 503])

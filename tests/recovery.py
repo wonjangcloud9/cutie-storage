@@ -279,7 +279,7 @@ def check_batch(folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check_batch(directory)
-    for point in ("part-copy", "full"):
+    for point in ("part-copy-chunk", "part-copy", "full"):
         with tempfile.TemporaryDirectory() as directory:
             check_part_copy(directory, point)
     for point in ("copy-object", "full"):

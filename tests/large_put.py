@@ -67,6 +67,10 @@ with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run([binary], env=dict(env, CUTIE_PART_MIB=bad), capture_output=True, timeout=5)
         assert result.returncode and b"CUTIE_PART_MIB" in result.stderr
 
+    for bad in ("", "31", "769", "128MB"):
+        result = subprocess.run([binary], env=dict(env, CUTIE_COPY_PART_MIB=bad), capture_output=True, timeout=5)
+        assert result.returncode and b"CUTIE_COPY_PART_MIB" in result.stderr
+
     os.environ["CUTIE_PUT_MIB"] = "33"
     data = os.urandom(33 * MIB)
     checksum = base64.b64encode(hashlib.sha256(data).digest()).decode()

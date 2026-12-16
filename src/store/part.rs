@@ -1,7 +1,7 @@
 //! GetPart binds a signed upload ID to a staged or completed part. Never
 //! fall back to a GET of the current object if that ID is no longer present.
 use super::*;
-use crate::security::{PartAccess, Policy, authorize_part};
+use crate::security::{PartAccess, Policy, authorize_route};
 use hyper::{HeaderMap, Method, Uri, http::Extensions};
 use s3s::{Body, route::S3Route};
 
@@ -63,10 +63,21 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a str>> {
         .transpose()
 }
 
+// s3s 0.17 has no operation for this subresource. Intercept every method
+// so unsupported writes cannot fall through to a bucket operation.
+#[derive(Clone)]
+struct DefaultStorageClass(String);
+
+fn storage_class_query(uri: &Uri) -> bool {
+    fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "default-storage-class"))
+}
+
 #[async_trait::async_trait]
 impl S3Route for Route {
     fn is_match(&self, method: &Method, uri: &Uri, _: &HeaderMap, _: &mut Extensions) -> bool {
-        *method == Method::GET && fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "part"))
+        storage_class_query(uri)
+            || *method == Method::GET
+                && fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "part"))
     }
 
     async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
@@ -76,6 +87,30 @@ impl S3Route for Route {
             .map(|b| b.0.as_str());
         let path = s3s::path::parse_virtual_hosted_style(host_bucket, &decode(req.uri.path())?)
             .map_err(|_| s3_error!(InvalidArgument))?;
+        if storage_class_query(&req.uri) {
+            let bucket = path.as_bucket().ok_or_else(|| s3_error!(InvalidRequest))?;
+            let mut seen = false;
+            let operation = match req.method {
+                Method::GET => "GetBucketDefaultStorageClass",
+                Method::PUT => "PutBucketDefaultStorageClass",
+                _ => return Err(s3_error!(MethodNotAllowed)),
+            };
+            for (k, v) in fields(&req.uri) {
+                match decode(k)?.as_ref() {
+                    "default-storage-class" if !seen && v.is_empty() => seen = true,
+                    "x-id" if v == operation => {}
+                    name if name.starts_with("X-Amz-") => {}
+                    _ => return Err(s3_error!(InvalidRequest)),
+                }
+            }
+            authorize_route(self.policy.as_ref(), req, bucket, None).await?;
+            if req.method != Method::GET || req.headers.contains_key("x-amz-request-payer") {
+                return Err(s3_error!(NotImplemented));
+            }
+            req.extensions
+                .insert(DefaultStorageClass(bucket.to_owned()));
+            return Ok(());
+        }
         let (bucket, key) = path.as_object().ok_or_else(|| s3_error!(InvalidRequest))?;
         let (mut marker, mut id, mut part) = (false, None, None);
         for (k, v) in fields(&req.uri) {
@@ -98,7 +133,8 @@ impl S3Route for Route {
         let number = part
             .filter(|n| (1..=10000).contains(n))
             .ok_or_else(|| s3_error!(InvalidArgument))?;
-        let access = authorize_part(self.policy.as_ref(), req, bucket, key, &upload).await?;
+        let access =
+            authorize_route(self.policy.as_ref(), req, bucket, Some((key, &upload))).await?;
         if req.headers.contains_key("x-amz-request-payer")
             || req.headers.keys().any(|k| k.as_str().starts_with("if-"))
         {
@@ -125,6 +161,18 @@ impl S3Route for Route {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+        if let Some(DefaultStorageClass(name)) = req.extensions.remove() {
+            return self.db.snapshot(move |db| {
+                bucket(&db, &name)?;
+                let mut out = S3Response::new(Body::from(concat!(
+                    r#"<DefaultStorageClassConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+                    "<DefaultStorageClass>STANDARD</DefaultStorageClass>",
+                    "</DefaultStorageClassConfiguration>"
+                ).to_owned()));
+                out.headers.insert("content-type", hyper::header::HeaderValue::from_static("application/xml"));
+                Ok(out)
+            }).await;
+        }
         let input = req
             .extensions
             .remove::<Input>()
@@ -149,16 +197,6 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
     if versioned && !matches!(i.access, PartAccess::Admin) {
         return Err(s3_error!(AccessDenied));
     }
-    policy::check(
-        db,
-        &i.bucket,
-        &i.key,
-        if versioned {
-            "s3:GetObjectVersion"
-        } else {
-            "s3:GetObject"
-        },
-    )?;
     let key = params![i.upload, i.bucket, i.key];
     let staged = db
         .query_row(
@@ -177,6 +215,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
             PartAccess::Writer(_) => return Err(s3_error!(NoSuchUpload)),
             PartAccess::Reader => return Err(s3_error!(AccessDenied)),
         }
+        policy::staged_read(db, &i.bucket, &i.key, versioned, &i.upload)?;
         (
             "upload_parts",
             None,
@@ -196,6 +235,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
             .optional()
             .map_err(internal)?
             .ok_or_else(|| s3_error!(NoSuchUpload))?;
+        policy::read(db, &i.bucket, &i.key, version.as_deref())?;
         if version.is_some() != versioned {
             return Err(s3_error!(InternalError));
         }
@@ -235,7 +275,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
 
 fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
     let (p, version) = find(&db, &i)?;
-    if p.size > MAX_PART {
+    if p.size > MAX_COPY_PART {
         return Err(s3_error!(InternalError));
     }
     let blob = db

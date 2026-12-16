@@ -299,6 +299,17 @@ async fn run(
                 * 1024
         }
     };
+    let copy_part_limit = match env::var_os("CUTIE_COPY_PART_MIB") {
+        None => part_limit,
+        Some(raw) => {
+            raw.to_str()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| (32..=store::MAX_COPY_PART / (1024 * 1024)).contains(n))
+                .ok_or("CUTIE_COPY_PART_MIB must be an integer from 32 to 768")?
+                * 1024
+                * 1024
+        }
+    };
     let multipart_mib = match env::var_os("CUTIE_MULTIPART_MIB") {
         None => store::DEFAULT_MULTIPART_MIB,
         Some(raw) => raw
@@ -318,6 +329,7 @@ async fn run(
         store::Store::open(path, db_key)?
     };
     db.part_limit = part_limit;
+    db.copy_part_limit = copy_part_limit;
     db.put_limit = put_limit;
     db.multipart_limit = multipart_mib * 1024 * 1024;
     db.inventory_target = target.map(Into::into);
@@ -399,6 +411,7 @@ async fn run(
         let log_queue = log_queue.clone();
         let tls = tls.clone();
         let domain = domain.clone();
+        let metrics_token = metrics_token.clone();
         let diagnostics = tls_totals.clone();
         let audit = audit.clone();
         tokio::spawn(async move {
@@ -447,6 +460,7 @@ async fn run(
                 };
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
                 let audit = audit.clone();
+                let metrics_token = metrics_token.clone();
                 async move {
                     let Ok(virtual_bucket) = addressed else {
                         let mut response = Response::new(Body::from(
@@ -482,7 +496,7 @@ async fn run(
                                 req,
                                 db,
                                 &auth,
-                                metrics_token.as_ref(),
+                                metrics_token.as_deref(),
                                 read_only,
                             )
                             .await);

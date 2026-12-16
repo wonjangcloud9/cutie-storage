@@ -35,6 +35,80 @@ struct Statement {
     principal: String,
     action: Many<String>,
     resource: Many<String>,
+    #[serde(default)]
+    condition: Condition,
+}
+
+#[derive(Default, Deserialize)]
+enum Condition {
+    #[default]
+    #[serde(skip)]
+    Always,
+    StringEquals(TagMatch),
+    StringNotEquals(TagMatch),
+}
+
+struct TagMatch {
+    key: String,
+    value: String,
+}
+
+// Do not deserialize into a map that silently keeps the last duplicate.
+impl<'de> Deserialize<'de> for TagMatch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+        struct OneTag;
+        impl<'de> Visitor<'de> for OneTag {
+            type Value = TagMatch;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("one existing object tag and a string value")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<TagMatch, M::Error> {
+                let (name, value) = map
+                    .next_entry::<String, String>()?
+                    .ok_or_else(|| M::Error::custom("missing tag condition"))?;
+                let key = name
+                    .strip_prefix("s3:ExistingObjectTag/")
+                    .ok_or_else(|| M::Error::custom("unsupported tag condition"))?;
+                if map.next_key::<String>()?.is_some()
+                    || !key.is_ascii()
+                    || tags::validate(
+                        &vec![Tag {
+                            key: Some(key.to_owned()),
+                            value: Some(value.clone()),
+                        }],
+                        1,
+                    )
+                    .is_err()
+                {
+                    return Err(M::Error::custom("invalid tag condition"));
+                }
+                Ok(TagMatch {
+                    key: key.to_owned(),
+                    value,
+                })
+            }
+        }
+        deserializer.deserialize_map(OneTag)
+    }
+}
+
+impl Condition {
+    fn denies(&self, tags: &TagSet) -> bool {
+        let (rule, negate) = match self {
+            Self::Always => return true,
+            Self::StringEquals(rule) => (rule, false),
+            Self::StringNotEquals(rule) => (rule, true),
+        };
+        let mut matching = tags.iter().filter(|tag| {
+            tag.key
+                .as_ref()
+                .is_some_and(|k| k.eq_ignore_ascii_case(&rule.key))
+        });
+        let value = matching.next().and_then(|tag| tag.value.as_ref());
+        // Ambiguous case variants may never weaken an explicit denial.
+        matching.next().is_some() || ((value == Some(&rule.value)) != negate)
+    }
 }
 
 fn parse(b: &str, s: &str) -> S3Result<Document> {
@@ -44,6 +118,15 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
     }
     let arn = format!("arn:aws:s3:::{b}/");
     for st in doc.statement.items() {
+        if !matches!(st.condition, Condition::Always)
+            && st
+                .action
+                .items()
+                .iter()
+                .any(|a| !matches!(a.as_str(), "s3:GetObject" | "s3:GetObjectVersion"))
+        {
+            return Err(s3_error!(MalformedPolicy));
+        }
         if st.principal != "*"
             || st.effect != "Deny"
             || st.action.items().is_empty()
@@ -53,6 +136,12 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
                     a.as_str(),
                     "s3:GetObject"
                         | "s3:GetObjectVersion"
+                        | "s3:GetObjectTagging"
+                        | "s3:GetObjectVersionTagging"
+                        | "s3:PutObjectTagging"
+                        | "s3:PutObjectVersionTagging"
+                        | "s3:DeleteObjectTagging"
+                        | "s3:DeleteObjectVersionTagging"
                         | "s3:GetIncompleteUpload"
                         | "s3:ListMultipartUploadParts"
                         | "s3:AbortMultipartUpload"
@@ -101,14 +190,25 @@ pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result
 }
 
 pub(super) fn denied(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<bool> {
+    denied_with(db, b, k, action, || Err(s3_error!(AccessDenied)))
+}
+
+fn denied_with(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    action: &str,
+    load: impl Fn() -> S3Result<TagSet>,
+) -> S3Result<bool> {
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
         return Ok(false);
     };
     let doc = parse(b, &s)?;
     let arn = format!("arn:aws:s3:::{b}/{k}");
-    Ok(doc.statement.items().iter().any(|st| {
-        st.action.items().iter().any(|a| a == action)
-            && st
+    let mut tags = None;
+    for st in doc.statement.items() {
+        if !st.action.items().iter().any(|a| a == action)
+            || !st
                 .resource
                 .items()
                 .iter()
@@ -116,18 +216,55 @@ pub(super) fn denied(db: &Connection, b: &str, k: &str, action: &str) -> S3Resul
                     Some(prefix) => arn.starts_with(prefix),
                     None => r == &arn,
                 })
-    }))
+        {
+            continue;
+        }
+        if matches!(st.condition, Condition::Always) {
+            return Ok(true);
+        }
+        if tags.is_none() {
+            let loaded = load()?;
+            tags::validate(&loaded, 10).map_err(|_| s3_error!(AccessDenied))?;
+            tags = Some(loaded);
+        }
+        if tags.as_ref().is_some_and(|set| st.condition.denies(set)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_read(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    versioned: bool,
+    load: impl Fn() -> S3Result<TagSet>,
+) -> S3Result<()> {
+    let action = if versioned {
+        "s3:GetObjectVersion"
+    } else {
+        "s3:GetObject"
+    };
+    if denied_with(db, b, k, action, load)? {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
 }
 
 pub(super) fn read(db: &Connection, b: &str, k: &str, version: Option<&str>) -> S3Result<()> {
-    check(
-        db,
-        b,
-        k,
-        if version.is_some() {
-            "s3:GetObjectVersion"
-        } else {
-            "s3:GetObject"
-        },
-    )
+    check_read(db, b, k, version.is_some(), || {
+        let seq = versions::resolve(db, b, k, version)?.map(|v| v.seq);
+        tags::load(db, b, k, seq)
+    })
+}
+
+pub(super) fn staged_read(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    versioned: bool,
+    upload: &str,
+) -> S3Result<()> {
+    check_read(db, b, k, versioned, || tags::staged(db, upload))
 }

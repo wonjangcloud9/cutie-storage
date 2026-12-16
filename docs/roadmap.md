@@ -1025,3 +1025,26 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - fb786f0의 격리된 SQLite에서 서버가 정지한 동안 80 MiB 본문의 첫 바이트를 변경했다. 첫 8 MiB를 다시 복사하자 이전 파트가 교체됐다. 변경 후에는 BadDigest로 거부되고 이전 파트가 유지됐다. [회귀 시험](../tests/rotation_integrity.py)은 현재 객체와 법적 보존 중인 과거 버전 각각에서 이전 파트의 ETag와 본문, 보존 상태를 대조한다.
 - macOS ARM64 로컬에서 80 MiB 단일 PUT 원본을 8 MiB씩 순서대로 10회 복사했다. 한 번씩 관측한 소요 시간은 변경 전 0.73초, 변경 후 3.22초다. [원본 반복 검증 비용](versions.md#큰-객체를-여러-파트로-복사하기)을 줄이기 위한 파트별 검증과 대규모 쓰기 경합 시험이 남아 있다.
 - RICE 가정은 도달 7 × 영향 3 × 확신 0.9 ÷ 노력 2 = 9.45다. 손상 전파를 막는 일을 전송 속도 최적화보다 먼저 처리했다.
+
+## 2026-12-17 · 84차 사용자 키와 수집 토큰의 만료
+
+- [AWS 키 교체 절차](https://docs.aws.amazon.com/IAM/latest/UserGuide/id-credentials-access-keys-update.html), [서명 URL 기한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html), [boto3 #2392](https://github.com/boto/boto3/issues/2392), [Prometheus 인증 파일](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)을 확인했다.
+- [프로필 기한](security.md#사용자-키와-지표-토큰의-만료-예약)을 사용해 옛 키의 GET·GetPart·복사·업로드·취소와 1시간짜리 서명 URL을 403으로 거부했다. 같은 사용자의 새 키로 기존 파트를 확인하고 완료했다. 중첩된 이전 수집 토큰만 401이 되고 재기동 후 현재 토큰 기한도 확인했다. STS 발급이나 실시간 프로필 다시 읽기는 남아 있다.
+- RICE 가정은 도달 8 × 영향 3 × 확신 0.9 ÷ 노력 2 = 10.8이다. 권한 회수 누락을 우선 줄인다.
+
+## 2026-12-17 · 85차 서버 내부 파트 복사
+
+- [AWS 복사 범위](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html), [파트 크기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html), [SQLite 증분 BLOB 입출력](https://www.sqlite.org/c3ref/blob_open.html), [s3fs의 추가 처리](https://github.com/fsspec/s3fs/blob/main/s3fs/core.py)를 참고했다.
+- 원본 전체를 검증하며 선택 범위의 체크섬을 계산하고 같은 트랜잭션에서 256 KiB씩 기록한다. [복구 시험](../tests/recovery.py)은 첫 청크와 커밋 직전 종료 시 기존 파트를 확인한다. 65 MiB 보존 버전을 단일 파트로 복사해 키 교체 후 재개했고 128 MiB 설정으로 s3fs의 101 MiB 파일 추가와 복원을 확인했다. AWS의 5 GiB 파트와 차이가 있다.
+- 같은 로컬 환경에서 매회 새 80 MiB 원본을 8 MiB씩 나눠 복사한 두 회의 소요 시간은 변경 전 2.82~2.84초, 변경 후 2.96~2.97초였다. 전후 모두 손상된 원본을 거부했다. 대형 버퍼를 없앴지만 반복 스캔 비용은 남아 있다. RICE 가정은 도달 7 × 영향 2 × 확신 0.8 ÷ 노력 3 ≈ 3.73이다.
+
+## 2026-12-17 · 86차 기본 스토리지 클래스 조회
+
+- [AWS 기본 클래스 조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketDefaultStorageClass.html)는 별도 지정이 없을 때 STANDARD를 반환한다. 네 SDK에서 해당 값, 없는 버킷, 역할 거부와 감사를 검사했다. Python에서 목록 V1·V2, 객체 속성, 지원하지 않는 계층 요청의 기존 데이터 보존, 가상 호스트의 서명 URL도 확인했다. 클래스 변경은 501이며 완료 수에서 제외한다.
+- RICE 가정은 도달 6 × 영향 2 × 확신 0.9 ÷ 노력 1.5 = 7.2다. [119개 작업 목록](s3.md)에서 직접 성공 응답을 관측한 작업은 Python 79개, 나머지 세 SDK는 각각 75개다.
+
+## 2026-12-17 · 87~88차 태그 권한과 조건부 읽기
+
+- [AWS 작업별 권한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html), [태그 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/tagging-and-policies.html), [조건의 대소문자](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition.html), [CLI 복사 이슈 #5375](https://github.com/aws/aws-cli/issues/5375)를 확인했다.
+- [태그 정책 시험](../tests/tag_policy.py)에서 현재·버전별 태그 작업 여섯 가지와 태그 수 노출, 복사, 멀티파트 생성 이후 정책 변경, 완료 거부 후 재시도, 이전 서명 URL과 암호화 재기동을 대조했다. 네 SDK에서 태그 변경 전후의 읽기 판단도 확인했다. 태그를 바꿀 수 있는 주체는 별도 통제한다.
+- RICE 가정은 태그 권한 8 × 3 × 0.9 ÷ 2 = 10.8, 읽기 조건 7 × 3 × 0.8 ÷ 3 = 5.6이다. 실제 고객 수·구매 의향은 미측정이다. 사용자별 허용문, 복합 조건, STS와 외부 장비 시험은 남아 있다.

@@ -48,6 +48,7 @@ async function inventory() {
     Destination: { S3BucketDestination: { Bucket: "arn:aws:s3:::reports", Format: "CSV" } },
     Schedule: { Frequency: "Daily" } };
   try {
+    assert.equal((await s3.getBucketDefaultStorageClass({ Bucket })).DefaultStorageClassConfiguration.DefaultStorageClass, "STANDARD");
     const rule = { Id, Filter: { Prefix: "private/" } };
     await s3.putBucketMetricsConfiguration({ Bucket, Id, MetricsConfiguration: rule });
     const saved = await s3.getBucketMetricsConfiguration({ Bucket, Id });

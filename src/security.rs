@@ -1,3 +1,5 @@
+mod expiry;
+pub use expiry::MetricsTokens;
 mod compare;
 mod incremental;
 pub mod snapshot;
@@ -48,6 +50,10 @@ pub struct Profile {
     pub audit_socket: Option<PathBuf>,
     pub audit_ack_timeout_ms: Option<u64>,
     metrics_token_file: Option<PathBuf>,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    metrics_token_expires_at_unix: Option<expiry::Deadline>,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    previous_metrics_token: Option<expiry::Previous>,
     db_key_file: Option<PathBuf>,
     db_key_command: Option<Vec<String>>,
     db_key_timeout_seconds: Option<u64>,
@@ -61,6 +67,8 @@ struct User {
     name: String,
     access_key: String,
     secret_file: PathBuf,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    expires_at_unix: Option<expiry::Deadline>,
     buckets: HashSet<String>,
     role: Role,
 }
@@ -115,12 +123,9 @@ impl Profile {
 
     // Read only on TLS server startup. Offline recovery commands do not
     // require the monitoring agent's credential.
-    pub fn metrics_token(&self) -> Result<Option<[u8; 32]>, Error> {
+    fn read_token(path: &std::path::Path) -> Result<[u8; 32], Error> {
         use sha2::{Digest, Sha256};
         use std::io::Read;
-        let Some(path) = &self.metrics_token_file else {
-            return Ok(None);
-        };
         let meta = path.metadata()?;
         if !meta.is_file() || !(64..=66).contains(&meta.len()) {
             return Err("expected a metrics token file with 64 hexadecimal characters".into());
@@ -134,7 +139,7 @@ impl Profile {
         if raw.len() != 64 || !raw.iter().all(u8::is_ascii_hexdigit) {
             return Err("invalid metrics token".into());
         }
-        Ok(Some(Sha256::digest(raw).into()))
+        Ok(Sha256::digest(raw).into())
     }
 
     pub async fn key(&self) -> Result<DbKey, Error> {
@@ -278,6 +283,15 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
 
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     if matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload") {
+        if headers.get_all("x-amz-storage-class").iter().count() > 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if headers
+            .get("x-amz-storage-class")
+            .is_some_and(|v| v != "STANDARD")
+        {
+            return Err(s3_error!(NotImplemented));
+        }
         if headers.get_all("x-amz-acl").iter().count() > 1 {
             return Err(s3_error!(InvalidRequest));
         }
@@ -400,6 +414,9 @@ impl S3Access for Policy {
             })
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
+        if let Some(user) = user {
+            user.check_deadline()?;
+        }
         if self.archive.is_some()
             && !matches!(*cx.method(), hyper::Method::GET | hyper::Method::HEAD)
         {
@@ -798,12 +815,11 @@ pub(crate) enum PartAccess {
     Writer(String),
 }
 
-pub(crate) async fn authorize_part(
+pub(crate) async fn authorize_route(
     policy: Option<&Policy>,
     request: &S3Request<s3s::Body>,
     bucket: &str,
-    key: &str,
-    upload: &str,
+    part: Option<(&str, &str)>,
 ) -> S3Result<PartAccess> {
     use crate::store::access_log;
     use sha2::{Digest, Sha256};
@@ -812,11 +828,18 @@ pub(crate) async fn authorize_part(
         .as_ref()
         .ok_or_else(|| s3_error!(AccessDenied))?;
     let access = &credentials.access_key;
+    let operation = if part.is_some() {
+        "GetPart"
+    } else if request.method == hyper::Method::PUT {
+        "PutBucketDefaultStorageClass"
+    } else {
+        "GetBucketDefaultStorageClass"
+    };
     if let Some(probe) = request.extensions.get::<access_log::Probe>() {
-        access_log::capture_operation(probe, bucket, Some(key), "GetPart", access);
+        access_log::capture_operation(probe, bucket, part.map(|p| p.0), operation, access);
     }
     let Some(policy) = policy else {
-        check_storage_headers(&request.headers, "GetPart")?;
+        check_storage_headers(&request.headers, operation)?;
         check_owner(&request.headers, None)?;
         return Ok(PartAccess::Admin);
     };
@@ -828,8 +851,11 @@ pub(crate) async fn authorize_part(
         user.map(|u| u.name.as_str())
     };
     let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
-    let mut event = serde_json::json!({"actor":actor,"operation":"GetPart","bucket":bucket,
-        "key_sha256":hash(key),"access_key_sha256":hash(access),"upload_sha256":hash(upload)});
+    let mut event = serde_json::json!({"actor":actor,"operation":operation,"bucket":bucket,
+        "key_sha256":part.map(|p|hash(p.0)),"access_key_sha256":hash(access)});
+    if let Some((_, upload)) = part {
+        event["upload_sha256"] = hash(upload).into();
+    }
     if let Some(digest) = &policy.archive {
         event["snapshot_sha256"] = digest.clone().into();
     }
@@ -837,10 +863,17 @@ pub(crate) async fn authorize_part(
         .with(|ctx| ctx.authenticated(event))
         .await
         .map_err(|_| s3_error!(ServiceUnavailable))?;
+    if let Some(user) = user {
+        user.check_deadline()?;
+    }
     check_owner(&request.headers, policy.bucket_owner_id.as_deref())?;
-    check_storage_headers(&request.headers, "GetPart")?;
+    check_storage_headers(&request.headers, operation)?;
     if admin {
         return Ok(PartAccess::Admin);
+    }
+    // Bucket configuration is restricted to administrators.
+    if part.is_none() {
+        return Err(s3_error!(AccessDenied));
     }
     let user = user
         .filter(|u| u.buckets.contains(bucket))

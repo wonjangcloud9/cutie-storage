@@ -177,6 +177,8 @@ class Hybrid {
         var region = s3.getBucketLocation(b -> b.bucket(bucket)).locationConstraintAsString();
         require(region == null || region.isEmpty(), "default location");
         require("Disabled".equals(s3.getBucketAbac(b -> b.bucket(bucket)).abacStatus().statusAsString()), "ABAC");
+        require("STANDARD".equals(s3.getBucketDefaultStorageClass(b -> b.bucket(bucket))
+                .defaultStorageClassConfiguration().defaultStorageClassAsString()), "default storage class");
         require("BucketOwner".equals(s3.getBucketRequestPayment(b -> b.bucket(bucket)).payerAsString()), "payer");
         require(s3.getBucketAccelerateConfiguration(b -> b.bucket(bucket)).status() == null, "acceleration");
 
@@ -354,7 +356,22 @@ class Hybrid {
             s3.putObjectTagging(b -> b.bucket(bucket).key(key).tagging(t -> t.tagSet(tag)));
             var query = GetObjectTaggingRequest.builder().bucket(bucket).key(key).build();
             require(s3.getObjectTagging(query).tagSet().equals(java.util.List.of(tag)), "object tag");
+            var tagRule = """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",
+                "Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*",
+                "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"reports"}}}]}
+                """.formatted(bucket);
+            s3.putBucketPolicy(b -> b.bucket(bucket).policy(tagRule));
+            try {
+                s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3"));
+                throw new AssertionError("tagged object was readable");
+            } catch (S3Exception e) {
+                require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "tag condition");
+            }
             s3.deleteObjectTagging(b -> b.bucket(bucket).key(key));
+            require(Arrays.equals(s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3")).asByteArray(),
+                    new byte[]{1, 2, 3}), "tag transition");
+            s3.deleteBucketPolicy(b -> b.bucket(bucket));
             require(s3.getObjectTagging(query).tagSet().isEmpty(), "object tag delete");
             s3.deleteObject(b -> b.bucket(bucket).key(key));
             s3.deleteBucket(b -> b.bucket(bucket));

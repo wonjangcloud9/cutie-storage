@@ -395,7 +395,11 @@ impl Store {
             let include_checksum = checksum_mode && range.is_none();
             let content_range = ((range.is_some() || parts_count.is_some()) && !span.is_empty())
                 .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
-            let count = tags::load(&db, &b, &k, seq)?.len();
+            let count = if policy::denied(&db, &b, &k, tags::read_action(requested.as_deref()))? {
+                0
+            } else {
+                tags::load(&db, &b, &k, seq)?.len()
+            };
             let payload = if body {
                 Some(stream_blob(
                     db,

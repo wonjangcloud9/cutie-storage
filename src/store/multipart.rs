@@ -106,6 +106,7 @@ pub(super) async fn create_multipart_upload(
                 )
                 .map_err(write_error)?;
             let tags = tags::parse(i.tagging.as_deref())?;
+            tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             if !tags.is_empty() {
                 tx.execute(
                     "INSERT INTO upload_tags VALUES(?,?)",
@@ -218,6 +219,21 @@ pub(super) async fn upload_part(
         .await
 }
 
+fn check_capacity(tx: &Connection, id: &str, number: i32, size: usize, limit: i64) -> S3Result<()> {
+    let held: i64 = tx
+        .query_row(
+            "SELECT coalesce(sum(length(data)),0) FROM upload_parts
+ WHERE upload=? AND number<>?",
+            params![id, number],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if held + size as i64 > limit {
+        return Err(s3_error!(EntityTooLarge));
+    }
+    Ok(())
+}
+
 fn save_part(
     tx: &Connection,
     id: &str,
@@ -227,17 +243,7 @@ fn save_part(
     data: &[u8],
     limit: i64,
 ) -> S3Result<i64> {
-    let held: i64 = tx
-        .query_row(
-            "SELECT coalesce(sum(length(data)),0) FROM upload_parts
- WHERE upload=? AND number<>?",
-            params![id, number],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
-    if held + data.len() as i64 > limit {
-        return Err(s3_error!(EntityTooLarge));
-    }
+    check_capacity(tx, id, number, data.len(), limit)?;
     if data.len() > LIMIT {
         let updated = tx.query_row(
             "INSERT OR REPLACE INTO upload_parts VALUES(?,?,unixepoch(),?,?,?,zeroblob(?)) RETURNING updated",
@@ -318,7 +324,7 @@ pub(super) async fn upload_part_copy(
     else {
         return Err(s3_error!(NotImplemented));
     };
-    let part_limit = store.part_limit;
+    let part_limit = store.copy_part_limit;
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
@@ -343,23 +349,15 @@ pub(super) async fn upload_part_copy(
             )?;
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
             let _admission = admit_write(range.len(), part_limit)?;
-            let data = source.read_part(&tx, &bucket, &key, range)?;
-            let tag = format!("{:x}", Md5::digest(&data));
-            let crc = algorithm.and_then(crc::Stream::new).map(|mut hash| {
-                hash.update(&data);
-                hash.finish()
-            });
-            let checksum_sha256 =
-                (algorithm == Some("SHA256")).then(|| STANDARD.encode(sha2::Sha256::digest(&data)));
-            let updated = save_part(
-                &tx,
-                &i.upload_id,
-                i.part_number,
-                &tag,
-                (&crc, &checksum_sha256),
-                &data,
-                limit,
-            )?;
+            check_capacity(&tx,&i.upload_id,i.part_number,range.len(),limit)?;
+            let copy::PartDigest {tag, crc, sha: checksum_sha256} =
+                source.verify_part(&tx, &bucket, &key, &range, algorithm)?;
+            let updated = tx.query_row(
+                "INSERT OR REPLACE INTO upload_parts VALUES(?,?,unixepoch(),?,?,?,zeroblob(?)) RETURNING updated",
+                params![i.upload_id, i.part_number, tag, crc, checksum_sha256, range.len() as i64],
+                |r| r.get::<_,i64>(0),
+            ).map_err(write_error)?;
+            source.fill_part(&tx,range,tx.last_insert_rowid())?;
             #[cfg(test)]
             crate::recovery::interrupt("part-copy");
             tx.commit().map_err(write_error)?;
@@ -597,6 +595,8 @@ pub(super) async fn complete_multipart_upload(
             let mut previous = 0;
             let count = parts.len();
             let mut layout = Vec::new();
+            let staged_tags = tags::staged(&tx, &i.upload_id)?;
+            tags::check_new(&tx,&i.bucket,&i.key,&staged_tags)?;
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             if let Some(staged) = &lock {
                 if staged.hold {
@@ -845,7 +845,6 @@ pub(super) async fn complete_multipart_upload(
             if inserted != count {
                 return Err(s3_error!(InternalError));
             }
-            let tags = tags::staged(&tx, &i.upload_id)?;
             #[cfg(test)]
             crate::recovery::external::mirror(
                 &tx,
@@ -855,7 +854,7 @@ pub(super) async fn complete_multipart_upload(
                 &i.key,
             )
             .map_err(internal)?;
-            tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
+            tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &staged_tags)?;
             notifications::emit(
                 &tx,
                 &i.bucket,

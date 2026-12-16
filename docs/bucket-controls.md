@@ -20,7 +20,7 @@ policy = {
 s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 ```
 
-- 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 조건, 개별 Principal, Allow, 알 수 없는 작업은 거부한다. 목록과 태그 조회 권한은 별도로 유지된다.
+- 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 아래 명시한 조건 외의 조건, 개별 Principal, Allow, 알 수 없는 작업은 거부한다. 목록과 태그 조회 권한은 별도로 유지된다.
 - [GetPart](versions.md#getpart)는 버전 관리 여부에 따라 s3:GetObject 또는 s3:GetObjectVersion 거부를 적용한다. 진행 중인 파트에는 s3:GetIncompleteUpload 거부도 적용한다. 이 작업만 거부해도 완료 후 읽기는 가능하다.
 - s3:GetObject와 s3:GetObjectVersion은 각각 현재 객체와 명시한 버전의 GET, HEAD, 속성 조회, 복사 원본 읽기를 제한한다. 두 경로 모두 막으려면 두 작업을 지정한다.
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
@@ -30,6 +30,36 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 
 - s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
 - [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
+
+### 기본 스토리지 클래스
+
+관리자는 GetBucketDefaultStorageClass로 `STANDARD`를 조회할 수 있다. 목록 V1·V2, 버전 목록, 객체 속성과 인벤토리에도 같은 값이 표시된다. PutObject, CopyObject, CreateMultipartUpload에서 다른 클래스를 지정하면 501로 거부한다. 서버가 다른 저장 계층으로 옮기지 않으므로 PutBucketDefaultStorageClass는 지원하지 않는다.
+
+### 객체 태그로 읽기 제한
+
+다음 예시는 reports 버킷의 `out/` 아래에서 state 값이 open인 객체만 읽을 수 있도록 기존 권한을 제한한다. 해당 태그가 없는 경우에도 읽기가 거부된다. 관리자도 정책 적용 대상이다. 바꾸기 전에 현재 정책을 백업하고 기존 Statement와 합친다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+      "Resource": "arn:aws:s3:::reports/out/*",
+      "Condition": {"StringNotEquals": {"s3:ExistingObjectTag/state": "open"}}
+    }
+  ]
+}
+```
+
+- Statement마다 StringEquals 또는 StringNotEquals 한 개와 기존 객체의 ASCII 태그 키 하나, 문자열 값 하나만 허용한다. 키의 대소문자는 구분하지 않고 값은 구분한다. 대소문자만 다른 키가 함께 있으면 거부한다. StringEquals는 태그 누락 시 일치하지 않는다. 조건 배열, 변수 치환, 쓰기·삭제 조건은 지원하지 않는다.
+- [회귀 시험](../tests/tag_policy.py)은 기존 서명 URL, 복사 원본, 객체 속성, 진행 중·완료 파트와 과거 버전을 검사한다. GetPart는 진행 중인 업로드의 지정 태그 또는 완료한 버전의 태그를 사용한다. 정책을 넣어도 객체 목록과 태그 자체가 자동으로 숨겨지지 않는다.
+- 태그를 직접 변경하거나 객체를 덮어쓸 수 있는 사용자는 읽기 조건에 영향을 줄 수 있다. 승인된 자료를 별도 버킷에 게시하고 일반 소비자에게 reader만 부여한다. 정책 자체를 변경할 수 있는 관리자와 운영체제 소유자는 신뢰 경계 안에 있다.
+- 태그 조회·설정·삭제 거부는 각각 `s3:GetObjectTagging`, `s3:PutObjectTagging`, `s3:DeleteObjectTagging`이다. 요청에 versionId를 지정하면 각각 `s3:GetObjectVersionTagging`, `s3:PutObjectVersionTagging`, `s3:DeleteObjectVersionTagging`을 사용한다. 빈 태그 집합 PUT에는 설정과 삭제 권한이 모두 필요하다.
+- 조회를 거부하면 GET·HEAD의 태그 수를 생략하고 CopyObject의 기본 태그 복사를 거절한다. 태그를 전달하지 않으려면 TaggingDirective를 REPLACE로 지정한다. 새 태그를 넣는 PUT·복사·멀티파트 생성에는 PutObjectTagging을 검사하며 완료할 때 다시 검사한다. 삭제 거부만으로 다른 태그로 교체하거나 객체를 새로 쓰는 행위까지 막을 수 없다.
+- DB 형식 변경은 없다. 새 정책을 이해하지 못하는 이전 버전에서는 정책 평가가 실패할 수 있다. 정책을 임의로 지우지 말고 호환되는 버전에서 정책과 접근 시험을 함께 복원한다.
 
 ## 미완료 업로드 정리
 
