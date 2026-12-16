@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -62,6 +64,25 @@ func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 }
 
+// Historical uploads have no recoverable part boundaries. Explicitly pin the
+// version and compare against a digest recorded independently before migration.
+func legacy(ctx context.Context, client *s3.Client, expected string) {
+	manager := transfermanager.New(client)
+	input := &transfermanager.GetObjectInput{
+		Bucket: aws.String("legacy"), Key: aws.String("private-stream"), VersionID: aws.String("null"),
+	}
+	_, err := manager.GetObject(ctx, input)
+	var response interface{ HTTPStatusCode() int }
+	require(errors.As(err, &response) && response.HTTPStatusCode() == 501, "expected missing layout rejection")
+	out := must(manager.GetObject(ctx, input, func(o *transfermanager.Options) {
+		o.GetObjectType = tmtypes.GetObjectRanges
+	}))
+	digest := sha256.New()
+	size := must(io.Copy(digest, out.Body))
+	require(size == aws.ToInt64(out.ContentLength) && hex.EncodeToString(digest.Sum(nil)) == expected, "legacy range digest")
+	require(aws.ToString(out.VersionID) == "null", "wrong legacy version")
+}
+
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
@@ -77,6 +98,10 @@ func main() {
 		o.BaseEndpoint = aws.String(os.Args[1])
 		o.UsePathStyle = true
 	})
+	if len(os.Args) == 4 {
+		legacy(ctx, client, os.Args[3])
+		return
+	}
 	bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
 	data := make([]byte, 32<<20)
 	must(rand.Read(data))

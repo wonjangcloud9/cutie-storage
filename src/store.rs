@@ -12,7 +12,7 @@ use std::{
 };
 
 pub(crate) mod capacity;
-mod download;
+pub(crate) mod download;
 mod multipart;
 mod versions;
 

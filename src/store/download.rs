@@ -57,38 +57,52 @@ struct Part {
     sha256: Option<String>,
 }
 
+enum Layout {
+    Missing,
+    Invalid,
+    Present {
+        selected: Option<Part>,
+        sparse: bool,
+    },
+}
+
 // Read the layout and the blob from the same snapshot. A legacy multipart ETag
 // tells us the part count but cannot tell us where any particular part ends.
-fn read_part(
+fn layout(
     db: &Connection,
     bucket: &str,
     key: &str,
     seq: Option<i64>,
-    number: i32,
+    number: Option<i32>,
     total: u64,
     count: &str,
-) -> S3Result<Part> {
-    let count: i32 = count.parse().map_err(internal)?;
+) -> S3Result<Layout> {
+    let Ok(count @ 1..=10000) = count.parse::<i32>() else {
+        return Ok(Layout::Invalid);
+    };
     let sql = if seq.is_some() {
         "SELECT number,start,size,crc32,sha256 FROM history_parts WHERE seq=?3 ORDER BY number"
     } else {
         "SELECT number,start,size,crc32,sha256 FROM object_parts
          WHERE bucket=?1 AND key=?2 AND ?3 IS NULL ORDER BY number"
     };
-    let mut stmt = db.prepare(sql).map_err(internal)?;
+    let mut stmt = db.prepare_cached(sql).map_err(internal)?;
     let mut rows = stmt.query(params![bucket, key, seq]).map_err(internal)?;
     let mut selected = None;
     let mut seen = 0;
     let mut offset = 0;
+    let mut sparse = false;
     while let Some(row) = rows.next().map_err(internal)? {
         let start = row.get::<_, i64>(1).map_err(internal)? as u64;
         let len = row.get::<_, i64>(2).map_err(internal)? as u64;
-        if start != offset || len > total - offset {
-            return Err(s3_error!(InternalError));
+        let index = row.get::<_, i32>(0).map_err(internal)?;
+        if start != offset || len > total - offset || !(1..=10000).contains(&index) {
+            return Ok(Layout::Invalid);
         }
         offset += len;
         seen += 1;
-        if row.get::<_, i32>(0).map_err(internal)? == number {
+        sparse |= index != seen;
+        if Some(index) == number {
             selected = Some(Part {
                 span: start..offset,
                 count,
@@ -97,13 +111,100 @@ fn read_part(
             });
         }
     }
-    if seen == 0 {
-        return Err(s3_error!(NotImplemented));
+    Ok(if seen == 0 {
+        Layout::Missing
+    } else if seen != count || offset != total {
+        Layout::Invalid
+    } else {
+        Layout::Present { selected, sparse }
+    })
+}
+
+#[derive(Default, serde::Serialize)]
+struct Coverage {
+    multipart: u64,
+    missing: u64,
+    invalid: u64,
+    sparse: u64,
+}
+
+impl Coverage {
+    fn ready(&self) -> bool {
+        self.missing == 0 && self.invalid == 0 && self.sparse == 0
     }
-    if seen != count || offset != total {
-        return Err(s3_error!(InternalError));
+}
+
+// Scan the same rows that GET would resolve. In a versioned bucket the live
+// objects table is a duplicate, and a delete marker makes earlier data noncurrent.
+pub(crate) fn report(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::security::unlock(&db, key)?;
+    db.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED")?;
+    bucket(&db, name)?;
+    let versioned = db.table_exists(None, "versioning")? && versions::enabled(&db, name)?;
+    let (sql, table) = if versioned {
+        (
+            "SELECT key,etag,length(data),seq,
+            NOT EXISTS(SELECT 1 FROM history newer WHERE newer.bucket=h.bucket
+                       AND newer.key=h.key AND newer.seq>h.seq)
+          FROM history h WHERE bucket=? AND instr(etag,'-')>0",
+            "history_parts",
+        )
+    } else {
+        (
+            "SELECT key,etag,length(data),NULL,1 FROM objects
+          WHERE bucket=? AND instr(etag,'-')>0",
+            "object_parts",
+        )
+    };
+    let has_layout = db.table_exists(None, table)?;
+    let mut current = Coverage::default();
+    let mut noncurrent = Coverage::default();
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = stmt.query([name])?;
+    while let Some(row) = rows.next()? {
+        let stats = if row.get::<_, bool>(4)? {
+            &mut current
+        } else {
+            &mut noncurrent
+        };
+        stats.multipart += 1;
+        if !has_layout {
+            stats.missing += 1;
+            continue;
+        }
+        let object: String = row.get(0)?;
+        let etag: String = row.get(1)?;
+        let count = etag.split_once('-').ok_or("invalid multipart ETag")?.1;
+        match layout(
+            &db,
+            name,
+            &object,
+            row.get(3)?,
+            None,
+            row.get::<_, i64>(2)? as u64,
+            count,
+        )? {
+            Layout::Missing => stats.missing += 1,
+            Layout::Invalid => stats.invalid += 1,
+            Layout::Present { sparse: true, .. } => stats.sparse += 1,
+            Layout::Present { .. } => {}
+        }
     }
-    selected.ok_or_else(|| s3_error!(InvalidRange))
+    let ready = current.ready() && noncurrent.ready();
+    println!(
+        "{}",
+        serde_json::json!({"bucket":name, "current":current,
+        "noncurrent":noncurrent, "ready":ready})
+    );
+    if !ready {
+        return Err("multipart layouts require review".into());
+    }
+    Ok(())
 }
 
 impl Store {
@@ -160,7 +261,13 @@ impl Store {
             let mut sha256 = sha256;
             let span = match (part, tag.value().split_once('-'), range.as_ref()) {
                 (Some(number), Some((_, count)), _) => {
-                    let selected = read_part(&db, &b, &k, seq, number, n, count)?;
+                    let selected = match layout(&db, &b, &k, seq, Some(number), n, count)? {
+                        Layout::Missing => return Err(s3_error!(NotImplemented)),
+                        Layout::Invalid => return Err(s3_error!(InternalError)),
+                        Layout::Present { selected, .. } => {
+                            selected.ok_or_else(|| s3_error!(InvalidRange))?
+                        }
+                    };
                     parts_count = Some(selected.count);
                     crc32 = selected.crc32;
                     sha256 = selected.sha256;

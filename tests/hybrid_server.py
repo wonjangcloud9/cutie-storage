@@ -10,7 +10,7 @@ from recovery import server
 
 
 @contextmanager
-def hybrid_server(runtime, expected_errors, partial_reads=1):
+def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cert = root / "cert"
@@ -19,6 +19,8 @@ def hybrid_server(runtime, expected_errors, partial_reads=1):
         (root / "profile.json").write_text(json.dumps(dict(
             certificate=str(cert), private_key=str(root / "private"), db_key_file=str(root / "key"),
             hybrid_only=True, users=[], protected_buckets=[])))
+        if prepare is not None:
+            prepare(root)
         log = root / "audit"
         with log.open("wb") as out, server(root / "db", security=root, error_log=out) as (client, _):
             yield client.meta.endpoint_url, cert

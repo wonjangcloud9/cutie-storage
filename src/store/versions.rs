@@ -132,7 +132,7 @@ pub fn begin(db: &mut Connection) -> S3Result<rusqlite::Transaction<'_>> {
     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(write_error)
 }
-fn enabled(db: &Connection, b: &str) -> S3Result<bool> {
+pub(super) fn enabled(db: &Connection, b: &str) -> S3Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=?)",
         [b],

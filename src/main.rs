@@ -62,15 +62,18 @@ async fn run(
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     if let Some(arg) = args.next() {
-        if arg == "--check-versioning" {
+        if arg == "--check-versioning" || arg == "--check-parts" {
             if args.len() != 1 {
-                return Err("expected --check-versioning BUCKET".into());
+                return Err("expected a single bucket name".into());
             }
             let name = args
                 .next()
                 .unwrap()
                 .into_string()
                 .map_err(|_| "invalid bucket")?;
+            if arg == "--check-parts" {
+                return store::download::report(&path, db_key.as_ref(), &name);
+            }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }
         if arg != "--encrypt-copy" || !(1..=2).contains(&args.len()) {
