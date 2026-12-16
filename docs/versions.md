@@ -56,15 +56,16 @@ Range 응답에는 SDK가 검증할 파트 체크섬이 없다. 모든 바이트
 
 같은 키가 자주 교체되면 여러 GET이 서로 다른 버전을 읽을 수 있다. 각 요청에 동일한 VersionId를 지정하거나 첫 응답의 ETag를 다음 요청의 If-Match에 전달한다. 412가 발생하면 이전 조각을 재사용하지 않는다. ETag 자체를 전체 파일의 SHA256으로 사용하지 않는다.
 
-[verified_download.py](../tools/verified_download.py)는 로컬 HTTPS 서버에서 단일 객체를 복구한다. Python 3.10 이상과 botocore 1.45.0, 127.0.0.1에 유효한 서버 인증서가 필요하다. 서버 계정과 분리된 신뢰할 수 있는 로컬 디렉터리에서 실행하고 저장 공간과 하드 링크 지원을 확인한다. 인증 정보는 환경 변수 CUTIE_ACCESS_KEY와 CUTIE_SECRET_KEY로 제공한다. 아래 EXPECTED_SHA256은 백업 시 별도로 보관한 전체 파일의 64자리 16진수 해시다.
+[verified_download.py](../tools/verified_download.py)는 로컬 HTTPS 서버에서 단일 객체를 복구한다. Python 3.10 이상과 botocore 1.45.0, 127.0.0.1에 유효한 서버 인증서가 필요하다. 서버 계정과 분리된 신뢰할 수 있는 로컬 디렉터리에서 실행하고 저장 공간과 하드 링크 지원을 확인한다. 인증 정보는 환경 변수 CUTIE_ACCESS_KEY와 CUTIE_SECRET_KEY로 제공한다. STS 임시 키를 쓰면 같은 발급 결과의 CUTIE_SESSION_TOKEN도 설정한다. 정적 키로 돌아갈 때는 토큰을 해제한다. 아래 EXPECTED_SHA256은 백업 시 별도로 보관한 전체 파일의 64자리 16진수 해시다.
 
 ```sh
 .venv/bin/python tools/verified_download.py archive report.bin ./recovered.bin \
-  --ca ./ca.pem --port 9000 --sha256 "$EXPECTED_SHA256"
+  --ca ./ca.pem --port 9000 --range-mib 8 --sha256 "$EXPECTED_SHA256"
 ```
 
 - 현재 객체는 해당 버킷의 reader로 읽을 수 있다. 특정 버전은 관리자 권한으로 `--version-id "$VERSION_ID"`를 추가한다. 객체 키는 명령행에 표시되므로 실행 환경의 접근 권한과 명령 기록에 주의한다.
-- HEAD에서 받은 ETag로 If-Match를 설정한 뒤 전체 GET 한 건으로 읽는다. 응답의 버전 ID, ETag와 길이를 대조하고 임시 파일을 동기화한 다음 다시 읽어 SHA256을 비교한다. 기존 파일과 심볼릭 링크를 덮어쓰지 않는다.
+- 기본 동작은 전체 GET 한 건이다. 위 예시는 8 MiB씩 순서대로 읽는다. `--range-mib`는 1~64를 허용한다. 빈 객체는 전체 GET으로 확인한다. 응답 본문을 받다가 연결이 끊기거나 읽기 시간이 초과되면 해당 구간의 불완전한 바이트를 버리고 같은 구간을 최대 두 번 더 요청한다. SDK 자체 요청 재시도는 별도다. 프로세스를 다시 실행하면 처음부터 시작한다.
+- 모든 GET은 최초 HEAD의 ETag로 If-Match를 설정한다. 부분 응답은 206과 정확한 Content-Range가 필요하다. 응답의 버전 ID, ETag와 길이를 대조하고 임시 파일을 동기화한 다음 다시 읽어 SHA256을 비교한다. 기존 파일과 심볼릭 링크를 덮어쓰지 않는다.
 - 412 또는 해시 불일치 시 새 결과 파일을 만들지 않는다. 원본 버전과 해시의 출처를 확인한다. 복구 파일과 같은 디렉터리의 임시 파일은 평문이다. 암호화된 볼륨을 사용하고 강제 종료 후 남은 `.cutie-*` 파일은 실행 중인 작업과 구분해 처리한다. 이 절차는 단일 파일 검증용이며 DB 전체 복원 시험은 별도로 수행한다.
 
 ## 전환 공간 점검

@@ -63,6 +63,24 @@ impl Conditions {
     }
 }
 
+pub(super) fn byte_span(r: &Range, n: u64) -> S3Result<std::ops::Range<u64>> {
+    // A suffix on a zero-length object can yield an empty
+    // span. Never serialize that as a successful full GET.
+    match r.check(n) {
+        Ok(span) if !span.is_empty() => Ok(span),
+        _ => {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                hyper::header::CONTENT_RANGE,
+                format!("bytes */{n}").parse().map_err(internal)?,
+            );
+            let mut error = s3_error!(InvalidRange);
+            error.set_headers(headers);
+            Err(error)
+        }
+    }
+}
+
 struct Part {
     span: std::ops::Range<u64>,
     count: i32,
@@ -389,7 +407,7 @@ impl Store {
                     selected.span
                 }
                 (Some(number), None, _) if number != 1 => return Err(s3_error!(InvalidRange)),
-                (_, _, Some(r)) => r.check(n)?,
+                (_, _, Some(r)) => byte_span(r, n)?,
                 _ => 0..n,
             };
             let include_checksum = checksum_mode && range.is_none();

@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -30,6 +31,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 func must[T any](value T, err error) T {
@@ -433,6 +435,11 @@ func main() {
 	require(bytes.Equal(read(full), append(data, tail...)), "multipart body")
 	partial := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String("bytes=-3")}))
 	require(bytes.Equal(read(partial), tail), "range body")
+	size := len(data) + len(tail)
+	_, rangeErr := client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String(fmt.Sprintf("bytes=%d-", size))})
+	var response *smithyhttp.ResponseError
+	require(errors.As(rangeErr, &response) && response.HTTPStatusCode() == 416 &&
+		response.HTTPResponse().Header.Get("Content-Range") == fmt.Sprintf("bytes */%d", size), "range error length")
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 	managed(ctx, client, bucket, append(data, tail...))
 	must(client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}))

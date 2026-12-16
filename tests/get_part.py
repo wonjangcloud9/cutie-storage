@@ -26,6 +26,7 @@ def reject(code, client, **args):
         client.get_part(**args)
     except ClientError as exc:
         assert exc.response["Error"]["Code"] == code, exc
+        return exc.response["ResponseMetadata"]["HTTPHeaders"]
     else:
         raise AssertionError(f"expected {code}")
 
@@ -79,7 +80,8 @@ with tempfile.TemporaryDirectory() as folder:
         put(s3, upload, 2, b"earlier")
         b = put(s3, upload, 2, last)
         part(s3, upload, 2, last, "IN_PROGRESS")
-        reject("InvalidRange", s3, **args, Range="bytes=100-")
+        headers = reject("InvalidRange", s3, **args, Range="bytes=100-")
+        assert headers["content-range"] == "bytes */9"
         r = s3.get_part(**args, Range="bytes=-4", ChecksumMode="ENABLED")
         assert r["Body"].read() == b"data" and r["ContentRange"] == "bytes 5-8/9"
         assert r["ResponseMetadata"]["HTTPStatusCode"] == 206 and "ChecksumSHA256" not in r

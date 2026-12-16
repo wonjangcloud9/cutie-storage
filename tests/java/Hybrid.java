@@ -352,6 +352,14 @@ class Hybrid {
                     "multipart suffix mismatch");
             var tail = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3"));
             require(Arrays.equals(tail.asByteArray(), new byte[]{1, 2, 3}), "range mismatch");
+            try {
+                s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=" + joined.length + "-"));
+                throw new AssertionError("accepted range past end");
+            } catch (S3Exception e) {
+                require(e.statusCode() == 416 && ("bytes */" + joined.length).equals(
+                        e.awsErrorDetails().sdkHttpResponse().firstMatchingHeader("Content-Range").orElse("")),
+                        "missing unsatisfied range length");
+            }
             var tag = Tag.builder().key("team").value("reports").build();
             s3.putObjectTagging(b -> b.bucket(bucket).key(key).tagging(t -> t.tagSet(tag)));
             var query = GetObjectTaggingRequest.builder().bucket(bucket).key(key).build();

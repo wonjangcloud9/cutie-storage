@@ -334,10 +334,7 @@ fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
         set("x-amz-version-id", v)?;
     }
     if let Some(range) = i.range {
-        let span = range.check(p.size as u64)?;
-        if span.is_empty() {
-            return Err(s3_error!(InvalidRange));
-        }
+        let span = download::byte_span(&range, p.size as u64)?;
         set(
             "content-range",
             format!("bytes {}-{}/{}", span.start, span.end - 1, p.size),

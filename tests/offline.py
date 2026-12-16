@@ -20,7 +20,7 @@ def docker(*args, data=None, env=None, check=True):
                           stdout=subprocess.PIPE, timeout=60).stdout
 
 
-def request(container, creds, method, path, body=b"", headers=None):
+def request(container, creds, method, path, body=b"", headers=None, *, status=200):
     host = "127.0.0.1:9000"
     req = AWSRequest(method=method, url=f"http://{host}{path}", data=body,
                      headers={"Host": host, "Content-Length": str(len(body)), **(headers or {})})
@@ -31,13 +31,35 @@ def request(container, creds, method, path, body=b"", headers=None):
     reply = docker("exec", "-i", container, "/bin/bash", "-ec",
                    "exec 3<>/dev/tcp/127.0.0.1/9000; cat >&3; cat <&3", data=packet)
     head, sep, result = reply.partition(b"\r\n\r\n")
-    if not sep or not head.startswith(b"HTTP/1.1 200 "):
+    if not sep or not head.startswith(f"HTTP/1.1 {status} ".encode()):
         raise RuntimeError(f"{method} {path}: {head[:80]!r}")
+    fields = {name.lower(): value.strip() for name, value in
+              (line.split(b":", 1) for line in head.split(b"\r\n")[1:])}
     if method == "HEAD":
-        return {name.lower(): value.strip() for name, value in
-                (line.split(b":", 1) for line in head.split(b"\r\n")[1:])}
-    return result
+        return fields
+    return result if status == 200 else (fields, result)
 
+
+def verify_ranges(cid, creds, key, payload, etag):
+    # The second request crosses a 256 KiB read boundary.
+    digest = hashlib.sha256()
+    total = len(payload)
+    for start, stop in [(0, 262140), (262140, 262150), (262150, total)]:
+        bounds = f"{start}-{stop-1}"
+        fields, block = request(cid, creds, "GET", key, headers={
+            "If-Match": etag.decode(), "Range": f"bytes={bounds}", "x-amz-checksum-mode": "ENABLED",
+        }, status=206)
+        if (fields.get(b"content-range") != f"bytes {bounds}/{total}".encode()
+                or fields.get(b"etag") != etag or b"x-amz-checksum-sha256" in fields
+                or len(block) != stop - start):
+            raise RuntimeError("Invalid partial response")
+        digest.update(block)
+    if digest.digest() != hashlib.sha256(payload).digest():
+        raise RuntimeError("Range reassembly failed")
+    fields, _ = request(cid, creds, "GET", key, headers={"Range": f"bytes={total}-"}, status=416)
+    if fields.get(b"content-range") != f"bytes */{total}".encode():
+        raise RuntimeError("Unsatisfied range missing total length")
+    print("Offline conditional 206 reassembly, digest and 416 passed")
 
 
 def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
@@ -148,6 +170,7 @@ def run(image, standby=False):
             head = request(cid, creds, "HEAD", key, headers={"x-amz-checksum-mode": "ENABLED"})
             if head.get(b"x-amz-checksum-sha256") != checksum:
                 raise RuntimeError("Stored SHA256 missing or changed")
+            verify_ranges(cid, creds, key, payload, head[b"etag"])
             actual = request(cid, creds, "GET", key)
             if hashlib.sha256(actual).hexdigest() != digest:
                 raise RuntimeError("Payload changed")

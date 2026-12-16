@@ -300,6 +300,17 @@ with tempfile.TemporaryDirectory() as directory:
         assert done["ChecksumSHA256"] == base64.b64encode(composite.digest()).decode() + "-2"
         assert s3.head_object(**big, ChecksumMode="ENABLED")["ChecksumSHA256"] == done["ChecksumSHA256"]
         expect("PreconditionFailed", s3.get_object, **big, IfMatch=old["ETag"], Range="bytes=0-2")
+        size = 5*1024*1024 + 3
+        for call in (s3.get_object, s3.head_object):
+            for span in (f"bytes={size}-", "bytes=-0"):
+                try:
+                    call(**big, Range=span)
+                except ClientError as exc:
+                    meta = exc.response["ResponseMetadata"]
+                    assert meta["HTTPStatusCode"] == 416
+                    assert meta["HTTPHeaders"]["content-range"] == f"bytes */{size}"
+                else:
+                    raise AssertionError("unsatisfiable range accepted")
         tail_read = s3.get_object(**big, IfMatch=done["ETag"], Range="bytes=-3")
         assert tail_read["Body"].read() == b"end"
         digests = b"".join(hashlib.md5(chunk, usedforsecurity=False).digest()
@@ -308,6 +319,16 @@ with tempfile.TemporaryDirectory() as directory:
         assert done["ETag"] == f'"{tag}-2"'
         assert s3.get_object(**big)["Body"].read() == content[:5*1024*1024] + b"end"
         expect("NoSuchUpload", s3.list_parts, **session)
+        s3.put_object(**big, Body=b"")
+        for call in (s3.get_object, s3.head_object):
+            try:
+                call(**big, Range="bytes=-1")
+            except ClientError as exc:
+                meta = exc.response["ResponseMetadata"]
+                assert meta["HTTPStatusCode"] == 416
+                assert meta["HTTPHeaders"]["content-range"] == "bytes */0"
+            else:
+                raise AssertionError("empty suffix accepted")
         s3.delete_object(**big)
         assert session["UploadId"] not in console()
         big = dict(**b, Key="<script>hidden</script>")

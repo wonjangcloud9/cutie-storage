@@ -186,6 +186,9 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const part = await s3.getObject({ ...obj, Range: "bytes=1-3", ChecksumMode: "ENABLED" });
     assert.equal(await part.Body.transformToString(), "234");
     assert.equal(part.ChecksumCRC32, undefined);
+    await assert.rejects(s3.getObject({ ...obj, Range: "bytes=9-" }), error =>
+      error.name === "InvalidRange" && error.$metadata.httpStatusCode === 416 &&
+      error.$response.headers["content-range"] === "bytes */9");
     const TagSet = [{ Key: "team", Value: "reports" }];
     await s3.putObjectTagging({ ...obj, Tagging: { TagSet } });
     assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, TagSet);

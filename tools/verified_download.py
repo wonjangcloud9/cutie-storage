@@ -8,29 +8,58 @@ import re
 import tempfile
 
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError, ClientError, IncompleteReadError, ReadTimeoutError, ResponseStreamingError,
+)
 from botocore.session import get_session
 
 
-def download(client, target, destination, expected):
+def transfer(client, target, tmp, head, range_mib):
+    """Retry only interrupted response streams, never an identity or hash failure."""
+    size = head["ContentLength"]
+    step = range_mib * 1024**2 if range_mib and size else 0
+    for start in range(0, max(1, size), step or max(1, size)):
+        end = min(size, start + step) if step else size
+        request = dict(target, IfMatch=head["ETag"])
+        if step:
+            request["Range"] = f"bytes={start}-{end-1}"
+        for attempt in range(3 if step else 1):
+            response = client.get_object(**request)
+            with closing(response["Body"]) as body:
+                if (response.get("ETag") != head["ETag"]
+                        or response.get("VersionId") != head.get("VersionId")
+                        or response.get("ContentLength") != end - start
+                        or response["ResponseMetadata"]["HTTPStatusCode"] != (206 if step else 200)
+                        or response.get("ContentRange") != (
+                            f"bytes {start}-{end-1}/{size}" if step else None)):
+                    raise ValueError("object identity or span changed")
+                try:
+                    for block in body.iter_chunks(1024 * 1024):
+                        if tmp.tell() + len(block) > end:
+                            raise ValueError("oversized download")
+                        tmp.write(block)
+                except (IncompleteReadError, ReadTimeoutError, ResponseStreamingError):
+                    if not step or attempt == 2:
+                        raise
+                    tmp.seek(start)
+                    tmp.truncate()
+                    continue
+                if tmp.tell() != end:
+                    raise ValueError("incomplete download")
+                break
+
+
+def download(client, target, destination, expected, range_mib=None):
     head = client.head_object(**target)
     etag = head.get("ETag")
     version = head.get("VersionId")
     if not etag or head.get("ContentLength") is None or target.get("VersionId", version) != version:
         raise ValueError("missing or unexpected object identity")
 
-    # Keep the response in one snapshot. Passing a version implicitly would
+    # Pin every response. Passing a version implicitly would
     # require historical read access even for a current-only bucket reader.
     with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".cutie-") as tmp:
-        response = client.get_object(**target, IfMatch=etag)
-        with closing(response["Body"]) as body:
-            if (response.get("ETag") != etag or response.get("VersionId") != version
-                    or response.get("ContentLength") != head["ContentLength"]):
-                raise ValueError("object changed during transfer")
-            for block in body.iter_chunks(1024 * 1024):
-                tmp.write(block)
-        if tmp.tell() != head["ContentLength"]:
-            raise ValueError("incomplete download")
+        transfer(client, target, tmp, head, range_mib)
         tmp.flush()
         os.fsync(tmp.fileno())
         tmp.seek(0)
@@ -50,9 +79,12 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("--sha256", required=True, help="Trusted whole-file SHA256 in hex")
     parser.add_argument("--version-id")
+    parser.add_argument("--range-mib", type=int, help="Use 1–64 MiB ranges with up to two stream retries each")
     parser.add_argument("--ca", help="Trusted CA bundle for the local server")
     parser.add_argument("--port", type=int, default=9000)
     args = parser.parse_args()
+    if args.range_mib is not None and not 1 <= args.range_mib <= 64:
+        parser.error("Range size must be 1–64 MiB.")
     if not re.fullmatch(r"[a-fA-F0-9]{64}", args.sha256) or not 1 <= args.port <= 65535:
         parser.error("Expected a 64-digit hexadecimal digest and port 1–65535.")
     if not os.getenv("CUTIE_ACCESS_KEY") or not os.getenv("CUTIE_SECRET_KEY"):
@@ -65,9 +97,10 @@ def main():
             "s3", endpoint_url=f"https://127.0.0.1:{args.port}", verify=args.ca or True,
             region_name="us-east-1", aws_access_key_id=os.environ["CUTIE_ACCESS_KEY"],
             aws_secret_access_key=os.environ["CUTIE_SECRET_KEY"],
+            aws_session_token=os.getenv("CUTIE_SESSION_TOKEN"),
             config=Config(signature_version="s3v4", proxies={}, s3={"addressing_style": "path"}),
         )) as client:
-            download(client, target, args.destination, args.sha256.lower())
+            download(client, target, args.destination, args.sha256.lower(), args.range_mib)
     except ClientError as exc:
         parser.exit(1, f"Download failed ({exc.response['ResponseMetadata']['HTTPStatusCode']}).\n")
     except FileExistsError:
