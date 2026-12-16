@@ -2,13 +2,14 @@
 //! profile lives outside the generation. Never modify or remove source files.
 use super::*;
 
-fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: Sealed) -> Result<(), Error> {
+fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: &Sealed) -> Result<(), Error> {
     let Sealed { id, len, hash } = body;
-    if !inventory::valid(&id) || len < 0 || hash.len() != 32 {
+    let len = *len;
+    if !inventory::valid(id) || len < 0 || hash.len() != 32 {
         return Err("invalid body reference".into());
     }
-    let destination_id = versioned_id(&id);
-    let old = body_key(old, &id)?;
+    let destination_id = versioned_id(id);
+    let old = body_key(old, id)?;
     let new = body_key(new, &destination_id)?;
     let target = stage.join(format!("{destination_id}.body"));
     fs::File::create_new(&target)?;
@@ -21,7 +22,7 @@ fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: Sealed) -> R
             &src.join(format!("{id}.body")),
             &old,
             len,
-            &hash,
+            hash,
             |n, data| {
                 insert.execute(params![n, data])?;
                 crate::recovery::interrupt("rotate-chunk");
@@ -31,7 +32,7 @@ fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: Sealed) -> R
         drop(insert);
         tx.commit()?;
     }
-    verify(&target, &new, len, &hash)?;
+    verify(&target, &new, len, hash)?;
     crate::recovery::interrupt("rotate-body");
     Ok(())
 }
@@ -86,10 +87,11 @@ pub(super) fn copy(root: &Path, old: &DbKey, mirrors: bool) -> Result<(), Error>
     let mut stream = rows.query([])?;
     let mut out = open(&target, &new, true)?;
     let tx = out.transaction()?;
+    tx.execute_batch("DROP TABLE IF EXISTS external_ranges")?;
     let mut total = 0u64;
     while let Some(row) = stream.next()? {
         let seq: i64 = row.get(0)?;
-        let body = Sealed {
+        let mut body = Sealed {
             id: row.get(1)?,
             len: row.get(2)?,
             hash: row.get(3)?,
@@ -109,7 +111,9 @@ pub(super) fn copy(root: &Path, old: &DbKey, mirrors: bool) -> Result<(), Error>
         {
             return Err("mirror generation changed".into());
         }
-        rewrap(&src, old, &stage, &new, body)?;
+        rewrap(&src, old, &stage, &new, &body)?;
+        body.id = next;
+        ranges::index(&tx, &stage, &new, seq, &body)?;
     }
     tx.commit()?;
     if mirrors {

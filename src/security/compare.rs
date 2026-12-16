@@ -72,7 +72,9 @@ fn compare_table(
         // The recovery harness stores a fixed-size SHA256 as metadata.
         // Release exports still reject external catalogs without their files.
         #[cfg(test)]
-        if table == "mirrors" && name == "hash" {
+        if (table == "mirrors" && name == "hash")
+            || (table == "external_ranges" && name == "digest")
+        {
             columns.push(ident(&name)?);
             continue;
         }

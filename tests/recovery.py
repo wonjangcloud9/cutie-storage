@@ -17,9 +17,10 @@ from botocore.exceptions import ClientError, ConnectionClosedError
 
 
 @cache
-def test_binary():
+def test_binary(*, optimized=False):
+    profile = ["--release"] if optimized else []
     output = subprocess.check_output(
-        ["cargo", "test", "--locked", "--no-run", "--message-format=json"], text=True)
+        ["cargo", "test", "--locked", *profile, "--no-run", "--message-format=json"], text=True)
     for line in output.splitlines():
         item = json.loads(line)
         if (item.get("reason") == "compiler-artifact" and item["profile"]["test"]

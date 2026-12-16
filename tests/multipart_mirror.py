@@ -16,7 +16,7 @@ from unittest.mock import patch
 from botocore.exceptions import ClientError, ConnectionClosedError
 from local_store import test_certificate
 from recovery import server, test_binary
-from external_rotation import destination, rotate
+from external_rotation import check_range, destination, rotate
 
 obj = dict(Bucket="evidence", Key="private")
 expected = {}
@@ -114,6 +114,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert (restored / "db" / "cutie.db").read_bytes() != (root / "db" / "cutie.db").read_bytes()
     check_mirrors(restored)
     inventory(restored, 2)
+    for seq, (_, body) in enumerate(expected.values(), 1):
+        start = 5 * 1024**2 - 4
+        check_range(root, seq, start, len(body), body[start:], mirror=True, legacy=bool(previous))
+        check_range(restored, seq, start, len(body), body[start:], mirror=True)
     assert len(list((restored / "db").glob("v2-*.body"))) == 2
     with server(restored / "db", security=restored, error_log=subprocess.DEVNULL) as (s3, _):
         for version, (name, body) in expected.items():

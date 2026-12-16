@@ -1148,3 +1148,20 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 - [AWS SDK 재시도 동작](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html)과 [멀티파트 수명](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)을 참고했다. 여유 공간 부족 시 503은 로컬 운영 규칙이다. 서버가 기존 파트를 유지하더라도 클라이언트가 자동으로 중단할 수 있다. [AWS 프로세스 공급자](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)와 기본 역할 프로필 모두 재기동 후 새 키의 지문을 대조했다.
 - 실측으로 격리한 64 MiB 볼륨에서 평문과 SQLCipher 각각 큰 쓰기를 WAL 증가 전에 거절하고 작은 쓰기를 허용했다. 공간 회수 후 재기동 없이 재시도가 성공했다. 실제 고갈 도중 중단과 복원도 통과했다. 이전 151def1에서 만든 보존 버전과 미완료 파트를 새 서버에서 확인했다.
 - [SDK 인수 표](s3.md)는 오류만 확인한 Python 40개, JavaScript 39개, Java 37개, Go 38개를 별도 표기한다. 성공한 작업 수는 그대로다. 실제 클라우드 자원, 별도 호스트의 쓰기 차단과 자동 승격, 운영 객체별 키와 외부 본문 회수는 남았다.
+
+## 2026-12-17 · 102차 구간 복구와 외부 본문 검증
+
+아래 수치는 한 분기의 가상 설치 수와 구현 비용 가정이다. 실측 고객 수나 호환율로 해석하지 않는다. RICE는 도달 × 영향 × 확신 ÷ 인일로 계산했다.
+
+| 과제 | 도달 | 영향 | 확신 | 노력 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 복구 중 버전 교체 탐지와 구간 재시도 | 7 | 3 | 0.9 | 1.5 | 12.6 |
+| 범위를 벗어난 요청의 오류 처리와 SDK 회귀 | 8 | 2 | 0.9 | 1.5 | 9.6 |
+| 암호화 외부 파일의 구간 검증과 키 교체 | 6 | 3 | 0.7 | 3 | 4.2 |
+| 읽는 중인 버전의 삭제·복원과 파일 회수 | 6 | 3 | 0.6 | 4 | 2.7 |
+
+2026-12-17에 [AWS GetObject 조건부 요청](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [HeadObject 범위 오류](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [구간별 재시도 지침](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html)을 확인했다. [RFC 9110의 416](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.17)에 따라 허용된 조회에서만 만족할 수 없는 바이트 범위에 전체 길이를 실었다. [Boto3 공개 이슈 4512](https://github.com/boto/boto3/issues/4512)에서 전체 CRC32가 부분 다운로드 검증에 쓰여 실패한 사례와 [s3transfer의 본문 재시도](https://github.com/boto/s3transfer/blob/develop/s3transfer/manager.py)를 검토했다.
+
+- 실측에서 임시 reader의 기본 Boto3 다운로드가 9 MiB + 17바이트 파일을 206 두 건으로 재조립했다. 이전 버전 권한이 없는 요청은 전체 길이 없이 403을 받았다. 네 SDK가 파일 끝부터 시작하는 GET의 416과 길이를 확인했다. [인수 표](s3.md)의 성공한 작업 수는 그대로다.
+- [검증 다운로드](versions.md#검증-다운로드)에서 두 번째 응답을 3바이트 읽고 예외를 주입하자 두 번째 구간만 다시 받았다. 연속 실패, 잘못된 구간, ETag가 동일한 버전 교체와 전체 SHA256 불일치 때는 결과 파일을 만들지 않았다.
+- [외부 본문 실험](adoption.md#외부-본문-저장-실험)에서 1,025 MiB의 암호화 원본과 키를 교체한 사본을 검증했다. cc287f2의 기존 파일은 전체 검증 후 읽었고 키 교체 뒤에는 새 인덱스를 사용했다. 운영 상한은 768 MiB다. 외부 파일 회수, 운영 스트리밍, 실물 키 관리 장비, 별도 호스트 장애 전환과 다섯 도입 시나리오의 전체 인수는 남았다.

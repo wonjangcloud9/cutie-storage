@@ -133,7 +133,8 @@ pub(crate) fn mirror(
         |r| r.get(0),
     )?;
     let input = tx.blob_open("main", "history", "data", seq, true)?;
-    let Sealed { id, len, hash } = seal(&root, key, input)?;
+    let sealed = seal(&root, key, input)?;
+    let Sealed { id, len, hash } = &sealed;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS mirrors(
       seq INTEGER PRIMARY KEY REFERENCES history(seq) ON DELETE CASCADE,
@@ -143,6 +144,7 @@ pub(crate) fn mirror(
         "INSERT INTO mirrors VALUES(?,?,?,?)",
         params![seq, id, len, hash],
     )?;
+    ranges::index(tx, &root, key, seq, &sealed)?;
     // Hold the uncommitted reference while an independent reader scans.
     if env::var("CUTIE_TEST_FAULT").as_deref() == Ok("mirror-pause") {
         let marker = root.join("awaiting-commit");
@@ -160,12 +162,14 @@ pub(crate) fn mirror(
 }
 
 fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> Result<(), Error> {
-    let Sealed { id, len, hash } = seal(root, key, input)?;
+    let sealed = seal(root, key, input)?;
+    let Sealed { id, len, hash } = &sealed;
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO versions(id,len,hash) VALUES(?,?,?)",
         params![id, len, &hash[..]],
     )?;
+    ranges::index(&tx, root, key, tx.last_insert_rowid(), &sealed)?;
     super::interrupt("before-reference-commit");
     tx.commit()?;
     super::interrupt("after-reference-commit");
@@ -173,6 +177,7 @@ fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> R
 }
 
 mod inventory;
+mod ranges;
 mod rotate;
 
 const SCHEMA: &str = "CREATE TABLE versions(
@@ -193,14 +198,16 @@ fn run() -> Result<(), Error> {
     if matches!(mode.as_str(), "rotate" | "rotate-mirrors") {
         return rotate::copy(&root, &key, mode == "rotate-mirrors");
     }
-    let mirror = matches!(mode.as_str(), "mirror" | "inventory");
+    let mirror = matches!(mode.as_str(), "mirror" | "inventory" | "mirror-range");
     let catalog = root.join(if mirror { "db/cutie.db" } else { "catalog" });
     if mode == "init" {
         fs::File::create_new(&catalog)?;
     }
-    let mut db = open(&catalog, &key, mode != "verify" && !mirror)?;
+    let mut db = open(&catalog, &key, mode == "init" || mode == "write")?;
 
     match mode.as_str() {
+        "range" => ranges::report(&db, &root, &key, false)?,
+        "mirror-range" => ranges::report(&db, &root.join("db"), &key, true)?,
         "inventory" => inventory::report(&db, &root.join("db"), &key)?,
         "init" => db.execute_batch(SCHEMA)?,
         "write" => publish(&root, &key, &mut db, std::io::stdin().lock())?,
