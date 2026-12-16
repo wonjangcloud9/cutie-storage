@@ -71,7 +71,9 @@ with tempfile.TemporaryDirectory() as directory:
         version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
         held = dict(**target, VersionId=version)
         client.put_object(**target, Body=b"latest")
-    archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(profile)))
+        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(profile)))
+        client.put_object(**target, Body=b"after checkpoint")
+    archive.advance(source)
     damaged = root / "damaged"
     damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
     for label in ("wrapping", "missing", "short", "exportable", "duplicate"):
@@ -90,9 +92,11 @@ with tempfile.TemporaryDirectory() as directory:
 
     configure(command("wrapping", damaged))
     archive.restore(root / "bad-archive", refuse=True)
+    archive.restore(root / "bad-point", refuse=True, earlier=True)
     configure(new_cmd)
     wrapped.rename(root / "offline-wrapped")
-    archive.restore(copy)
+    archive.restore(root / "tip")
+    archive.restore(copy, earlier=True)
     (root / "offline-wrapped").rename(wrapped)
     env = dict(os.environ, CUTIE_SECURITY_FILE=str(profile), CUTIE_DATA=str(copy),
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret, CUTIE_BIND="127.0.0.1:0")
@@ -101,10 +105,11 @@ with tempfile.TemporaryDirectory() as directory:
         denied = subprocess.run([binary], env=env, capture_output=True, timeout=15)
         assert denied.returncode and not denied.stdout and b"provider failed" in denied.stderr
 
-    for store, cmd in ((copy, new_cmd), (source, old_cmd)):
+    for store, cmd in ((copy, new_cmd), (root / "tip", new_cmd), (source, old_cmd)):
         configure(cmd)
         with (root / "audit").open("ab") as log, server(store, security=root, error_log=log) as (client, _):
-            assert client.get_object(**target)["Body"].read() == b"latest"
+            expected = b"latest" if store == copy else b"after checkpoint"
+            assert client.get_object(**target)["Body"].read() == expected
             assert client.get_object(**held)["Body"].read() == b"sealed"
             assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
             try:
@@ -114,7 +119,7 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 raise AssertionError("lost legal hold after rewrap")
     events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
-    assert [e["status"] for e in events if e["status"] >= 400] == [403, 403]
+    assert [e["status"] for e in events if e["status"] >= 400] == [403, 403, 403]
     if hybrid:
         assert all(e["tls_group"] == "X25519MLKEM768" for e in events)
     print("SoftHSM seal, rewrap, policy checks, tamper rejection, signed archive restore and rollback passed")

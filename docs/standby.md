@@ -103,7 +103,20 @@ CUTIE_SECURITY_FILE=/secure/dr.json python3 tools/standby.py \
 
 위 예시는 키 교체 전 경로다. 교체했다면 새 키와 새 경로를 함께 사용한다. `verify`는 단독 점검용이다. `restore`도 전수 검사를 하고 복원 종료까지 공유 잠금을 유지해 같은 보관소의 수신 도구가 그 사이 다음 세대를 공개할 수 없게 한다. 수신이 잠금 충돌로 실패하면 복원 종료 후 재시도한다. DB 옆에 예상하지 않은 파일이 있으면 전수 검사를 거부한다. 이전 보관소에서 이 오류가 발생하면 원본을 보존하고 별도 사본에서 원인을 조사한다.
 
-`restore`는 외부 기록과 일치하는 최신 세대만 보관소 밖 새 디렉터리에 복원한다. 성공 시 `verified_generations`, `snapshot_sha256`, `restored_bytes`를 확인한다. 시간 제한은 전수 검사 이후 실행 파일의 복원에 적용한다. 실패한 디렉터리는 자동으로 사용하지 않는다. 이전 세대를 직접 복구해야 할 때는 독립 검증한 해당 세대 해시로 `--restore-snapshot`을 격리 환경에서 실행한다. 두 명령 모두 서비스 기동이나 원본 쓰기 차단을 수행하지 않는다.
+`restore`는 외부 기록과 일치하는 최신 세대만 보관소 밖 새 디렉터리에 복원한다. 성공 시 `verified_generations`, `snapshot_sha256`, `restored_bytes`를 확인한다. 시간 제한은 전수 검사 이후 실행 파일의 복원에 적용한다. 실패한 디렉터리는 자동으로 사용하지 않는다. 서비스 기동과 원본 쓰기 차단은 별도 절차다.
+
+### 이전 세대 격리 복원
+
+잘못된 쓰기나 삭제가 최신 사본에도 포함됐다면 `restore-point`로 이전 세대를 새 디렉터리에 복원한다. 최신 세대와 선택한 이전 세대의 번호 및 SHA-256을 각각 독립 보관 기록에서 가져온다. 이전 세대를 만들 때 사용한 복구 DB 키를 준비한다.
+
+```sh
+CUTIE_SECURITY_FILE=/secure/dr.json python3 tools/standby.py \
+  --key-file /secure/transfer.key --stream site-a restore-point --root /vault/site-a \
+  --generation 2 --sha256 "$G2_SHA256" --point-generation 1 --point-sha256 "$G1_SHA256" \
+  --binary ./cutie-storage --dest /srv/isolated-g1
+```
+
+공유 잠금 아래 전체 세대의 인증값과 파일 해시를 확인한다. 이후 세대가 누락·손상돼도 거절한다. `verified_generations`와 `snapshot_sha256`은 최신 세대를 가리킨다. 실제 복원본은 `restored_generation`, `restored_sha256`, `restored_bytes`로 확인한다. 보관소와 운영 데이터는 그대로 유지된다. 복원 이후 추가된 법적 보존, 권한 변경과 삭제 기록은 이전 세대에 없을 수 있다. 사본을 격리하고 이를 대조한 뒤 필요한 데이터만 복구한다.
 
 ### 격리된 읽기 전용 점검
 

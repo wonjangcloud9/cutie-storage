@@ -109,7 +109,7 @@ def parse(record, key, stream):
 
 def check_chain(root, key, stream, *, scrub=False, staging=False):
     previous = ZERO
-    seen = set()
+    seen = {}
     count = 0
     for path in sorted(root.iterdir()):
         if staging and path.name == ".rotating":
@@ -130,7 +130,7 @@ def check_chain(root, key, stream, *, scrub=False, staging=False):
         if scrub:
             with private_file(path / "cutie.db") as db:
                 require(hashlib.file_digest(db, "sha256").digest() == current, "damaged archive")
-        seen.add(current)
+        seen[current] = generation
         previous = current
     return count, previous, seen
 
@@ -205,24 +205,24 @@ def rotate_transport(args, root, key, stream, chain):
         sync_dir(dest)
 
 
-def restore_latest(args, root, count, latest, lock):
-    # Never take a source path or a digest from a separately selected generation.
+def restore_verified(args, root, number, selected, lock):
+    # The archive and requested point have both been pinned under this lock.
     # The native restore creates a fresh directory and verifies the copied bytes
     # and logical data under the recovery key before publishing cutie.db.
     require(os.environ.get("CUTIE_SECURITY_FILE"), "standby security profile required")
     require(0 < args.timeout <= 86400, "invalid restore timeout")
     dest = fresh_path(args.dest, root)
-    source = root / f"{count:016d}" / "cutie.db"
+    source = root / f"{number:016d}" / "cutie.db"
     env = dict(os.environ, CUTIE_DATA=str(dest))
     env.pop("CUTIE_ACCESS_KEY", None)
     env.pop("CUTIE_SECRET_KEY", None)
     result = subprocess.check_output(
-        [args.binary.resolve(strict=True), "--restore-snapshot", source, latest.hex()],
+        [args.binary.resolve(strict=True), "--restore-snapshot", source, selected.hex()],
         env=env, stdin=subprocess.DEVNULL, pass_fds=(lock.fileno(),), timeout=args.timeout)
     lines = result.splitlines()
     require(len(lines) == 2 and json.loads(lines[0])["verified"] is True, "missing data verification")
     receipt = json.loads(lines[1])
-    require(receipt == dict(snapshot_sha256=latest.hex(), bytes=source.stat().st_size),
+    require(receipt == dict(snapshot_sha256=selected.hex(), bytes=source.stat().st_size),
             "restore receipt mismatch")
     return receipt["bytes"]
 
@@ -231,14 +231,21 @@ def verify(args, key, stream):
     root = archive_root(args.root)
     with private_file(root / ".lock") as lock:
         chain = check_chain(root, key, stream, scrub=True)
-        count, latest, _ = chain
+        count, latest, generations = chain
         require(count > 0 and count == args.generation and latest == digest(args.sha256),
                 "archive differs from external checkpoint")
         report = dict(verified_generations=count, snapshot_sha256=latest.hex())
-        if args.mode == "restore":
+        if args.mode in ("restore", "restore-point"):
             # Keep the shared archive lock through publication. Receivers use
             # the same lock exclusively when installing a new generation.
-            report["restored_bytes"] = restore_latest(args, root, count, latest, lock)
+            number, selected = count, latest
+            if args.mode == "restore-point":
+                number, selected = args.point_generation, digest(args.point_sha256)
+                require(0 < number < count and generations.get(selected) == number,
+                        "expected an earlier generation matching its independent checkpoint")
+                report["restored_generation"] = number
+                report["restored_sha256"] = selected.hex()
+            report["restored_bytes"] = restore_verified(args, root, number, selected, lock)
         elif args.mode == "rotate-transport":
             rotate_transport(args, root, key, stream, chain)
             report["rotated_generations"] = count
@@ -307,13 +314,17 @@ def main():
     receiver.add_argument("--max-bytes", type=int, required=True)
     receiver.add_argument("--timeout", type=int, default=3600, help="timeout in seconds for transfer and separately for verification")
     restore = modes.add_parser("restore", help="verify the complete archive and restore its pinned tip")
-    restore.add_argument("--dest", type=Path, required=True)
-    restore.add_argument("--binary", type=Path, required=True)
-    restore.add_argument("--timeout", type=int, default=3600, help="seconds for the native restore after verification")
+    point = modes.add_parser("restore-point", help="restore a pinned earlier point after checking the full latest chain")
+    point.add_argument("--point-generation", type=int, required=True)
+    point.add_argument("--point-sha256", required=True)
+    for cmd in (restore, point):
+        cmd.add_argument("--dest", type=Path, required=True)
+        cmd.add_argument("--binary", type=Path, required=True)
+        cmd.add_argument("--timeout", type=int, default=3600, help="seconds for the native restore after verification")
     rotation = modes.add_parser("rotate-transport", help="copy the entire verified chain with a new transfer MAC key")
     rotation.add_argument("--new-key-file", type=Path, required=True)
     rotation.add_argument("--dest", type=Path, required=True)
-    for command in (modes.add_parser("verify"), restore, rotation):
+    for command in (modes.add_parser("verify"), restore, point, rotation):
         command.add_argument("--root", type=Path, required=True)
         command.add_argument("--generation", type=int, required=True)
         command.add_argument("--sha256", required=True)
@@ -321,7 +332,7 @@ def main():
     key = transfer_key(args.key_file)
     require(args.stream, "invalid stream")
     stream = hashlib.sha256(args.stream.encode()).digest()
-    {"send": send, "receive": receive, "verify": verify, "restore": verify, "rotate-transport": verify}[args.mode](args, key, stream)
+    {"send": send, "receive": receive, "verify": verify, "restore": verify, "restore-point": verify, "rotate-transport": verify}[args.mode](args, key, stream)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,8 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         Path(env["CUTIE_SECURITY_FILE"]).write_text(json.dumps(profile))
         if n:
             Path(wrapped[0]).unlink()
-            archive.restore(root / "restored")
+            archive.restore(root / "latest")
+            archive.restore(root / "restored", earlier=True)
             env["CUTIE_DATA"] = str(root / "restored")
         proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
         try:
@@ -62,17 +63,23 @@ with tempfile.TemporaryDirectory() as directory, make_server(
                 s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
                 version = s3.put_object(**obj, Body=data, ObjectLockLegalHoldStatus="ON")["VersionId"]
                 s3.delete_object(**obj)
+                archive = ProviderArchive(root, root / "data", env)
+                s3.put_object(**obj, Body=b"after checkpoint")
+            else:
+                versions = s3.list_object_versions(Bucket=obj["Bucket"])
+                assert versions["DeleteMarkers"][0]["IsLatest"] and len(versions["Versions"]) == 1
             assert s3.get_object(**obj, VersionId=version)["Body"].read() == data
             assert s3.get_object_legal_hold(**obj, VersionId=version)["LegalHold"]["Status"] == "ON"
         finally:
             proc.terminate()
             proc.wait(timeout=12)
         if not n:
-            archive = ProviderArchive(root, root / "data", env)
+            archive.advance(root / "data")
     server.shutdown()
     thread.join(timeout=5)
     server.server_close()
     archive.restore(root / "offline", refuse=True)
+    archive.restore(root / "expired", refuse=True, earlier=True)
     failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)
     assert failure.returncode != 0 and b"HTTPS " not in failure.stdout
     print("Loopback KMS issue, rewrap, signed historical archive restore and outage refusal passed")

@@ -115,18 +115,29 @@ def transfer(root, standby, file, second, digest, following):
     verify = [*tool, "verify", "--root", archive, "--generation", "2", "--sha256", following]
     assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
 
-    def restore(dest, *, number=2, expected=following, config=standby, fail=True, command=tool, vault=archive):
+    def restore(dest, *, number=2, expected=following, config=standby, fail=True, command=tool, vault=archive, point=None):
         cmd = [*command, "restore", "--root", vault, "--generation", str(number), "--sha256", expected,
                "--dest", dest, "--binary", binary]
+        if point is not None:
+            cmd[len(command)] = "restore-point"
+            cmd.extend(["--point-generation", str(point[0]), "--point-sha256", point[1]])
         settings = dict(os.environ, CUTIE_SECURITY_FILE=str(config))
         result = subprocess.run(cmd, env=settings, capture_output=True, timeout=60)
         if fail:
             assert result.returncode and not result.stdout, result.stdout
         else:
             assert result.returncode == 0, result.stderr
-            assert json.loads(result.stdout) == dict(verified_generations=2, snapshot_sha256=following,
-                                                    restored_bytes=second.stat().st_size)
+            receipt = dict(verified_generations=2, snapshot_sha256=following, restored_bytes=second.stat().st_size)
+            if point is not None:
+                receipt.update(restored_generation=1, restored_sha256=digest, restored_bytes=file.stat().st_size)
+            assert json.loads(result.stdout) == receipt
 
+    historical = root / "historical"
+    for bad in [(1, following), (0, digest), (2, following), (3, digest), (1, "invalid")]:
+        restore(historical, point=bad)
+        assert not historical.exists()
+    restore(historical, number=1, expected=digest, point=(1, digest))
+    assert not historical.exists()
     recovered = root / "recovered"
     restore(recovered, number=1, expected=digest)
     restore(recovered, expected=digest)
@@ -144,7 +155,14 @@ def transfer(root, standby, file, second, digest, following):
     assert invalid()
     restore(recovered)
     assert not recovered.exists()
+    restore(historical, point=(1, digest))
+    assert not historical.exists()
     (root / "hidden").rename(tail)
+    side = tail / "cutie.db-wal"
+    side.touch()
+    restore(historical, point=(1, digest))
+    assert not historical.exists()
+    side.unlink()
     with (first / "cutie.db").open("r+b") as db:
         byte = db.read(1)
         db.seek(0)
@@ -200,6 +218,10 @@ def transfer(root, standby, file, second, digest, following):
     restore(recovered, command=new_tool, vault=rotated)
     assert not recovered.exists()
     marker.unlink()
+    restore(historical, command=new_tool, vault=rotated, point=(1, digest), fail=False)
+    restore(historical, command=new_tool, vault=rotated, point=(1, digest))
+    assert hashlib.sha256((historical / "cutie.db").read_bytes()).hexdigest() == digest
+    print("Pinned historical restore after key rotation, wrong point, missing tip and later sidecar checks passed")
     restore(recovered, command=new_tool, vault=rotated, fail=False)
     restore(recovered)
     assert json.loads(subprocess.check_output(verify, timeout=30))["snapshot_sha256"] == following
@@ -411,6 +433,8 @@ with tempfile.TemporaryDirectory() as folder:
         f.truncate(1024)
     run(root / "short", standby, *restore, fail=True)
     assert not (root / "short" / "cutie.db").exists()
+    assert run(dest, standby, "--check-all")["verified"]
+    dest = root / "historical"
     with (root / "log").open("ab") as log, recovery.server(dest, security=standby.parent, error_log=log) as (s3, _):
         absent(s3, later)
         assert s3.head_object(**obj)["VersionId"] == head["VersionId"]
