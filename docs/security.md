@@ -69,7 +69,7 @@ CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽�
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
-- DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `delete_count`와 `delete_errors`는 요청 항목 수와 실패 수다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
+- DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `delete_count`와 `delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
 - S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256과 접근 키 ID의 SHA256을 포함한다. CopyObject와 UploadPartCopy는 해석 가능한 버킷 형식의 원본에 대해 source_bucket과 source_key_sha256도 기록한다. 키 교체 기간에 같은 사용자의 구 키와 신 키를 지문으로 구분할 수 있다. 비밀 키는 기록하지 않는다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
 
 ### 실제 SDK 연결의 키 교환 확인
@@ -117,9 +117,22 @@ Temurin 25.0.5.1과 AWS SDK for Java 2.61.1의 동기 `S3Client`로 경로 방�
 
 - 길이를 지정하지 않은 입력 32 MiB + 3바이트가 8 MiB 네 개와 3바이트 한 개로 전송됐다. 기본 합성 CRC32를 직접 계산해 PUT과 HEAD 응답에 대조했다.
 - 오래된 ETag로 덮어쓰면 완료 요청이 412로 거부됐다. 원본 ETag와 전체 본문이 유지됐고 같은 키에 별도로 시작한 업로드도 남았다. 비동기 오류 반환과 자동 취소 완료 사이에 시차가 있었다. 시험은 최대 10초간 목록을 재확인하며 이 시간은 SDK의 보장값이 아니다.
-- 올바른 If-Match와 명시적 SHA256으로 길이가 알려진 교체본을 전송했다. 합성 SHA256과 전체 본문을 대조하고 writer의 삭제가 403으로 거부됨을 확인했다. 정상 종료한 SQLCipher 사본을 별도 경로에서 기동해 boto3로 두 버전의 전체 SHA256과 Java에서 전송 전에 기록한 값을 비교했다.
+- 올바른 If-Match와 명시적 SHA256으로 길이가 알려진 교체본을 전송했다. 합성 SHA256과 전체 본문을 대조하고 writer의 단일 삭제와 두 버전을 대상으로 한 일괄 삭제가 모두 403으로 거부됨을 확인했다. 정상 종료한 SQLCipher 사본을 별도 경로에서 기동해 boto3로 두 버전의 전체 SHA256과 Java에서 전송 전에 기록한 값을 비교했다.
 
 JDK 배포판과 업데이트에 따라 지원 그룹이 다를 수 있다. 실제 애플리케이션의 JDK와 인증서 경로에서 `tls_group`을 확인한다. CRT 전송 관리자, 프록시 경유와 구형 JDK 조합은 미검증이다.
+
+### Go와 Java의 일괄 삭제
+
+[Go](../tests/go/batch.go)와 [Java 동기 클라이언트](../tests/java/Hybrid.java)에서 같은 절차로 DeleteObjects를 호출했다. [공통 복원 시험](../tests/batch_hybrid.py)은 두 서버를 각각 격리하고 X25519MLKEM768과 서버가 실제로 검증한 체크섬을 감사 로그에서 대조한다.
+
+| 요청 | Go | Java | 확인한 결과 |
+| --- | --- | --- | --- |
+| 기본값으로 3건 삭제 | CRC32 | CRC32 | 법적 보존 버전과 오래된 ETag는 각각 AccessDenied와 PreconditionFailed, 현재 ETag는 삭제 마커 생성 |
+| Quiet으로 마커 제거와 보존 버전 삭제 요청 | CRC32C | CRC32C | 마커가 제거되고 응답에는 거부된 보존 버전만 표시 |
+| 임시 데이터의 VersionId 지정 | CRC64NVME | SHA256 | 지정한 버전만 영구 삭제 |
+| 보호 버킷 삭제 요청 | 403 | 403 | 관리자 요청 전체 거부 |
+
+각 시험 후 서버를 종료하고 SQLCipher 사본을 복원했다. boto3로 마커가 없고 보존 버전의 ID·본문·법적 보존 상태와 보호 버킷의 본문이 그대로인지 확인했다. Java의 CRC64NVME와 Go의 SHA256 일괄 삭제는 미검증이다.
 
 ### Node.js에서 하이브리드 TLS 점검
 

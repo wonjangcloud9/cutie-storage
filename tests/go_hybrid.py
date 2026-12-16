@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server
 from local_store import binary, start
 from recovery import secret
@@ -59,7 +60,9 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local")
     subprocess.run(["go", "build", "-mod=readonly", "-o", executable, "."],
                    cwd="tests/go", env=env, check=True, timeout=240)
-    with hybrid_server("Go", expected_errors=[400, 412], partial_reads=6) as (endpoint, cert):
+    with hybrid_server("Go", expected_errors=[400, 412, 403], partial_reads=6,
+                       prepare=prepare_batch,
+                       verify=lambda root, events: verify_batch(root, events, "CRC64NVME")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 

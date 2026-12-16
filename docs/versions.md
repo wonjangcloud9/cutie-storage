@@ -207,7 +207,7 @@ if failures:
 
 - 단일 DeleteObject에서는 `IfMatch`, 일괄 삭제에서는 항목별 `ETag`로 현재 본문의 ETag를 지정한다. `*`는 현재 객체가 존재하는지 확인한다. 삭제 마커가 최신이거나 조건이 맞지 않으면 단일 요청은 412, 일괄 요청은 해당 항목에 PreconditionFailed를 반환한다. 같은 본문으로 교체된 버전은 ETag가 같을 수 있다.
 - HTTP 200에서도 `Errors`를 확인한다. Quiet을 켜면 성공 항목이 생략된다. 같은 키를 반복하면 입력 순서대로 처리한다. 저장 오류가 발생하면 전체 트랜잭션을 되돌린다. 응답이 유실되면 버전과 마커를 먼저 대조한다. 조건 없는 요청을 반복하면 마커가 추가될 수 있다.
-- XML 본문은 최대 8 MiB다. Content-MD5 또는 SDK가 전송한 CRC32·SHA256 헤더를 검증한다. 체크섬 누락이나 불일치, 1,000건 초과, Size나 LastModifiedTime 조건, VersionId와 ETag 동시 지정은 작업 시작 전에 요청 전체를 거부한다. MFA Delete와 트레일러 방식의 일괄 삭제는 지원하지 않는다.
+- XML 본문은 최대 8 MiB다. Content-MD5 또는 SDK가 전송한 CRC32, CRC32C, CRC64NVME, SHA256 중 하나를 검증한다. MD5와 SDK 체크섬을 함께 보내면 둘 다 일치해야 한다. 선언한 알고리즘과 실제 체크섬 헤더가 다르면 BadDigest, SDK 체크섬이 여러 개면 InvalidRequest를 반환한다. 이 범위는 DeleteObjects의 XML 본문에만 적용한다. 체크섬 누락이나 불일치, 1,000건 초과, Size나 LastModifiedTime 조건, VersionId와 ETag 동시 지정은 작업 시작 전에 요청 전체를 거부한다. MFA Delete와 트레일러 방식의 일괄 삭제는 지원하지 않는다.
 
 ## 삭제 복구
 

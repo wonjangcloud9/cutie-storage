@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server
 from recovery import secret, server
 
@@ -51,6 +52,7 @@ def check_writer(root, events):
     assert counts["CompleteMultipartUpload", 412] == 1, counts
     assert counts["AbortMultipartUpload", 204] == 2, counts
     assert counts["DeleteObject", 403] == 1, counts
+    assert counts["DeleteObjects", 403] == 1, counts
 
     # Check the stopped SQLCipher copy with a second SDK and admin credentials.
     expected = [line.split() for line in (root / "digests").read_text().splitlines()]
@@ -80,8 +82,9 @@ with tempfile.TemporaryDirectory() as directory:
         env.pop(name, None)
     writer_secret = secrets.token_hex(32)
     for name, credential, options in [
-        ("Hybrid", secret, dict(expected_errors=[400])),
-        ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403], partial_reads=10,
+        ("Hybrid", secret, dict(expected_errors=[400, 403], prepare=prepare_batch,
+                                verify=lambda root, events: verify_batch(root, events, "SHA256"))),
+        ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),
     ]:
         with hybrid_server("Java " + name, **options) as (endpoint, cert):

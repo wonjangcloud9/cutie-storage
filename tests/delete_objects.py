@@ -35,17 +35,31 @@ with tempfile.TemporaryDirectory() as root, server(root) as (s3, _):
     reject("NotImplemented", s3, Bucket=bucket, Delete={"Objects": [{"Key": key}, {"Key": "x", "Size": 1}]})
 
     def set_digest(request, **kwargs):
+        if mode == "bad-md5":
+            request.headers["Content-MD5"] = "AAAAAAAAAAAAAAAAAAAAAA=="
+            return
+        if mode == "mismatch":
+            if "x-amz-sdk-checksum-algorithm" in request.headers:
+                del request.headers["x-amz-sdk-checksum-algorithm"]
+            request.headers["x-amz-sdk-checksum-algorithm"] = "SHA256"
+            return
         for header in list(request.headers):
             if header.lower() in ("x-amz-checksum-crc32", "x-amz-sdk-checksum-algorithm"):
                 del request.headers[header]
         if mode == "md5":
             request.headers["Content-MD5"] = base64.b64encode(hashlib.md5(request.body).digest()).decode()
-        elif mode == "bad":
+        elif mode.startswith("bad-"):
+            name = mode[4:]
+            request.headers["x-amz-checksum-" + name] = "AAAAAAAAAAA=" if name == "crc64nvme" else "AAAAAA=="
+        elif mode == "multiple":
+            request.headers["x-amz-checksum-crc32c"] = "AAAAAA=="
             request.headers["x-amz-checksum-crc32"] = "AAAAAA=="
 
     event = "before-sign.s3.DeleteObjects"
     s3.meta.events.register(event, set_digest)
-    for mode, code in [("missing", "InvalidRequest"), ("bad", "BadDigest")]:
+    for mode, code in [("missing", "InvalidRequest"), ("bad-crc32", "BadDigest"),
+                       ("bad-crc32c", "BadDigest"), ("bad-crc64nvme", "BadDigest"),
+                       ("multiple", "InvalidRequest"), ("mismatch", "BadDigest"), ("bad-md5", "BadDigest")]:
         reject(code, s3, **request)
     assert s3.get_object(Bucket=bucket, Key=key)["Body"].read() == b"keep"
     mode = "md5"

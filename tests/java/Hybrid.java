@@ -17,6 +17,43 @@ class Hybrid {
         if (!value) throw new AssertionError(what);
     }
 
+    static void checkBatch(S3Client s3) {
+        var bucket = "batch-hybrid";
+        var key = "결산 + <&>";
+        var held = s3.headObject(b -> b.bucket(bucket).key(key));
+        var remove = s3.headObject(b -> b.bucket(bucket).key("remove"));
+        var locked = ObjectIdentifier.builder().key(key).versionId(held.versionId()).build();
+        var stale = ObjectIdentifier.builder().key("remove").eTag("stale").build();
+        var current = ObjectIdentifier.builder().key(key).eTag(held.eTag()).build();
+        var mixed = s3.deleteObjects(b -> b.bucket(bucket).delete(d -> d.objects(locked, stale, current)));
+        require(mixed.errors().size() == 2 && mixed.deleted().size() == 1, "mixed batch");
+        require("AccessDenied".equals(mixed.errors().get(0).code())
+                && held.versionId().equals(mixed.errors().get(0).versionId()), "held version");
+        require("PreconditionFailed".equals(mixed.errors().get(1).code()), "stale ETag");
+        var marker = mixed.deleted().get(0);
+        require(key.equals(marker.key()) && marker.deleteMarker() && marker.deleteMarkerVersionId() != null,
+                "delete marker");
+
+        var undo = ObjectIdentifier.builder().key(key).versionId(marker.deleteMarkerVersionId()).build();
+        var quiet = s3.deleteObjects(b -> b.bucket(bucket).checksumAlgorithm(ChecksumAlgorithm.CRC32_C)
+                .delete(d -> d.quiet(true).objects(undo, locked)));
+        require(quiet.deleted().isEmpty() && quiet.errors().size() == 1
+                && "AccessDenied".equals(quiet.errors().get(0).code()), "quiet batch");
+        var temporary = ObjectIdentifier.builder().key("remove").versionId(remove.versionId()).build();
+        var result = s3.deleteObjects(b -> b.bucket(bucket).checksumAlgorithm(ChecksumAlgorithm.SHA256)
+                .delete(d -> d.objects(temporary)));
+        require(result.errors().isEmpty() && result.deleted().size() == 1
+                && remove.versionId().equals(result.deleted().get(0).versionId()), "permanent delete");
+        try {
+            var keep = ObjectIdentifier.builder().key("keep").build();
+            s3.deleteObjects(b -> b.bucket("protected").delete(d -> d.objects(keep)));
+            throw new AssertionError("protected bucket deletion succeeded");
+        } catch (S3Exception error) {
+            require(error.statusCode() == 403 && "AccessDenied".equals(error.awsErrorDetails().errorCode()),
+                    "protected bucket");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var input = new BufferedReader(new InputStreamReader(System.in));
         var credentials = AwsBasicCredentials.create("test", input.readLine());
@@ -72,6 +109,7 @@ class Hybrid {
             require(Arrays.equals(tail.asByteArray(), new byte[]{1, 2, 3}), "range mismatch");
             s3.deleteObject(b -> b.bucket(bucket).key(key));
             s3.deleteBucket(b -> b.bucket(bucket));
+            checkBatch(s3);
         }
     }
 }

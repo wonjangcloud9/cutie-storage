@@ -192,4 +192,5 @@ func main() {
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 	managed(ctx, client, bucket, append(data, tail...))
 	must(client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}))
+	checkBatch(ctx, client)
 }

@@ -112,6 +112,14 @@ class AsyncHybrid {
             } catch (CompletionException e) {
                 require(e.getCause() instanceof S3Exception ex && ex.statusCode() == 403, "expected 403: " + e.getCause());
             }
+            try {
+                var prior = ObjectIdentifier.builder().key(key).versionId(put.versionId()).build();
+                var current = ObjectIdentifier.builder().key(key).build();
+                s3.deleteObjects(b -> b.bucket(bucket).delete(d -> d.objects(prior, current))).join();
+                throw new AssertionError("writer batch deletion accepted");
+            } catch (CompletionException e) {
+                require(e.getCause() instanceof S3Exception ex && ex.statusCode() == 403, "expected 403: " + e.getCause());
+            }
             require(update.eTag().equals(s3.headObject(b -> b.bucket(bucket).key(key)).join().eTag()), "delete changed ETag");
             Files.writeString(Path.of(args[1]), put.versionId() + " " + before + "\n" + update.versionId() + " " + after);
         }

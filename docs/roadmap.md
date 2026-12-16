@@ -712,3 +712,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [boto3 시험](../tests/delete_objects.py)에서 1,000건 성공, 1,001건 거부와 잘못된 체크섬·누락 거부를 확인했다. 하이브리드 TLS에서 writer, 보호 버킷, 소유자 불일치 요청은 각각 403이었다. 5건 중 보존 대상 3건을 거부했고 GOVERNANCE 우회 후에도 법적 보존과 COMPLIANCE가 유지됐다. 암호화 사본 복원 후 마커 제거 결과와 두 버전의 보존 상태를 확인했다.
 - [복구 시험](../tests/recovery.py)에서 첫 영구 삭제 후 프로세스를 종료하거나 후속 마커 생성 중 SQLite 페이지 한도에 도달해도 두 버전 모두 남았다. 재시도와 DB 무결성 검사도 통과했다. [JavaScript](../tests/js/sdk.test.mjs)에서는 부분 실패와 Quiet 응답을 확인했다. [직접 호출 수](s3.md)는 Python과 JavaScript 각각 27개다. Java와 Go는 기존 회귀만 확인했고 일괄 삭제는 미검증이다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 일괄 삭제(2.6)를 완료했다. 다음은 Go·Java의 하이브리드 TLS 일괄 삭제 및 체크섬 호환성 R 3 × I 2 × C 80% ÷ E 2 = 2.4, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치이며 외부 장비와 계정을 이용한 검증은 남아 있다.
+
+## 2026-12-16 · 보안 34차 검증
+
+[AWS DeleteObjects 체크섬](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html), [SDK 데이터 무결성 설정](https://docs.aws.amazon.com/sdkref/latest/guide/feature-dataintegrity.html), [Java SDK #5805](https://github.com/aws/aws-sdk-java-v2/issues/5805)(2025-01-16)의 기본 체크섬 변경 사례와 [Go S3 v1.119.1의 필수 체크섬 처리](https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.119.1/service/s3/api_op_DeleteObjects.go#L456-L461)를 확인했다.
+
+- 변경 전 임시 DB에서 SDK 선언은 SHA256이고 실제 XML 체크섬은 올바른 CRC32인 요청이 수락됐다. 선언과 실제 헤더가 다르면 삭제 전에 BadDigest로 거부하도록 수정했다. [회귀 시험](../tests/delete_objects.py)은 체크섬 누락·중복·오류 및 선언 불일치 7가지 요청을 거부한 뒤 원본 본문을 확인한다.
+- 기존 s3s 라이브러리로 일괄 삭제 XML의 CRC32C와 CRC64NVME를 검증하고 응답 감사 이벤트에 알고리즘을 기록한다. 객체 업로드와 다운로드의 체크섬 지원 범위는 그대로다.
+- [Go와 Java 시험](security.md#go와-java의-일괄-삭제)에서 두 SDK 기본값은 CRC32였다. 각각 3건 중 2건 거부, CRC32C Quiet 요청 2건 중 1건 거부, Go CRC64NVME와 Java SHA256 버전 삭제 성공, 보호 버킷 403을 확인했다. 하이브리드 TLS 전용 서버의 Go 기본 시험 36건, Java 동기 시험 20건의 감사 이벤트를 대조했다. Java 비동기 writer의 일괄 삭제도 403이었고 암호화 사본 복원 후 이전 버전과 현재 버전의 SHA256이 일치했다. [직접 호출 목록](s3.md)은 Java와 Go 각각 12개로 늘었다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 Go·Java 일괄 삭제(2.4)를 완료했다. 다음은 PutObject와 UploadPart의 SDK 체크섬 선언·본문·트레일러 일치 검증 R 4 × I 3 × C 75% ÷ E 3 = 3.0, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치다. 외부 장비와 고객 환경은 미검증이다.

@@ -134,8 +134,9 @@ impl Context {
         }
     }
 
-    pub fn batch(&self, count: usize, failed: usize) {
+    pub fn batch(&self, count: usize, failed: usize, algorithm: &str) {
         let mut request = self.request.borrow_mut();
+        request["delete_checksum"] = algorithm.into();
         request["delete_count"] = count.into();
         request["delete_errors"] = failed.into();
     }
