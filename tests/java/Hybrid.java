@@ -1,0 +1,77 @@
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.URI;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Base64;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.*;
+
+class Hybrid {
+    static void require(boolean value, String what) {
+        if (!value) throw new AssertionError(what);
+    }
+
+    public static void main(String[] args) throws Exception {
+        var input = new BufferedReader(new InputStreamReader(System.in));
+        var credentials = AwsBasicCredentials.create("test", input.readLine());
+        var bucket = "java-hybrid";
+        var key = "archive + 1.bin";
+        var data = new byte[32 * 1024 * 1024];
+        new SecureRandom().nextBytes(data);
+        try (var s3 = S3Client.builder().endpointOverride(URI.create(args[0]))
+                .forcePathStyle(true).region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
+            s3.createBucket(b -> b.bucket(bucket));
+            var put = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromBytes(data));
+            require(put.checksumCRC32() != null, "missing default CRC32");
+            var get = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+            require(put.checksumCRC32().equals(get.response().checksumCRC32()), "CRC32 mismatch");
+            require(Arrays.equals(data, get.asByteArray()), "GET mismatch");
+            try {
+                s3.putObject(b -> b.bucket(bucket).key(key).checksumCRC32("AAAAAA=="),
+                        RequestBody.fromString("must not replace"));
+                throw new AssertionError("invalid checksum accepted");
+            } catch (S3Exception error) {
+                require("BadDigest".equals(error.awsErrorDetails().errorCode()), "expected BadDigest");
+            }
+            require(put.eTag().equals(s3.headObject(b -> b.bucket(bucket).key(key)).eTag()), "overwrite");
+            require(Arrays.equals(data, s3.getObjectAsBytes(b -> b.bucket(bucket).key(key)).asByteArray()),
+                    "bad checksum replaced the body");
+            var upload = s3.createMultipartUpload(b -> b.bucket(bucket).key(key)
+                    .checksumAlgorithm(ChecksumAlgorithm.SHA256));
+            var parts = new CompletedPart[2];
+            var composite = MessageDigest.getInstance("SHA-256");
+            for (int i = 0; i < parts.length; i++) {
+                int number = i + 1;
+                var block = i == 0 ? data : new byte[]{1, 2, 3};
+                var part = s3.uploadPart(b -> b.bucket(bucket).key(key).uploadId(upload.uploadId())
+                        .partNumber(number).checksumAlgorithm(ChecksumAlgorithm.SHA256), RequestBody.fromBytes(block));
+                var digest = MessageDigest.getInstance("SHA-256").digest(block);
+                composite.update(digest);
+                var hash = Base64.getEncoder().encodeToString(digest);
+                require(hash.equals(part.checksumSHA256()), "part SHA256 mismatch");
+                parts[i] = CompletedPart.builder().partNumber(number).eTag(part.eTag()).checksumSHA256(hash).build();
+            }
+            s3.completeMultipartUpload(b -> b.bucket(bucket).key(key).uploadId(upload.uploadId())
+                    .multipartUpload(m -> m.parts(parts)));
+            var full = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+            var expected = Base64.getEncoder().encodeToString(composite.digest()) + "-2";
+            require(expected.equals(full.response().checksumSHA256()), "composite SHA256 mismatch");
+            var joined = full.asByteArray();
+            require(joined.length == data.length + 3 && Arrays.equals(data, 0, data.length, joined, 0, data.length),
+                    "multipart body mismatch");
+            require(Arrays.equals(joined, data.length, joined.length, new byte[]{1, 2, 3}, 0, 3),
+                    "multipart suffix mismatch");
+            var tail = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3"));
+            require(Arrays.equals(tail.asByteArray(), new byte[]{1, 2, 3}), "range mismatch");
+            s3.deleteObject(b -> b.bucket(bucket).key(key));
+            s3.deleteBucket(b -> b.bucket(bucket));
+        }
+    }
+}

@@ -15,6 +15,16 @@ npm --prefix tests/js ci --ignore-scripts
 
 스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
 
+## Java SDK 하이브리드 TLS 검사
+
+SDK CI에서 릴리스 빌드 후 별도 단계로 실행합니다. 로컬에서는 X25519MLKEM768을 지원하는 JDK(검증 환경은 Temurin 25.0.5.1)와 Maven 3.9를 준비하고 `JAVA_HOME`, `java`, `keytool`이 같은 JDK를 가리키는지 확인하세요.
+
+```sh
+.venv/bin/python tests/java_hybrid.py
+```
+
+처음에는 [테스트 의존성](tests/java/pom.xml)과 Maven 플러그인을 받습니다. 같은 Maven 캐시로 다시 실행할 때는 `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py`로 오프라인 확인이 가능합니다. 테스트 전용 인증서와 신뢰 저장소는 임시 디렉터리에 생성합니다. 서버 배포에는 JDK와 Maven이 필요하지 않습니다.
+
 ## 멀티파트 장애 복구 검사
 
 릴리스 빌드 후 `.venv/bin/python tests/recovery.py`로 별도 실행할 수 있습니다. `./tools/check.sh`에도 포함돼 있습니다. `cargo test`에서 ignored로 표시되는 `recovery::server`는 이 스크립트만 호출하는 테스트 서버입니다. 장애 주입 코드는 `cfg(test)`에만 포함됩니다.
