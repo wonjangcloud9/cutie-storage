@@ -67,6 +67,26 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
 - S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256과 접근 키 ID의 SHA256을 포함한다. 키 교체 기간에 같은 사용자의 구 키와 신 키를 지문으로 구분할 수 있다. 비밀 키는 기록하지 않는다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
 
+### Node.js에서 하이브리드 TLS 점검
+
+애플리케이션 호스트에서 실제 서비스 주소와 신뢰할 CA 인증서 파일을 사용한다. [점검 도구](../tools/check_tls.mjs)는 Node.js 내장 모듈로 TLS 1.3 연결과 인증서 체인 및 호스트 이름을 검사한다. S3 키나 HTTP 요청 없이 실행할 수 있다.
+
+```sh
+node tools/check_tls.mjs https://storage.example:9000 ./ca.pem
+node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --hybrid
+node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
+```
+
+| 요청 | 일반 허용 모드 | 하이브리드 전용 모드 |
+| --- | --- | --- |
+| 기본 그룹 | 성공 | 하이브리드 그룹을 제공하는 런타임에서 성공 |
+| --hybrid (X25519MLKEM768만) | 지원 런타임에서 성공 | 지원 런타임에서 성공 |
+| --classical (X25519만) | 성공 | 핸드셰이크 거부 |
+
+- 성공은 종료 코드 0과 JSON의 `ok: true`로 확인한다. `requested`는 클라이언트 설정이다. `auto` 성공만으로 협상 그룹을 확정할 수 없다. 강제 그룹 선택과 실제 SDK 전송을 함께 확인한다.
+- 실패 시 종료 코드 1과 `error`를 확인한다. CA 오류, 이름 불일치, 시간 초과(8초), 런타임 그룹 설정 오류는 서버의 일반 키 교환 차단을 입증하지 않는다. 전용 모드에서는 같은 경로로 하이브리드 성공과 X25519 거부를 함께 확인한다.
+- TLS 종료 프록시가 있으면 이 결과는 프록시까지의 연결에 해당한다. 백엔드 구간도 별도로 확인한다. [OpenSSL 운영 참고](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)에 따라 큰 ClientHello를 처리하지 못하는 방화벽 구간도 점검한다.
+
 ### 별도 감사 수집기 사용
 
 기본 동작은 표준 오류에 JSON을 출력하는 것이다. Unix 호스트에서 보안 프로필에 다음 필드를 추가하면 별도 수집기로도 전송한다.

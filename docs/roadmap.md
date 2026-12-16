@@ -559,3 +559,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - macOS에서 32 MiB 한 객체의 이력 복사 직후 커밋 직전에 시험 서버를 종료했다. 재기동 후 본문, 메타데이터, ETag, SHA256 및 미활성 상태를 확인했다. 재시도와 덮어쓰기 후에도 null 버전을 읽었다. 로컬 전체 시험 한 회의 [관측 최대 할당량 증가](versions.md#전환-중-공간이-소진된-경우)는 SQLite 67,469,312바이트(72회), SQLCipher 84,885,504바이트(140회)였다. 예상량은 각각 88,081,230바이트였다. 표본과 파일시스템에 따라 달라지며 256 MiB 멀티파트 완성본과 다수 객체의 동시 전환은 별도 검증이 필요하다.
 - [격리 볼륨 시험](../tests/filesystem_full.py)에서 64 MiB HFS+ 이미지에 10 MiB 객체를 넣고 공간 검사 직후 외부 할당을 모사했다. 두 저장 모드에서 WAL 쓰기 도중 여유 공간 0, HTTP 500 및 SQLITE_FULL을 확인했다. 원본을 읽고 강제 종료한 뒤 공간을 확보해 재기동, 전환 재시도, 단일 null 버전 검증을 통과했다.
 - 분기 평가팀 10곳을 가정한 RICE 추정으로 전환 실패 복구(4.5)를 완료했다. 새로 확인한 SDK별 전송 경계 위험을 반영해 JavaScript SDK HTTPS 및 하이브리드 TLS 경계 검증 R 5 × I 2 × C 75% ÷ E 1.5 = 5.0, 감사 저널 순환 경계 대조 4 × 2 × 60% ÷ 2 = 2.4, 실제 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25로 갱신했다. 팀 수와 확신도는 시장 실측치가 아니다.
+
+## 2026-12-16 · 보안 16차 검증
+
+[AWS S3 체크섬 전송 규격](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html), [JavaScript SDK 청크 이슈 #7509](https://github.com/aws/aws-sdk-js-v3/issues/7509)(2025-11-19), [SDK 스트림 버퍼 설정](https://github.com/aws/aws-sdk-js-v3/blob/main/supplemental-docs/CLIENTS.md), [OpenSSL 3.5 키 교환 그룹](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/)을 검토했다. 마지막 청크를 제외한 AWS의 최소 크기 8 KiB를 시험 입력으로 선택했다.
+
+- [현장 TLS 점검 도구](security.md#nodejs에서-하이브리드-tls-점검)를 오프라인 묶음에 추가했다. 로컬 Node.js 22.24.0 / OpenSSL 3.5.10에서 기본 그룹과 X25519MLKEM768 단독 연결은 두 서버 모드 모두 통과했다. X25519 단독 연결은 전용 모드에서만 거부됐다. 신뢰하지 않는 CA는 양쪽에서 실패했다.
+- [JavaScript SDK 3.1190.0 시험](../tests/js/hybrid.mjs)에서 8 KiB 입력 4,096개로 32 MiB를 전송했다. 일반 허용과 하이브리드 전용 TLS에서 각각 SHA256 PutObject, 전체 GET 해시, UploadPart를 확인했다. 1바이트 초과 요청은 EntityTooLarge로 거부되고 기존 본문과 파트의 ETag 및 길이가 유지됐다. 기존에는 하이브리드 조회 중 연결 오류도 시험을 통과할 수 있었다. CI는 하이브리드 전송 성공을 요구한다.
+- boto3 전용 모드 GetBucketVersioning은 로컬에서 통과했다. 같은 모드의 boto3 대형 전송, Java 및 Go SDK, 실제 프록시·방화벽과 인증서 교체는 미검증이다. 시험은 임시 인증서와 SQLCipher DB를 사용했다.
+- 분기 평가팀 10곳을 가정한 RICE에서 JavaScript 경계 검증(5.0)을 완료했다. 다음은 감사 저널 순환 경계 대조 R 4 × I 2 × C 60% ÷ E 2 = 2.4, 실제 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, boto3 전용 모드 대형 전송 3 × 2 × 70% ÷ 2 = 2.1이다. 시장 도달과 노력은 추정치다.

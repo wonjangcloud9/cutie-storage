@@ -222,6 +222,41 @@ with tempfile.TemporaryDirectory() as folder:
         denied(sdk(url, "reader", old).get_object, **obj)
         rotated = sdk(url, "reader", (root / "reader").read_text())
         assert rotated.get_object(**obj)["Body"].read() == payload
+    def js_boundary(url):
+        def probe(*flags, ca=cert):
+            run = subprocess.run(["node", "tools/check_tls.mjs", url, ca, *flags],
+                                 capture_output=True, text=True, timeout=12)
+            report = json.loads(run.stdout)
+            assert run.returncode == (0 if report["ok"] else 1), report
+            return report
+
+        strict = profile["hybrid_only"]
+        classical = probe("--classical")
+        assert classical["ok"] == (not strict), classical
+        if strict:
+            error = classical["error"]
+            assert error.endswith("ALERT_HANDSHAKE_FAILURE") or error in ("EPROTO", "ECONNRESET"), classical
+        hybrid = probe("--hybrid")
+        if hybrid.get("error") == "ERR_CRYPTO_OPERATION_FAILED" and not os.getenv("CI"):
+            print("Node cannot configure X25519MLKEM768", hybrid)
+            if strict:
+                return
+        else:
+            assert hybrid["ok"] and hybrid["protocol"] == "TLSv1.3", hybrid
+        assert probe()["ok"]
+        untrusted = probe(ca=wrong_ca)
+        assert not untrusted["ok"] and untrusted["error"] in (
+            "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+            "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "CERT_SIGNATURE_FAILURE"), untrusted
+        subprocess.run(["node", "tests/js/hybrid.mjs"], check=True, timeout=90, text=True,
+                       env=dict(os.environ, NODE_EXTRA_CA_CERTS=str(cert)),
+                       input=json.dumps(dict(endpoint=url, secretAccessKey=admin,
+                                             hybridOnly=profile["hybrid_only"])))
+
+    wrong_ca = root / "wrong-ca"
+    test_certificate(wrong_ca, root / "wrong-private")
+    with secure() as url:
+        js_boundary(url)
     profile["hybrid_only"] = True
     with secure() as url:
         def handshake(group):
@@ -235,9 +270,7 @@ with tempfile.TemporaryDirectory() as folder:
             print("Hybrid-only Python S3 SDK request passed")
         except (SSLError, ConnectionClosedError):
             print("Hybrid-only TLS unavailable to this Python runtime", ssl.OPENSSL_VERSION)
-        subprocess.run(["node", "tests/js/hybrid.mjs"], check=True, timeout=30, text=True,
-                       env=dict(os.environ, NODE_EXTRA_CA_CERTS=str(cert)),
-                       input=json.dumps(dict(endpoint=url, secretAccessKey=admin)))
+        js_boundary(url)
         groups = subprocess.run(["openssl", "list", "-tls-groups"], capture_output=True)
         if b"x25519mlkem768" in groups.stdout.lower():
             pq = handshake("X25519MLKEM768")
