@@ -884,7 +884,16 @@ impl S3 for Store {
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
-        let (i, data, etag) = checked_body(r).await?;
+        let (mut i, data, etag) = checked_body(r).await?;
+        // A server-generated digest protects subsequent reads and copies. It
+        // cannot validate what the sender intended to transmit.
+        if i.checksum_crc32.is_none()
+            && i.checksum_crc32c.is_none()
+            && i.checksum_crc64nvme.is_none()
+            && i.checksum_sha256.is_none()
+        {
+            i.checksum_crc64nvme = Some(crc::nvme(&data));
+        }
         self.run(move |db| {
             // Reserve the write lock before checking the prior state.
             let tx = db
@@ -911,13 +920,11 @@ impl S3 for Store {
                 i.checksum_crc32c.as_deref(),
                 i.checksum_crc64nvme.as_deref(),
             )?;
-            if crc.is_some() || i.checksum_sha256.is_some() {
-                tx.execute(
-                    "INSERT INTO object_checksums(bucket,key,crc32,sha256) VALUES(?,?,?,?)",
-                    params![i.bucket, i.key, crc, i.checksum_sha256],
-                )
-                .map_err(write_error)?;
-            }
+            tx.execute(
+                "INSERT INTO object_checksums(bucket,key,crc32,sha256) VALUES(?,?,?,?)",
+                params![i.bucket, i.key, crc, i.checksum_sha256],
+            )
+            .map_err(write_error)?;
             let lock = versions::Lock::headers(
                 i.object_lock_mode,
                 i.object_lock_retain_until_date,
@@ -936,9 +943,7 @@ impl S3 for Store {
             Ok(S3Response::new(PutObjectOutput {
                 version_id,
                 e_tag: Some(ETag::Strong(etag)),
-                checksum_type: crc
-                    .as_ref()
-                    .map(|_| ChecksumType::from_static("FULL_OBJECT")),
+                checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
                 checksum_crc64nvme: i.checksum_crc64nvme,
                 checksum_crc32c: i.checksum_crc32c,
                 checksum_crc32: i.checksum_crc32,

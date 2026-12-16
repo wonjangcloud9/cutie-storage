@@ -40,6 +40,12 @@ with tempfile.TemporaryDirectory() as folder:
                 private_key=str(root/"private"), db_key_file=str(root/"key"), protected_buckets=[],
                 users=[], hybrid_only=True)))
             env["AWS_CA_BUNDLE"] = str(root/"cert")
+            if os.getenv("CUTIE_TLS_DIAGNOSTICS") == "1":
+                def show_tls_totals():
+                    for line in (root / "audit").read_text().splitlines():
+                        if line.startswith("TLS handshake failures "):
+                            print(line, flush=True)
+                stack.callback(show_tls_totals)
             log = stack.enter_context((root/"audit").open("wb"))
             s3, _ = stack.enter_context(server(root/"db", security=root, error_log=log))
         else:

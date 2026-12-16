@@ -98,9 +98,22 @@ CORS 도입 이전 DB를 열면 정책 테이블을 추가한다. 기존 버킷�
 
 2026-12-17 macOS ARM64의 AWS CLI 2.44.1로 시험했다. 기본 체크섬을 그대로 사용한 루프백 HTTP에서 업로드, 다운로드, 단일 및 분할 복사, 목록, 태그, 알림, 접근 로그와 일괄 삭제가 통과했다. 40 MiB 분할 복사에서 Cache-Control과 Content-Disposition이 유지됐다.
 
-하이브리드 전용 TLS에서는 자동 전송 클라이언트가 `s3 sync`에서 협상에 실패했다. AWS CLI 프로필의 `s3` 아래에 `preferred_transfer_client = classic`만 설정하자 같은 시험이 통과했다. 인증서 검증을 유지했고 업로드한 40 MiB 객체에서 CRC64NVME와 FULL_OBJECT를 확인했다. [시험 스크립트](../tests/cli_attachments.py)는 임시 프로필을 사용한다. Linux와 Windows의 같은 CLI 조합 및 자동 선택 시 협상 실패 원인은 미검증이다.
+하이브리드 전용 TLS에서는 자동 전송 클라이언트가 `s3 sync`에서 협상에 실패했다. AWS CLI 프로필의 `s3` 아래에 `preferred_transfer_client = classic`만 설정하자 같은 시험이 통과했다. 인증서 검증을 유지했고 업로드한 40 MiB 객체에서 CRC64NVME와 FULL_OBJECT를 확인했다. [시험 스크립트](../tests/cli_attachments.py)는 임시 프로필을 사용한다. [TLS 진단](security.md#tls-연결-실패-진단)에서 자동 선택 시 버전 협상 오류가 6회였고 classic은 모든 오류가 0회였다. 이 결과는 시험한 macOS 빌드에 한정한다. Windows는 미검증이다.
+
+### 오프라인 Linux CLI 시험
+
+서버와 [공식 AWS CLI 이미지](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-docker.html)를 미리 반입한다. Linux Docker와 호스트의 OpenSSL이 필요하다. [시험](../tests/offline_cli.py)은 새 볼륨에 임시 키를 생성하고 외부 연결이 없는 서버 네트워크의 루프백만 공유한다. CLI에는 공개 인증서와 시험 파일만 마운트한다. 호스트 포트를 열거나 기존 자격 증명 파일을 읽지 않는다.
+
+```sh
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic
+```
+
+Linux ARM64의 CLI 2.44.1 컨테이너에서 자동 선택과 classic 모두 하이브리드 전용 TLS로 통과했다. 9바이트와 17 MiB 파일 동기화, 17 MiB 분할 복사, 다운로드 후 본문 및 CRC64NVME 대조를 포함한다. 자동 선택 결과는 호스트에 따라 달라질 수 있어 특정 전송 엔진이 선택됐다고 가정하지 않는다.
 
 ## 체크섬 형식과 업그레이드
+
+- 단일 PUT에 SDK 체크섬이 없거나 복사할 원본에 체크섬이 없고 별도 알고리즘을 지정하지 않으면 CRC64NVME를 계산한다. 멀티파트에서 알고리즘을 지정하지 않고 모든 선택 파트에 체크섬이 없으면 완료할 때 파트별 CRC64NVME와 전체 CRC64NVME를 함께 계산한다. 일부 파트에만 클라이언트 체크섬이 있는 경우 개별 값을 유지하며 새 전체 체크섬은 생성하지 않는다. 서버가 단독으로 계산한 값은 전송 전 원본과의 일치를 증명하지 않는다.
 
 - [전체 CRC64 시험](../tests/crc64.py)은 독립적으로 계산한 기준값을 단일 업로드, 두 파트 조립, 과거 버전, 복사, 키 교체, 복원 뒤 미완료 세션 재개와 대조한다. [CRC32·CRC32C 시험](../tests/crc_modes.py)은 전체 바이트와 파트별 원시 체크섬을 이어 붙인 입력을 구분하고, 완료 실패 후 이전 객체 유지 및 주석 복사를 검사한다. CRC는 우발적 손상을 검사한다. 신뢰할 수 있는 원본 SHA256과 별도 백업을 보관한다.
 - 전환 전에 쓰기를 중단하고 종료한 DB와 보안 설정 및 키를 별도로 백업한다. 복제본에서 새 바이너리로 `--check-all`을 실행하고 기존 보존 버전과 미완료 세션을 대조한다. `CUTIE_PRE_CRC64_BIN=/path/to/old .venv/bin/python tests/crc64.py`로 임시 DB를 사용한 전환 시험을 재현할 수 있다. f55bdb7의 CRC32 보존 버전과 SHA256 미완료 세션을 확인했다.

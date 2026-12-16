@@ -571,13 +571,6 @@ pub(super) async fn complete_multipart_upload(
             let algorithm = mode.map(Mode::algorithm);
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
-            let kind = mode.map(Mode::kind);
-            if i.checksum_type
-                .as_ref()
-                .is_some_and(|t| Some(t) != kind.as_ref())
-            {
-                return Err(s3_error!(InvalidRequest));
-            }
             let mut total = 0i64;
             let mut previous = 0;
             let count = parts.len();
@@ -638,6 +631,21 @@ pub(super) async fn complete_multipart_upload(
                 layout.push((number, total, size, crc, sha, part_row));
                 total += size;
             }
+            // Clients such as the CLI can use UploadPartCopy without a checksum
+            // declaration. Preserve their original numbering and generate a full
+            // checksum only when no client part digests would be displaced.
+            let generate = mode.is_none()
+                && layout
+                    .iter()
+                    .all(|(_, _, _, crc, sha, _)| crc.is_none() && sha.is_none());
+            let mode = if generate { Some(Mode::Nvme) } else { mode };
+            let kind = mode.map(Mode::kind);
+            if i.checksum_type
+                .as_ref()
+                .is_some_and(|t| Some(t) != kind.as_ref())
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
             if total > MAX_OBJECT {
                 return Err(s3_error!(EntityTooLarge));
             }
@@ -668,12 +676,16 @@ pub(super) async fn complete_multipart_upload(
                 // Recheck staged bytes against the stored digests even when the
                 // completion request supplies only ETags. Roll back on any mismatch.
                 let mut buf = vec![0; 256 * 1024];
-                for (part, (_, _, size, crc, sha, part_row)) in parts.into_iter().zip(&layout) {
+                for (part, (_, _, size, crc, sha, part_row)) in parts.into_iter().zip(&mut layout) {
                     let input = tx
                         .blob_open("main", "upload_parts", "data", *part_row, true)
                         .map_err(internal)?;
                     let mut md5 = Md5::new();
-                    let mut crc_hash = crc.as_ref().and_then(|c| crc::Stream::new(c.algorithm()));
+                    let mut crc_hash = if generate {
+                        crc::Stream::new("CRC64NVME")
+                    } else {
+                        crc.as_ref().and_then(|c| crc::Stream::new(c.algorithm()))
+                    };
                     let mut sha_hash = sha2::Sha256::new();
                     let mut pos = 0;
                     while pos < *size as usize {
@@ -696,8 +708,13 @@ pub(super) async fn complete_multipart_upload(
                     }
                     let md5 = md5.finalize();
                     let sha_bytes = sha_hash.finalize();
+                    let computed = crc_hash.map(crc::Stream::finish);
+                    if generate {
+                        *crc = computed;
+                    } else if computed != *crc {
+                        return Err(s3_error!(BadDigest));
+                    }
                     if part.e_tag != Some(ETag::Strong(format!("{md5:x}")))
-                        || crc_hash.map(crc::Stream::finish).as_ref() != crc.as_ref()
                         || sha
                             .as_ref()
                             .is_some_and(|s| *s != STANDARD.encode(sha_bytes))
@@ -762,7 +779,7 @@ pub(super) async fn complete_multipart_upload(
                 return Err(s3_error!(BadDigest));
             }
             let assembled = Instant::now();
-            if algorithm.is_some() {
+            if mode.is_some() {
                 tx.execute(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256)
  VALUES(?,?,?,?)",

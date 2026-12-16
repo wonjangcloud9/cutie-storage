@@ -896,3 +896,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 같은 임시 객체로 Java와 Go에서 CRC64NVME 업로드, CRC32C 변환 복사, 파트 복사·목록·취소와 기존 본문 유지를 확인했다. JavaScript는 두 CRC의 스트리밍 전송, Python은 주석의 체크섬과 복사 후 재기동을 검증했다. [119개 작업 중 직접 호출](s3.md)은 Python 69, JavaScript 62, Java 42, Go 42다. Python의 69개에 대해 성공 응답과 권한 거부 및 기본 오류를 확인했고 이 중 36개는 추가 오류 상태도 고정했다. 전체 호환율로 환산하지 않는다.
 - Linux ARM64의 네트워크 격리 환경에서 재기동 후 체크섬을 읽고 암호화된 대기 사본을 복구했다. 로컬 restic 전체·증분 복원, DuckDB 100만 행 대조, PyIceberg 세 스냅샷 복구를 다시 실행했다. [다섯 도입 환경](adoption.md)의 별도 호스트 장애 전환, 실제 장비, 대규모 장기 부하와 외부 클라이언트 검증은 남아 있다.
 - 다음 RICE는 가상 10팀 기준으로 자동 전송 TLS 진단 5 × 3 × 0.6 ÷ 2 = 4.5, 대용량 암호화 본문의 복구 검증 7 × 3 × 0.8 ÷ 5 = 3.36, 외부 쓰기 차단을 포함한 장애 전환 훈련 6 × 3 × 0.7 ÷ 5 = 2.52로 추정한다. 고객 사용 빈도와 소요 인일은 미측정이다. 보존 및 권한 회귀는 점수와 관계없이 먼저 해결한다.
+
+## 2026-12-17 · 58차 TLS 연결 실패 진단과 59차 Linux CLI 인수
+
+- [AWS CLI 전송 방식](https://docs.aws.amazon.com/cli/latest/topic/s3-config.html#preferred-transfer-client), [공식 CLI 컨테이너](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-docker.html), [AWS 기본 체크섬 동작](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html) 및 [CLI 사용자 보고 #9214](https://github.com/aws/aws-cli/issues/9214)를 참고했다. 이슈는 SDK 기본값 변경의 근거다. TLS 원인은 별도 로컬 시험으로 구분했다.
+- 57차 RICE 4.5로 추정한 [TLS 진단](security.md#tls-연결-실패-진단)을 구현했다. macOS ARM64 CLI 2.44.1 자동 전송 실패에서 서버가 공통 TLS 버전을 선택하지 못한 연결 6건을 확인했다. 같은 임시 인증서 구성에서 classic 모드는 협상 오류 없이 통과했다. TLS 1.3과 하이브리드 전용 정책을 유지했다.
+- [Linux ARM64 CLI 격리 시험](adoption.md#오프라인-linux-cli-시험)에서 17 MiB 분할 복사 후 본문은 일치했으나 원래 객체에 있던 전체 체크섬이 복사본에는 없었다. 알고리즘과 개별 체크섬을 모두 생략한 멀티파트 완료 시 서버가 전체와 개별 CRC64NVME를 계산하도록 변경했다. 단일 PUT과 체크섬 없는 원본 복사에도 기본값을 적용했다. 일부 파트에만 체크섬을 보낸 혼합 세션은 전체 값 자동 생성을 지원하지 않는다.
+- Linux 자동 전송과 classic 양쪽에서 작은 파일과 큰 파일, 복사본을 바이트 단위로 비교하고 전체 체크섬을 대조했다. 각각 하이브리드 감사 이벤트 26개, TLS 실패 0건이었다. Linux 격리 복구, 로컬 KMS 장애 시 기동 거부, SoftHSM 재포장과 보존 버전 복원, restic·DuckDB·PyIceberg 복원도 통과했다. 실물 장비 및 별도 호스트의 장애 전환은 미검증이다.
+- 계획상 기본 체크섬 누락의 RICE는 7 × 2 × 0.9 ÷ 2 = 6.3이다. 현장 도달은 가정이며 직접 확인한 누락 사례는 위 CLI 조합 한 건이다. 이후 대용량 암호화 본문의 복구 검증(3.36), 외부 쓰기 차단과 장애 전환 훈련(2.52)을 우선한다. 직접 호출 작업 수는 그대로다.

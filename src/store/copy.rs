@@ -224,17 +224,9 @@ pub(super) fn execute(
         .checksum_algorithm
         .as_ref()
         .map(|v| v.as_str())
-        .or_else(|| {
-            if sha.is_some() {
-                Some("SHA256")
-            } else {
-                crc.as_ref().map(Crc::algorithm)
-            }
-        });
-    if !matches!(
-        algorithm,
-        None | Some("CRC32" | "CRC32C" | "CRC64NVME" | "SHA256")
-    ) {
+        .or_else(|| crc.as_ref().map(Crc::algorithm))
+        .unwrap_or(if sha.is_some() { "SHA256" } else { "CRC64NVME" });
+    if !matches!(algorithm, "CRC32" | "CRC32C" | "CRC64NVME" | "SHA256") {
         return Err(s3_error!(NotImplemented));
     }
     let lock = versions::Lock::headers(
@@ -299,19 +291,17 @@ pub(super) fn execute(
         params![etag, mime, metadata, dest], |r| r.get(0)
     ).map_err(write_error)?;
     let crc = match algorithm {
-        Some("CRC32") => Some(Crc::Crc32(full_crc)),
-        Some("CRC32C") => Some(Crc::Castagnoli(castagnoli)),
-        Some("CRC64NVME") => Some(Crc::Nvme(nvme)),
+        "CRC32" => Some(Crc::Crc32(full_crc)),
+        "CRC32C" => Some(Crc::Castagnoli(castagnoli)),
+        "CRC64NVME" => Some(Crc::Nvme(nvme)),
         _ => None,
     };
-    let checksum_sha256 = (algorithm == Some("SHA256")).then_some(full_sha);
-    if algorithm.is_some() {
-        tx.execute(
-            "INSERT INTO object_checksums VALUES(?,?,?,?)",
-            params![i.bucket, i.key, crc, checksum_sha256],
-        )
-        .map_err(write_error)?;
-    }
+    let checksum_sha256 = (algorithm == "SHA256").then_some(full_sha);
+    tx.execute(
+        "INSERT INTO object_checksums VALUES(?,?,?,?)",
+        params![i.bucket, i.key, crc, checksum_sha256],
+    )
+    .map_err(write_error)?;
     let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
     annotations::copy(
@@ -345,7 +335,7 @@ pub(super) fn execute(
             checksum_crc32c,
             checksum_crc64nvme,
             checksum_sha256,
-            checksum_type: algorithm.map(|_| ChecksumType::from_static("FULL_OBJECT")),
+            checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
             ..Default::default()
         }),
         ..Default::default()

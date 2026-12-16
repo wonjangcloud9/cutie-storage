@@ -1,6 +1,8 @@
 """Independent CRC32 and CRC32C reference for both multipart modes."""
 
 import base64
+import os
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import zlib
@@ -35,8 +37,35 @@ bucket = dict(Bucket="archive")
 blocks = [b"z" * (5 * 1024**2), body]
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "crc"
-    with start(path) as (s3, _, _):
+    with patch.dict(os.environ, AWS_REQUEST_CHECKSUM_CALCULATION="when_required"), start(path) as (s3, _, _):
         s3.create_bucket(**bucket)
+        source = dict(**bucket, Key="automatic")
+        target = dict(**bucket, Key="automatic-copy")
+        automatic = s3.put_object(**source, Body=body)
+        assert automatic["ChecksumCRC64NVME"] == "rosUhgp5mIg="
+        upload = s3.create_multipart_upload(**target)
+        session = dict(**target, UploadId=upload["UploadId"])
+        part = s3.upload_part_copy(**session, PartNumber=7, CopySource=source)["CopyPartResult"]
+        args = dict(**session, MultipartUpload={"Parts": [dict(PartNumber=7, ETag=part["ETag"])]})
+        try:
+            s3.complete_multipart_upload(**args, ChecksumCRC64NVME="AAAAAAAAAAA=")
+        except ClientError as error:
+            assert error.response["Error"]["Code"] == "BadDigest"
+        else:
+            raise AssertionError("ignored wrong complete checksum")
+        result = s3.complete_multipart_upload(**args)
+        assert result["ChecksumCRC64NVME"] == "rosUhgp5mIg=" and result["ChecksumType"] == "FULL_OBJECT"
+        attrs = s3.get_object_attributes(**target, ObjectAttributes=["Checksum", "ObjectParts"])
+        assert attrs["ObjectParts"]["Parts"][0]["ChecksumCRC64NVME"] == "rosUhgp5mIg="
+        assert attrs["ObjectParts"]["Parts"][0]["PartNumber"] == 7
+        assert (
+            s3.copy_object(**bucket, Key="roundtrip", CopySource=target)["CopyObjectResult"][
+                "ChecksumCRC64NVME"
+            ]
+            == "rosUhgp5mIg="
+        )
+    with start(path) as (s3, _, _):
+        assert s3.head_object(**target, ChecksumMode="ENABLED")["ChecksumCRC64NVME"] == "rosUhgp5mIg="
         for name, digest in [("CRC32", zlib.crc32), ("CRC32C", crc32c)]:
             field = "Checksum" + name
             values = [digest(block) for block in blocks]

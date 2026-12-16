@@ -124,7 +124,7 @@ AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파�
 
 AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확인했습니다. 하이브리드 TLS 전용 서버에 연결한 `S3AsyncClient`에서 `multipartEnabled(true)`를 켜면 길이를 모르는 입력도 분할 전송할 수 있습니다. [검증 범위와 실행 환경](docs/security.md#java-sdk-검증-범위)을 참고하세요.
 
-길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32, CRC32C, CRC64NVME, SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
+길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32, CRC32C, CRC64NVME, SHA256 트레일러를 검증합니다. 체크섬 없이 단일 PUT을 보내면 서버가 CRC64NVME를 계산합니다. 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, 전체 IAM 정책 문법, S3 실시간 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.

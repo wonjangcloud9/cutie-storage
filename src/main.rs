@@ -4,6 +4,7 @@ mod console;
 mod recovery;
 mod security;
 mod store;
+mod tls_diagnostics;
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -289,6 +290,8 @@ async fn run(
         if tls.is_some() { "HTTPS" } else { "HTTP" },
         listener.local_addr()?
     );
+    let tls_totals = (tls.is_some() && env::var("CUTIE_TLS_DIAGNOSTICS").as_deref() == Ok("1"))
+        .then(|| Arc::new(tls_diagnostics::Totals::default()));
     let slots = Arc::new(Semaphore::new(CONNECTIONS as usize));
     let reads = Arc::new(Semaphore::new(16));
     let writes = Arc::new(Semaphore::new(12));
@@ -331,17 +334,31 @@ async fn run(
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let log_queue = log_queue.clone();
         let tls = tls.clone();
+        let diagnostics = tls_totals.clone();
         let audit = audit.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let peer = socket.peer_addr().ok();
             let secure = tls.is_some();
             let (socket, tls_group): (Box<dyn Transport>, _) = if let Some(acceptor) = tls {
-                let Ok(Ok(stream)) =
-                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await
-                else {
-                    return;
-                };
+                let stream =
+                    match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket))
+                        .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            if let Some(totals) = diagnostics {
+                                totals.reject(&error);
+                            }
+                            return;
+                        }
+                        Err(_) => {
+                            if let Some(totals) = diagnostics {
+                                totals.timeout();
+                            }
+                            return;
+                        }
+                    };
                 let group = stream
                     .get_ref()
                     .1
@@ -508,6 +525,9 @@ async fn run(
     let _drained = tokio::time::timeout(Duration::from_secs(8), slots.acquire_many(CONNECTIONS))
         .await
         .map_err(|_| "connections still active at shutdown deadline")??;
+    if let Some(totals) = tls_totals {
+        totals.report();
+    }
     drop(log_queue);
     tokio::time::timeout(Duration::from_secs(8), log_worker)
         .await
