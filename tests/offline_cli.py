@@ -22,7 +22,17 @@ capacity = parser.add_mutually_exclusive_group()
 capacity.add_argument("--disk-full", action="store_true", help="exercise rollback on an isolated 384 MiB tmpfs")
 capacity.add_argument("--large-put", action="store_true", help="exercise a 256 MiB retained PUT and copy")
 capacity.add_argument("--copy-part", action="store_true", help="exercise a 101 MiB policy-controlled part copy")
+capacity.add_argument("--upgrade-from", metavar="IMAGE", help="seed an encrypted volume with an earlier image")
 options = parser.parse_args()
+
+
+def require_denial(aws, command):
+    try:
+        aws(*command)
+    except subprocess.CalledProcessError as exc:
+        assert exc.returncode == 254
+    else:
+        raise AssertionError("unexpected CLI success")
 
 
 def copy_part(aws, shared):
@@ -53,12 +63,7 @@ def copy_part(aws, shared):
     }
     aws("s3api", "put-bucket-policy", *bucket, "--policy", json.dumps(policy))
     copy = ["s3api", "upload-part-copy", *number, "--copy-source", "archive/receipt"]
-    try:
-        aws(*copy)
-    except subprocess.CalledProcessError as exc:
-        assert exc.returncode == 254
-    else:
-        raise AssertionError("tagged source read not blocked")
+    require_denial(aws, copy)
     assert not json.loads(aws("s3api", "list-parts", *session)).get("Parts")
     aws("s3api", "delete-bucket-policy", *bucket)
     part = json.loads(aws(*copy))["CopyPartResult"]
@@ -91,6 +96,10 @@ def full_disk(aws, cid, shared):
     prior = json.loads(aws("s3api", "put-object", *dest, "--body", "/client/input/small", *hold))
     put = ["s3api", "put-object", *dest, "--body", "/client/single", *hold]
     copy = ["s3api", "copy-object", *dest, "--copy-source", "archive/direct", *hold]
+    session = [*dest, "--upload-id", json.loads(aws("s3api", "create-multipart-upload", *dest, *hold))["UploadId"]]
+    number = [*session, "--part-number", "1"]
+    old = json.loads(aws("s3api", "upload-part", *number, "--body", "/client/input/small"))
+    staged = ["s3api", "upload-part-copy", *number, "--copy-source", "archive/direct"]
     if inside("stat -fc %T /limited").strip() != b"tmpfs":
         raise RuntimeError("expected isolated tmpfs")
     available = int(inside("df -kP /limited | tail -1 | awk '{print $4}'"))
@@ -98,7 +107,7 @@ def full_disk(aws, cid, shared):
         raise RuntimeError("unexpected scratch capacity")
     reserve = (available - 20 * 1024) * 1024
     inside(f"set -C; head -c {reserve} /dev/zero >/limited/reserve")
-    for args in (put, copy):
+    for args in (put, copy, staged):
         try:
             aws(*args)
         except subprocess.CalledProcessError as error:
@@ -109,7 +118,15 @@ def full_disk(aws, cid, shared):
         assert head["VersionId"] == prior["VersionId"] and head["ObjectLockLegalHoldStatus"] == "ON"
         versions = json.loads(aws("s3api", "list-object-versions", "--bucket", "retained"))
         assert len(versions["Versions"]) == 1
+    listed = json.loads(aws("s3api", "list-parts", *session))["Parts"]
+    assert len(listed) == 1 and listed[0]["ETag"] == old["ETag"]
+    aws("s3api", "get-part", *number, "/client/prior")
+    assert (shared / "prior").read_bytes() == b"123456789"
     inside(": >/limited/reserve")
+    aws(*staged)
+    aws("s3api", "get-part", *number, "/client/retry")
+    assert (shared / "retry").read_bytes() == payload
+    aws("s3api", "abort-multipart-upload", *session)
     latest = json.loads(aws(*copy))
     assert latest["VersionId"] != prior["VersionId"]
     for version, expected in ((latest, payload), (prior, b"123456789")):
@@ -199,33 +216,37 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     storage = ["-e", "CUTIE_DATA=/data/store"]
     if options.disk_full:
         storage = ["--tmpfs", "/limited:rw,nodev,nosuid,noexec,size=384m,mode=1777",
-                   "-e", "CUTIE_DATA=/limited/store", "-e", "CUTIE_PUT_MIB=40"]
+                   "-e", "CUTIE_DATA=/limited/store", "-e", "CUTIE_PUT_MIB=40", "-e", "CUTIE_COPY_PART_MIB=40"]
     elif options.copy_part:
         storage.extend(["-e", "CUTIE_COPY_PART_MIB=128", "-e", "CUTIE_PUT_MIB=128"])
     elif options.large_put:
         storage.extend(["-e", "CUTIE_PUT_MIB=256"])
-    cid = (
-        docker(
-            "run",
-            "-d",
-            *flags,
-            *mounts,
-            "-e",
-            "CUTIE_SECURITY_FILE=/data/profile",
-            *storage,
-            "-e",
-            "CUTIE_ACCESS_KEY",
-            "-e",
-            "CUTIE_SECRET_KEY",
-            "-e",
-            "CUTIE_TLS_DIAGNOSTICS=1",
-            server,
-            env=env,
+
+    def launch(image):
+        cid = (
+            docker(
+                "run",
+                "-d",
+                *flags,
+                *mounts,
+                "-e",
+                "CUTIE_SECURITY_FILE=/data/profile",
+                *storage,
+                "-e",
+                "CUTIE_ACCESS_KEY",
+                "-e",
+                "CUTIE_SECRET_KEY",
+                "-e",
+                "CUTIE_TLS_DIAGNOSTICS=1",
+                image,
+                env=env,
+            )
+            .decode()
+            .strip()
         )
-        .decode()
-        .strip()
-    )
-    stack.callback(docker, "rm", "-f", cid)
+        stack.callback(docker, "rm", "-f", cid)
+        return cid
+
     source = shared / "input"
     source.mkdir()
     (source / "small").write_bytes(b"123456789")
@@ -268,7 +289,53 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             env=env,
         )
 
+    if options.upgrade_from:
+        previous = image_id(options.upgrade_from)
+        assert previous != server, "supply a distinct previous image"
+        cid = launch(previous)
+        retained = ["--bucket", "retained"]
+        held = [*retained, "--key", "original"]
+        output = [*retained, "--key", "pending"]
+        try:
+            aws("s3api", "create-bucket", *retained, "--object-lock-enabled-for-bucket")
+            version = json.loads(aws("s3api", "put-object", *held, "--tagging", "state=sealed",
+                                     "--object-lock-legal-hold-status", "ON", "--body", "/client/input/small"))
+            rule = dict(Effect="Deny", Principal="*", Action="s3:GetObjectVersion",
+                        Resource="arn:aws:s3:::retained/*",
+                        Condition={"StringEquals": {"s3:ExistingObjectTag/state": "sealed"}})
+            aws("s3api", "put-bucket-policy", *retained, "--policy",
+                json.dumps(dict(Version="2012-10-17", Statement=[rule])))
+            upload = json.loads(aws("s3api", "create-multipart-upload", *output, "--tagging", "state=sealed",
+                                    "--checksum-algorithm", "SHA256"))
+            pending = [*output, "--upload-id", upload["UploadId"]]
+            part = json.loads(aws("s3api", "upload-part", *pending, "--part-number", "1",
+                                  "--body", "/client/input/small", "--checksum-algorithm", "SHA256"))
+        finally:
+            docker("stop", cid)
+
+    cid = launch(server)
     try:
+        if options.upgrade_from:
+            historical = [*held, "--version-id", version["VersionId"]]
+            denied = ["s3api", "get-object", *historical, "/client/denied"]
+            require_denial(aws, denied)
+            assert json.loads(aws("s3api", "get-object-legal-hold", *historical))["LegalHold"]["Status"] == "ON"
+            require_denial(aws, ["s3api", "delete-object", *historical])
+            rule.update(Action="s3:PutObject", Condition={"StringNotEquals": {
+                "s3:RequestObjectTag/state": ["approved", "published"]}})
+            aws("s3api", "put-bucket-policy", *retained, "--policy",
+                json.dumps(dict(Version="2012-10-17", Statement=[rule])))
+            selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
+            finish = ["s3api", "complete-multipart-upload", *pending, "--multipart-upload",
+                      json.dumps({"Parts": [selection]})]
+            require_denial(aws, finish)
+            assert json.loads(aws("s3api", "list-parts", *pending))["Parts"][0]["ETag"] == part["ETag"]
+            aws("s3api", "delete-bucket-policy", *retained)
+            aws(*finish)
+            for key_args in (historical, output):
+                aws("s3api", "get-object", *key_args, "/client/verified")
+                assert (shared / "verified").read_bytes() == b"123456789"
+                (shared / "verified").unlink()
         print(aws("--version").decode().strip(), flush=True)
         aws("s3", "mb", "s3://archive")
         aws("s3", "sync", "/client/input", "s3://archive/")
@@ -329,16 +396,25 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     events = [json.loads(line) for line in lines if line.startswith("{")]
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
+    if options.upgrade_from:
+        failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
+        assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures
+        print("Encrypted upgrade preserved the previous tag policy, held object and pending upload")
     reads = [e["status"] for e in events if e["request"]["operation"] == "GetPart"]
-    assert reads == ([200, 206] * (2 if options.copy_part else 1))
+    expected = [200, 206]
+    if options.copy_part:
+        expected.extend([200, 206])
+    if options.disk_full:
+        expected.extend([200, 200])
+    assert reads == expected, reads
     if options.copy_part:
         copies = [e["status"] for e in events if e["request"]["operation"] == "UploadPartCopy"]
         assert copies[-2:] == [403, 200], copies
         print("101 MiB copy denial, retry, staged SHA256 and completed range passed")
     if options.disk_full:
-        assert [e["request"]["operation"] for e in events if e["status"] == 500] == ["PutObject", "CopyObject"]
-        assert sum("SQLITE_FULL" in line for line in lines) >= 2
-        print("Isolated disk exhaustion preserved both held versions after retry")
+        assert [e["request"]["operation"] for e in events if e["status"] == 500] == ["PutObject", "CopyObject", "UploadPartCopy"]
+        assert sum("SQLITE_FULL" in line for line in lines) >= 3
+        print("Isolated disk exhaustion preserved the staged part and both held versions after retry")
     if options.large_put:
         print("256 MiB PUT, conditional copy, SHA256 and both legal holds passed")
     print("Offline hybrid CLI round trip and GetPart passed", len(events))

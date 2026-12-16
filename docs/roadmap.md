@@ -1054,3 +1054,27 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [Linux 반입 CI](https://github.com/wonjangcloud9/cutie-storage/actions/runs/49897784325)가 Docker Hub 토큰 요청에서 두 번 HTTP 429로 중단됐다. [Docker 오류 안내](https://docs.docker.com/docker-hub/troubleshoot/), [기반 이미지 고정](https://docs.docker.com/build/building/best-practices/#pin-base-image-versions), [ECR Public](https://docs.aws.amazon.com/AmazonECR/latest/public/public-images.html)을 확인했다. 두 레지스트리의 Rust와 Debian 인덱스가 각각 일치하는지 확인하고 다이제스트를 고정했다. CI에서만 기본 경로를 변경했다. 대체 레지스트리의 가용성도 보장하지 않는다.
 - Linux ARM64에서 대체 경로로 빌드하고 격리 복구를 실행했다. [오프라인 CLI 시험](adoption.md)에서 AWS CLI 2.44.1 classic으로 101 MiB 파트 복사 거부와 재시도, 양쪽 GetPart를 확인했다. 감사 요청 42건 모두 하이브리드 TLS였다. 추가 SDK 작업으로 집계하지 않는다.
 - RICE 가정은 도달 8 × 영향 2 × 확신 0.9 ÷ 노력 1 = 14.4다. 실제 사내 미러와 다른 CPU에서의 CLI 시험은 남아 있다.
+
+## 2026-12-17 · 90차 요청 태그와 복합 조건
+
+- [S3 태그 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/tagging-and-policies.html), [IAM의 여러 키와 값](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-logic-multiple-context-keys-or-values.html), [집합 연산자](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html)를 확인했다. [Terraform AWS Provider #41747](https://github.com/hashicorp/terraform-provider-aws/issues/41747)은 최초 생성 뒤 기존 객체 태그 갱신에서 발생한 문제다. 생성과 교체를 각각 시험했다. Terraform 자체는 이번 검증에 포함하지 않았다.
+- [정책 시험](../tests/tag_policy.py)은 필수 태그, 키 제한, 과거 버전, COPY·REPLACE, 중간 정책 변경 시 파트 보존, 암호화 재시작과 잘못된 정책 거부를 확인했다. 네 SDK에서 여러 후보 값과 Null 조합, 태그 쓰기 거부와 허용을 검사했다. 집합 연산자 네 가지는 Python에서만 검증했다. 사용자별 Allow와 전체 IAM은 남아 있다.
+- RICE 가정은 도달 8 × 영향 3 × 확신 0.85 ÷ 노력 3 = 6.8이다. 신규 API로 합산하지 않았다.
+
+## 2026-12-17 · 91차 감사 저널 자동 순환과 보관 목록
+
+- [Linux auditd의 keep_logs 운영 방식](https://man7.org/linux/man-pages/man5/auditd.conf.5.html)을 참고했다. [수집기](security.md#크기-기준-감사-저널-순환)는 파일별 크기 한도와 수신 확인을 함께 사용하며 기존 세대에 덮어쓰거나 보관본을 자동 삭제하지 않는다.
+- [1 MiB 경계 시험](../tests/audit_segments.py)에서 16번째 기록으로 파일을 채우고 17번째 응답을 새 저널에 저장했다. 외부 출력 대조, 목록 재생성, 후속 파일 충돌 시 수신 확인 중단을 검증했다. [동시 요청 시험](../tests/audit_concurrency.py)은 HTTPS 연결 4개에서 요청·응답 1,400쌍을 두 저널과 서버 로그에 대조했다. 운영 장기 보관 용량과 외부 보관 서비스는 미검증이다.
+- RICE 가정은 도달 8 × 영향 3 × 확신 0.9 ÷ 노력 2 = 10.8이다. 파일을 닫아 이전할 수 있어도 디스크 전체 한도와 별도 보관 책임은 유지된다.
+
+## 2026-12-17 · 92차 독립 검증값으로 이전 세대 복원
+
+- [AWS Backup의 S3 복원](https://docs.aws.amazon.com/aws-backup/latest/devguide/restoring-s3.html)과 [정기 복원 시험](https://docs.aws.amazon.com/aws-backup/latest/devguide/restore-testing.html)을 확인했다. 잘못된 갱신이 최신 사본에 포함된 경우를 위해 [기존 세대 격리 복원](standby.md#이전-세대-격리-복원)을 추가했다. 복원 단위는 암호화 DB 전체다.
+- [보관소 시험](../tests/snapshot.py)에서 최신 검증값을 유지한 채 이전 세대를 선택했다. 전송 키 교체, 과거 버전·주석·태그, 삭제 차단, 미완료 파트 재개, 이후 세대 누락과 잘못된 검증값 거부를 확인했다. [외부 키 공급자 시험](../tests/provider_archive.py)은 루프백 KMS와 SoftHSM에서 키 재포장 후 두 시점을 구별했다. 상용 장비와 별도 호스트 전환은 남아 있다.
+- Linux ARM64 격리 CLI로 남은 공간 20 MiB에서 36 MiB PUT·복사·파트 교체 실패 후 기존 파트와 보존 버전을 확인했다. 별도 업그레이드 시험에서 b60cff7로 시작한 세션을 이어 65 MiB와 128 MiB 복사 파트를 각각 세 키로 복원했다.
+- RICE 가정은 도달 7 × 영향 3 × 확신 0.9 ÷ 노력 1.5 = 12.6이다. 점수는 고객 수나 실제 장애 발생률을 측정한 결과가 아니다. 다음 우선순위는 독립 호스트 간 전송과 복원 훈련, 객체별 암호화와 STS다. 119개 SDK 작업과 다섯 도입 시나리오의 분모는 유지한다.
+
+## 2026-12-17 · 93차 반입 서버 교체 인수
+
+- [AWS의 기존 객체 태그와 요청 태그 구분](https://docs.aws.amazon.com/AmazonS3/latest/userguide/tagging-and-policies.html)을 기준으로 [이전 이미지에서 시작한 업로드](adoption.md#이전-서버-이미지에서-업그레이드)를 시험했다. Linux ARM64에서 이전 서버 25abb73을 중지한 뒤 같은 임시 볼륨에 새 서버를 연결했다. 기존 정책·보존·재개와 새 요청 태그 검사를 확인했다. 새 서버 감사 이벤트 41건은 모두 하이브리드 TLS였다.
+- RICE 가정은 도달 8 × 영향 3 × 확신 0.85 ÷ 노력 1.5 = 13.6이다. 별도 CPU, 현장 프록시와 실제 장기 운영본은 미검증이다.

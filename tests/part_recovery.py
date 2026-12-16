@@ -21,7 +21,10 @@ extended = "--extended" in sys.argv
 wide = "--wide" in sys.argv
 copy = "--copy" in sys.argv
 assert sum((wide, extended, copy)) <= 1
-count = 13 if copy else (17 if extended else (1 if wide else 3))
+if copy:
+    count = 4 if "--large" in sys.argv else 13
+else:
+    count = 17 if extended else (1 if wide else 3)
 size = 64 if wide else (32 if extended or "--large" in sys.argv else 5)
 
 
@@ -91,7 +94,7 @@ with tempfile.TemporaryDirectory() as folder:
     data = [os.urandom(size * 1024**2) for _ in range(count)]
     with (root / "audit").open("wb") as audit:
         if copy:
-            os.environ["CUTIE_COPY_PART_MIB"] = "65"
+            os.environ["CUTIE_COPY_PART_MIB"] = str(count * size)
         if wide:
             os.environ["CUTIE_PART_MIB"] = "64"
         if extended:
