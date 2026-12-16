@@ -160,6 +160,8 @@ def assert_completed(client):
     assert result["Metadata"]["generation"] == "new"
     assert result["ChecksumType"] == "COMPOSITE"
     assert hashlib.sha256(result["Body"].read()).digest() == hashlib.sha256(b"".join(blocks)).digest()
+    part = client.get_object(**obj, PartNumber=2, ChecksumMode="ENABLED")
+    assert part["PartsCount"] == 2 and part["Body"].read() == blocks[1]
     assert not client.list_multipart_uploads(Bucket=obj["Bucket"]).get("Uploads")
 
 

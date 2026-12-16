@@ -19,6 +19,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -40,6 +41,25 @@ func require(ok bool, msg string) {
 func read(out *s3.GetObjectOutput) []byte {
 	defer out.Body.Close()
 	return must(io.ReadAll(out.Body))
+}
+
+func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte) {
+	manager := transfermanager.New(client)
+	key := aws.String("managed-stream")
+	// Hide the source length and seek support to exercise automatic multipart splitting.
+	source := struct{ io.Reader }{bytes.NewReader(data)}
+	result := must(manager.UploadObject(ctx, &transfermanager.UploadObjectInput{Bucket: bucket, Key: key, Body: source}))
+	var checks []byte
+	for start := 0; start < len(data); start += 8 << 20 {
+		checks = binary.BigEndian.AppendUint32(checks, crc32.ChecksumIEEE(data[start:min(start+8<<20, len(data))]))
+	}
+	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(checks))) + "-5"
+	require(aws.ToString(result.ChecksumCRC32) == expected, "managed CRC32")
+	out := must(manager.GetObject(ctx, &transfermanager.GetObjectInput{Bucket: bucket, Key: key}))
+	require(bytes.Equal(must(io.ReadAll(out.Body)), data), "managed download")
+	head := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key, PartNumber: aws.Int32(1)}))
+	require(aws.ToInt32(head.PartsCount) == 5 && aws.ToInt64(head.ContentLength) == 8<<20, "managed part layout")
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 }
 
 func main() {
@@ -107,5 +127,6 @@ func main() {
 	partial := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String("bytes=-3")}))
 	require(bytes.Equal(read(partial), tail), "range body")
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
+	managed(ctx, client, bucket, append(data, tail...))
 	must(client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}))
 }

@@ -625,3 +625,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [Go SDK 기본 클라이언트 시험](security.md#go-sdk-검증-범위)을 추가했다. 로컬 Go 1.26.12와 S3 모듈 v1.119.1에서 직접 구성한 옵션의 기본 CRC32 확인이 실패했다. 표준 설정 로더로 초기화한 뒤 체크섬 알고리즘을 별도 지정하지 않은 32 MiB PUT에서 CRC32가 일치했다. 멀티파트는 SHA256을 명시했다.
 - [작업 목록](s3.md)에 Go 10개 작업을 추가했다. 하이브리드 전용 TLS와 SQLCipher 환경에서 응답 15건 모두 X25519MLKEM768이었다. 잘못된 체크섬으로 인한 400과 오래된 ETag로 인한 412 이후 원본 보존 및 완료 재시도를 확인했다. 모듈 다운로드 후 GOPROXY=off로 재검증했고 공통 서버 시험 환경으로 Java도 재검증했다.
 - 분기 평가팀 10곳 기준 RICE 추정에서 Go SDK 전송(1.5)을 완료했다. 실물 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 환경이 필요하다. 로컬에서는 초기화별 차이를 확인한 Go 전송 관리자 기본 체크섬 3 × 2 × 65% ÷ 2 = 1.95, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2 순으로 검증한다. 팀 수와 확신도는 시장 실측값이 아니다.
+
+## 2026-12-16 · 보안 24차 검증
+
+[AWS GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [파트 체크섬](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html), [Go 전송 관리자 체크섬 이슈 #3556](https://github.com/aws/aws-sdk-go-v2/issues/3556)(2026-09-11), [기본 다운로드 구현](https://github.com/aws/aws-sdk-go-v2/blob/32a04c6505238a92bfca54d93c8f028d7c14759b/feature/s3/transfermanager/api_op_GetObject.go#L631)을 확인했다.
+
+- d2e17ed에서 Go 전송 관리자 v0.6.8의 기본 CRC32 업로드와 전체 본문 비교는 통과했으나 1번 파트 HEAD의 크기와 파트 수 검사는 실패했다. 서버가 PartNumber를 무시해 전체 객체를 반환했다. [파트 경계와 체크섬](versions.md#완료된-객체의-파트-읽기)을 완료 시 원자적으로 저장하고 같은 DB 스냅샷에서 조회하도록 수정했다.
+- 로컬 Go 1.26.12의 비탐색 입력 32 MiB + 3바이트를 5개 파트로 처리했다. 기본 합성 CRC32, 파트별 GET 5건과 원문을 확인했다. 기존 검사를 포함해 Go 응답 30건 모두 X25519MLKEM768이었다. Java 14건과 Python·JavaScript 회귀도 통과했다.
+- [boto3 시험](../tests/part_reads.py)에서 불균등 파트의 SHA256, 버전 전환과 삭제 마커 복구, 재기동, 덮어쓰기 및 손상된 경계 거부를 검증했다. 이전 바이너리 d2e17ed로 완료한 객체의 전체 및 Range 읽기를 확인했다. 파트 조회는 501이며 업그레이드 후 재완료한 시험 객체는 정상 조회됐다. 격리한 64 MiB 볼륨에서 디스크 고갈 후 재시도와 암호화 복원본의 2번 파트도 확인했다.
+- 분기 평가팀 10곳 기준 RICE 추정에서 Go 전송 관리자(1.95)를 완료했다. 기존 객체에 파트 정보가 없어 기본 파트 다운로드가 실패할 수 있으므로 다음은 구버전 데이터의 Go 범위 다운로드 전환 검증 R 4 × I 3 × C 70% ÷ E 2 = 4.2, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 팀 수와 확신도는 추정치다.

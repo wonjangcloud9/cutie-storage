@@ -15,6 +15,15 @@ CREATE TABLE IF NOT EXISTS history(
  hold INTEGER NOT NULL DEFAULT 0, mode TEXT, until_ms INTEGER,
  UNIQUE(bucket,key,id), CHECK((etag IS NULL)=(data IS NULL)));
 CREATE INDEX IF NOT EXISTS history_order ON history(bucket,key,seq DESC);
+CREATE TABLE IF NOT EXISTS object_parts(
+ bucket TEXT NOT NULL, key TEXT NOT NULL, number INTEGER NOT NULL,
+ start INTEGER NOT NULL, size INTEGER NOT NULL, crc32 TEXT, sha256 TEXT,
+ PRIMARY KEY(bucket,key,number),
+ FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS history_parts(
+ seq INTEGER NOT NULL REFERENCES history(seq) ON DELETE CASCADE, number INTEGER NOT NULL,
+ start INTEGER NOT NULL, size INTEGER NOT NULL, crc32 TEXT, sha256 TEXT,
+ PRIMARY KEY(seq,number));
 CREATE TABLE IF NOT EXISTS upload_locks(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
  hold INTEGER NOT NULL, mode TEXT, until_ms INTEGER);";
@@ -184,6 +193,14 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
             [b],
         )
         .map_err(write_error)?;
+        db.execute(
+            "INSERT INTO history_parts
+            SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256
+            FROM object_parts p JOIN history h USING(bucket,key)
+            WHERE p.bucket=? AND h.id='null'",
+            [b],
+        )
+        .map_err(write_error)?;
     } else if locked {
         db.execute("UPDATE versioning SET locked=1 WHERE bucket=?", [b])
             .map_err(write_error)?;
@@ -225,10 +242,20 @@ pub fn record(
     let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
       SELECT bucket,key,lower(hex(randomblob(20))),updated,etag,mime,metadata,data,crc32,sha256,?,?,?
       FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key=? RETURNING id";
-    db.query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
-        r.get(0)
-    })
-    .map_err(write_error)
+    let id: String = db
+        .query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
+            r.get(0)
+        })
+        .map_err(write_error)?;
+    db.execute(
+        "INSERT INTO history_parts
+        SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256
+        FROM object_parts p JOIN history h USING(bucket,key)
+        WHERE p.bucket=? AND p.key=? AND h.id=?",
+        params![b, k, id],
+    )
+    .map_err(write_error)?;
+    Ok(Some(id))
 }
 
 pub struct Version {
@@ -343,6 +370,14 @@ pub fn delete(db: &mut Connection, i: DeleteObjectInput) -> S3Result<DeleteObjec
                 .map_err(write_error)?;
                 tx.execute("INSERT INTO objects SELECT bucket,key,updated,etag,mime,metadata,data FROM history
                     WHERE seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND etag IS NOT NULL",params![b,k]).map_err(write_error)?;
+                tx.execute(
+                    "INSERT INTO object_parts
+                    SELECT h.bucket,h.key,p.number,p.start,p.size,p.crc32,p.sha256
+                    FROM history h JOIN history_parts p USING(seq)
+                    WHERE h.seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?)",
+                    params![b, k],
+                )
+                .map_err(write_error)?;
                 tx.execute("INSERT INTO object_checksums SELECT bucket,key,crc32,sha256 FROM history
                     WHERE seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND (crc32 IS NOT NULL OR sha256 IS NOT NULL)",params![b,k]).map_err(write_error)?;
             }

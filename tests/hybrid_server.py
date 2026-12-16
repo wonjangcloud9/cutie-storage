@@ -10,7 +10,7 @@ from recovery import server
 
 
 @contextmanager
-def hybrid_server(runtime, expected_errors):
+def hybrid_server(runtime, expected_errors, partial_reads=1):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cert = root / "cert"
@@ -25,5 +25,5 @@ def hybrid_server(runtime, expected_errors):
         events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
         assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
         assert [e["status"] for e in events if e["status"] >= 400] == expected_errors
-        assert sum(e["status"] == 206 for e in events) == 1
+        assert sum(e["status"] == 206 and e["request"]["operation"] == "GetObject" for e in events) == partial_reads
         print(runtime, "hybrid SDK passed", len(events), "audit events")

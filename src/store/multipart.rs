@@ -390,6 +390,7 @@ pub(super) async fn complete_multipart_upload(
             let mut total = 0i64;
             let mut previous = 0;
             let count = parts.len();
+            let mut layout = Vec::new();
             for (idx, p) in parts.iter().enumerate() {
                 let number = p.part_number.ok_or_else(|| s3_error!(InvalidPart))?;
                 if number <= previous || (algorithm.is_some() && number != idx as i32 + 1) {
@@ -433,6 +434,7 @@ pub(super) async fn complete_multipart_upload(
                 if idx + 1 < count && size < MIN_PART {
                     return Err(s3_error!(EntityTooSmall));
                 }
+                layout.push((number, total, size, crc, sha));
                 total += size;
             }
             if total > MAX_OBJECT {
@@ -516,6 +518,14 @@ pub(super) async fn complete_multipart_upload(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256)
  VALUES(?,?,?,?)",
                     params![i.bucket, i.key, crc, sha],
+                )
+                .map_err(write_error)?;
+            }
+            for (number, start, size, crc, sha) in layout {
+                tx.execute(
+                    "INSERT INTO object_parts(bucket,key,number,start,size,crc32,sha256)
+                    VALUES(?,?,?,?,?,?,?)",
+                    params![i.bucket, i.key, number, start, size, crc, sha],
                 )
                 .map_err(write_error)?;
             }

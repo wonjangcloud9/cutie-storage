@@ -439,6 +439,7 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    part_number: i.part_number,
                     version_id: i.version_id,
                     if_match: i.if_match,
                     if_none_match: i.if_none_match,
@@ -462,6 +463,7 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    part_number: i.part_number,
                     version_id: i.version_id,
                     if_match: i.if_match,
                     if_none_match: i.if_none_match,
@@ -476,6 +478,8 @@ impl S3 for Store {
             object_lock_mode: o.object_lock_mode,
             object_lock_retain_until_date: o.object_lock_retain_until_date,
             content_length: o.content_length,
+            content_range: o.content_range,
+            parts_count: o.parts_count,
             checksum_type: o.checksum_type,
             checksum_crc32: o.checksum_crc32,
             checksum_sha256: o.checksum_sha256,

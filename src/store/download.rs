@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 const CHUNK: usize = 256 * 1024;
 
 pub(super) struct Conditions {
+    pub part_number: Option<i32>,
     pub version_id: Option<String>,
     pub if_match: Option<ETagCondition>,
     pub if_none_match: Option<ETagCondition>,
@@ -49,6 +50,62 @@ impl Conditions {
     }
 }
 
+struct Part {
+    span: std::ops::Range<u64>,
+    count: i32,
+    crc32: Option<String>,
+    sha256: Option<String>,
+}
+
+// Read the layout and the blob from the same snapshot. A legacy multipart ETag
+// tells us the part count but cannot tell us where any particular part ends.
+fn read_part(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    seq: Option<i64>,
+    number: i32,
+    total: u64,
+    count: &str,
+) -> S3Result<Part> {
+    let count: i32 = count.parse().map_err(internal)?;
+    let sql = if seq.is_some() {
+        "SELECT number,start,size,crc32,sha256 FROM history_parts WHERE seq=?3 ORDER BY number"
+    } else {
+        "SELECT number,start,size,crc32,sha256 FROM object_parts
+         WHERE bucket=?1 AND key=?2 AND ?3 IS NULL ORDER BY number"
+    };
+    let mut stmt = db.prepare(sql).map_err(internal)?;
+    let mut rows = stmt.query(params![bucket, key, seq]).map_err(internal)?;
+    let mut selected = None;
+    let mut seen = 0;
+    let mut offset = 0;
+    while let Some(row) = rows.next().map_err(internal)? {
+        let start = row.get::<_, i64>(1).map_err(internal)? as u64;
+        let len = row.get::<_, i64>(2).map_err(internal)? as u64;
+        if start != offset || len > total - offset {
+            return Err(s3_error!(InternalError));
+        }
+        offset += len;
+        seen += 1;
+        if row.get::<_, i32>(0).map_err(internal)? == number {
+            selected = Some(Part {
+                span: start..offset,
+                count,
+                crc32: row.get(3).map_err(internal)?,
+                sha256: row.get(4).map_err(internal)?,
+            });
+        }
+    }
+    if seen == 0 {
+        return Err(s3_error!(NotImplemented));
+    }
+    if seen != count || offset != total {
+        return Err(s3_error!(InternalError));
+    }
+    selected.ok_or_else(|| s3_error!(InvalidRange))
+}
+
 impl Store {
     pub(super) async fn read(
         &self,
@@ -91,16 +148,31 @@ impl Store {
                 .ok_or_else(|| s3_error!(NoSuchKey))?;
             let tag = ETag::Strong(etag);
             let modified = time(updated);
+            let part = conditions.part_number;
             let requested = conditions.version_id.clone();
             conditions.check(&tag, &modified)?;
             let n = size as u64;
-            let span = match range.as_ref() {
-                Some(r) => r.check(n)?,
-                None => 0..n,
+            if part.is_some_and(|number| !(1..=10000).contains(&number) || range.is_some()) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            let mut parts_count = None;
+            let mut crc32 = crc32;
+            let mut sha256 = sha256;
+            let span = match (part, tag.value().split_once('-'), range.as_ref()) {
+                (Some(number), Some((_, count)), _) => {
+                    let selected = read_part(&db, &b, &k, seq, number, n, count)?;
+                    parts_count = Some(selected.count);
+                    crc32 = selected.crc32;
+                    sha256 = selected.sha256;
+                    selected.span
+                }
+                (Some(number), None, _) if number != 1 => return Err(s3_error!(InvalidRange)),
+                (_, _, Some(r)) => r.check(n)?,
+                _ => 0..n,
             };
             let include_checksum = checksum_mode && range.is_none();
-            let content_range =
-                range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end.saturating_sub(1)));
+            let content_range = ((range.is_some() || parts_count.is_some()) && !span.is_empty())
+                .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
             let payload = if body {
                 Some(stream_blob(
                     db,
@@ -113,6 +185,7 @@ impl Store {
                 None
             };
             let composite = include_checksum
+                && part.is_none()
                 && tag.value().contains('-')
                 && (crc32.is_some() || sha256.is_some());
             Ok(GetObjectOutput {
@@ -124,6 +197,7 @@ impl Store {
                 checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
                 content_length: Some((span.end - span.start) as i64),
                 content_range,
+                parts_count,
                 checksum_crc32: crc32.filter(|_| include_checksum),
                 checksum_sha256: sha256.filter(|_| include_checksum),
                 accept_ranges: Some("bytes".into()),
