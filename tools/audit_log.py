@@ -304,11 +304,11 @@ def collect(path, stream, key, sequence, previous, acknowledge):
 
 
 @contextmanager
-def private_file(path, *, append=False, create=False):
+def private_file(path, *, append=False, create=False, dir_fd=None):
     flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
     if create:
         flags |= os.O_CREAT
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     with os.fdopen(fd, "a+b" if append else "rb") as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
@@ -360,7 +360,24 @@ def verify_entries(entries, expected, pairs=None):
     return dict(manifest_sha256=expected, journals=len(entries), records=total)
 
 
-def create_manifest(path, segments):
+def resume_manifest(directory, name, expected):
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    # Never take paths or checkpoints from an unconfirmed output.
+    with private_file(name, dir_fd=directory) as stream:
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError("existing manifest does not match the independently verified segments")
+        os.fsync(stream.fileno())
+        os.fsync(directory)
+        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not os.path.samestat(current, os.fstat(stream.fileno())):
+            raise ValueError("manifest changed during recovery")
+    return True
+
+
+def create_manifest(path, segments, resume):
     entries = [dict(journal=journal, key_file=key, checkpoint=tip)
                for journal, key, tip in segments]
     data = (json.dumps(entries, indent=2) + "\n").encode()
@@ -370,13 +387,17 @@ def create_manifest(path, segments):
     summary = verify_entries(entries, hashlib.sha256(data).hexdigest())
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        # Publish the complete file once, without replacing an existing name.
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cutie-manifest-") as temp:
-            temp.write(data)
-            temp.flush()
-            os.fsync(temp.fileno())
-            os.link(temp.name, path)
-        os.fsync(directory)
+        restored = resume and resume_manifest(directory, path.name, data)
+        if not restored:
+            # Publish the complete file once, without replacing an existing name.
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cutie-manifest-") as temp:
+                temp.write(data)
+                temp.flush()
+                os.fsync(temp.fileno())
+                os.link(temp.name, path.name, dst_dir_fd=directory)
+            os.fsync(directory)
+        if resume:
+            summary["reused_existing"] = restored
     finally:
         os.close(directory)
     print(json.dumps(summary))
@@ -425,6 +446,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("journal", type=Path, nargs="?")
     parser.add_argument("--create-manifest", type=Path, help="write a new inventory of closed journals")
+    parser.add_argument("--resume", action="store_true",
+                        help="retry manifest creation, accepting only an exact verified existing file")
     parser.add_argument("--segment", nargs=3, action="append", metavar=("JOURNAL", "KEY_FILE", "CHECKPOINT"),
                         help="repeat in collection order with independently saved final checkpoints")
     parser.add_argument("--manifest", type=Path, help="ordered list of closed journals for reconciliation")
@@ -444,14 +467,14 @@ def main():
     os.umask(0o077)
     if args.require_hybrid and (not args.reconcile or not (args.manifest or args.anchor)):
         parser.error("--require-hybrid needs --reconcile and a final --anchor or trusted manifest")
-    if args.create_manifest or args.segment:
+    if args.create_manifest or args.segment or args.resume:
         if not args.create_manifest or not args.segment:
             parser.error("--create-manifest and --segment must be used together")
         if (args.journal or args.key_file or args.anchor is not None or args.socket or args.ack
                 or args.manifest or args.manifest_sha256 is not None or args.reconcile
                 or args.server_log or args.work_dir or args.max_index_mib is not None):
             parser.error("manifest creation cannot be combined with collection or reconciliation")
-        return create_manifest(args.create_manifest, args.segment)
+        return create_manifest(args.create_manifest, args.segment, args.resume)
     if args.manifest:
         if not args.reconcile or not args.manifest_sha256 or args.journal or args.key_file or args.anchor is not None:
             parser.error("--manifest requires --manifest-sha256 and --reconcile without single journal arguments")

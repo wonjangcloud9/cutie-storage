@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -169,3 +170,57 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         assert result.returncode == index - 10
         assert json.loads(result.stdout)["hybrid_passed"] == (index == 10)
     print("Hybrid audit policy, cross-file pairs, mixed groups, denied-only and replay checks passed")
+
+    # Stop a subprocess at real filesystem boundaries, with no production fault switches.
+    interrupt = """
+import errno, os, runpy, signal, stat, sys
+point = sys.argv.pop(1)
+sys.argv.pop(0)
+sync = os.fsync
+def boundary(fd):
+    directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+    if point == "directory-error" and directory:
+        raise OSError(errno.EIO, "simulated directory sync failure")
+    sync(fd)
+    if point == ("after-directory" if directory else "before-link"):
+        os.kill(os.getpid(), signal.SIGKILL)
+link = os.link
+def publish(*args, **kwargs):
+    link(*args, **kwargs)
+    if point == "after-link":
+        os.kill(os.getpid(), signal.SIGKILL)
+os.fsync, os.link = boundary, publish
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    for point in ("before-link", "after-link", "after-directory", "directory-error"):
+        directory = root / point
+        directory.mkdir()
+        destination = directory / "inventory.json"
+        args = command(destination, entries)
+        stopped = subprocess.run([sys.executable, "-c", interrupt, point, *args[1:]],
+                                 capture_output=True, timeout=10)
+        assert stopped.returncode == (1 if point == "directory-error" else -signal.SIGKILL), stopped
+        assert not stopped.stdout
+        published = point != "before-link"
+        assert destination.exists() == published
+        if published:
+            assert destination.read_bytes() == sealed
+            inode = destination.stat().st_ino
+        leftovers = list(directory.glob(".cutie-manifest-*"))
+        assert len(leftovers) == int(point in ("before-link", "after-link"))
+        retry = subprocess.run([*args, "--resume"], capture_output=True, timeout=10, check=True)
+        assert json.loads(retry.stdout) == dict(created, reused_existing=published)
+        if published:
+            assert destination.stat().st_ino == inode
+        assert destination.read_bytes() == sealed and all(p.exists() for p in leftovers)
+        assert json.loads(subprocess.check_output(
+            [*tool, "--reconcile", "--manifest", destination, "--manifest-sha256",
+             created["manifest_sha256"], "--server-log", server], timeout=10))["matched"] == 2
+    partial = root / "partial"
+    write_private(partial, sealed[:-1])
+    for destination, segments in ((partial, entries), (link, entries), (target, entries[::-1]),
+                                  (target, [dict(first, key_file=last["key_file"]), last])):
+        failed = subprocess.run([*command(destination, segments), "--resume"], capture_output=True, timeout=10)
+        assert failed.returncode == 1 and not failed.stdout, failed
+    assert target.read_bytes() == sealed and link.is_symlink() and partial.read_bytes() == sealed[:-1]
+    print("Manifest retry after three process kills and directory sync error passed")
