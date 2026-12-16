@@ -52,8 +52,15 @@ if __name__ == "__main__":
             s3.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
             s3.delete_object(**obj)
             s3.put_object(**bucket, Key="live", Body=b"data", ChecksumAlgorithm="CRC32")
+            s3.create_multipart_upload(**bucket, Key="empty")
+            pending = dict(**obj, UploadId=s3.create_multipart_upload(**obj, ChecksumAlgorithm="CRC32")["UploadId"])
+            s3.upload_part(**pending, PartNumber=1, Body=b"pending", ChecksumAlgorithm="CRC32")
+            s3.create_bucket(Bucket="separate")
+            s3.create_multipart_upload(Bucket="separate", Key="another")
         before = digest(source)
         good = check(source, "archive")
+        assert good["pending"] == dict(uploads=2, parts=1, verified_bytes=7, mismatched=0)
+        assert check(source, "separate")["pending"] == dict(uploads=1, parts=0, verified_bytes=0, mismatched=0)
         assert good["live"]["verified_bytes"] == 4 and good["history"]["verified_bytes"] == size + 7
         assert good["history"]["bodies"] == 3 and before == digest(source)
         test_certificate(root / "cert", root / "private")
@@ -85,6 +92,7 @@ if __name__ == "__main__":
             assert digest(source) == before
         print("Interrupted encrypted conversion refused startup before and after final link")
         for i, (sql, field) in enumerate([
+            ("UPDATE upload_parts SET data=zeroblob(length(data))", "pending"),
             ("UPDATE history SET data=zeroblob(length(data)) WHERE sha256 IS NOT NULL", "history"),
             ("UPDATE history SET sha256='bad' WHERE sha256 IS NOT NULL", "history"),
             ("UPDATE objects SET data=zeroblob(4) WHERE key='live'", "live"),
@@ -110,4 +118,4 @@ if __name__ == "__main__":
                 assert report["history"][field] == 1
             else:
                 assert report[field]["mismatched"] == 1
-        print("Body verification passed encrypted copy and rejected seven inconsistent restore fixtures")
+        print("Body verification passed encrypted copy and rejected eight inconsistent restore fixtures")

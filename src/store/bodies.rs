@@ -67,6 +67,58 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
     Ok(stats)
 }
 
+#[derive(Default, serde::Serialize)]
+struct Staged {
+    uploads: i64,
+    parts: u64,
+    verified_bytes: u64,
+    mismatched: u64,
+}
+
+// A pending upload is recoverable state, including parts not yet selected
+// for completion. An empty session is valid and contributes no parts.
+fn staged(db: &Connection, name: &str) -> Result<Staged, Box<dyn std::error::Error>> {
+    let uploads = db.query_row(
+        "SELECT count(*) FROM uploads WHERE bucket=?",
+        [name],
+        |row| row.get(0),
+    )?;
+    let mut stats = Staged {
+        uploads,
+        ..Default::default()
+    };
+    let mut stmt = db.prepare(
+        "SELECT p.rowid,length(p.data),p.etag,p.crc32,p.sha256,u.algorithm
+        FROM uploads u JOIN upload_parts p ON p.upload=u.id WHERE u.bucket=?",
+    )?;
+    let mut rows = stmt.query([name])?;
+    while let Some(row) = rows.next()? {
+        stats.parts += 1;
+        let size = usize::try_from(row.get::<_, i64>(1)?)?;
+        let etag: String = row.get(2)?;
+        let crc: Option<String> = row.get(3)?;
+        let sha: Option<String> = row.get(4)?;
+        let algorithm: Option<String> = row.get(5)?;
+        let (actual, _) = copy::transfer(db, "upload_parts", row.get(0)?, None, size, None)?;
+        let required = match algorithm.as_deref() {
+            None => true,
+            Some("CRC32") => crc.is_some(),
+            Some("SHA256") => sha.is_some(),
+            _ => false,
+        };
+        if !required
+            || etag != actual.etag
+            || crc.is_some_and(|v| v != actual.crc)
+            || sha.is_some_and(|v| v != actual.sha)
+        {
+            stats.mismatched += 1;
+        } else {
+            stats.verified_bytes += size as u64;
+        }
+    }
+    Ok(stats)
+}
+
 // Check both directions, including a missing live row and stale data after a marker.
 // Avoid comparing BLOBs in SQL, which can materialize entire objects in memory.
 fn projection_errors(db: &Connection, name: &str) -> rusqlite::Result<i64> {
@@ -94,6 +146,7 @@ pub(crate) fn report(
     bucket(&db, name)?;
     let live = scan(&db, name, false)?;
     let history = scan(&db, name, true)?;
+    let pending = staged(&db, name)?;
     let versioned = versions::enabled(&db, name)?;
     let projection_errors = if versioned {
         projection_errors(&db, name)?
@@ -101,13 +154,14 @@ pub(crate) fn report(
         0
     };
     let verified = projection_errors == 0
+        && pending.mismatched == 0
         && (versioned || history.bodies == 0)
         && [&live, &history]
             .iter()
             .all(|s| s.mismatched == 0 && s.missing_layout == 0);
     println!(
         "{}",
-        serde_json::json!({"verified":verified,"versioned":versioned,"live":live,"history":history,"projection_errors":projection_errors})
+        serde_json::json!({"verified":verified,"versioned":versioned,"live":live,"history":history,"pending":pending,"projection_errors":projection_errors})
     );
     if !verified {
         return Err("body verification incomplete or inconsistent".into());

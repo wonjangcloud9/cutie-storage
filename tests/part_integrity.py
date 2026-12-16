@@ -6,6 +6,7 @@ import tempfile
 
 from botocore.exceptions import ClientError
 from local_store import binary, start
+from check_bodies import check, digest
 
 obj = dict(Bucket="integrity", Key="reports")
 for algorithm in ["CRC32", "SHA256"]:
@@ -26,8 +27,16 @@ for algorithm in ["CRC32", "SHA256"]:
                 assert db.execute(f"UPDATE upload_parts SET {algorithm}=?", (value,)).rowcount == 1
             db.close()
 
+        stats = check(folder, obj["Bucket"])["pending"]
+        assert stats == dict(uploads=1, parts=1, verified_bytes=len(body), mismatched=0)
         for invalid in ["invalid", None]:
             change(invalid)
+            before = digest(Path(folder))
+            damaged = check(folder, obj["Bucket"], verified=False)
+            assert damaged["pending"]["mismatched"] == 1
+            assert damaged["pending"]["verified_bytes"] == 0
+            assert damaged["live"]["mismatched"] == damaged["history"]["mismatched"] == 0
+            assert before == digest(Path(folder))
             with start(folder) as (s3, _, _):
                 try:
                     s3.complete_multipart_upload(**request)

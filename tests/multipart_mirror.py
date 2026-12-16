@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from threading import Barrier
 
 from botocore.exceptions import ClientError, ConnectionClosedError
@@ -64,6 +65,27 @@ def check_mirrors(root, status=0):
                         for v, (_, body) in expected.items()]
 
 
+def inventory(root, references, **issues):
+    env = dict(os.environ, CUTIE_EXPERIMENT_MODE="inventory", CUTIE_EXPERIMENT_DIR=str(root))
+
+    def snapshot():
+        return {p.name: (p.readlink() if p.is_symlink() else hashlib.sha256(p.read_bytes()).digest())
+                for p in (root / "db").iterdir() if p.suffix in (".body", ".partial", ".db")}
+
+    before = snapshot()
+    result = subprocess.run([test_binary(), "--ignored", "--exact", "recovery::external::experiment", "--nocapture"],
+                            capture_output=True, env=env, timeout=45)
+    assert snapshot() == before
+    counts = dict(referenced=references, held=references, missing=0, unverifiable=0,
+                  invalid_reference=0, unreferenced=0, partial=0, unexpected=0, pending_uploads=0)
+    counts.update(issues)
+    assert result.returncode == (87 if any(v for k, v in issues.items() if k != "pending_uploads") else 0), result.stderr
+    assert b"private" not in result.stdout + result.stderr
+    assert not any(name.encode() in result.stdout + result.stderr for name in before)
+    line, = [s for s in result.stdout.splitlines() if s.startswith(b"inventory ")]
+    assert json.loads(line.split(b" ", 1)[1]) == counts, line
+
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory).resolve()
     test_certificate(root / "cert", root / "private")
@@ -82,6 +104,7 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copytree(root / "db", restored / "db")
     (restored / "profile.json").write_text(json.dumps(profile))
     check_mirrors(restored)
+    inventory(restored, 2)
     with server(restored / "db", security=root, error_log=subprocess.DEVNULL) as (s3, _):
         for version, (name, body) in expected.items():
             target = dict(**obj, VersionId=version)
@@ -112,16 +135,44 @@ with tempfile.TemporaryDirectory() as directory:
         else:
             raise AssertionError("expected interrupted completion")
     assert len(list((root / "db").glob("*.body"))) == 3
-    with server(root / "db", fault="mirror", security=root, error_log=subprocess.DEVNULL) as (s3, _):
+    with server(root / "db", fault="mirror-pause", security=root, error_log=subprocess.DEVNULL) as (s3, _):
         assert s3.head_object(**obj)["VersionId"] == current["VersionId"]
         assert len(s3.list_object_versions(Bucket=obj["Bucket"])["Versions"]) == 2
         assert len(s3.list_parts(**pending)["Parts"]) == 1
         check_mirrors(root)
-        retry = s3.complete_multipart_upload(**request)
+        inventory(root, 2, unreferenced=1, pending_uploads=1)
+        marker = root / "db" / "awaiting-commit"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(s3.complete_multipart_upload, **request)
+            deadline = time.monotonic() + 10
+            while not marker.exists():
+                assert time.monotonic() < deadline and not future.done()
+                time.sleep(0.01)
+            try:
+                inventory(root, 2, unreferenced=2, pending_uploads=1)
+            finally:
+                marker.unlink()
+            retry = future.result()
         expected[retry["VersionId"]] = ("retry", b"retry")
         assert s3.head_object(**obj)["ObjectLockLegalHoldStatus"] == "ON"
     check_mirrors(root)
     assert len(list((root / "db").glob("*.body"))) == 4
-    next((restored / "db").glob("*.body")).unlink()
+    inventory(root, 3, unreferenced=1)
+    db = restored / "db"
+    with server(db, security=root, error_log=subprocess.DEVNULL) as (s3, _):
+        s3.delete_object(**obj)
+    inventory(restored, 2)
+    first, second = db.glob("*.body")
+    first.unlink()
+    inventory(restored, 2, missing=1)
+    first.symlink_to(second)
+    inventory(restored, 2, unverifiable=1, unexpected=1)
+    first.unlink()
+    shutil.copyfile(second, first)
+    (db / ("a" * 48 + ".partial")).write_bytes(b"unfinished")
+    (db / "not-an-id.body").write_bytes(b"unrelated")
+    inventory(restored, 2, unverifiable=1, partial=1, unexpected=1)
+    first.unlink()
+    print("Read-only external inventory distinguished held, missing, swapped, linked, partial and unreferenced files")
     check_mirrors(restored, status=87)
     print("Conditional S3 multipart races, encrypted mirrors, version tags, rollback, retry and held restore passed")

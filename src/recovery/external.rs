@@ -100,7 +100,7 @@ pub(crate) fn mirror(
 ) -> Result<(), Error> {
     if !matches!(
         env::var("CUTIE_TEST_FAULT").as_deref(),
-        Ok("mirror" | "mirror-rollback")
+        Ok("mirror" | "mirror-rollback" | "mirror-pause")
     ) {
         return Ok(());
     }
@@ -124,6 +124,18 @@ pub(crate) fn mirror(
         "INSERT INTO mirrors VALUES(?,?,?,?)",
         params![seq, id, len, hash],
     )?;
+    // Hold the uncommitted reference while an independent reader scans.
+    if env::var("CUTIE_TEST_FAULT").as_deref() == Ok("mirror-pause") {
+        let marker = root.join("awaiting-commit");
+        fs::File::create_new(&marker)?;
+        for _ in 0..1000 {
+            if !marker.try_exists()? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        return Err("inventory did not release commit".into());
+    }
     super::interrupt("mirror-rollback");
     Ok(())
 }
@@ -141,6 +153,8 @@ fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> R
     Ok(())
 }
 
+mod inventory;
+
 fn run() -> Result<(), Error> {
     let root = std::path::PathBuf::from(env::var_os("CUTIE_EXPERIMENT_DIR").ok_or("missing dir")?);
     let profile = crate::security::Profile::load(root.join("profile.json"))?;
@@ -150,7 +164,7 @@ fn run() -> Result<(), Error> {
         .block_on(profile.key())?;
 
     let mode = env::var("CUTIE_EXPERIMENT_MODE")?;
-    let mirror = mode == "mirror";
+    let mirror = matches!(mode.as_str(), "mirror" | "inventory");
     let catalog = root.join(if mirror { "db/cutie.db" } else { "catalog" });
     if mode == "init" {
         fs::File::create_new(&catalog)?;
@@ -159,6 +173,7 @@ fn run() -> Result<(), Error> {
     const SCHEMA: &str = "CREATE TABLE versions(
         seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,len INTEGER NOT NULL,hash BLOB NOT NULL)";
     match mode.as_str() {
+        "inventory" => inventory::report(&db, &root.join("db"), &key)?,
         "init" => db.execute_batch(SCHEMA)?,
         "write" => publish(&root, &key, &mut db, std::io::stdin().lock())?,
         "verify" | "mirror" => {
