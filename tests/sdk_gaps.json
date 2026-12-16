@@ -1,0 +1,193 @@
+{
+  "unverified": {
+    "Python": [],
+    "JavaScript": [
+      "WriteGetObjectResponse"
+    ],
+    "Java": [
+      "ListDirectoryBuckets",
+      "SelectObjectContent",
+      "WriteGetObjectResponse"
+    ],
+    "Go": [
+      "ListDirectoryBuckets",
+      "WriteGetObjectResponse"
+    ]
+  },
+  "errors": {
+    "PutObjectAcl": [
+      400,
+      "AccessControlListNotSupported"
+    ],
+    "PutBucketAcl": [
+      400,
+      "AccessControlListNotSupported"
+    ],
+    "WriteGetObjectResponse": [
+      400,
+      "InvalidBucketName"
+    ]
+  },
+  "requests": {
+    "CreateBucketMetadataConfiguration": {
+      "MetadataConfiguration": {
+        "JournalTableConfiguration": {
+          "RecordExpiration": {
+            "Expiration": "DISABLED"
+          }
+        }
+      }
+    },
+    "CreateBucketMetadataTableConfiguration": {
+      "MetadataTableConfiguration": {
+        "S3TablesDestination": {
+          "TableBucketArn": "arn:aws:s3tables:us-east-1:123456789012:bucket/test",
+          "TableName": "mytable"
+        }
+      }
+    },
+    "CreateSession": {},
+    "DeleteBucketAnalyticsConfiguration": {},
+    "DeleteBucketEncryption": {},
+    "DeleteBucketIntelligentTieringConfiguration": {},
+    "DeleteBucketMetadataConfiguration": {},
+    "DeleteBucketMetadataTableConfiguration": {},
+    "DeleteBucketReplication": {},
+    "DeleteBucketWebsite": {},
+    "GetBucketAnalyticsConfiguration": {},
+    "GetBucketEncryption": {},
+    "GetBucketIntelligentTieringConfiguration": {},
+    "GetBucketMetadataConfiguration": {},
+    "GetBucketMetadataTableConfiguration": {},
+    "GetBucketReplication": {},
+    "GetBucketWebsite": {},
+    "GetObjectTorrent": {},
+    "ListBucketAnalyticsConfigurations": {},
+    "ListBucketIntelligentTieringConfigurations": {},
+    "ListDirectoryBuckets": {},
+    "PutBucketAbac": {
+      "AbacStatus": {
+        "Status": "Enabled"
+      }
+    },
+    "PutBucketAccelerateConfiguration": {
+      "AccelerateConfiguration": {
+        "Status": "Enabled"
+      }
+    },
+    "PutBucketAcl": {
+      "ACL": "private"
+    },
+    "PutBucketAnalyticsConfiguration": {
+      "AnalyticsConfiguration": {
+        "Id": "report",
+        "StorageClassAnalysis": {}
+      }
+    },
+    "PutBucketDefaultStorageClass": {
+      "DefaultStorageClassConfiguration": {
+        "DefaultStorageClass": "INTELLIGENT_TIERING"
+      }
+    },
+    "PutBucketEncryption": {
+      "ServerSideEncryptionConfiguration": {
+        "Rules": [
+          {
+            "ApplyServerSideEncryptionByDefault": {
+              "SSEAlgorithm": "AES256"
+            }
+          }
+        ]
+      }
+    },
+    "PutBucketIntelligentTieringConfiguration": {
+      "IntelligentTieringConfiguration": {
+        "Id": "report",
+        "Status": "Enabled",
+        "Tierings": [
+          {
+            "Days": 90,
+            "AccessTier": "ARCHIVE_ACCESS"
+          }
+        ]
+      }
+    },
+    "PutBucketReplication": {
+      "ReplicationConfiguration": {
+        "Role": "arn:aws:iam::123456789012:role/Copy",
+        "Rules": [
+          {
+            "Status": "Enabled",
+            "Prefix": "",
+            "Destination": {
+              "Bucket": "arn:aws:s3:::replica"
+            }
+          }
+        ]
+      }
+    },
+    "PutBucketRequestPayment": {
+      "RequestPaymentConfiguration": {
+        "Payer": "Requester"
+      }
+    },
+    "PutBucketWebsite": {
+      "WebsiteConfiguration": {
+        "IndexDocument": {
+          "Suffix": "index.html"
+        }
+      }
+    },
+    "PutObjectAcl": {
+      "ACL": "private"
+    },
+    "RenameObject": {
+      "Key": "new"
+    },
+    "RestoreObject": {
+      "RestoreRequest": {
+        "Days": 1
+      }
+    },
+    "SelectObjectContent": {
+      "Expression": "SELECT * FROM S3Object",
+      "ExpressionType": "SQL",
+      "InputSerialization": {
+        "CSV": {}
+      },
+      "OutputSerialization": {
+        "CSV": {}
+      }
+    },
+    "UpdateBucketMetadataAnnotationTableConfiguration": {
+      "AnnotationTableConfiguration": {
+        "ConfigurationState": "DISABLED"
+      }
+    },
+    "UpdateBucketMetadataInventoryTableConfiguration": {
+      "InventoryTableConfiguration": {
+        "ConfigurationState": "DISABLED"
+      }
+    },
+    "UpdateBucketMetadataJournalTableConfiguration": {
+      "JournalTableConfiguration": {
+        "RecordExpiration": {
+          "Expiration": "DISABLED"
+        }
+      }
+    },
+    "UpdateObjectEncryption": {
+      "ObjectEncryption": {
+        "SSEKMS": {
+          "KMSKeyArn": "arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111"
+        }
+      }
+    },
+    "WriteGetObjectResponse": {
+      "RequestRoute": "report",
+      "RequestToken": "temporary",
+      "Body": "report",
+      "StatusCode": 200
+    }
+  }
+}

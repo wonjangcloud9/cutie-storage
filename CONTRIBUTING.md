@@ -110,3 +110,9 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 ```
 
 마지막 명령은 임시 서버에 4,096개 세션을 생성합니다. 백업·분석 프로그램은 [도입 시험](docs/adoption.md#백업과-분석-클라이언트의-임시-키)에서 별도로 실행합니다. 확장 검사는 기본 CI에 포함되지 않습니다.
+
+## 공간 부족과 SDK 오류 검사
+
+`./tools/check.sh`는 [여유 공간 회귀](tests/write_reserve.py)와 [SDK별 오류 전용 입력](tests/sdk_gaps.json)을 확인합니다. 오류 전용 입력은 [공통 실행기](tests/sdk_gaps.py)에서 동일한 일반 버킷 조건으로 검증합니다. Java와 Go는 각 하이브리드 검사에서 실행합니다. ListDirectoryBuckets는 Java와 Go의 해당 로컬 설정에서 서비스 오류를 확인하지 못했습니다. Java의 SelectObjectContent 이벤트 스트림과 Python 이외의 WriteGetObjectResponse도 미검증으로 남깁니다. 네 가지 구형 API는 Python에서만 검증했습니다. 신규 기능이 성공하면 해당 입력을 오류 목록에서 제거하고 본문과 상태 변화를 확인하는 성공·권한·오류 회귀를 함께 추가하세요.
+
+이전 버전에서 보존 중인 객체와 업로드를 만든 뒤 최신 빌드로 검사하려면 `CUTIE_PREVIOUS_BIN=/path/to/previous .venv/bin/python tests/write_reserve.py`를 실행합니다. 별도로 AWS CLI와 하이브리드 TLS 지원 환경에서 `.venv/bin/python tests/native_capacity.py`로 256 MiB 쓰기를 확인할 수 있습니다. 임시 디스크 5 GiB 이상을 확보하고 다른 대용량 시험과 순차 실행하세요.

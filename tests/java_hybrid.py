@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from session_sdk import session_server
+from profile_sdk import profiles
 from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server, virtual_server
@@ -83,6 +84,7 @@ with tempfile.TemporaryDirectory() as directory:
                AWS_SHARED_CREDENTIALS_FILE=os.devnull)
     for name in ("AWS_REQUEST_CHECKSUM_CALCULATION", "AWS_RESPONSE_CHECKSUM_VALIDATION", "AWS_PROFILE"):
         env.pop(name, None)
+    profiles("Java", classpath=cp)
     for action in ("GetSessionToken", "AssumeRole"):
         with session_server("Java", action) as (endpoint, cert, password):
             trust = root / (action + ".p12")

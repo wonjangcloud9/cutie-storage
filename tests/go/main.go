@@ -300,6 +300,10 @@ func main() {
 		checkScope(ctx, transport, secret)
 		return
 	}
+	if len(os.Args) == 6 && os.Args[3] == "profile" {
+		profileTest(ctx, transport, os.Args[1], os.Args[4], os.Args[5])
+		return
+	}
 	var resolved atomic.Bool
 	if virtual {
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {

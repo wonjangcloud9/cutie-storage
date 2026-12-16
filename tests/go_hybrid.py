@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from session_sdk import session_server
+from profile_sdk import profiles
 from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server, virtual_server
@@ -64,6 +65,7 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local")
     subprocess.run(["go", "build", "-mod=readonly", "-o", executable, "."],
                    cwd="tests/go", env=env, check=True, timeout=240)
+    profiles("Go", executable=executable)
     for action in ("GetSessionToken", "AssumeRole"):
         with session_server("Go", action) as (endpoint, cert, password):
             subprocess.run([executable, endpoint, cert, action], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},

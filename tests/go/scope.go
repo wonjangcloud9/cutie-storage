@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
@@ -55,6 +56,19 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 				delete(test.Params, name)
 				request.Elem().FieldByName(name).Set(reflect.ValueOf(strings.NewReader(value.(string))))
 			}
+		}
+		// This SDK models object encryption as a tagged interface, not a JSON struct.
+		if update, ok := request.Interface().(*s3.UpdateObjectEncryptionInput); ok {
+			member := test.Params["ObjectEncryption"].(map[string]any)
+			require(len(member) == 1 && member["SSEKMS"] != nil, "expected SSEKMS")
+			kms := &types.ObjectEncryptionMemberSSEKMS{}
+			raw := json.NewDecoder(bytes.NewReader(must(json.Marshal(member["SSEKMS"]))))
+			raw.DisallowUnknownFields()
+			if err := raw.Decode(&kms.Value); err != nil {
+				panic(err)
+			}
+			update.ObjectEncryption = kms
+			delete(test.Params, "ObjectEncryption")
 		}
 		decoder := json.NewDecoder(bytes.NewReader(must(json.Marshal(test.Params))))
 		decoder.DisallowUnknownFields()

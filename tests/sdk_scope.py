@@ -8,6 +8,7 @@ import tempfile
 
 from recovery import secret
 from scope_denials import check
+from sdk_gaps import verify_gaps
 
 
 def verify_scope(language, successes, command):
@@ -43,6 +44,7 @@ def verify_scope(language, successes, command):
 
     print(language, len(names), "operations observed in successful requests", flush=True)
     check(names, run)
+    verify_gaps(language, command)
 
 
 if __name__ == "__main__":

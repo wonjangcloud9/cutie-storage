@@ -1132,3 +1132,19 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 [AWS 프로세스 자격 증명 공급자](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)를 기준으로 환경 변수로 프로필을 지정하는 경로를 추가 검사했다. RICE 가정은 한 분기 연동 4건 × 영향 2 × 확신 0.9 ÷ 0.25인월 = 28.8이다. 실제 사용자 수는 모른다. 직접 재현한 로그인 실패라 우선 수정했다.
 
 실측으로 이전 도구에서 Python의 두 발급 경로와 Node.js의 역할 발급이 실패했다. 상위 프로필 이름이 빈 설정만 읽는 도구로 넘어갔다. 수정 후 Python과 AWS CLI에서 두 발급 경로가 통과했다. Node.js 22.24.0에서 source_profile과 credential_process로 하이브리드 TLS에 연결해 재기동 후 재발급과 원본 읽기, 범위 밖 읽기 거부와 보호 객체 삭제 거부를 확인했다. Java와 Go에서 환경 변수로 선택한 프로필의 자동 발급은 아직 검증하지 않았다. S3 작업 수에 더하지 않는다.
+
+## 2026-12-17 · 101차 볼륨 여유 공간과 복구 계획
+
+직전 Linux 반입 시험에서 256 MiB 파일을 복사하던 중 Docker 저장 공간이 소진됐다. 호스트 여유 공간과 컨테이너의 DB 볼륨을 따로 확인해야 한다. 데이터 보존을 우선해 아래 순서로 진행했다. 도달은 한 분기에 영향을 받는 가상 설치 수이며 실제 고객 수는 모른다. 점수는 도달 × 영향 × 확신 ÷ 인일이다.
+
+| 과제 | 도달 | 영향 | 확신 | 노력 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 쓰기 전 공간 확인과 보존 데이터 재검증 | 8 | 3 | 0.9 | 2 | 10.8 |
+| SDK 프로필 재발급과 오류 응답 검증 | 6 | 2 | 0.8 | 1 | 9.6 |
+| 대기 서버의 세대 수신·복원·키 교체 공간 점검 | 4 | 3 | 0.8 | 1.5 | 6.4 |
+| 외부 본문의 검증 가능한 부분 읽기 | 6 | 3 | 0.6 | 4 | 2.7 |
+
+- [공개 이슈 10255](https://github.com/seaweedfs/seaweedfs/issues/10255)에서 쓰기 가능한 볼륨 부족이 시간 초과로 보인 사례와 [Ceph OSD_FULL](https://docs.ceph.com/en/latest/rados/operations/health-checks/#osd-full)의 쓰기 차단을 검토했다. [SQLite WAL](https://www.sqlite.org/wal.html)의 체크포인트 비용을 반영했다. 25% 여유율은 이 프로젝트의 추정치다.
+- [AWS SDK 재시도 동작](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html)과 [멀티파트 수명](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)을 참고했다. 여유 공간 부족 시 503은 로컬 운영 규칙이다. 서버가 기존 파트를 유지하더라도 클라이언트가 자동으로 중단할 수 있다. [AWS 프로세스 공급자](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)와 기본 역할 프로필 모두 재기동 후 새 키의 지문을 대조했다.
+- 실측으로 격리한 64 MiB 볼륨에서 평문과 SQLCipher 각각 큰 쓰기를 WAL 증가 전에 거절하고 작은 쓰기를 허용했다. 공간 회수 후 재기동 없이 재시도가 성공했다. 실제 고갈 도중 중단과 복원도 통과했다. 이전 151def1에서 만든 보존 버전과 미완료 파트를 새 서버에서 확인했다.
+- [SDK 인수 표](s3.md)는 오류만 확인한 Python 40개, JavaScript 39개, Java 37개, Go 38개를 별도 표기한다. 성공한 작업 수는 그대로다. 실제 클라우드 자원, 별도 호스트의 쓰기 차단과 자동 승격, 운영 객체별 키와 외부 본문 회수는 남았다.
