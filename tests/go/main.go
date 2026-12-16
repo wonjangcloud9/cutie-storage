@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -117,6 +118,25 @@ func historical(ctx context.Context, client *s3.Client, expected string, missing
 	require(aws.ToString(out.VersionID) == "null", "wrong legacy version")
 }
 
+func checkCors(ctx context.Context, client *s3.Client, bucket *string) {
+	rule := types.CORSRule{
+		AllowedOrigins: []string{"https://files.example.org"},
+		AllowedMethods: []string{"GET", "PUT"},
+		AllowedHeaders: []string{"content-type", "x-amz-*"},
+		ExposeHeaders:  []string{"ETag"}, MaxAgeSeconds: aws.Int32(60),
+	}
+	must(client.PutBucketCors(ctx, &s3.PutBucketCorsInput{
+		Bucket: bucket, CORSConfiguration: &types.CORSConfiguration{CORSRules: []types.CORSRule{rule}},
+	}))
+	config := must(client.GetBucketCors(ctx, &s3.GetBucketCorsInput{Bucket: bucket}))
+	require(len(config.CORSRules) == 1, "CORS count")
+	got := config.CORSRules[0]
+	require(slices.Equal(got.AllowedOrigins, rule.AllowedOrigins) && slices.Equal(got.AllowedMethods, rule.AllowedMethods) &&
+		slices.Equal(got.AllowedHeaders, rule.AllowedHeaders) && slices.Equal(got.ExposeHeaders, rule.ExposeHeaders) &&
+		aws.ToInt32(got.MaxAgeSeconds) == 60, "CORS round trip")
+	must(client.DeleteBucketCors(ctx, &s3.DeleteBucketCorsInput{Bucket: bucket}))
+}
+
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
@@ -144,6 +164,7 @@ func main() {
 	data := make([]byte, 32<<20)
 	must(rand.Read(data))
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
+	checkCors(ctx, client, bucket)
 	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
 	require(aws.ToString(put.ChecksumCRC32) == expected, "default CRC32")

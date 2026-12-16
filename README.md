@@ -89,6 +89,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
+| 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
@@ -102,6 +103,8 @@ GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면
 `If-Modified-Since`와 `If-Unmodified-Since`는 초 단위로 비교합니다. 같은 초에 내용이 바뀔 수 있으면 ETag를 사용하세요. ETag 조건은 단일 값 또는 `*`를 지원합니다.
 
 PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
+
+브라우저가 다른 출처의 앱에서 첨부파일을 직접 전송한다면 [버킷 CORS 설정](docs/security.md#브라우저-첨부파일과-cors)에 앱 출처를 등록하세요. 기본값은 교차 출처 응답을 허용하지 않습니다. 백엔드에서 짧은 유효 기간의 서명 URL을 발급하고 브라우저에 저장소 비밀 키를 전달하지 마세요.
 
 관리자는 DeleteObject의 `IfMatch` 또는 DeleteObjects의 항목별 `ETag`로 삭제 조건을 지정할 수 있습니다. [일괄 삭제](docs/versions.md#조건부-삭제와-일괄-삭제)는 한 번에 최대 1,000건까지 처리하며 HTTP 200에서도 `Errors`를 확인해야 합니다. [Go와 Java SDK 검증 결과](docs/security.md#go와-java의-일괄-삭제)에서 기본 체크섬과 보존 대상 처리 방식을 확인하세요.
 

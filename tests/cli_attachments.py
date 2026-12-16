@@ -31,6 +31,12 @@ with tempfile.TemporaryDirectory() as folder:
         (source / "note.txt").write_text("첨부파일 보관")
         (source / "large.bin").write_bytes(os.urandom(40 * 1024 * 1024))
         cli("s3", "mb", "s3://archive")
+        cors = {"CORSRules": [{"AllowedOrigins": ["https://files.example.org"],
+                               "AllowedMethods": ["PUT", "GET"], "AllowedHeaders": ["content-type"],
+                               "ExposeHeaders": ["ETag"], "MaxAgeSeconds": 60}]}
+        cli("s3api", "put-bucket-cors", "--bucket", "archive", "--cors-configuration", json.dumps(cors))
+        assert json.loads(cli("s3api", "get-bucket-cors", "--bucket", "archive")) == cors
+        cli("s3api", "delete-bucket-cors", "--bucket", "archive")
         cli("s3", "sync", str(source), "s3://archive/docs/", "--cache-control", "private",
             "--content-disposition", 'attachment; filename="document"')
         cli("s3", "cp", "s3://archive/docs/note.txt", "s3://archive/copy")
@@ -54,4 +60,4 @@ with tempfile.TemporaryDirectory() as folder:
                                 "--delete", json.dumps({"Objects": [{"Key": v["Key"]} for v in page["Contents"]]})))
         assert not result.get("Errors") and len(result["Deleted"]) == 4
         assert not s3.list_objects_v2(Bucket="archive").get("Contents")
-        print("CLI sync, copy, multipart copy, headers, V1, location and batch deletion passed")
+        print("CLI CORS, sync, copy, multipart copy, headers, V1, location and batch deletion passed")

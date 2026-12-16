@@ -11,9 +11,10 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-pub(crate) mod batch;
+mod batch;
 pub(crate) mod capacity;
 mod copy;
+pub(crate) mod cors;
 pub(crate) mod download;
 mod multipart;
 mod versions;
@@ -77,6 +78,7 @@ impl Store {
             PRIMARY KEY(bucket,key),
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
+        db.execute_batch(cors::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         db.create_scalar_function(
@@ -328,6 +330,29 @@ impl S3 for Store {
             }))
         })
         .await
+    }
+    async fn get_bucket_cors(
+        &self,
+        r: S3Request<GetBucketCorsInput>,
+    ) -> S3Result<S3Response<GetBucketCorsOutput>> {
+        let rules = self.cors_rules(r.input.bucket).await?;
+        Ok(S3Response::new(GetBucketCorsOutput {
+            cors_rules: Some(rules),
+        }))
+    }
+    async fn put_bucket_cors(
+        &self,
+        r: S3Request<PutBucketCorsInput>,
+    ) -> S3Result<S3Response<PutBucketCorsOutput>> {
+        self.put_cors(r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket_cors(
+        &self,
+        r: S3Request<DeleteBucketCorsInput>,
+    ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
+        self.delete_cors(r.input.bucket).await?;
+        Ok(S3Response::new(Default::default()))
     }
     async fn get_bucket_location(
         &self,
@@ -726,6 +751,79 @@ fn decode_metadata(value: &str) -> S3Result<StoredMetadata> {
             None,
         ))
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct XmlBody(pub hyper::body::Bytes);
+
+fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
+    use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
+    let body = &req
+        .extensions
+        .get::<XmlBody>()
+        .ok_or_else(|| s3_error!(InvalidRequest))?
+        .0;
+    let headers = &req.headers;
+    if headers.keys().any(|name| {
+        let h = name.as_str();
+        h.contains("if-match")
+            || matches!(
+                h,
+                "if-none-match"
+                    | "if-unmodified-since"
+                    | "if-modified-since"
+                    | "x-amz-trailer"
+                    | "content-encoding"
+            )
+    }) {
+        return Err(s3_error!(NotImplemented));
+    }
+    // MD5 can accompany an SDK checksum. Validate both if supplied.
+    let md5 = headers.get("content-md5");
+    if let Some(value) = md5
+        && (headers.get_all("content-md5").iter().count() != 1
+            || value.as_bytes() != STANDARD.encode(Md5::checksum(body)).as_bytes())
+    {
+        return Err(s3_error!(BadDigest));
+    }
+    let mut checksums = headers.iter().filter(|(name, _)| {
+        name.as_str().starts_with("x-amz-checksum-") && name.as_str() != "x-amz-checksum-algorithm"
+    });
+    let Some((name, value)) = checksums.next() else {
+        if md5.is_none()
+            || headers.contains_key("x-amz-sdk-checksum-algorithm")
+            || headers.contains_key("x-amz-checksum-algorithm")
+        {
+            return Err(s3_error!(InvalidRequest));
+        }
+        return Ok("MD5");
+    };
+    if checksums.next().is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    let (algorithm, expected) = match name.as_str() {
+        "x-amz-checksum-crc32" => ("CRC32", STANDARD.encode(Crc32::checksum(body))),
+        "x-amz-checksum-crc32c" => ("CRC32C", STANDARD.encode(Crc32c::checksum(body))),
+        "x-amz-checksum-crc64nvme" => ("CRC64NVME", STANDARD.encode(Crc64Nvme::checksum(body))),
+        "x-amz-checksum-sha256" => ("SHA256", STANDARD.encode(Sha256::checksum(body))),
+        _ => return Err(s3_error!(NotImplemented)),
+    };
+    // The DTO only parses x-amz-checksum-algorithm. Check the SDK declaration too.
+    for declaration in ["x-amz-sdk-checksum-algorithm", "x-amz-checksum-algorithm"] {
+        let mut values = headers.get_all(declaration).iter();
+        if let Some(declared) = values.next() {
+            if values.next().is_some() {
+                return Err(s3_error!(InvalidRequest));
+            }
+            if declared.as_bytes() != algorithm.as_bytes() {
+                return Err(s3_error!(BadDigest));
+            }
+        }
+    }
+    if value.as_bytes() != expected.as_bytes() {
+        return Err(s3_error!(BadDigest));
+    }
+    Ok(algorithm)
 }
 
 const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC

@@ -265,6 +265,10 @@ async fn run(
                         if health {
                             return Ok(Response::new(Body::from("ok".to_string())));
                         }
+                        let browser = store::cors::BrowserRequest::parse(&req);
+                        if req.method() == "OPTIONS" {
+                            return Ok(store::cors::preflight(&db, browser).await);
+                        }
                         let mut req = req.map(Body::from);
                         // The decoder consumes framing and the checksum trailer from
                         // this stream. checked_body still caps decoded objects and parts.
@@ -281,23 +285,32 @@ async fn run(
                         };
                         req.body_mut()
                             .set_limit(Some((store::LIMIT + overhead) as u64));
-                        // Preserve exact XML bytes for validation after authentication.
-                        // s3s consumes the body when decoding DeleteObjectsInput.
-                        if req.method() == "POST"
-                            && req.uri().query().is_some_and(|q| {
-                                q.split('&')
-                                    .any(|arg| arg.split('=').next() == Some("delete"))
+                        // Preserve exact XML bytes before s3s consumes the body.
+                        let has_query = |key: &str| {
+                            req.uri().query().is_some_and(|q| {
+                                q.split('&').any(|arg| arg.split('=').next() == Some(key))
                             })
+                        };
+                        let xml_limit = if req.method() == "POST" && has_query("delete") {
+                            Some(8 * 1024 * 1024)
+                        } else if req.method() == "PUT"
+                            && has_query("cors")
+                            && !req.uri().path().trim_matches('/').contains('/')
                         {
-                            let Ok(bytes) = req.body_mut().store_all_limited(8 * 1024 * 1024).await
-                            else {
+                            Some(64 * 1024)
+                        } else {
+                            None
+                        };
+                        if let Some(limit) = xml_limit {
+                            let Ok(bytes) = req.body_mut().store_all_limited(limit).await else {
                                 let mut response = Response::new(Body::empty());
                                 *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
                                 return Ok(response);
                             };
-                            req.extensions_mut().insert(store::batch::DeleteBody(bytes));
+                            req.extensions_mut().insert(store::XmlBody(bytes));
                         }
                         let mut response = s3.call(req).await?;
+                        store::cors::apply(&db, browser, response.headers_mut()).await;
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(
                             "content-security-policy",

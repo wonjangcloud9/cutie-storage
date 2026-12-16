@@ -40,6 +40,24 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await s3.headBucket({ Bucket });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
 
+  await t.test("CORS configuration, preflight and rule removal", async () => {
+    const origin = "https://files.example.org";
+    const rule = { AllowedOrigins: [origin], AllowedMethods: ["GET", "PUT"],
+      AllowedHeaders: ["x-amz-*", "content-type"], ExposeHeaders: ["ETag"], MaxAgeSeconds: 300 };
+    await s3.putBucketCors({ Bucket, CORSConfiguration: { CORSRules: [rule] } });
+    assert.deepEqual((await s3.getBucketCors({ Bucket })).CORSRules, [rule]);
+    const preflight = () => fetch("http://" + address + "/" + Bucket + "/file", {
+      method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": "PUT",
+        "Access-Control-Request-Headers": "content-type, x-amz-checksum-crc32" } });
+    const response = await preflight();
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("access-control-allow-origin"), origin);
+    assert.equal(response.headers.get("access-control-max-age"), "300");
+    await s3.deleteBucketCors({ Bucket });
+    await assert.rejects(s3.getBucketCors({ Bucket }), { name: "NoSuchCORSConfiguration" });
+    assert.equal((await preflight()).status, 403);
+  });
+
   await t.test("buffer upload, failed checksum overwrite, full and partial reads", async () => {
     const obj = { Bucket, Key: "검증/hello + world.txt" };
     const Body = Buffer.from("123456789");

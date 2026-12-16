@@ -2,84 +2,11 @@
 //! item errors. Any storage failure rolls the entire request back.
 use super::*;
 
-#[derive(Clone)]
-pub(crate) struct DeleteBody(pub hyper::body::Bytes);
-
-fn verify(req: &S3Request<DeleteObjectsInput>) -> S3Result<&'static str> {
-    use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
-    let body = &req
-        .extensions
-        .get::<DeleteBody>()
-        .ok_or_else(|| s3_error!(InvalidRequest))?
-        .0;
-    let headers = &req.headers;
-    if headers.keys().any(|name| {
-        let h = name.as_str();
-        h.contains("if-match")
-            || matches!(
-                h,
-                "if-none-match"
-                    | "if-unmodified-since"
-                    | "if-modified-since"
-                    | "x-amz-trailer"
-                    | "content-encoding"
-            )
-    }) {
-        return Err(s3_error!(NotImplemented));
-    }
-    // MD5 can accompany an SDK checksum. Validate both if supplied.
-    let md5 = headers.get("content-md5");
-    if let Some(value) = md5
-        && (headers.get_all("content-md5").iter().count() != 1
-            || value.as_bytes() != STANDARD.encode(Md5::checksum(body)).as_bytes())
-    {
-        return Err(s3_error!(BadDigest));
-    }
-    let mut checksums = headers.iter().filter(|(name, _)| {
-        name.as_str().starts_with("x-amz-checksum-") && name.as_str() != "x-amz-checksum-algorithm"
-    });
-    let Some((name, value)) = checksums.next() else {
-        if md5.is_none()
-            || headers.contains_key("x-amz-sdk-checksum-algorithm")
-            || headers.contains_key("x-amz-checksum-algorithm")
-        {
-            return Err(s3_error!(InvalidRequest));
-        }
-        return Ok("MD5");
-    };
-    if checksums.next().is_some() {
-        return Err(s3_error!(InvalidRequest));
-    }
-    let (algorithm, expected) = match name.as_str() {
-        "x-amz-checksum-crc32" => ("CRC32", STANDARD.encode(Crc32::checksum(body))),
-        "x-amz-checksum-crc32c" => ("CRC32C", STANDARD.encode(Crc32c::checksum(body))),
-        "x-amz-checksum-crc64nvme" => ("CRC64NVME", STANDARD.encode(Crc64Nvme::checksum(body))),
-        "x-amz-checksum-sha256" => ("SHA256", STANDARD.encode(Sha256::checksum(body))),
-        _ => return Err(s3_error!(NotImplemented)),
-    };
-    // The DTO only parses x-amz-checksum-algorithm. Check the SDK declaration too.
-    for declaration in ["x-amz-sdk-checksum-algorithm", "x-amz-checksum-algorithm"] {
-        let mut values = headers.get_all(declaration).iter();
-        if let Some(declared) = values.next() {
-            if values.next().is_some() {
-                return Err(s3_error!(InvalidRequest));
-            }
-            if declared.as_bytes() != algorithm.as_bytes() {
-                return Err(s3_error!(BadDigest));
-            }
-        }
-    }
-    if value.as_bytes() != expected.as_bytes() {
-        return Err(s3_error!(BadDigest));
-    }
-    Ok(algorithm)
-}
-
 pub(super) async fn execute(
     store: &Store,
     req: S3Request<DeleteObjectsInput>,
 ) -> S3Result<DeleteObjectsOutput> {
-    let algorithm = verify(&req)?;
+    let algorithm = verify_xml(&req)?;
     let i = req.input;
     if i.mfa.is_some() || i.request_payer.is_some() {
         return Err(s3_error!(NotImplemented));

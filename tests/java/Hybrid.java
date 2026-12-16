@@ -65,6 +65,12 @@ class Hybrid {
                 .forcePathStyle(true).region(Region.US_EAST_1)
                 .credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
             s3.createBucket(b -> b.bucket(bucket));
+            var rule = CORSRule.builder().allowedOrigins("https://files.example.org").allowedMethods("GET", "PUT")
+                    .allowedHeaders("content-type", "x-amz-*").exposeHeaders("ETag").maxAgeSeconds(60).build();
+            s3.putBucketCors(b -> b.bucket(bucket).corsConfiguration(c -> c.corsRules(rule)));
+            var rules = s3.getBucketCors(b -> b.bucket(bucket)).corsRules();
+            require(rules.size() == 1 && rule.equals(rules.get(0)), "CORS round trip");
+            s3.deleteBucketCors(b -> b.bucket(bucket));
             var put = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromBytes(data));
             require(put.checksumCRC32() != null, "missing default CRC32");
             var get = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));

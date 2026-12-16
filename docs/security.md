@@ -67,11 +67,34 @@ CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽�
 
 이전 버전에서 Object Lock을 요청해 생성한 버킷도 보존 기능이 활성화되지 않았다. 해당 버킷과 백업을 점검한다. 기존 버킷은 버전 관리와 잠금 설정을 조회한 뒤 필요한 정책을 설정한다. CreateBucket에서 ACL 또는 개별 권한 부여를 요청하면 501로 거부한다. 명시적인 private ACL도 포함한다. 일반 버킷은 이 옵션들을 생략하고 프로필로 권한을 설정한다.
 
+## 브라우저 첨부파일과 CORS
+
+보안 프로필에서 관리자만 버킷 CORS 설정을 쓰고 조회하고 삭제할 수 있다. 기본값은 규칙 없음이다. 아래 예제는 관리자용 boto3 클라이언트로 실행한다. PutBucketCors는 규칙 전체를 교체하므로 기존 설정을 먼저 조회하고 보관한다.
+
+```python
+s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
+    "AllowedOrigins": ["https://app.example.org"],
+    "AllowedMethods": ["GET", "HEAD", "PUT"],
+    "AllowedHeaders": ["content-type", "x-amz-checksum-sha256"],
+    "ExposeHeaders": ["ETag", "x-amz-version-id"],
+    "MaxAgeSeconds": 60,
+}]})
+```
+
+1. 브라우저의 실제 출처를 스킴과 포트까지 지정한다. 경로나 끝 슬래시는 넣지 않는다. 요청 헤더는 앱이 사용하는 항목만 허용한다. 브라우저에 장기 키를 저장하지 않는다.
+2. 백엔드가 사용자와 대상 키의 권한을 확인한 뒤 서명 URL을 발급한다. 브라우저에서는 서명에 포함된 헤더와 값을 그대로 보낸다. 보호 버킷은 서명할 때 `IfNoneMatch="*"`를 넣고 AllowedHeaders에 `if-none-match`도 추가한다.
+3. OPTIONS는 인증 없이 출처, 메서드, 요청 헤더 전체가 일치하는 첫 규칙을 선택한다. 일치하지 않으면 403이다. 실제 S3 요청은 기존 서명·버킷 권한·보존 검사를 거친다. CORS는 브라우저에서 응답을 읽는 범위를 제한한다. 허용 목록에서 출처를 제거해도 서명 URL 자체는 만료 전까지 유효하다.
+
+설정 XML은 최대 64 KiB, 규칙은 1~100개다. GET, HEAD, PUT, POST, DELETE를 지원한다. 출처는 HTTP·HTTPS의 정확한 출처, `https://*.example.org` 형태의 하위 도메인 또는 `*`를 지원한다. 전체 와일드카드에는 자격 증명 허용 헤더를 붙이지 않는다. 불투명 출처 `null`과 임의 위치의 출처 와일드카드는 지원하지 않는다. AllowedHeaders는 대소문자를 구분하지 않고 항목당 별표 하나를 허용한다. 사전 요청의 헤더 이름은 최대 128개다. ExposeHeaders에는 구체적인 헤더 이름을 쓴다.
+
+설정은 버킷과 같은 DB에 저장한다. 버킷을 삭제하고 같은 이름으로 다시 만들어도 이전 규칙은 남지 않는다. 보안 프로필에서 PutBucketCors의 XML은 감사 이벤트에 SHA256으로만 기록한다. 콘솔과 상태 확인 포트에는 버킷 규칙을 적용하지 않는다. 프록시에서는 Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Vary를 보존하고 별도의 일괄 허용 헤더를 추가하지 않는다.
+
 ## 암호화와 감사
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
-- DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `delete_count`와 `delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
+- DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `result.delete_count`와 `result.delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `result.delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
+- **감사 로그 전환** · 기존 DeleteObjects 응답의 집계 필드는 `request`에서 `result`로 이동했다. 수집기에서 집계 필드 경로를 갱신한다. 이전 버전의 성공한 일괄 삭제는 요청과 응답의 `request` 내용이 달라 저널 대조에서 불일치로 표시될 수 있다. 과거 기록은 변경하지 말고 원본 저널과 서버 로그의 동일 ID를 대조한다. 다른 불일치까지 정상으로 간주하지 않는다.
 - S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256과 접근 키 ID의 SHA256을 포함한다. CopyObject와 UploadPartCopy는 해석 가능한 버킷 형식의 원본에 대해 source_bucket과 source_key_sha256도 기록한다. 키 교체 기간에 같은 사용자의 구 키와 신 키를 지문으로 구분할 수 있다. 비밀 키는 기록하지 않는다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
 
 ### 실제 SDK 연결의 키 교환 확인

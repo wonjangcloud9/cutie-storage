@@ -732,3 +732,13 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [300 MiB 전송](../tests/attachment_restore.py)은 쓰기 슬롯 8개에서 첫 시도에 SlowDown이 발생했다. 12개로 조정한 뒤 하이브리드 TLS와 기본 boto3 전송 관리자로 재시도 없이 업로드했다. 암호화 사본에서 과거 버전의 법적 보존과 SHA256을 확인했다. [512 MiB 경계](../tests/multipart_limit.py)에서 업로드와 분할 복사, 1바이트 초과 거부를 검증했다. 본문은 SQLite에 유지한다.
 - Python·JavaScript에서 목록 V1과 버킷 위치를 추가해 [직접 호출](s3.md)이 각각 29개다. Java·Go 기존 시험은 통과했고 두 작업은 미검증이다. [CLI 1.46.3](../tests/cli_attachments.py)의 기본 분할 복사에서는 두 응답 헤더가 누락됐고 옵션으로 명시한 뒤 보존됐다. 파트 경계 저장 도입 이전의 사용자 메타데이터도 새 버전에서 읽었다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 체크섬 일치 검사(3.0)를 완료했다. 다음은 원본 접근 권한과 브라우저 출처를 분리하는 버킷 CORS R 5 × I 2 × C 80% ÷ E 2 = 4.0, 버전별 객체 태그와 보존 정책 검사 4 × 2 × 75% ÷ 2 = 3.0, 대용량 본문 분리와 복구 설계 시험 5 × 3 × 60% ÷ 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25다. 점수는 우선순위 가정이며 고객 도입률은 측정하지 않았다.
+
+## 2026-12-16 · 보안 36차와 브라우저 첨부파일
+
+[AWS PutBucketCors](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketCors.html), [첫 일치 규칙 선택](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cors.html), [허용 출처와 헤더](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManageCorsUsing.html), [JavaScript SDK #6574](https://github.com/aws/aws-sdk-js-v3/issues/6574)(2024-10-17)의 사전 요청 오류와 [Uppy #3021](https://github.com/transloadit/uppy/issues/3021)(2021-07-16)의 ETag 노출 설정 사례를 확인했다.
+
+- **감사 회귀** · 변경 전 8d16421에서 DeleteObjects의 부분 성공 결과를 요청에 추가해 수집기가 요청과 응답의 지문을 다르게 판단했다. [실제 수신 확인 저널 시험](../tests/audit_concurrency.py)에서 대조 실패를 재현했다. 응답 집계 필드를 [result로 분리](security.md#암호화와-감사)한 뒤 16쌍 일치, 불일치 0건을 확인했다. 과거 로그와 지문 검증 로직은 변경하지 않았다.
+- [버킷 CORS](security.md#브라우저-첨부파일과-cors) 설정의 체크섬과 규칙을 검증하고 버킷별로 저장한다. [이전 바이너리에서 만든 버킷](../tests/cors.py)의 기존 데이터를 확인했다. 설정 변경 시 writer 권한과 잘못된 소유자 ID에 대한 관리 요청 6건을 거부했다. SQLCipher 사본에서 규칙을 복원했고 버킷을 삭제 후 재생성하면 설정이 사라졌다.
+- [Chrome 159.0.8154.59 실험](../tests/browser_cors.py)에서 다른 루프백 출처의 사전 서명 PUT, ETag 읽기, GET이 성공했다. 허용하지 않은 헤더의 요청은 브라우저가 차단했고 원본이 유지됐다. 로컬 HTTP 시험이며 실제 프록시, 다른 브라우저, 브라우저에서의 하이브리드 TLS는 미검증이다.
+- Python·JavaScript·Go·Java와 AWS CLI 1.46.3에서 PutBucketCors, GetBucketCors, DeleteBucketCors를 확인했다. [직접 호출 수](s3.md)는 Python·JavaScript 각각 32개, Go·Java 각각 15개다. 하이브리드 TLS 전용 시험에서 Go 기본 39건, Java 동기 23건의 감사 이벤트를 확인했다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 버킷 CORS(4.0)를 완료했다. 다음은 버전별 객체 태그와 최소 권한 R 4 × I 2 × C 75% ÷ E 2 = 3.0, 대용량 본문 분리와 복구 설계 시험 5 × 3 × 60% ÷ 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25다. 도달 팀 수와 확신도는 가정이다. 외부 장비와 고객 환경의 인수 시험은 남아 있다.
