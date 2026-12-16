@@ -7,7 +7,7 @@
 | 단일 노드 문서·증적 보관 | [버킷 내부 역할별 거부](security.md#버킷이-지정된-사용자의-역할-검사), [보존 설정 체크섬과 접근 통제](security.md#보존-설정-변경), [버전별 법적 보존과 삭제 제한](versions.md), [암호화 사본과 보존 상태 대조](security.md#원본과-복원-사본-대조), 키 교체, [보존 정보 손상 16종 거부](security.md#보존-정보-검사), [감사 저널 순환](security.md#크기-기준-감사-저널-순환) | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
 | 애플리케이션 첨부파일 | [SDK 4종의 하위 도메인 요청](security.md#버킷-하위-도메인), [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, [768 MiB 멀티파트 복원](#멀티파트-용량-설정), [Prometheus 수집과 요청 지표](bucket-controls.md#요청-지표), [진행 중·완료 파트 읽기](versions.md#getpart), [전체·합성 체크섬](#체크섬-형식과-업그레이드), Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [필수 태그와 키 제한](bucket-controls.md#요청-태그로-쓰기-제한), [태그 조건부 읽기](bucket-controls.md#객체-태그로-읽기-제한), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 사용자별 버킷 정책과 나머지 IAM 조건, STS, 외부 메시지 서비스와 객체별 암호화 요청 |
 | 백업 대상 | [이전 세대 격리 복원](standby.md#이전-세대-격리-복원), [전송 키 교체와 최신 세대 복원](standby.md#전송-인증-키의-계획-교체), [rclone 기본 전송과 재기동 복원](#단일-put-용량과-rclone-복구), [키 3개로 순차 복원](../tests/part_recovery.py), [알림 대기열 증분 복원](../tests/snapshot.py), [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 원격 매체 복구 |
-| 데이터레이크·AI | [이전 버전·삭제 마커 CSV 인벤토리](bucket-controls.md#객체-인벤토리), [DuckDB 파티션 조회와 PyIceberg 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 다중 클라이언트 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
+| 데이터레이크·AI | [이전 버전·삭제 마커 CSV 인벤토리](bucket-controls.md#객체-인벤토리), [DuckDB 파티션 조회와 두 PyIceberg 프로세스의 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 별도 호스트의 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | [단일 Unix 호스트에서 서로 다른 DB 간 쓰기 권한 이전](standby.md#단일-호스트의-쓰기-권한-이전), [전체·증분 전송과 읽기 전용 S3 복구](standby.md) | 실제 별도 호스트 간 전송, 외부 쓰기 차단, 자동 장애 전환, 현장 복구 시점과 복구 시간 측정 |
 
 ## 운영 중 백업과 복구 인수
@@ -30,16 +30,18 @@ python3 -m venv target/analytics
 target/analytics/bin/python -m pip install 'duckdb==2.0.1' 'pyiceberg[sql-sqlite,pyarrow,s3fs]==0.12.0' 'pyarrow==26.0.1' 's3fs==2026.9.0' 'boto3==1.43.117'
 CUTIE_HTTPFS=/path/to/httpfs.duckdb_extension target/analytics/bin/python tests/duckdb_parquet.py
 target/analytics/bin/python tests/iceberg_catalog.py
+target/analytics/bin/python tests/iceberg_catalog.py --concurrent
 target/analytics/bin/python tests/analytics_s3fs.py
 ```
 
-두 시험 모두 임시 인증서와 SQLCipher를 사용하고 X25519MLKEM768 연결만 허용한다. 관리자 키로 버킷을 미리 만든 뒤 도구에는 별도 사용자 키를 준다.
+분석 시험은 임시 인증서와 SQLCipher를 사용하고 X25519MLKEM768 연결만 허용한다. 관리자 키로 버킷을 미리 만든 뒤 도구에는 별도 사용자 키를 준다.
 
 - [DuckDB](../tests/duckdb_parquet.py)는 writer로 파티션 2개에 각각 50만 행을 멀티파트로 쓴다. 서버를 정지하고 DB 사본에서 다시 기동한다. reader로 목록과 범위 읽기를 거쳐 각 파티션의 행 수, 합계와 모든 해시를 대조한다.
 - [s3fs](../tests/analytics_s3fs.py) 2026.9.0의 기본 블록은 50 MiB다. 서버에서 `CUTIE_PUT_MIB=100`, `CUTIE_PART_MIB=64`, `CUTIE_COPY_PART_MIB=128`을 함께 설정했다. 파일 스트림에 1 MiB씩 쓸 때 49 MiB는 단일 PUT, 101 MiB는 3개 파트로 전송됐다. `put_file`에서는 99 MiB가 단일 PUT, 101 MiB가 3개 파트였다. 대형 파트가 겹치면 503 SlowDown이 발생할 수 있다. 이 시험에서 기본 재시도로 완료했다. 재시도를 끈 클라이언트와 임의 크기의 쓰기는 미검증이다.
 - 같은 키에 `mode="create"`로 다시 쓰면 단일 PUT과 멀티파트 완료 모두 412에 대응하는 FileExistsError가 발생했다. s3fs가 실패한 업로드를 중단해 미완료 세션은 남지 않았다. 암호화 DB를 정지 복사하고 기본 한도로 재기동한 뒤 reader로 네 본문의 SHA256과 복사본의 50 MiB 경계 범위를 대조했다.
 - s3fs의 추가 모드(`ab`)는 기존 객체를 한 파트로 복사한다. 64 MiB 한도에서 실패했던 65 MiB 객체와 별도의 101 MiB 객체에 서버 측 복사 한도 128 MiB로 추가했다. 101 MiB 사본은 기본 한도로 돌아간 뒤 추가한 바이트까지 다시 읽었다. 한도를 넘으면 EntityTooLarge와 함께 미완료 세션이 남을 수 있다. 해당 UploadId를 확인한 뒤 실패한 세션만 중단한다.
 - [PyIceberg](../tests/iceberg_catalog.py)는 별도 SQLite 카탈로그와 S3의 메타데이터·Parquet 파일을 함께 사용한다. 이전 상태에서 시작한 추가 작업을 재시도하고 불필요한 매니페스트를 일괄 삭제한다. 이를 위해 **전용 버킷에만** [object_manager](security.md#권한과-보호-정책)를 지정한다. 쓰기를 멈춘 시점의 카탈로그와 S3 사본을 함께 복원한 뒤 reader로 세 스냅샷의 10,000행, 10,123행, 10,579행을 대조한다. 커밋 충돌 조정은 카탈로그와 클라이언트가 담당한다. 운영 중인 두 저장소의 동시 백업은 별도로 설계해야 한다.
+- `--concurrent`는 독립된 Python 프로세스 두 개가 같은 초기 스냅샷을 읽은 뒤 함께 쓰기를 시작한다. 123행과 456행의 ID 범위는 겹치지 않는다. 복원된 중간 스냅샷이 먼저 성공한 한 쪽의 행만 포함하며 최종 스냅샷에 양쪽 행이 정확히 한 번씩 있는지 대조한다. 두 프로세스는 같은 전용 사용자와 한 호스트의 SQLite 카탈로그를 쓴다. 여러 노드나 분산 카탈로그는 미검증이다.
 
 ## restic 백업과 복원
 
@@ -150,6 +152,17 @@ CORS 도입 이전 DB를 열면 정책 테이블을 추가한다. 기존 버킷�
 ```
 
 Linux ARM64의 CLI 2.44.1 컨테이너에서 자동 선택과 classic 모두 하이브리드 전용 TLS로 통과했다. 9바이트와 17 MiB 파일 동기화, 17 MiB 분할 복사, 다운로드 후 본문 및 CRC64NVME 대조를 포함한다. 같은 업로드 ID로 진행 중 파트의 SHA256과 실제 바이트를 대조하고 완료한 뒤 세 바이트를 읽었다. 각 실행의 감사 이벤트 31건 중 GetPart 상태는 200과 206이며 TLS 협상 실패는 없었다. 자동 선택 결과는 호스트에 따라 달라질 수 있어 특정 전송 엔진이 선택됐다고 가정하지 않는다.
+
+### 호스트에서 Linux로 이전 세대 복구
+
+```sh
+cargo build --release --locked
+.venv/bin/python tests/offline_cli.py "$NEW_IMAGE" public.ecr.aws/aws-cli/aws-cli:2.44.1 --restore-point
+```
+
+호스트의 릴리스 실행 파일, Python 3.11 이상과 하이브리드 TLS를 지원하는 OpenSSL, 같은 커밋의 반입 이미지를 사용한다. [시험](../tests/offline_cli.py)은 임시 원본 서버에서 보존 객체와 미완료 업로드를 포함한 첫 사본을 만들고 업로드를 취소한 뒤 객체를 교체해 변경분을 보낸다. 새 복구 키와 두 세대 검증값으로 첫 시점을 격리 복원한다.
+
+Linux 서버에는 복원된 암호화 DB와 복구 키, 새 서비스 자격증명과 인증서만 제공한다. 이전 본문·버전, 법적 보존, 삭제와 필수 태그 누락 거부, 첫 사본의 업로드 완료와 본문을 확인한다. 복원 시점 이후 취소한 업로드가 다시 나타나므로 실제 복구 시 취소 기록을 대조한다. macOS ARM64와 같은 장비의 Linux ARM64 컨테이너를 사용했다. 세대 전송과 복원 명령은 호스트에서 수행한다. 별도 장비, 원격 전송과 자동 승격은 검증 범위 밖이다.
 
 ### 이전 서버 이미지에서 업그레이드
 

@@ -10,7 +10,8 @@ from local_store import binary
 
 
 class ProviderArchive:
-    def __init__(self, root, source, env):
+    def __init__(self, root, source, env, *, primary=None):
+        self.primary = primary or env["CUTIE_SECURITY_FILE"]
         transfer = root / "transfer"
         transfer.write_bytes(secrets.token_bytes(32))
         transfer.chmod(0o600)
@@ -23,16 +24,20 @@ class ProviderArchive:
         self.tool = [sys.executable, "tools/standby.py", "--key-file", transfer, "--stream", "provider"]
         self.first = self.capture(source, 1)
 
-    def capture(self, source, number):
+    def capture(self, source, number, incremental=False):
         snapshot = self.archive.parent / f"snapshot-{number}"
         settings = dict(self.env, CUTIE_DATA=str(snapshot))
+        base = self.archive.parent / "snapshot-1" / "cutie.db"
+        source_args = [base, self.first] if incremental else []
         receipt = subprocess.check_output(
-            [binary, "--snapshot", source / "cutie.db", settings["CUTIE_SECURITY_FILE"]],
+            [binary, "--snapshot", source / "cutie.db", self.primary, *source_args],
             env=settings, timeout=40)
         manifest = json.loads(receipt.splitlines()[-1])
         sha = manifest["snapshot_sha256"]
         pin = ["--generation", str(number), "--sha256", sha]
         previous = [] if number == 1 else ["--previous", self.first]
+        if incremental:
+            previous.extend(["--base", base])
         packet = subprocess.check_output([*self.tool, "send", snapshot / "cutie.db", *pin, *previous],
                                          env=settings, timeout=15)
         result = subprocess.run([*self.tool, "receive", "--root", self.archive, "--binary", binary,
@@ -41,8 +46,8 @@ class ProviderArchive:
         assert json.loads(result.stdout)["snapshot_sha256"] == sha
         return sha
 
-    def advance(self, source):
-        self.latest = self.capture(source, 2)
+    def advance(self, source, *, incremental=False):
+        self.latest = self.capture(source, 2, incremental)
         assert self.latest != self.first
 
     def restore(self, dest: Path, *, refuse=False, earlier=False):

@@ -23,6 +23,7 @@ capacity.add_argument("--disk-full", action="store_true", help="exercise rollbac
 capacity.add_argument("--large-put", action="store_true", help="exercise a 256 MiB retained PUT and copy")
 capacity.add_argument("--copy-part", action="store_true", help="exercise a 101 MiB policy-controlled part copy")
 capacity.add_argument("--upgrade-from", metavar="IMAGE", help="seed an encrypted volume with an earlier image")
+capacity.add_argument("--restore-point", action="store_true", help="recover a native host snapshot inside Linux")
 options = parser.parse_args()
 
 
@@ -33,6 +34,63 @@ def require_denial(aws, command):
         assert exc.returncode == 254
     else:
         raise AssertionError("unexpected CLI success")
+
+
+def host_snapshot(root, key):
+    """Send an encrypted full generation and a delta, then recover the earlier state."""
+    from provider_archive import ProviderArchive
+    from recovery import server as live_server
+
+    def profile(name, material):
+        folder = root / name
+        folder.mkdir()
+        test_certificate(folder / "cert", folder / "private")
+        (folder / "key").write_bytes(material)
+        path = folder / "profile.json"
+        path.write_text(json.dumps(dict(
+            certificate=str(folder / "cert"), private_key=str(folder / "private"),
+            db_key_file=str(folder / "key"), hybrid_only=True, users=[], protected_buckets=[])))
+        return path
+
+    primary = profile("primary", secrets.token_bytes(32))
+    recovery = profile("recovery", key)
+    source = root / "live"
+    original = dict(Bucket="evidence", Key="original")
+    pending = dict(Bucket="evidence", Key="pending")
+    data = secrets.token_bytes(2 * 1024**2 + 33)
+    with (root / "audit").open("wb") as log, live_server(
+            source, security=primary.parent, error_log=log) as (s3, _):
+        s3.create_bucket(Bucket="evidence", ObjectLockEnabledForBucket=True)
+        version = s3.put_object(**original, Body=data, ObjectLockLegalHoldStatus="ON", Tagging="state=sealed")
+        upload = s3.create_multipart_upload(**pending, Tagging="state=sealed", ChecksumAlgorithm="SHA256")
+        part = s3.upload_part(**pending, UploadId=upload["UploadId"], PartNumber=1,
+                              Body=b"staged", ChecksumAlgorithm="SHA256")
+        rule = dict(Effect="Deny", Principal="*", Action="s3:PutObject", Resource="arn:aws:s3:::evidence/*",
+                    Condition={"StringNotEquals": {"s3:RequestObjectTag/state": ["sealed", "accepted"]}})
+        s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(dict(Version="2012-10-17", Statement=[rule])))
+        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(recovery)), primary=primary)
+        s3.abort_multipart_upload(**pending, UploadId=upload["UploadId"])
+        s3.put_object(**original, Body=b"later", Tagging="state=accepted")
+        archive.advance(source, incremental=True)
+    archive.restore(root / "isolated", earlier=True)
+    return version["VersionId"], data, upload["UploadId"], part
+
+
+def verify_point(aws, shared, point):
+    version, data, upload, part = point
+    key = ["--bucket", "evidence", "--key", "original"]
+    assert json.loads(aws("s3api", "get-object", *key, "/client/original"))["VersionId"] == version
+    assert (shared / "original").read_bytes() == data
+    lock = json.loads(aws("s3api", "get-object-legal-hold", *key, "--version-id", version))
+    assert lock["LegalHold"]["Status"] == "ON"
+    require_denial(aws, ["s3api", "delete-object", *key, "--version-id", version])
+    require_denial(aws, ["s3api", "put-object", *key, "--body", "/client/ca"])
+    selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
+    target = ["--bucket", "evidence", "--key", "pending"]
+    aws("s3api", "complete-multipart-upload", *target, "--upload-id", upload,
+        "--multipart-upload", json.dumps(dict(Parts=[selection])))
+    aws("s3api", "get-object", *target, "/client/pending")
+    assert (shared / "pending").read_bytes() == b"staged"
 
 
 def copy_part(aws, shared):
@@ -192,10 +250,16 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         protected_buckets=[],
         hybrid_only=True,
     )
+    db_key = secrets.token_bytes(32)
+    extra = []
+    if options.restore_point:
+        point = host_snapshot(root, db_key)
+        extra.append(("cutie.db", (root / "isolated" / "cutie.db").read_bytes()))
     for name, payload in [
         ("ca", (shared / "ca").read_bytes()),
         ("private", (root / "private").read_bytes()),
-        ("key", secrets.token_bytes(32)),
+        ("key", db_key),
+        *extra,
         ("profile", json.dumps(profile).encode()),
     ]:
         docker(
@@ -214,7 +278,9 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             data=payload,
         )
     storage = ["-e", "CUTIE_DATA=/data/store"]
-    if options.disk_full:
+    if options.restore_point:
+        storage = ["-e", "CUTIE_DATA=/data"]
+    elif options.disk_full:
         storage = ["--tmpfs", "/limited:rw,nodev,nosuid,noexec,size=384m,mode=1777",
                    "-e", "CUTIE_DATA=/limited/store", "-e", "CUTIE_PUT_MIB=40", "-e", "CUTIE_COPY_PART_MIB=40"]
     elif options.copy_part:
@@ -315,6 +381,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
 
     cid = launch(server)
     try:
+        if options.restore_point:
+            verify_point(aws, shared, point)
         if options.upgrade_from:
             historical = [*held, "--version-id", version["VersionId"]]
             denied = ["s3api", "get-object", *historical, "/client/denied"]
@@ -396,6 +464,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     events = [json.loads(line) for line in lines if line.startswith("{")]
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
+    if options.restore_point:
+        failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
+        assert failures == [("DeleteObject", 403), ("PutObject", 403)], failures
+        print("Native to Linux restore preserved historical bytes, legal hold, required tags and pending upload")
     if options.upgrade_from:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
         assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures
