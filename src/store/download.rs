@@ -86,6 +86,7 @@ enum Lookup<'a> {
 }
 
 pub(super) struct StoredPart {
+    pub etag: Option<String>,
     pub size: usize,
     pub crc: Option<Crc>,
     pub sha: Option<String>,
@@ -129,12 +130,22 @@ fn layout(
     let Ok(count @ 1..=10000) = count.parse::<i32>() else {
         return Ok(Layout::Invalid);
     };
-    let sql = if seq.is_some() {
-        "SELECT number,start,size,crc32,sha256 FROM history_parts WHERE seq=?3 ORDER BY number"
-    } else {
-        "SELECT number,start,size,crc32,sha256 FROM object_parts
-         WHERE bucket=?1 AND key=?2 AND ?3 IS NULL ORDER BY number"
+    // Before GetPart support, completed uploads had a layout but no ID
+    // binding. A new layout must never mix IDs or partially lose that binding.
+    let refs = matches!(lookup, Lookup::Copy(_))
+        && db.table_exists(None, "completed_parts").map_err(internal)?;
+    let sql = match (seq.is_some(),refs) {
+        (true,true)=>"SELECT p.number,p.start,p.size,p.crc32,p.sha256,c.upload,c.etag
+            FROM history_parts p LEFT JOIN completed_parts c ON c.seq=p.seq AND c.number=p.number
+            WHERE p.seq=?3 ORDER BY p.number",
+        (false,true)=>"SELECT p.number,p.start,p.size,p.crc32,p.sha256,c.upload,c.etag
+            FROM object_parts p LEFT JOIN completed_parts c ON c.bucket=p.bucket AND c.live=p.key AND c.number=p.number
+            WHERE p.bucket=?1 AND p.key=?2 AND ?3 IS NULL ORDER BY p.number",
+        (true,false)=>"SELECT number,start,size,crc32,sha256,NULL,NULL FROM history_parts WHERE seq=?3 ORDER BY number",
+        (false,false)=>"SELECT number,start,size,crc32,sha256,NULL,NULL FROM object_parts
+         WHERE bucket=?1 AND key=?2 AND ?3 IS NULL ORDER BY number",
     };
+    let mut upload = None;
     let mut stmt = db.prepare_cached(sql).map_err(internal)?;
     let mut rows = stmt.query(params![bucket, key, seq]).map_err(internal)?;
     let mut selected = None;
@@ -159,7 +170,14 @@ fn layout(
             variable_nonfinal |= *first_size.get_or_insert(len) != len;
         }
         if let Lookup::Copy(sizes) = &mut lookup {
+            let current = row.get::<_, Option<String>>(5).map_err(internal)?;
+            if seen == 1 {
+                upload = current;
+            } else if current != upload {
+                return Ok(Layout::Invalid);
+            }
             sizes.push(StoredPart {
+                etag: row.get(6).map_err(internal)?,
                 size: len as usize,
                 crc: row.get(3).map_err(internal)?,
                 sha: row.get(4).map_err(internal)?,

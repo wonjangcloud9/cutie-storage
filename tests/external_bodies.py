@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from recovery import test_binary
+from external_rotation import destination, install_reader_profile, rotate
 
 
 def run(root, mode, data=None, fault="", status=0):
@@ -77,6 +78,29 @@ with tempfile.TemporaryDirectory() as directory:
     run(base, "verify", status=87)
     key.write_bytes(original)
     print("Six external body interruptions, retry, cold restore, missing/swapped/corrupt body and wrong key passed")
+    for fault in ["rotate-chunk", "rotate-body", "rotate-verified", "rotate-published"]:
+        dest = destination(base, root / fault)
+        rotate(base, dest, fault=fault, status=86)
+        if fault == "rotate-published":
+            install_reader_profile(dest)
+            assert run(dest / "db", "verify") == [expected(old), expected(new)]
+        else:
+            assert (dest / "staging").is_dir() and not (dest / "db").exists()
+        rotate(base, dest, status=87)
+        assert run(base, "verify") == [expected(old), expected(new)]
+    same = destination(base, root / "same-key", same_key=True)
+    rotate(base, same, status=87)
+    damaged = destination(restored, root / "damaged")
+    rotate(restored, damaged, status=87)
+    assert not (damaged / "db").exists()
+    rotated = destination(base, root / "rotation")
+    rotate(base, rotated, size=len(old) + len(new))
+    install_reader_profile(rotated)
+    assert run(rotated / "db", "verify") == [expected(old), expected(new)]
+    assert (rotated / "db" / first.name).read_bytes() != first.read_bytes()
+    (rotated / "db" / "profile.json").write_bytes((base / "profile.json").read_bytes())
+    run(rotated / "db", "verify", status=87)
+    print("External key rotation, four interruption boundaries, wrong key, damaged input and no-clobber passed")
     if "--large" in sys.argv:
         sha = hashlib.sha256()
         with tempfile.TemporaryFile(dir=root) as stream:
@@ -87,6 +111,8 @@ with tempfile.TemporaryDirectory() as directory:
             stream.seek(0)
             run(base, "write", stream)
         clone = root / "large"
-        shutil.copytree(base, clone)
-        assert run(clone, "verify") == [expected(old), expected(new), (str(513 * 1024 * 1024), sha.hexdigest())]
-        print("513 MiB encrypted external body cold restore matched independent SHA256")
+        destination(base, clone)
+        rotate(base, clone, size=len(old) + len(new) + 513 * 1024**2)
+        install_reader_profile(clone)
+        assert run(clone / "db", "verify") == [expected(old), expected(new), (str(513 * 1024 * 1024), sha.hexdigest())]
+        print("513 MiB encrypted external body rekey and cold restore matched independent SHA256")

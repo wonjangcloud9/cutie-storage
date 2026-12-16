@@ -142,6 +142,52 @@ fn staged(db: &Connection, name: &str) -> Result<Staged, Box<dyn std::error::Err
     Ok(stats)
 }
 
+// A structurally valid SQLite file can still contain an incomplete retention
+// rule. Reject ambiguous states before serving, publishing or accepting a copy.
+// Expired dates are valid: this checks representation, not the wall clock.
+pub(crate) fn locks_valid(db: &Connection, bucket: Option<&str>) -> rusqlite::Result<bool> {
+    let filter = if bucket.is_some() {
+        "bucket = ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    let sql = format!(
+        "SELECT 1 FROM versioning WHERE {filter} AND (
+            locked NOT IN (0,1)
+            OR (mode IS NULL AND (days IS NOT NULL OR years IS NOT NULL))
+            OR (mode IS NOT NULL AND (
+                locked != 1 OR mode NOT IN ('GOVERNANCE','COMPLIANCE')
+                OR (days IS NULL) = (years IS NULL)
+                OR (days IS NOT NULL AND (typeof(days) != 'integer' OR days NOT BETWEEN 1 AND 36500))
+                OR (years IS NOT NULL AND (typeof(years) != 'integer' OR years NOT BETWEEN 1 AND 100))
+            ))
+        ) LIMIT 1"
+    );
+    if db.prepare(&sql)?.exists([bucket])? {
+        return Ok(false);
+    }
+    let sql = format!(
+        "WITH rules AS (
+            SELECT bucket,hold,mode,until_ms,etag IS NULL AS marker,0 AS staged
+              FROM history WHERE {filter}
+            UNION ALL
+            SELECT bucket,l.hold,l.mode,l.until_ms,0,1
+              FROM upload_locks l LEFT JOIN uploads u ON u.id=l.upload WHERE {filter}
+        )
+        SELECT 1 FROM rules r LEFT JOIN versioning v ON v.bucket=r.bucket
+        WHERE r.hold NOT IN (0,1)
+           OR (r.mode IS NULL) != (r.until_ms IS NULL)
+           OR r.mode NOT IN ('GOVERNANCE','COMPLIANCE')
+           OR (r.until_ms IS NOT NULL AND (typeof(r.until_ms) != 'integer'
+               OR r.until_ms NOT BETWEEN 1 AND 253402300799999))
+           OR (r.marker AND (r.hold != 0 OR r.mode IS NOT NULL))
+           OR v.locked IS NULL
+           OR (v.locked != 1 AND (r.staged OR r.hold != 0 OR r.mode IS NOT NULL))
+        LIMIT 1"
+    );
+    Ok(!db.prepare(&sql)?.exists([bucket])?)
+}
+
 // Check both directions, including a missing live row and stale data after a marker.
 // Avoid comparing BLOBs in SQL, which can materialize entire objects in memory.
 fn projection_errors(db: &Connection, name: &str) -> rusqlite::Result<i64> {
@@ -178,7 +224,8 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
     } else {
         0
     };
-    let verified = annotations::valid(db, name)?
+    let verified = locks_valid(db, Some(name))?
+        && annotations::valid(db, name)?
         && notifications::valid(db, name)?
         && projection_errors == 0
         && pending.mismatched == 0

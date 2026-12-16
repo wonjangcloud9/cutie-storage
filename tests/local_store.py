@@ -7,13 +7,13 @@ import secrets
 import subprocess
 from urllib.request import Request
 
-import boto3
-from botocore.config import Config
-
 binary = Path(os.environ.get("CUTIE_BIN", "target/release/cutie-storage")).resolve()
 
 
 def new_client(endpoint, secret):
+    import boto3
+    from botocore.config import Config
+
     return boto3.client("s3", region_name="us-east-1", endpoint_url=endpoint,
                         aws_access_key_id="test", aws_secret_access_key=secret,
                         config=Config(signature_version="s3v4", retries={"max_attempts": 0}))

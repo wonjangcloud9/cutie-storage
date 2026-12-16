@@ -102,10 +102,25 @@ impl Lock {
         ObjectLockLegalHoldStatus::from_static(if self.hold { "ON" } else { "OFF" })
     }
     fn load(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let hold: i64 = row.get(0)?;
+        let mode: Option<String> = row.get(1)?;
+        let until = row.get(2)?;
+        if !matches!(hold, 0 | 1)
+            || !matches!(
+                (mode.as_deref(), until),
+                (None, None)
+                    | (
+                        Some("GOVERNANCE" | "COMPLIANCE"),
+                        Some(1..=253_402_300_799_999)
+                    )
+            )
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         Ok(Self {
-            hold: row.get(0)?,
-            mode: row.get(1)?,
-            until: row.get(2)?,
+            hold: hold == 1,
+            mode,
+            until,
         })
     }
     pub fn stage(&self, db: &Connection, b: &str, id: &str) -> S3Result<()> {
@@ -198,6 +213,13 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
             SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256
             FROM object_parts p JOIN history h USING(bucket,key)
             WHERE p.bucket=? AND h.id='null'",
+            [b],
+        )
+        .map_err(write_error)?;
+        db.execute(
+            "UPDATE completed_parts SET seq=(SELECT seq FROM history h
+            WHERE h.bucket=completed_parts.bucket AND h.key=completed_parts.live AND h.id='null'),
+            live=NULL WHERE bucket=? AND live IS NOT NULL",
             [b],
         )
         .map_err(write_error)?;

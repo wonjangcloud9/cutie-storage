@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as directory:
         env.pop(name, None)
     writer_secret = secrets.token_hex(32)
     for name, credential, options in [
-        ("Hybrid", secret, dict(expected_errors=[400, 403], prepare=prepare_batch,
+        ("Hybrid", secret, dict(expected_errors=[403, 404, 404, 400, 403], prepare=prepare_batch,
                                 verify=lambda root, events: verify_batch(root, events, "SHA256"))),
         ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),

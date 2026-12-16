@@ -38,6 +38,7 @@ def encrypted_copy(root, original, mode):
     source = plain / "cutie.db"
     if legacy and not previous:
         with sqlite3.connect(source) as db:
+            db.execute("DROP TABLE completed_parts")
             db.execute("DROP TABLE object_parts")
             db.execute("DROP TABLE history_parts")
     env = dict(os.environ, CUTIE_DATA=str(root / "db"), CUTIE_SECURITY_FILE=str(root / "profile.json"),
@@ -60,7 +61,7 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local")
     subprocess.run(["go", "build", "-mod=readonly", "-o", executable, "."],
                    cwd="tests/go", env=env, check=True, timeout=240)
-    with hybrid_server("Go", expected_errors=[400, 412, 403], partial_reads=6,
+    with hybrid_server("Go", expected_errors=[403, 404, 404, 400, 412, 403], partial_reads=6,
                        prepare=prepare_batch,
                        verify=lambda root, events: verify_batch(root, events, "CRC64NVME")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},

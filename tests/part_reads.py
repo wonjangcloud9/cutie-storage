@@ -117,6 +117,7 @@ with tempfile.TemporaryDirectory() as directory:
     if not os.getenv("CUTIE_PRE_LAYOUT_BIN"):
         # Simulate a database from before the layout tables existed.
         with sqlite3.connect(root / "cutie.db") as db:
+            db.execute("DROP TABLE completed_parts")
             db.execute("DROP TABLE object_parts")
             db.execute("DROP TABLE history_parts")
     before = hashlib.sha256((root / "cutie.db").read_bytes()).digest()

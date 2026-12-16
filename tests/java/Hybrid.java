@@ -27,13 +27,54 @@ class Hybrid {
         var part = s3.uploadPartCopy(b -> b.sourceBucket(bucket).sourceKey(key)
                 .destinationBucket(bucket).destinationKey(dest).uploadId(upload.uploadId()).partNumber(1));
         require("rosUhgp5mIg=".equals(part.copyPartResult().checksumCRC64NVME()), "copied part");
+        var staged = s3.getPartAsBytes(b -> b.bucket(bucket).key(dest)
+                .uploadId(upload.uploadId()).partNumber(1).checksumMode("ENABLED"));
+        require("123456789".equals(staged.asUtf8String()) &&
+                "rosUhgp5mIg=".equals(staged.response().checksumCRC64NVME()) &&
+                "IN_PROGRESS".equals(staged.response().multipartUploadStatusAsString()), "read staged copy");
+        var policy = """
+            {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",
+            "Action":"s3:GetIncompleteUpload","Resource":"arn:aws:s3:::%s/*"}]}
+            """.formatted(bucket);
+        s3.putBucketPolicy(b -> b.bucket(bucket).policy(policy));
+        require(policy.equals(s3.getBucketPolicy(b -> b.bucket(bucket)).policy()) &&
+                Boolean.FALSE.equals(s3.getBucketPolicyStatus(b -> b.bucket(bucket)).policyStatus().isPublic()),
+                "stored private policy");
+        java.util.function.Consumer<String> checkError = code -> {
+            try {
+                s3.getPartAsBytes(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()).partNumber(1));
+                throw new AssertionError("expected " + code);
+            } catch (S3Exception e) {
+                require(code.equals(e.awsErrorDetails().errorCode()), "GetPart expected " + code);
+            }
+        };
+        checkError.accept("AccessDenied");
+        s3.deleteBucketPolicy(b -> b.bucket(bucket));
+        try {
+            s3.getBucketPolicy(b -> b.bucket(bucket));
+            throw new AssertionError("policy survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchBucketPolicy".equals(e.awsErrorDetails().errorCode()), "deleted policy");
+        }
         var page = s3.listParts(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
         require(page.parts().size() == 1 && "rosUhgp5mIg=".equals(page.parts().getFirst().checksumCRC64NVME()),
                 "list checksums");
         s3.abortMultipartUpload(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
+        checkError.accept("NoSuchUpload");
         var kept = s3.getObjectAsBytes(b -> b.bucket(bucket).key(dest).checksumMode("ENABLED"));
         require("123456789".equals(kept.asUtf8String()) && "4waSgw==".equals(kept.response().checksumCRC32C()),
                 "aborted copy preserved object");
+        var done = s3.createMultipartUpload(b -> b.bucket(bucket).key(dest));
+        var extra = s3.uploadPartCopy(b -> b.sourceBucket(bucket).sourceKey(key)
+                .destinationBucket(bucket).destinationKey(dest).uploadId(done.uploadId()).partNumber(1));
+        var last = CompletedPart.builder().partNumber(1).eTag(extra.copyPartResult().eTag()).build();
+        s3.completeMultipartUpload(b -> b.bucket(bucket).key(dest).uploadId(done.uploadId())
+                .multipartUpload(m -> m.parts(last)));
+        var completed = s3.getPartAsBytes(b -> b.bucket(bucket).key(dest).uploadId(done.uploadId())
+                .partNumber(1).range("bytes=1-3"));
+        require("234".equals(completed.asUtf8String()) &&
+                "bytes 1-3/9".equals(completed.response().contentRange()) &&
+                "COMPLETED".equals(completed.response().multipartUploadStatusAsString()), "completed range");
         s3.deleteObject(b -> b.bucket(bucket).key(dest));
     }
 

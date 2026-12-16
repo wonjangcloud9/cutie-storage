@@ -904,3 +904,18 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [Linux ARM64 CLI 격리 시험](adoption.md#오프라인-linux-cli-시험)에서 17 MiB 분할 복사 후 본문은 일치했으나 원래 객체에 있던 전체 체크섬이 복사본에는 없었다. 알고리즘과 개별 체크섬을 모두 생략한 멀티파트 완료 시 서버가 전체와 개별 CRC64NVME를 계산하도록 변경했다. 단일 PUT과 체크섬 없는 원본 복사에도 기본값을 적용했다. 일부 파트에만 체크섬을 보낸 혼합 세션은 전체 값 자동 생성을 지원하지 않는다.
 - Linux 자동 전송과 classic 양쪽에서 작은 파일과 큰 파일, 복사본을 바이트 단위로 비교하고 전체 체크섬을 대조했다. 각각 하이브리드 감사 이벤트 26개, TLS 실패 0건이었다. Linux 격리 복구, 로컬 KMS 장애 시 기동 거부, SoftHSM 재포장과 보존 버전 복원, restic·DuckDB·PyIceberg 복원도 통과했다. 실물 장비 및 별도 호스트의 장애 전환은 미검증이다.
 - 계획상 기본 체크섬 누락의 RICE는 7 × 2 × 0.9 ÷ 2 = 6.3이다. 현장 도달은 가정이며 직접 확인한 누락 사례는 위 CLI 조합 한 건이다. 이후 대용량 암호화 본문의 복구 검증(3.36), 외부 쓰기 차단과 장애 전환 훈련(2.52)을 우선한다. 직접 호출 작업 수는 그대로다.
+
+## 2026-12-17 · 60차 보존 정보 검사와 61차 외부 본문 키 교체
+
+- 2026-12-17 확인한 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html), [기본 보존 기간](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DefaultRetention.html), [restic 공개 이슈 #4992](https://github.com/restic/restic/issues/4992)를 바탕으로 보존 중인 버전과 백업 도구의 정리 작업을 분리해 검사했다. restic 자체의 Object Lock 연동은 미검증이다.
+- P0 실측으로 dfec629의 전체 검사가 COMPLIANCE 기한이 사라진 사본을 통과시켰다. [보존 정보 손상 시험](../tests/lock_integrity.py)에서 SQLite 무결성과 본문이 정상인 16가지 사본 모두 새 서버 기동, 전체 검사와 암호화 사본 생성에 실패했다. 정상적으로 만료된 기록은 허용했다. 데이터 보존 결함은 점수와 무관하게 우선한다.
+- [외부 본문 실험](adoption.md#외부-본문-저장-실험)에서 513 MiB 재암호화 후 SHA256 일치, 네 단계의 중단과 과거 버전 해시 불일치 거부를 확인했다. 운영 API는 512 MiB와 한 바이트 초과 거부, 300 MiB 암호화 복원 및 보존 버전 검사를 통과했다. 다음 단계는 운영 읽기와 충돌하지 않는 파일 보존, 이전 DB 이관, 증분 복구다.
+
+## 2026-12-17 · 62차 쓰기 권한 이전과 63차 GetPart
+
+- 2026-12-17 확인한 [복구 전략](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html), [flock](https://man7.org/linux/man-pages/man2/flock.2.html), [SQLite 파일 보호 지침](https://www.sqlite.org/howtocorrupt.html)을 참고했다. [로컬 전환 시험](../tests/writer_guard.py)에서 기존 서버 강제 종료, 동시 이전 요청 두 건 중 한 건 성공, 과거 세대 재기동 거부, 보존 버전 보호와 미완료 세션 재개, 3세대 복귀를 확인했다. 별도 호스트의 쓰기 차단과 자동 승격은 남아 있다.
+- 2026-12-17 확인한 [AWS GetPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPart.html)와 [s3s 작업 목록](https://docs.rs/s3s/latest/s3s/trait.S3.html)을 기준으로 서명 검증 후 진행 중·완료 파트를 읽는 경로를 추가했다. [이전 버전 이관 범위](versions.md#getpart)에 따라 dfec629에서 시작한 세션의 완료와 기존 완료 ID 부재를 확인했다.
+- Python, JavaScript, Go, Java에서 진행 중 본문과 체크섬, 완료 후 범위 읽기, 정책 거부, 누락된 업로드 또는 파트 오류를 확인했다. Go·Java는 정책 저장, 조회, 공개 여부, 삭제 뒤 오류도 검사했다. [직접 호출 수](s3.md)는 119개 중 각각 70, 63, 47, 47이다. Python에서 서버 작업 66종을 거쳐 정상 응답과 권한 거부 및 기본 오류를 검사하고, 37개 작업의 추가 오류를 고정했다. SDK별 전체 옵션 검증은 남아 있다.
+- 임시 데이터로 restic 전체·증분 복원과 정리, DuckDB 100만 행, PyIceberg 충돌 재시도와 복구, SoftHSM과 로컬 KMS, Linux ARM64 오프라인 CLI 및 macOS ARM64 classic 하이브리드 전송을 확인했다. 실물 장비는 미검증이며 macOS 자동 전송의 하이브리드 협상 실패는 남아 있다.
+
+계획용 RICE는 도달 × 영향 × 확신 ÷ 노력 순서다. 외부 본문 복구 7 × 3 × 0.8 ÷ 5 = 3.36, GetPart 5 × 2 × 0.8 ÷ 3 = 2.67, 단일 호스트 이전 6 × 3 × 0.7 ÷ 5 = 2.52로 추정했다. 실제 고객 수와 공수는 측정하지 않았다. 다음 우선순위는 대용량 복구와 외부 쓰기 차단이며 운영 환경에서 검증되기 전까지 [다섯 시나리오](adoption.md)를 계속 추적한다.

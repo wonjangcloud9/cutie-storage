@@ -15,11 +15,20 @@ struct Inventory {
     pending_uploads: i64,
 }
 
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     id.len() == 48
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// Checking a file against its own reference alone would accept two intact
+// references accidentally transposed between versions of the same length.
+fn matches_history(db: &Connection, seq: i64, hash: &[u8]) -> Result<bool, Error> {
+    let mut blob = db.blob_open("main", "history", "data", seq, true)?;
+    let mut sha = Sha256::new();
+    std::io::copy(&mut blob, &mut sha)?;
+    Ok(&sha.finalize()[..] == hash)
 }
 
 pub(super) fn report(db: &Connection, dir: &Path, key: &DbKey) -> Result<(), Error> {
@@ -30,7 +39,7 @@ pub(super) fn report(db: &Connection, dir: &Path, key: &DbKey) -> Result<(), Err
     };
     // Include historical versions even if the live projection is a delete marker.
     let mut refs = db.prepare(
-        "SELECT m.id,m.len,m.hash,h.etag,h.hold,length(h.data)
+        "SELECT m.id,m.len,m.hash,h.etag,h.hold,length(h.data),m.seq
         FROM mirrors m LEFT JOIN history h USING(seq)",
     )?;
     let mut rows = refs.query([])?;
@@ -46,6 +55,7 @@ pub(super) fn report(db: &Connection, dir: &Path, key: &DbKey) -> Result<(), Err
             || hash.len() != 32
             || row.get::<_, Option<String>>(3)?.is_none()
             || row.get::<_, Option<i64>>(5)? != Some(len)
+            || !matches_history(db, row.get(6)?, &hash)?
         {
             counts.invalid_reference += 1;
             continue;
@@ -89,5 +99,18 @@ pub(super) fn report(db: &Connection, dir: &Path, key: &DbKey) -> Result<(), Err
     if !clean {
         return Err("external file review required".into());
     }
+    Ok(())
+}
+
+#[test]
+fn binds_equal_length_reference_to_the_correct_version() -> Result<(), Error> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE history(seq INTEGER PRIMARY KEY, data BLOB NOT NULL)")?;
+    for value in [b"first", b"other"] {
+        db.execute("INSERT INTO history(data) VALUES(?)", [value.as_slice()])?;
+    }
+    let digest = Sha256::digest(b"first");
+    assert!(matches_history(&db, 1, &digest)?);
+    assert!(!matches_history(&db, 2, &digest)?);
     Ok(())
 }

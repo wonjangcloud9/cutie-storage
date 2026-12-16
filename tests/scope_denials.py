@@ -87,7 +87,7 @@ def check(names):
                     expected = (400, "InvalidArgument")
                 elif name.startswith("Head"):
                     expected = (404, "404")
-                elif "UploadId" in params:
+                elif "UploadId" in params and name != "GetPart":
                     expected = (404, "NoSuchUpload")
                 else:
                     expected = (404, "NoSuchBucket")

@@ -15,6 +15,7 @@ fn open(path: &Path, key: &DbKey, write: bool) -> Result<Connection, Error> {
     };
     let db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     unlock(&db, Some(key))?;
+    db.execute_batch("PRAGMA trusted_schema=OFF")?;
     if write {
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
     }
@@ -24,6 +25,19 @@ fn open(path: &Path, key: &DbKey, write: bool) -> Result<Connection, Error> {
 // Reopen the sealed file before committing a reference. Bind the sequence,
 // byte count and whole-body hash to the encrypted catalog.
 fn verify(path: &Path, key: &DbKey, len: i64, hash: &[u8]) -> Result<(), Error> {
+    visit(path, key, len, hash, |_, _| Ok(()))
+}
+
+fn visit(
+    path: &Path,
+    key: &DbKey,
+    len: i64,
+    hash: &[u8],
+    mut consume: impl FnMut(i64, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err("not a regular body".into());
+    }
     let db = open(path, key, false)?;
     let mut stmt = db.prepare("SELECT n,data FROM chunks ORDER BY n")?;
     let mut rows = stmt.query([])?;
@@ -35,6 +49,7 @@ fn verify(path: &Path, key: &DbKey, len: i64, hash: &[u8]) -> Result<(), Error> 
         if row.get::<_, i64>(0)? != index || data.is_empty() || data.len() > CHUNK {
             return Err("invalid chunk".into());
         }
+        consume(index, data)?;
         sha.update(data);
         total += data.len() as i64;
         index += 1;
@@ -154,24 +169,33 @@ fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> R
 }
 
 mod inventory;
+mod rotate;
+
+const SCHEMA: &str = "CREATE TABLE versions(
+    seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,len INTEGER NOT NULL,hash BLOB NOT NULL)";
+
+fn profile_key(root: &Path) -> Result<DbKey, Error> {
+    let profile = crate::security::Profile::load(root.join("profile.json"))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(profile.key())
+}
 
 fn run() -> Result<(), Error> {
     let root = std::path::PathBuf::from(env::var_os("CUTIE_EXPERIMENT_DIR").ok_or("missing dir")?);
-    let profile = crate::security::Profile::load(root.join("profile.json"))?;
-    let key = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(profile.key())?;
-
+    let key = profile_key(&root)?;
     let mode = env::var("CUTIE_EXPERIMENT_MODE")?;
+    if matches!(mode.as_str(), "rotate" | "rotate-mirrors") {
+        return rotate::copy(&root, &key, mode == "rotate-mirrors");
+    }
     let mirror = matches!(mode.as_str(), "mirror" | "inventory");
     let catalog = root.join(if mirror { "db/cutie.db" } else { "catalog" });
     if mode == "init" {
         fs::File::create_new(&catalog)?;
     }
     let mut db = open(&catalog, &key, mode != "verify" && !mirror)?;
-    const SCHEMA: &str = "CREATE TABLE versions(
-        seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,len INTEGER NOT NULL,hash BLOB NOT NULL)";
+
     match mode.as_str() {
         "inventory" => inventory::report(&db, &root.join("db"), &key)?,
         "init" => db.execute_batch(SCHEMA)?,
@@ -187,7 +211,7 @@ fn run() -> Result<(), Error> {
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
-                if id.len() != 48 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if !inventory::valid(&id) {
                     return Err("bad id".into());
                 }
                 let len: i64 = row.get(1)?;

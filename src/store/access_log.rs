@@ -54,17 +54,31 @@ pub(crate) fn capture(cx: &mut S3AccessContext<'_>) {
     let Some(creds) = cx.credentials() else {
         return;
     };
+    capture_operation(
+        &probe,
+        source,
+        cx.s3_path().get_object_key(),
+        cx.s3_op().name(),
+        &creds.access_key,
+    );
+}
+
+pub(crate) fn capture_operation(
+    probe: &Probe,
+    source: &str,
+    key: Option<&str>,
+    operation: &str,
+    access_key: &str,
+) {
     let routes = probe.routes.0.read().unwrap_or_else(|e| e.into_inner());
     if let Some(revision) = routes.get(source) {
         let _ = probe.record.set(Record {
             timestamp: ::time::OffsetDateTime::now_utc(),
             source: source.to_owned(),
             revision: revision.clone(),
-            operation: cx.s3_op().name().to_owned(),
-            actor: format!("{:x}", Sha256::digest(creds.access_key.as_bytes())),
-            key: cx
-                .s3_path()
-                .get_object_key()
+            operation: operation.to_owned(),
+            actor: format!("{:x}", Sha256::digest(access_key.as_bytes())),
+            key: key
                 .map(|k| format!("{:x}", Sha256::digest(k.as_bytes())))
                 .unwrap_or_else(|| "-".into()),
         });

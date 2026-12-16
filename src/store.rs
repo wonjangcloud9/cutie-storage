@@ -27,6 +27,7 @@ pub(crate) mod download;
 mod lifecycle;
 mod multipart;
 mod notifications;
+pub(crate) mod part;
 mod policy;
 mod tags;
 mod versions;
@@ -97,6 +98,13 @@ impl Store {
         db.execute_batch(notifications::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
+        db.execute_batch(part::SCHEMA)?;
+        if !bodies::locks_valid(&db, None)? {
+            eprintln!(
+                "inconsistent object lock metadata; verify a stopped backup with --check-all"
+            );
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
         db.create_scalar_function(
@@ -125,7 +133,7 @@ impl Store {
         crate::security::unlock(&db, Some(&key))?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if mode != "delete" {
+        if mode != "delete" || !bodies::locks_valid(&db, None)? {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {

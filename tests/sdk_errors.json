@@ -64,6 +64,11 @@
   "GetObjectTagging": [
     "404"
   ],
+  "GetPart": [
+    "400",
+    "404",
+    "416"
+  ],
   "GetPublicAccessBlock": [
     "404"
   ],

@@ -201,10 +201,28 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const input = { ...pending, PartNumber: 1, CopySource: Bucket + "/" + src.Key };
     const { CopyPartResult: part } = await s3.uploadPartCopy({ ...input, CopySourceIfMatch: ETag });
     assert.equal(part.ChecksumCRC32, "y/Q5Jg==");
+    const read = { ...pending, PartNumber: 1, ChecksumMode: "ENABLED" };
+    await s3.putBucketPolicy({ Bucket, Policy: JSON.stringify({
+      Version: "2012-10-17", Statement: [{ Effect: "Deny", Principal: "*",
+        Action: "s3:GetIncompleteUpload", Resource: "arn:aws:s3:::" + Bucket + "/*" }]
+    }) });
+    await assert.rejects(s3.getPart(read), { name: "AccessDenied" });
+    await s3.deleteBucketPolicy({ Bucket });
+    await assert.rejects(s3.getBucketPolicy({ Bucket }), { name: "NoSuchBucketPolicy" });
+    await assert.rejects(s3.getPart({ ...read, PartNumber: 2 }), { name: "NoSuchPart" });
+    const staged = await s3.getPart(read);
+    assert.equal(await staged.Body.transformToString(), "123456789");
+    assert.equal(staged.MultipartUploadStatus, "IN_PROGRESS");
+    assert.equal(staged.ChecksumCRC32, part.ChecksumCRC32);
     await assert.rejects(s3.uploadPartCopy({ ...input, CopySourceIfMatch: '"stale"' }),
       e => e.$metadata.httpStatusCode === 412);
     const Parts = [{ PartNumber: 1, ETag: part.ETag, ChecksumCRC32: part.ChecksumCRC32 }];
     await s3.completeMultipartUpload({ ...pending, MultipartUpload: { Parts } });
+    const completed = await s3.getPart({ ...read, Range: "bytes=1-3" });
+    assert.equal(await completed.Body.transformToString(), "234");
+    assert.equal(completed.MultipartUploadStatus, "COMPLETED");
+    assert.equal(completed.ContentRange, "bytes 1-3/9");
+    assert.equal(completed.ChecksumCRC32, undefined);
     assert.equal(await (await s3.getObject(dest)).Body.transformToString(), "123456789");
     await s3.deleteObject(dest);
     await s3.deleteObject(src);

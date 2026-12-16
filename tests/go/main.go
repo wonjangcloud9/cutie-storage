@@ -185,12 +185,40 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 	stage := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: dest, ChecksumAlgorithm: types.ChecksumAlgorithmCrc64nvme, ChecksumType: types.ChecksumTypeFullObject}))
 	part := must(client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId, PartNumber: aws.Int32(1), CopySource: source}))
 	require(aws.ToString(part.CopyPartResult.ChecksumCRC64NVME) == "rosUhgp5mIg=", "copied part")
+	staged := must(client.GetPart(ctx, &s3.GetPartInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId, PartNumber: aws.Int32(1), ChecksumMode: types.ChecksumModeEnabled}))
+	stageBytes := must(io.ReadAll(staged.Body))
+	staged.Body.Close()
+	require(string(stageBytes) == "123456789" && aws.ToString(staged.ChecksumCRC64NVME) == "rosUhgp5mIg=" && string(staged.MultipartUploadStatus) == "IN_PROGRESS", "read staged copy")
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetIncompleteUpload","Resource":"arn:aws:s3:::` + *bucket + `/*"}]}`
+	must(client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: bucket, Policy: aws.String(policy)}))
+	stored := must(client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: bucket}))
+	status := must(client.GetBucketPolicyStatus(ctx, &s3.GetBucketPolicyStatusInput{Bucket: bucket}))
+	require(aws.ToString(stored.Policy) == policy && status.PolicyStatus != nil && status.PolicyStatus.IsPublic != nil && !*status.PolicyStatus.IsPublic, "stored private policy")
+	checkError := func(code string) {
+		_, err := client.GetPart(ctx, &s3.GetPartInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId, PartNumber: aws.Int32(1)})
+		var api smithy.APIError
+		require(errors.As(err, &api) && api.ErrorCode() == code, "GetPart: expected "+code)
+	}
+	checkError("AccessDenied")
+	must(client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: bucket}))
+	_, missing := client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: bucket})
+	var policyError smithy.APIError
+	require(errors.As(missing, &policyError) && policyError.ErrorCode() == "NoSuchBucketPolicy", "deleted policy")
 	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
 	require(len(listed.Parts) == 1 && aws.ToString(listed.Parts[0].ChecksumCRC64NVME) == "rosUhgp5mIg=", "list checksums")
 	must(client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
+	checkError("NoSuchUpload")
 	kept := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: dest, ChecksumMode: types.ChecksumModeEnabled}))
 	defer kept.Body.Close()
 	require(string(must(io.ReadAll(kept.Body))) == "123456789" && aws.ToString(kept.ChecksumCRC32C) == "4waSgw==", "aborted copy preserved object")
+	done := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: dest}))
+	extra := must(client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: bucket, Key: dest, UploadId: done.UploadId, PartNumber: aws.Int32(1), CopySource: source}))
+	parts := []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: extra.CopyPartResult.ETag}}
+	must(client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: bucket, Key: dest, UploadId: done.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}}))
+	completed := must(client.GetPart(ctx, &s3.GetPartInput{Bucket: bucket, Key: dest, UploadId: done.UploadId, PartNumber: aws.Int32(1), Range: aws.String("bytes=1-3")}))
+	chunk := must(io.ReadAll(completed.Body))
+	completed.Body.Close()
+	require(string(chunk) == "234" && aws.ToString(completed.ContentRange) == "bytes 1-3/9" && string(completed.MultipartUploadStatus) == "COMPLETED", "completed range")
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: dest}))
 }
 

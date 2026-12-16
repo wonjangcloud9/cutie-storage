@@ -799,6 +799,22 @@ pub(super) async fn complete_multipart_upload(
             let indexed = Instant::now();
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            // Bind only the selected parts, before staged rows are removed.
+            // The reference follows the completed version, including a later
+            // unversioned-to-null-version transition.
+            let inserted = tx
+                .execute(
+                    "INSERT INTO completed_parts(upload,number,bucket,live,seq,etag)
+                 SELECT ?1,p.number,p.bucket,CASE WHEN ?4 IS NULL THEN p.key END,h.seq,u.etag
+                 FROM object_parts p JOIN upload_parts u ON u.upload=?1 AND u.number=p.number
+                 LEFT JOIN history h ON h.bucket=p.bucket AND h.key=p.key AND h.id=?4
+                 WHERE p.bucket=?2 AND p.key=?3",
+                    params![i.upload_id, i.bucket, i.key, version_id],
+                )
+                .map_err(write_error)?;
+            if inserted != count {
+                return Err(s3_error!(InternalError));
+            }
             let tags = tags::staged(&tx, &i.upload_id)?;
             #[cfg(test)]
             crate::recovery::external::mirror(

@@ -171,6 +171,12 @@ async fn run(
             return store::bodies::all(&path, db_key.as_ref());
         }
     }
+    if !read_only
+        && command.is_none()
+        && let Some(p) = &profile
+    {
+        p.claim_writer(&path)?;
+    }
     let key = env::var("CUTIE_ACCESS_KEY")?;
     let secret = env::var("CUTIE_SECRET_KEY")?;
     if !valid_credentials(&key, &secret) {
@@ -275,6 +281,7 @@ async fn run(
         config,
     ))));
     builder.set_auth(keys);
+    builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
     if let Some(policy) = policy {
         builder.set_access(policy);
     } else {

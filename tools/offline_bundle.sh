@@ -19,8 +19,8 @@ mkdir -p "$dir/tools" "$dir/tests" "$dir/docs"
 cp "$src"/init.sh "$src"/LICENSE "$src"/THIRD_PARTY.txt "$src"/README.md "$src"/SECURITY.md "$dir/"
 cp "$src/compose.secure.yaml" "$dir/"
 cp "$src"/docs/*.json "$src"/docs/*.md "$dir/docs/"
-cp "$src/tests/offline.py" "$dir/tests/"
-cp "$src/tools/check_tls.mjs" "$src/tools/audit_log.py" "$src/tools/pkcs11_key.py" "$src/tools/kms_key.py" "$src/tools/pending_uploads.py" "$src/tools/standby.py" "$src/tools/verified_download.py" "$src/tools/receive_events.py" "$dir/tools/"
+cp "$src/tests/offline.py" "$src/tests/offline_cli.py" "$src/tests/local_store.py" "$dir/tests/"
+cp "$src/tools/check_tls.mjs" "$src/tools/audit_log.py" "$src/tools/pkcs11_key.py" "$src/tools/kms_key.py" "$src/tools/pending_uploads.py" "$src/tools/standby.py" "$src/tools/writer_guard.py" "$src/tools/verified_download.py" "$src/tools/receive_events.py" "$dir/tools/"
 cp "$src/tools/import_image.sh" "$dir/"
 printf '%s\n' "$revision" > "$dir/REVISION"
 printf '%s\n' "$platform" > "$dir/PLATFORM"
@@ -32,7 +32,7 @@ resolved=$(docker compose -f "$dir/compose.yaml" config --images)
 docker save -o "$dir/image.tar" "$image"
 (
     cd "$dir"
-    set -- image.tar init.sh import_image.sh compose.yaml compose.secure.yaml tools/check_tls.mjs tools/audit_log.py tools/pkcs11_key.py tools/kms_key.py tools/pending_uploads.py tools/standby.py tools/verified_download.py tools/receive_events.py tests/offline.py docs/*.json docs/*.md README.md SECURITY.md LICENSE THIRD_PARTY.txt REVISION PLATFORM IMAGE_ID
+    set -- image.tar init.sh import_image.sh compose.yaml compose.secure.yaml tools/check_tls.mjs tools/audit_log.py tools/pkcs11_key.py tools/kms_key.py tools/pending_uploads.py tools/standby.py tools/writer_guard.py tools/verified_download.py tools/receive_events.py tests/offline.py tests/offline_cli.py tests/local_store.py docs/*.json docs/*.md README.md SECURITY.md LICENSE THIRD_PARTY.txt REVISION PLATFORM IMAGE_ID
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$@"
     else

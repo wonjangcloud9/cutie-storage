@@ -14,6 +14,7 @@ from threading import Barrier
 from botocore.exceptions import ClientError, ConnectionClosedError
 from local_store import test_certificate
 from recovery import server, test_binary
+from external_rotation import destination, rotate
 
 obj = dict(Bucket="evidence", Key="private")
 expected = {}
@@ -100,12 +101,14 @@ with tempfile.TemporaryDirectory() as directory:
         compete(s3, ["autumn", "winter"], {"IfMatch": tag})
         assert len(s3.list_object_versions(Bucket=obj["Bucket"])["Versions"]) == 2
     assert len(list((root / "db").glob("*.body"))) == 2
-    restored = root / "restored"
-    shutil.copytree(root / "db", restored / "db")
-    (restored / "profile.json").write_text(json.dumps(profile))
+    restored = destination(root, root / "restored")
+    rotate(root, restored, mirrors=True, size=sum(len(body) for _, body in expected.values()))
+    rotate(root, restored, mirrors=True, status=87)
+    check_mirrors(root)
+    assert (restored / "db" / "cutie.db").read_bytes() != (root / "db" / "cutie.db").read_bytes()
     check_mirrors(restored)
     inventory(restored, 2)
-    with server(restored / "db", security=root, error_log=subprocess.DEVNULL) as (s3, _):
+    with server(restored / "db", security=restored, error_log=subprocess.DEVNULL) as (s3, _):
         for version, (name, body) in expected.items():
             target = dict(**obj, VersionId=version)
             result = s3.get_object(**target)
@@ -158,13 +161,21 @@ with tempfile.TemporaryDirectory() as directory:
     check_mirrors(root)
     assert len(list((root / "db").glob("*.body"))) == 4
     inventory(root, 3, unreferenced=1)
+    cold = destination(root, root / "clean")
+    rotate(root, cold, mirrors=True)
+    inventory(cold, 3)
+    check_mirrors(cold)
+    inventory(root, 3, unreferenced=1)
     db = restored / "db"
-    with server(db, security=root, error_log=subprocess.DEVNULL) as (s3, _):
+    with server(db, security=restored, error_log=subprocess.DEVNULL) as (s3, _):
         s3.delete_object(**obj)
     inventory(restored, 2)
     first, second = db.glob("*.body")
     first.unlink()
     inventory(restored, 2, missing=1)
+    refused = destination(restored, root / "missing")
+    rotate(restored, refused, mirrors=True, status=87)
+    assert not (refused / "db").exists()
     first.symlink_to(second)
     inventory(restored, 2, unverifiable=1, unexpected=1)
     first.unlink()

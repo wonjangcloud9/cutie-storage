@@ -53,6 +53,7 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
                     a.as_str(),
                     "s3:GetObject"
                         | "s3:GetObjectVersion"
+                        | "s3:GetIncompleteUpload"
                         | "s3:PutObject"
                         | "s3:DeleteObject"
                         | "s3:DeleteObjectVersion"

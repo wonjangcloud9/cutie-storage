@@ -1,6 +1,7 @@
 mod compare;
 mod incremental;
 pub mod snapshot;
+mod writer_guard;
 use s3s::{
     S3Request, S3Result,
     access::{S3Access, S3AccessContext},
@@ -38,6 +39,8 @@ pub type DbKey = Arc<Zeroizing<String>>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
+    #[serde(default, deserialize_with = "writer_guard::configured")]
+    writer_guard: Option<writer_guard::Guard>,
     certificate: PathBuf,
     private_key: PathBuf,
     hybrid_only: bool,
@@ -51,7 +54,7 @@ pub struct Profile {
     protected_buckets: HashSet<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
     name: String,
@@ -61,7 +64,7 @@ struct User {
     role: Role,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Role {
     Reader,
@@ -82,6 +85,7 @@ pub enum Principal {
 #[derive(Clone)]
 pub struct EventConsumer;
 
+#[derive(Clone)]
 pub struct Policy {
     archive: Option<String>,
     admin: String,
@@ -91,6 +95,13 @@ pub struct Policy {
 }
 
 impl Profile {
+    pub fn claim_writer(&self, database: &std::path::Path) -> Result<(), Error> {
+        if let Some(guard) = &self.writer_guard {
+            guard.acquire(database)?;
+        }
+        Ok(())
+    }
+
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
@@ -744,5 +755,70 @@ mod tests {
         assert!(check_owner(&headers, Some(id)).is_err());
         headers.insert(name, "".parse().unwrap());
         assert!(check_owner(&headers, Some(id)).is_err());
+    }
+}
+
+// GetPart is a signed custom route until the service library models it.
+// Signature verification precedes this check, but S3Access is not invoked.
+#[derive(Clone)]
+pub(crate) enum PartAccess {
+    Admin,
+    Reader,
+    Writer(String),
+}
+
+pub(crate) async fn authorize_part(
+    policy: Option<&Policy>,
+    request: &S3Request<s3s::Body>,
+    bucket: &str,
+    key: &str,
+    upload: &str,
+) -> S3Result<PartAccess> {
+    use crate::store::access_log;
+    use sha2::{Digest, Sha256};
+    let credentials = request
+        .credentials
+        .as_ref()
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    let access = &credentials.access_key;
+    if let Some(probe) = request.extensions.get::<access_log::Probe>() {
+        access_log::capture_operation(probe, bucket, Some(key), "GetPart", access);
+    }
+    let Some(policy) = policy else {
+        check_storage_headers(&request.headers, "GetPart")?;
+        check_owner(&request.headers, None)?;
+        return Ok(PartAccess::Admin);
+    };
+    let admin = *access == policy.admin;
+    let user = policy.users.get(access);
+    let actor = if admin {
+        Some("admin")
+    } else {
+        user.map(|u| u.name.as_str())
+    };
+    let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+    let mut event = serde_json::json!({"actor":actor,"operation":"GetPart","bucket":bucket,
+        "key_sha256":hash(key),"access_key_sha256":hash(access),"upload_sha256":hash(upload)});
+    if let Some(digest) = &policy.archive {
+        event["snapshot_sha256"] = digest.clone().into();
+    }
+    crate::audit::CURRENT
+        .with(|ctx| ctx.authenticated(event))
+        .await
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
+    check_owner(&request.headers, policy.bucket_owner_id.as_deref())?;
+    check_storage_headers(&request.headers, "GetPart")?;
+    if admin {
+        return Ok(PartAccess::Admin);
+    }
+    let user = user
+        .filter(|u| u.buckets.contains(bucket))
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    match user.role {
+        Role::Reader => Ok(PartAccess::Reader),
+        Role::Writer | Role::Backup | Role::ObjectManager => {
+            Ok(PartAccess::Writer(user.name.clone()))
+        }
+        Role::EventConsumer => Err(s3_error!(AccessDenied)),
     }
 }

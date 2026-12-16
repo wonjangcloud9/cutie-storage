@@ -381,10 +381,15 @@ impl Hashes {
         expected: &download::StoredPart,
         required: (Option<&str>, bool),
     ) -> S3Result<()> {
+        let md5 = part.md5.finalize();
         let crc = part.crc.finalize().to_be_bytes();
         let castagnoli = part.castagnoli.finalize();
         let sha = part.sha.finalize();
-        if (required.0.is_some() && expected.crc.as_ref().map(Crc::algorithm) != required.0)
+        if expected
+            .etag
+            .as_ref()
+            .is_some_and(|v| *v != format!("{md5:x}"))
+            || (required.0.is_some() && expected.crc.as_ref().map(Crc::algorithm) != required.0)
             || (required.1 && expected.sha.is_none())
             || expected.crc.as_ref().is_some_and(|v| {
                 !v.matches(
@@ -400,7 +405,7 @@ impl Hashes {
         {
             return Err(s3_error!(BadDigest));
         }
-        self.md5.update(part.md5.finalize());
+        self.md5.update(md5);
         self.crc.update(&crc);
         self.castagnoli.update(&castagnoli);
         self.sha.update(sha);
@@ -440,6 +445,7 @@ pub(super) fn transfer(
     let mut buffer = vec![0; 256 * 1024];
     let mut offset = 0;
     let single = [download::StoredPart {
+        etag: None,
         size,
         crc: None,
         sha: None,

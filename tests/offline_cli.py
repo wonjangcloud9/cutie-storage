@@ -155,6 +155,22 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 original = head["ChecksumCRC64NVME"]
             else:
                 assert head["ChecksumCRC64NVME"] == original
+        # Read an actual staged part, then the same upload ID after completion.
+        key_args = ["--bucket", "archive", "--key", "resume"]
+        upload = json.loads(aws("s3api", "create-multipart-upload", *key_args, "--checksum-algorithm", "SHA256"))
+        session = [*key_args, "--upload-id", upload["UploadId"]]
+        number = [*session, "--part-number", "1"]
+        part = json.loads(aws("s3api", "upload-part", *number, "--checksum-algorithm", "SHA256",
+                              "--body", "/client/input/small"))
+        staged = json.loads(aws("s3api", "get-part", *number, "--checksum-mode", "ENABLED", "/client/staged"))
+        assert staged["MultipartUploadStatus"] == "IN_PROGRESS" and staged["ETag"] == part["ETag"]
+        assert staged["ChecksumSHA256"] == part["ChecksumSHA256"]
+        assert (shared / "staged").read_bytes() == b"123456789"
+        selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
+        aws("s3api", "complete-multipart-upload", *session, "--multipart-upload", json.dumps({"Parts": [selection]}))
+        done = json.loads(aws("s3api", "get-part", *number, "--range", "bytes=1-3", "/client/complete"))
+        assert done["MultipartUploadStatus"] == "COMPLETED" and done["ContentRange"] == "bytes 1-3/9"
+        assert (shared / "complete").read_bytes() == b"234"
     finally:
         docker("stop", cid)
         lines = (
@@ -174,4 +190,5 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     events = [json.loads(line) for line in lines if line.startswith("{")]
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
-    print("Offline hybrid CLI round trip passed", len(events))
+    assert [e["status"] for e in events if e["request"]["operation"] == "GetPart"] == [200, 206]
+    print("Offline hybrid CLI round trip and GetPart passed", len(events))

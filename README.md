@@ -95,7 +95,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, GetObjectAttributes, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
-| 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
+| 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, [GetPart](docs/versions.md#getpart), ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjects(V1)와 marker, ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
 | 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·CRC32C·CRC64NVME·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
