@@ -17,6 +17,8 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 [버전 관리와 삭제 복구](docs/versions.md)를 선택할 수 있습니다. Object Lock을 켜고 기본 보존 기간이나 법적 보존을 지정하세요. 버전 관리 활성화 후에는 구버전으로 되돌릴 수 없습니다. 전환 전 백업하고 Unix에서는 [콘솔이나 `./cutie-storage --check-versioning 버킷명`](docs/versions.md#전환-공간-점검)으로 여유 공간을 확인하세요.
 
+기본값은 경로 방식입니다. SDK가 버킷을 호스트 이름에 붙이면 [도메인과 인증서 설정](docs/security.md#버킷-하위-도메인)을 확인하세요.
+
 SDK에서 `ExpectedBucketOwner`를 보내는 경우 업그레이드 전에 [소유자 ID 설정](docs/security.md#버킷-소유자-확인)을 확인하세요. ID가 없거나 일치하지 않으면 403으로 거부합니다.
 
 **아래 기본 실행 예제는 로컬 개발용이며 HTTP와 평문 DB를 사용합니다.** 보안 모드에서는 URL을 HTTPS로 바꾸고 SDK에 신뢰할 CA를 지정하세요.
@@ -89,7 +91,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
-| [버킷 관리](docs/bucket-controls.md) | [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
+| [버킷 관리](docs/bucket-controls.md) | [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
@@ -170,7 +172,7 @@ console.log((await upload.done()).ETag);
 - 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 512 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
 - 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. 체크섬 알고리즘을 지정하면 1부터 연속 번호를 사용하세요. CRC64NVME는 FULL_OBJECT, SHA256은 COMPOSITE를 지원합니다. CRC32와 CRC32C는 두 방식을 지원하며 기본값은 COMPOSITE입니다. [업그레이드와 복구 절차](docs/adoption.md#체크섬-형식과-업그레이드)를 확인하세요.
 - 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 커밋 전 실패하면 이전 객체와 파트가 유지됩니다. 완료 응답이 유실된 경우 아래 절차로 확인하세요.
-- 미완료 업로드는 자동 만료되지 않습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.
+- 기본값에서는 미완료 업로드가 만료되지 않습니다. [수명주기 규칙](docs/bucket-controls.md#미완료-업로드-정리)을 설정하면 자동으로 중단할 수 있습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.
 - 조립 시 파트와 완성 객체, SQLite 쓰기 로그(WAL)을 위한 여유 공간을 확보하세요. 콘솔에서 완성된 객체와 미완료 파트의 용량은 별도로 집계합니다. 용량 경계 검사는 임시 공간 1 GiB 이상을 확보하고 릴리스 빌드 후 `.venv/bin/python tests/multipart_limit.py`로 실행합니다.
 
 ### 완료 요청의 결과가 불분명할 때

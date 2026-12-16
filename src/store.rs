@@ -22,8 +22,10 @@ mod controls;
 mod copy;
 mod crc;
 use crc::Crc;
+mod config_xml;
 pub(crate) mod cors;
 pub(crate) mod download;
+mod inventory;
 mod lifecycle;
 mod multipart;
 mod notifications;
@@ -38,6 +40,7 @@ pub const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) inventory_target: Option<Arc<str>>,
     logs: access_log::Index,
     writer: Arc<Mutex<Connection>>,
     path: Arc<std::path::PathBuf>,
@@ -92,6 +95,7 @@ impl Store {
             PRIMARY KEY(bucket,key),
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
+        db.execute_batch(inventory::SCHEMA)?;
         db.execute_batch(cors::SCHEMA)?;
         db.execute_batch(controls::SCHEMA)?;
         db.execute_batch(access_log::SCHEMA)?;
@@ -116,6 +120,7 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            inventory_target: None,
             logs: access_log::Index::load(&db)?,
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
@@ -137,6 +142,7 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
+            inventory_target: None,
             logs: access_log::Index::default(),
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
@@ -186,6 +192,37 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn put_bucket_inventory_configuration(
+        &self,
+        r: S3Request<PutBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketInventoryConfigurationOutput>> {
+        inventory::put(self, r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_inventory_configuration(
+        &self,
+        r: S3Request<GetBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketInventoryConfigurationOutput>> {
+        self.snapshot(move |db| inventory::get(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn list_bucket_inventory_configurations(
+        &self,
+        r: S3Request<ListBucketInventoryConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketInventoryConfigurationsOutput>> {
+        self.snapshot(move |db| inventory::list(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn delete_bucket_inventory_configuration(
+        &self,
+        r: S3Request<DeleteBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketInventoryConfigurationOutput>> {
+        self.run(move |db| inventory::delete(db, r.input)).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
     async fn get_bucket_versioning(
         &self,
         r: S3Request<GetBucketVersioningInput>,
@@ -202,6 +239,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutBucketVersioningInput>,
     ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
+        config_xml::verify(&r, "VersioningConfiguration")?;
         let i = r.input;
         self.run(move |db| versions::put_versioning(db, i))
             .await
@@ -223,6 +261,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectLockConfigurationInput>,
     ) -> S3Result<S3Response<PutObjectLockConfigurationOutput>> {
+        config_xml::verify(&r, "ObjectLockConfiguration")?;
         let i = r.input;
         self.run(move |db| versions::configure(db, i))
             .await
@@ -244,6 +283,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectRetentionInput>,
     ) -> S3Result<S3Response<PutObjectRetentionOutput>> {
+        config_xml::verify(&r, "Retention")?;
         let i = r.input;
         self.run(move |db| versions::retain(db, i))
             .await
@@ -253,6 +293,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectLegalHoldInput>,
     ) -> S3Result<S3Response<PutObjectLegalHoldOutput>> {
+        config_xml::verify(&r, "LegalHold")?;
         let i = r.input;
         self.run(move |db| versions::hold(db, i))
             .await
@@ -265,6 +306,7 @@ impl S3 for Store {
         let i = r.input;
         self.snapshot(move |db| {
             let db = &db;
+            policy::check(db, &i.bucket, &i.key, "s3:GetObjectRetention")?;
             let (_, lock) = versions::locked(db, &i.bucket, &i.key, i.version_id.as_deref())?;
             Ok(GetObjectRetentionOutput {
                 retention: Some(ObjectLockRetention {
@@ -283,6 +325,7 @@ impl S3 for Store {
         let i = r.input;
         self.snapshot(move |db| {
             let db = &db;
+            policy::check(db, &i.bucket, &i.key, "s3:GetObjectLegalHold")?;
             let (_, lock) = versions::locked(db, &i.bucket, &i.key, i.version_id.as_deref())?;
             Ok(GetObjectLegalHoldOutput {
                 legal_hold: Some(ObjectLockLegalHold {
@@ -592,13 +635,7 @@ impl S3 for Store {
         &self,
         r: S3Request<PutBucketNotificationConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
-        // The current notification operation does not require Content-MD5.
-        // Accept unsigned bodies only on a TLS admin connection with header auth.
-        let tls_admin = matches!(
-            r.extensions.get::<crate::security::Principal>(),
-            Some(crate::security::Principal::Admin)
-        ) && r.headers.contains_key("authorization");
-        verify_configuration(&r, Some(tls_admin))?;
+        config_xml::verify_optional_checksum(&r)?;
         notifications::validate_xml(
             &r.extensions
                 .get::<XmlBody>()
@@ -713,7 +750,7 @@ impl S3 for Store {
                 .execute(
                     "DELETE
  FROM buckets
- WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
+ WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM inventory_jobs WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
  FROM objects
  WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM history WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [&b],
@@ -934,6 +971,9 @@ impl S3 for Store {
             )
             .map_err(write_error)?;
             let lock = versions::Lock::headers(
+                &tx,
+                &i.bucket,
+                &i.key,
                 i.object_lock_mode,
                 i.object_lock_retain_until_date,
                 i.object_lock_legal_hold_status,
@@ -978,6 +1018,10 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    lock_info: matches!(
+                        r.extensions.get::<crate::security::Principal>(),
+                        Some(crate::security::Principal::Admin)
+                    ) || self.key.is_none(),
                     event_only,
                     part_number: i.part_number,
                     version_id: i.version_id,
@@ -1010,6 +1054,10 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    lock_info: matches!(
+                        r.extensions.get::<crate::security::Principal>(),
+                        Some(crate::security::Principal::Admin)
+                    ) || self.key.is_none(),
                     event_only: r
                         .extensions
                         .get::<crate::security::EventConsumer>()
@@ -1272,7 +1320,7 @@ fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
 
 fn verify_configuration<T>(
     req: &S3Request<T>,
-    notification_tls: Option<bool>,
+    optional_checksum_tls: Option<bool>,
 ) -> S3Result<&'static str> {
     let body = &req
         .extensions
@@ -1295,7 +1343,7 @@ fn verify_configuration<T>(
         return Err(s3_error!(NotImplemented));
     }
     use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
-    if let Some(tls) = notification_tls {
+    if let Some(tls) = optional_checksum_tls {
         if headers.get_all("x-amz-content-sha256").iter().count() != 1 {
             return Err(s3_error!(InvalidRequest));
         }
@@ -1320,7 +1368,7 @@ fn verify_configuration<T>(
         name.as_str().starts_with("x-amz-checksum-") && name.as_str() != "x-amz-checksum-algorithm"
     });
     let Some((name, value)) = checksums.next() else {
-        if (md5.is_none() && notification_tls.is_none())
+        if (md5.is_none() && optional_checksum_tls.is_none())
             || headers.contains_key("x-amz-sdk-checksum-algorithm")
             || headers.contains_key("x-amz-checksum-algorithm")
         {

@@ -2,7 +2,7 @@
 # Run in the same way locally and on the Linux runner.
 set -eu
 cd "$(dirname "$0")/.."
-unset PYTHONOPTIMIZE CUTIE_PRE_GET_PART_BIN CUTIE_PRE_LOCK_CHECK_BIN CUTIE_TLS_DIAGNOSTICS CUTIE_PRE_CRC64_BIN CUTIE_PRE_LOGGING_BIN CUTIE_SNAPSHOT_MAX_WAL_BYTES CUTIE_PRE_SNAPSHOT_BIN CUTIE_PRE_ANNOTATIONS_BIN CUTIE_PRE_ROTATION_BIN CUTIE_PRE_CONTROLS_BIN CUTIE_PRE_STREAM_BIN CUTIE_PRE_BODIES_BIN CUTIE_PRE_TAGS_BIN CUTIE_PRE_CORS_BIN CUTIE_HEALTH_BIND CUTIE_PRE_LAYOUT_BIN CUTIE_PREVIOUS_AUDIT CUTIE_PREVIOUS_BIN CUTIE_SECURITY_FILE
+unset CUTIE_PRE_INVENTORY_BIN CUTIE_INVENTORY_BUCKET CUTIE_S3_DOMAIN CUTIE_MEASURE_RSS PYTHONOPTIMIZE CUTIE_PRE_GET_PART_BIN CUTIE_PRE_LOCK_CHECK_BIN CUTIE_TLS_DIAGNOSTICS CUTIE_PRE_CRC64_BIN CUTIE_PRE_LOGGING_BIN CUTIE_SNAPSHOT_MAX_WAL_BYTES CUTIE_PRE_SNAPSHOT_BIN CUTIE_PRE_ANNOTATIONS_BIN CUTIE_PRE_ROTATION_BIN CUTIE_PRE_CONTROLS_BIN CUTIE_PRE_STREAM_BIN CUTIE_PRE_BODIES_BIN CUTIE_PRE_TAGS_BIN CUTIE_PRE_CORS_BIN CUTIE_HEALTH_BIND CUTIE_PRE_LAYOUT_BIN CUTIE_PREVIOUS_AUDIT CUTIE_PREVIOUS_BIN CUTIE_SECURITY_FILE
 export CUTIE_BIN="$PWD/target/release/cutie-storage"
 export NO_PROXY=127.0.0.1,localhost
 export no_proxy="$NO_PROXY"
@@ -27,10 +27,13 @@ cargo build --locked --release
 .venv/bin/python tests/check_bodies.py
 .venv/bin/python tests/rotation_integrity.py
 .venv/bin/python tests/lock_integrity.py
+.venv/bin/python tests/lock_policy.py
 .venv/bin/python tests/snapshot.py
 .venv/bin/python tests/writer_guard.py
 .venv/bin/python tests/external_bodies.py
 .venv/bin/python tests/health.py
+.venv/bin/python tests/virtual_host.py
+.venv/bin/python tests/part_recovery.py
 .venv/bin/python tests/version_capacity.py
 .venv/bin/python tests/downloads.py
 .venv/bin/python tests/verified_download.py

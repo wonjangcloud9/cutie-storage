@@ -17,6 +17,9 @@
   "DeleteBucket": [
     "409"
   ],
+  "DeleteBucketInventoryConfiguration": [
+    "404"
+  ],
   "DeleteObject": [
     "412"
   ],
@@ -30,6 +33,9 @@
     "400"
   ],
   "GetBucketCors": [
+    "404"
+  ],
+  "GetBucketInventoryConfiguration": [
     "404"
   ],
   "GetBucketLifecycleConfiguration": [
@@ -75,6 +81,9 @@
   "HeadObject": [
     "412"
   ],
+  "ListBucketInventoryConfigurations": [
+    "400"
+  ],
   "ListBuckets": [
     "400"
   ],
@@ -82,6 +91,9 @@
     "404"
   ],
   "PutBucketCors": [
+    "400"
+  ],
+  "PutBucketInventoryConfiguration": [
     "400"
   ],
   "PutBucketLifecycleConfiguration": [

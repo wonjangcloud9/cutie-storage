@@ -1,0 +1,101 @@
+//! Never let a skipped field turn a malformed retention request into removal.
+use super::*;
+use quick_xml::events::Event;
+use std::collections::HashSet;
+
+// These SDK operations do not require Content-MD5. For unsigned payloads
+// require an authenticated TLS administrator, never a forwarded presigned URL.
+pub(super) fn verify_optional_checksum<T>(request: &S3Request<T>) -> S3Result<()> {
+    let tls_admin = matches!(
+        request.extensions.get::<crate::security::Principal>(),
+        Some(crate::security::Principal::Admin)
+    ) && request.headers.contains_key("authorization");
+    verify_configuration(request, Some(tls_admin))?;
+    Ok(())
+}
+
+pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
+    if root == "InventoryConfiguration" {
+        verify_optional_checksum(request)?;
+    } else {
+        verify_xml(request)?;
+    }
+    let xml = &request
+        .extensions
+        .get::<XmlBody>()
+        .ok_or_else(|| s3_error!(InvalidRequest))?
+        .0;
+    let mut reader = quick_xml::Reader::from_reader(xml.as_ref());
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack: Vec<String> = Vec::new();
+    // Only OptionalFields repeats. Prefix has separate source and destination parents.
+    let mut seen = HashSet::new();
+    loop {
+        match reader.read_event().map_err(|_| s3_error!(MalformedXML))? {
+            Event::Start(node) => {
+                let tag = node.name();
+                let name = tag.as_ref();
+                let parent = stack.last().map(String::as_str).unwrap_or("");
+                let valid = match (parent, name) {
+                    ("", n) => n == root && seen.is_empty(),
+                    (
+                        "InventoryConfiguration",
+                        "Id"
+                        | "IsEnabled"
+                        | "IncludedObjectVersions"
+                        | "Schedule"
+                        | "OptionalFields"
+                        | "Filter"
+                        | "Destination",
+                    )
+                    | ("Schedule", "Frequency")
+                    | ("OptionalFields", "Field")
+                    | ("Filter", "Prefix")
+                    | ("Destination", "S3BucketDestination")
+                    | ("S3BucketDestination", "Bucket" | "Format" | "Prefix")
+                    | ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
+                    | ("Rule", "DefaultRetention")
+                    | ("DefaultRetention", "Days" | "Years" | "Mode")
+                    | ("LegalHold", "Status")
+                    | ("Retention", "Mode" | "RetainUntilDate")
+                    | ("VersioningConfiguration", "Status" | "MfaDelete" | "MFADelete") => true,
+                    _ => false,
+                };
+                if !valid || (name != "Field" && !seen.insert((parent.to_owned(), name.to_owned())))
+                {
+                    return Err(s3_error!(MalformedXML));
+                }
+                stack.push(name.to_owned());
+            }
+            Event::End(_) => {
+                stack.pop().ok_or_else(|| s3_error!(MalformedXML))?;
+            }
+            Event::Eof if stack.is_empty() && !seen.is_empty() => return Ok(()),
+            Event::Decl(_) | Event::Comment(_) => (),
+            Event::GeneralRef(_) if stack.last().is_some_and(|v| v == "Prefix") => (),
+            Event::Text(t)
+                if t.as_ref().trim().is_empty()
+                    || matches!(
+                        stack.last().map(String::as_str),
+                        Some(
+                            "Id" | "Bucket"
+                                | "Prefix"
+                                | "Format"
+                                | "Field"
+                                | "IsEnabled"
+                                | "Frequency"
+                                | "IncludedObjectVersions"
+                                | "Status"
+                                | "ObjectLockEnabled"
+                                | "Mode"
+                                | "Days"
+                                | "Years"
+                                | "RetainUntilDate"
+                                | "MfaDelete"
+                                | "MFADelete"
+                        )
+                    ) => {}
+            _ => return Err(s3_error!(MalformedXML)),
+        }
+    }
+}

@@ -28,6 +28,9 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
 - 전송 가속·ABAC·요청자 지불은 기본 상태 조회만 가능하다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
+- s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
+- [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
+
 ## 미완료 업로드 정리
 
 아래 설정은 시작 후 7일이 지난 incoming/ 업로드를 취소한다. **마지막 파트 전송 시각과 관계없이 진행 중인 업로드도 취소할 수 있다.** 최장 전송 시간보다 충분히 길게 설정한다. 빈 Filter는 버킷 전체에 적용된다. 규칙 교체 전 기존 설정을 백업한다.
@@ -113,3 +116,36 @@ python3 tools/receive_events.py delivery inbox --ca ca.pem --limit 100
 ```
 
 도구는 기본적으로 첫 페이지를 저장하고 큐에 남긴다. 검증 후 같은 명령에 `--ack`을 추가하면 각 파일의 SHA256, 파일 내용과 디스크 동기화를 확인한 뒤 해당 ETag의 메시지만 삭제한다. 기존 파일의 내용이 다르거나 심볼릭 링크면 덮어쓰지 않고 중단한다. 중단 전 처리한 항목은 이미 삭제됐을 수 있다. `more`가 참이면 다음 페이지를 받기 위해 확인 모드로 다시 실행한다. 한 디렉터리에 한 수신 프로세스를 사용하고, 파일 이름으로 중복 처리를 막는다. 버전 관리 대상은 삭제 마커와 과거 버전이 남으므로 별도 보존 계획이 필요하다. 이 도구는 로컬 저장까지 확인하며 이후 업무 처리의 성공을 보장하지 않는다.
+
+## 객체 인벤토리
+
+관리자가 설치 내부의 별도 버킷에 객체 목록을 일별 또는 주별로 기록할 수 있다. 키 이름과 과거 버전 ID가 노출될 수 있으므로 대상 버킷을 관리자 전용으로 유지한다. 업그레이드 전 정지 백업을 보관한다. 쓰기 서버는 `inventory_jobs` 테이블과 인덱스를 추가하므로 새 전체 스냅샷부터 시작한다. 구버전으로 복귀하려면 이전 백업을 사용한다.
+
+서버 환경에 `CUTIE_INVENTORY_BUCKET=reports`를 지정한다. 이름이 있는 사용자에게 해당 버킷을 할당하면 이 설정으로 기동할 수 없다. 변수를 제거하면 배달을 중단하며 저장된 작업과 보고서는 유지한다. 기존 파일과 버킷 권한은 운영자가 계속 보호해야 한다. 복구 시 같은 변수를 지정하면 기한이 된 작업을 재개한다.
+
+아래 boto3 예제에서 warehouse와 reports 버킷은 같은 설치에 미리 생성한다. 관리자 S3 클라이언트로 실행한다.
+
+```python
+job = dict(Bucket="warehouse", Id="daily")
+s3.put_bucket_inventory_configuration(
+    **job,
+    InventoryConfiguration={
+        "Id": job["Id"], "IsEnabled": True,
+        "Destination": {"S3BucketDestination": {
+            "Bucket": "arn:aws:s3:::reports", "Format": "CSV", "Prefix": "inventory"
+        }},
+        "Schedule": {"Frequency": "Daily"},
+        "IncludedObjectVersions": "All",
+        "Filter": {"Prefix": "data/"},
+        "OptionalFields": ["Size", "LastModifiedDate", "ETag", "StorageClass"]
+    },
+)
+print(s3.get_bucket_inventory_configuration(**job)["InventoryConfiguration"])
+print(s3.list_bucket_inventory_configurations(Bucket=job["Bucket"]))
+```
+
+- 활성화 후 서버는 5초마다 기한이 된 작업 하나를 선택한다. 성공하고 24시간 또는 7일 뒤 다시 실행한다. 중단 기간의 누락분을 소급 생성하지 않는다. 설정을 그대로 다시 보내도 실행 시각은 바뀌지 않는다. `s3.delete_bucket_inventory_configuration(**job)`으로 중단해도 기존 보고서는 남는다.
+- Current는 현재 객체를, All은 이전 버전과 삭제 마커까지 포함한다. CSV의 키는 URL 디코딩을 한 번 적용한다. 열은 manifest.json의 fileSchema를 따른다. 예제의 출력은 `inventory/warehouse/daily/` 아래에 생성된다. manifest.checksum으로 JSON의 MD5를, files 항목으로 gzip 파일 크기와 MD5를 확인한다. Hive용 symlink.txt도 함께 저장한다.
+- 네 파일과 다음 실행 시각은 트랜잭션 하나로 기록한다. 대상의 PutObject 거부, 이름 충돌, 용량 초과 시 부분 보고서를 남기지 않는다. 일반 생성 실패는 5분 뒤 다시 시도한다. 감사 이벤트는 InventoryDelivery다. 대상의 버전 관리와 기본 보존은 적용하며 내부 기록에서 추가 알림을 만들지 않는다.
+- 버킷당 설정 1,000개, 한 페이지 100개다. 목록이 잘리면 NextContinuationToken을 다음 ContinuationToken으로 전달한다. ID는 영숫자와 점·밑줄·하이픈으로 최대 64자다. 대상 접두사는 같은 문자와 슬래시로 최대 512바이트다. 소스 필터는 UTF-8 접두사만 지원한다.
+- 보고서 한 건은 최대 10만 행, CSV와 gzip 각각 32 MiB다. 선택 열은 예제의 네 개로 한정한다. 계정 지정, 외부 목적지, 객체별 암호화 지정, Parquet·ORC, 대규모 분할 보고서는 지원하지 않는다. 전체 목록 검사가 진행되는 동안 WAL 사용량이 증가할 수 있다. [보고서 검증과 복구 시험](../tests/inventory.py)을 참고한다.

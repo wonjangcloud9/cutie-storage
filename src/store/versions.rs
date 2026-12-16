@@ -76,10 +76,19 @@ pub(super) struct Lock {
 }
 impl Lock {
     pub fn headers(
+        db: &Connection,
+        b: &str,
+        k: &str,
         m: Option<ObjectLockMode>,
         date: Option<Timestamp>,
         hold: Option<ObjectLockLegalHoldStatus>,
     ) -> S3Result<Option<Self>> {
+        if hold.is_some() {
+            policy::check(db, b, k, "s3:PutObjectLegalHold")?;
+        }
+        if m.is_some() || date.is_some() {
+            policy::check(db, b, k, "s3:PutObjectRetention")?;
+        }
         if m.is_none() && date.is_none() && hold.is_none() {
             return Ok(None);
         }
@@ -379,6 +388,9 @@ pub(super) fn delete_one(
             "s3:DeleteObject"
         },
     )?;
+    if i.bypass_governance_retention == Some(true) {
+        policy::check(tx, b, k, "s3:BypassGovernanceRetention")?;
+    }
     // A specific ETag condition needs read access as well as delete access.
     // Check policy before comparing, including for each batch entry.
     if matches!(i.if_match, Some(ETagCondition::ETag(_))) {
@@ -709,6 +721,10 @@ pub fn retain(
     i: PutObjectRetentionInput,
 ) -> S3Result<PutObjectRetentionOutput> {
     let tx = begin(db)?;
+    policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectRetention")?;
+    if i.bypass_governance_retention == Some(true) {
+        policy::check(&tx, &i.bucket, &i.key, "s3:BypassGovernanceRetention")?;
+    }
     let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
     let m = r.mode.map(|v| mode(v.as_str())).transpose()?;
@@ -733,6 +749,7 @@ pub fn retain(
 }
 pub fn hold(db: &mut Connection, i: PutObjectLegalHoldInput) -> S3Result<PutObjectLegalHoldOutput> {
     let tx = begin(db)?;
+    policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectLegalHold")?;
     let (seq, _) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let hold = status(
         i.legal_hold

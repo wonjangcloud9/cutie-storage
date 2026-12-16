@@ -1,6 +1,9 @@
 """Isolated hybrid TLS and SQLCipher server for external SDK tests."""
+
 from contextlib import contextmanager
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import secrets
 import tempfile
@@ -10,24 +13,59 @@ from recovery import server
 
 
 @contextmanager
-def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None):
+def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None, domain=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cert = root / "cert"
-        test_certificate(cert, root / "private")
+        test_certificate(cert, root / "private", domain=domain)
         (root / "key").write_bytes(secrets.token_bytes(32))
-        (root / "profile.json").write_text(json.dumps(dict(
-            certificate=str(cert), private_key=str(root / "private"), db_key_file=str(root / "key"),
-            hybrid_only=True, users=[], protected_buckets=[])))
+        (root / "profile.json").write_text(
+            json.dumps(
+                dict(
+                    certificate=str(cert),
+                    private_key=str(root / "private"),
+                    db_key_file=str(root / "key"),
+                    hybrid_only=True,
+                    users=[],
+                    protected_buckets=[],
+                )
+            )
+        )
         if prepare is not None:
             prepare(root)
         log = root / "audit"
-        with log.open("wb") as out, server(root / "db", security=root, error_log=out) as (client, _):
-            yield client.meta.endpoint_url, cert
+        env = {"CUTIE_S3_DOMAIN": domain, "CUTIE_INVENTORY_BUCKET": "reports"} if domain else {}
+        with (
+            patch.dict(os.environ, env),
+            log.open("wb") as out,
+            server(root / "db", security=root, error_log=out) as (client, _),
+        ):
+            yield client.meta.endpoint_url.replace("127.0.0.1", domain or "127.0.0.1"), cert
         events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+        jobs = [e for e in events if e["request"]["operation"] == "InventoryDelivery"]
+        if domain:
+            assert len(jobs) == 1 and jobs[0]["status"] == 200 and jobs[0]["peer"] is None
+            events = [e for e in events if e not in jobs]
         assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
         assert [e["status"] for e in events if e["status"] >= 400] == expected_errors
-        assert sum(e["status"] == 206 and e["request"]["operation"] == "GetObject" for e in events) == partial_reads
+        assert (
+            sum(e["status"] == 206 and e["request"]["operation"] == "GetObject" for e in events)
+            == partial_reads
+        )
         if verify is not None:
             verify(root, events)
         print(runtime, "hybrid SDK passed", len(events), "audit events")
+
+
+@contextmanager
+def virtual_server(runtime):
+    with hybrid_server(
+        runtime + " virtual", expected_errors=[403, 404, 404, 404], partial_reads=0, domain="s3.cutie.test"
+    ) as (endpoint, cert):
+        yield endpoint, cert
+        rows = [
+            json.loads(line)
+            for line in (cert.parent / "audit").read_text().splitlines()
+            if line.startswith("{")
+        ]
+        assert [r["status"] for r in rows if r["request"]["operation"] == "GetPart"] == [200, 403, 404, 206]

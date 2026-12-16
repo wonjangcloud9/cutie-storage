@@ -1,3 +1,4 @@
+mod addressing;
 mod audit;
 mod console;
 #[cfg(test)]
@@ -238,6 +239,7 @@ async fn run(
             db_key.ok_or("security profile required")?,
         );
     }
+    let domain = addressing::Domain::configured()?;
     if !read_only {
         std::fs::create_dir_all(&dir)?;
     }
@@ -262,7 +264,15 @@ async fn run(
     let policy = profile
         .map(|p| p.policy(key, &mut keys, archive.clone()))
         .transpose()?;
-    let db = if let Some(expected) = archive {
+    let target = env::var_os("CUTIE_INVENTORY_BUCKET")
+        .map(|v| v.into_string().map_err(|_| "invalid inventory bucket"))
+        .transpose()?;
+    if let Some(name) = &target
+        && (!s3s::path::check_bucket_name(name) || policy.as_ref().is_some_and(|p| p.shared(name)))
+    {
+        return Err("expected an administrator-only inventory destination".into());
+    }
+    let mut db = if let Some(expected) = archive {
         let db_key = db_key.ok_or("security profile required")?;
         // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
         let path = std::path::Path::new(&dir).canonicalize()?.join("cutie.db");
@@ -272,6 +282,7 @@ async fn run(
     } else {
         store::Store::open(path, db_key)?
     };
+    db.inventory_target = target.map(Into::into);
     let mut builder = S3ServiceBuilder::new(db.clone());
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
@@ -280,6 +291,9 @@ async fn run(
     builder.set_config(Arc::new(s3s::config::StaticConfigProvider::new(Arc::new(
         config,
     ))));
+    if let Some(d) = &domain {
+        builder.set_host(d.clone());
+    }
     builder.set_auth(keys);
     builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
     if let Some(policy) = policy {
@@ -312,9 +326,14 @@ async fn run(
         }
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut inventory = tokio::time::interval(Duration::from_secs(5));
+        inventory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _=&mut stopping=>break,
+                _=inventory.tick(),if worker_db.inventory_target.is_some()=>if let Err(e)=worker_db.inventory_tick(&worker_audit).await{
+                    eprintln!("inventory delivery failed: {}",e.code().as_str());
+                },
                 _=tick.tick()=>if let Err(e)=worker_db.sweep(&worker_audit).await{
                     eprintln!("multipart lifecycle sweep failed: {e}");
                 },
@@ -341,6 +360,7 @@ async fn run(
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let log_queue = log_queue.clone();
         let tls = tls.clone();
+        let domain = domain.clone();
         let diagnostics = tls_totals.clone();
         let audit = audit.clone();
         tokio::spawn(async move {
@@ -378,7 +398,8 @@ async fn run(
             // Keep the class permit until Hyper finishes sending the body.
             let active = Arc::new(std::sync::OnceLock::new());
             let held = active.clone();
-            let svc = service_fn(move |req: Request<Incoming>| {
+            let svc = service_fn(move |mut req: Request<Incoming>| {
+                let addressed = domain.as_ref().map_or(Ok(false), |d| d.classify(&mut req));
                 let held = held.clone();
                 let log_queue = log_queue.clone();
                 let pool = match *req.method() {
@@ -389,8 +410,17 @@ async fn run(
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
                 let audit = audit.clone();
                 async move {
-                    let console = req.method() == "GET" && req.uri().path() == "/_cutie/";
-                    let health = req.method() == "GET" && req.uri().path() == "/_health";
+                    let Ok(virtual_bucket) = addressed else {
+                        let mut response = Response::new(Body::from(
+                            "<Error><Code>InvalidRequest</Code></Error>".to_owned(),
+                        ));
+                        *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                        return Ok(response);
+                    };
+                    let console =
+                        !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_cutie/";
+                    let health =
+                        !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_health";
                     let serve = async move {
                         if !health {
                             let Ok(permit) = pool.try_acquire_owned() else {
@@ -444,8 +474,13 @@ async fn run(
                             Some(8 * 1024 * 1024)
                         } else if req.method() == "PUT"
                             && (has_query("tagging")
+                                || has_query("legal-hold")
+                                || has_query("retention")
                                 || ([
                                     "cors",
+                                    "inventory",
+                                    "object-lock",
+                                    "versioning",
                                     "ownershipControls",
                                     "publicAccessBlock",
                                     "policy",
@@ -455,7 +490,11 @@ async fn run(
                                 ]
                                 .iter()
                                 .any(|q| has_query(q))
-                                    && !req.uri().path().trim_matches('/').contains('/')))
+                                    && if virtual_bucket {
+                                        req.uri().path() == "/"
+                                    } else {
+                                        !req.uri().path().trim_matches('/').contains('/')
+                                    }))
                         {
                             Some(64 * 1024)
                         } else {

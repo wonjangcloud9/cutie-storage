@@ -54,6 +54,13 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
                     "s3:GetObject"
                         | "s3:GetObjectVersion"
                         | "s3:GetIncompleteUpload"
+                        | "s3:ListMultipartUploadParts"
+                        | "s3:AbortMultipartUpload"
+                        | "s3:GetObjectLegalHold"
+                        | "s3:PutObjectLegalHold"
+                        | "s3:GetObjectRetention"
+                        | "s3:PutObjectRetention"
+                        | "s3:BypassGovernanceRetention"
                         | "s3:PutObject"
                         | "s3:DeleteObject"
                         | "s3:DeleteObjectVersion"
@@ -87,12 +94,19 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
 }
 
 pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<()> {
+    if denied(db, b, k, action)? {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
+
+pub(super) fn denied(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<bool> {
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
-        return Ok(());
+        return Ok(false);
     };
     let doc = parse(b, &s)?;
     let arn = format!("arn:aws:s3:::{b}/{k}");
-    if doc.statement.items().iter().any(|st| {
+    Ok(doc.statement.items().iter().any(|st| {
         st.action.items().iter().any(|a| a == action)
             && st
                 .resource
@@ -102,10 +116,7 @@ pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result
                     Some(prefix) => arn.starts_with(prefix),
                     None => r == &arn,
                 })
-    }) {
-        return Err(s3_error!(AccessDenied));
-    }
-    Ok(())
+    }))
 }
 
 pub(super) fn read(db: &Connection, b: &str, k: &str, version: Option<&str>) -> S3Result<()> {

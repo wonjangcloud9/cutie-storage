@@ -115,17 +115,62 @@ class Hybrid {
         }
     }
 
+    static void inventory(S3Client s3, String bucket) throws Exception {
+        var dest = "reports";
+        var id = "check";
+        s3.createBucket(b -> b.bucket(dest));
+        var plan = InventoryConfiguration.builder().id(id).isEnabled(true)
+                .includedObjectVersions("Current").optionalFieldsWithStrings("Size")
+                .destination(d -> d.s3BucketDestination(t -> t.bucket("arn:aws:s3:::reports").format("CSV")))
+                .schedule(s -> s.frequency("Weekly")).build();
+        s3.putBucketInventoryConfiguration(b -> b.bucket(bucket).id(id).inventoryConfiguration(plan));
+        var saved = s3.getBucketInventoryConfiguration(b -> b.bucket(bucket).id(id)).inventoryConfiguration();
+        require(saved.isEnabled() && "Weekly".equals(saved.schedule().frequencyAsString()), "inventory plan");
+        var page = s3.listBucketInventoryConfigurations(b -> b.bucket(bucket)).inventoryConfigurationList();
+        require(page.size() == 1 && id.equals(page.getFirst().id()), "inventory list");
+        String key = null;
+        for (int n = 0; n < 40; n++) {
+            var objects = s3.listObjectsV2(b -> b.bucket(dest).prefix(bucket + "/check/data/")).contents();
+            if (objects.size() == 1) {
+                key = objects.getFirst().key();
+                break;
+            }
+            Thread.sleep(250);
+        }
+        require(key != null, "inventory delivery");
+        var file = key;
+        try (var data = s3.getObject(b -> b.bucket(dest).key(file));
+             var gzip = new java.util.zip.GZIPInputStream(data)) {
+            var text = new String(gzip.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            require(text.equals("\"java-hybrid\",\"archive%20%2B%201.bin\",\"9\"\n"), "inventory data");
+        }
+        s3.deleteBucketInventoryConfiguration(b -> b.bucket(bucket).id(id));
+        try {
+            s3.getBucketInventoryConfiguration(b -> b.bucket(bucket).id(id));
+            throw new AssertionError("inventory survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchConfiguration".equals(e.awsErrorDetails().errorCode()), "inventory delete");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var input = new BufferedReader(new InputStreamReader(System.in));
         var credentials = AwsBasicCredentials.create("test", input.readLine());
         var bucket = "java-hybrid";
         var key = "archive + 1.bin";
-        var data = new byte[32 * 1024 * 1024];
+        boolean virtual = args.length == 3 && args[2].equals("virtual");
+        var data = new byte[virtual ? 0 : 32 * 1024 * 1024];
         new SecureRandom().nextBytes(data);
         try (var s3 = S3Client.builder().endpointOverride(URI.create(args[0]))
-                .forcePathStyle(true).region(Region.US_EAST_1)
+                .forcePathStyle(!virtual).region(Region.US_EAST_1)
                 .credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
             s3.createBucket(b -> b.bucket(bucket));
+            if (virtual) {
+                s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString("123456789"));
+                checkCopies(s3, bucket, key);
+                inventory(s3, bucket);
+                return;
+            }
             var logs = "java-logs";
             s3.createBucket(b -> b.bucket(logs));
             s3.putBucketLogging(b -> b.bucket(bucket).bucketLoggingStatus(l ->

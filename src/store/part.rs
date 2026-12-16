@@ -70,7 +70,11 @@ impl S3Route for Route {
     }
 
     async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
-        let path = s3s::path::parse_path_style(&decode(req.uri.path())?)
+        let host_bucket = req
+            .extensions
+            .get::<crate::addressing::Bucket>()
+            .map(|b| b.0.as_str());
+        let path = s3s::path::parse_virtual_hosted_style(host_bucket, &decode(req.uri.path())?)
             .map_err(|_| s3_error!(InvalidArgument))?;
         let (bucket, key) = path.as_object().ok_or_else(|| s3_error!(InvalidRequest))?;
         let (mut marker, mut id, mut part) = (false, None, None);
@@ -125,7 +129,7 @@ impl S3Route for Route {
             .extensions
             .remove::<Input>()
             .ok_or_else(|| s3_error!(AccessDenied))?;
-        self.db.snapshot(move |db| read(&db, input)).await
+        self.db.snapshot(move |db| read(db, input)).await
     }
 }
 
@@ -229,8 +233,8 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
     Ok((part, version))
 }
 
-fn read(db: &Connection, i: Input) -> S3Result<S3Response<Body>> {
-    let (p, version) = find(db, &i)?;
+fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
+    let (p, version) = find(&db, &i)?;
     if p.size > LIMIT {
         return Err(s3_error!(InternalError));
     }
@@ -240,25 +244,36 @@ fn read(db: &Connection, i: Input) -> S3Result<S3Response<Body>> {
     if p.start > blob.len() || p.size > blob.len() - p.start {
         return Err(s3_error!(InternalError));
     }
-    let mut data = vec![0; p.size];
-    if !data.is_empty() {
-        blob.read_at_exact(&mut data, p.start).map_err(internal)?;
+    // Verify before releasing bytes, then stream from the same read transaction.
+    let mut buf = vec![0; p.size.min(download::CHUNK)];
+    let mut md5 = Md5::new();
+    let mut sha = p.sha.as_ref().map(|_| sha2::Sha256::new());
+    let mut crc = p
+        .crc
+        .as_ref()
+        .map(|c| crc::Stream::new(c.algorithm()).ok_or_else(|| s3_error!(BadDigest)))
+        .transpose()?;
+    for offset in (0..p.size).step_by(download::CHUNK) {
+        let chunk = &mut buf[..(p.size - offset).min(download::CHUNK)];
+        blob.read_at_exact(chunk, p.start + offset)
+            .map_err(internal)?;
+        md5.update(&*chunk);
+        if let Some(h) = &mut sha {
+            h.update(&*chunk);
+        }
+        if let Some(h) = &mut crc {
+            h.update(chunk);
+        }
     }
-    let etag = format!("{:x}", Md5::digest(&data));
+    drop(blob);
+    let etag = format!("{:x}", md5.finalize());
     if etag != p.etag
-        || p.sha
-            .as_ref()
-            .is_some_and(|s| *s != STANDARD.encode(sha2::Sha256::digest(&data)))
+        || sha.map(|h| STANDARD.encode(h.finalize())) != p.sha
+        || crc.map(|h| h.finish()) != p.crc
     {
         return Err(s3_error!(BadDigest));
     }
-    if let Some(crc) = &p.crc {
-        let mut hash = crc::Stream::new(crc.algorithm()).ok_or_else(|| s3_error!(BadDigest))?;
-        hash.update(&data);
-        if &hash.finish() != crc {
-            return Err(s3_error!(BadDigest));
-        }
-    }
+    let mut bounds = 0..p.size;
     let mut out = S3Response::new(Body::empty());
     let mut set = |name: &'static str, value: String| -> S3Result<()> {
         out.headers.insert(name, value.parse().map_err(internal)?);
@@ -288,8 +303,7 @@ fn read(db: &Connection, i: Input) -> S3Result<S3Response<Body>> {
             format!("bytes {}-{}/{}", span.start, span.end - 1, p.size),
         )?;
         out.status = Some(hyper::StatusCode::PARTIAL_CONTENT);
-        data.copy_within(span.start as usize..span.end as usize, 0);
-        data.truncate((span.end - span.start) as usize);
+        bounds = span.start as usize..span.end as usize;
     } else if i.checksums {
         let (a, b, c) = Crc::fields(p.crc);
         for (name, value) in [
@@ -303,7 +317,14 @@ fn read(db: &Connection, i: Input) -> S3Result<S3Response<Body>> {
             }
         }
     }
-    set("content-length", data.len().to_string())?;
-    out.output = data.into();
+    set("content-length", bounds.len().to_string())?;
+    out.output = download::stream_blob(
+        db,
+        p.table,
+        p.row,
+        p.start + bounds.start,
+        p.start + bounds.end,
+    )?
+    .into();
     Ok(out)
 }

@@ -94,6 +94,12 @@ pub struct Policy {
     protected: HashSet<String>,
 }
 
+impl Policy {
+    pub fn shared(&self, bucket: &str) -> bool {
+        self.users.values().any(|u| u.buckets.contains(bucket))
+    }
+}
+
 impl Profile {
     pub fn claim_writer(&self, database: &std::path::Path) -> Result<(), Error> {
         if let Some(guard) = &self.writer_guard {

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from batch_hybrid import prepare_batch, verify_batch
-from hybrid_server import hybrid_server
+from hybrid_server import hybrid_server, virtual_server
 from recovery import secret, server
 
 
@@ -95,3 +95,16 @@ with tempfile.TemporaryDirectory() as directory:
                             "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
                             f"tests/java/{name}.java", endpoint, cert.parent / "digests"],
                            input=credential + "\n", env=env, text=True, check=True, timeout=90)
+
+    with virtual_server("Java") as (endpoint, cert):
+        trust = root / "virtual.p12"
+        hosts = root / "hosts"
+        # No entry for the path-style host. Java must resolve the bucket subdomain.
+        hosts.write_text("127.0.0.1 java-hybrid.s3.cutie.test reports.s3.cutie.test\n")
+        subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
+                        "-storepass", "changeit"], check=True, timeout=15)
+        subprocess.run(["java", "-Djdk.net.hosts.file=" + str(hosts),
+                        "-Djavax.net.ssl.trustStore=" + str(trust),
+                        "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
+                        "tests/java/Hybrid.java", endpoint, cert.parent / "digests", "virtual"],
+                       input=secret + "\n", env=env, text=True, check=True, timeout=90)

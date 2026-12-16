@@ -37,7 +37,8 @@ def start(folder, executable=binary, *, secret=None, error_log=None):
         proc.wait(timeout=12)
 
 
-def test_certificate(cert, private):
+def test_certificate(cert, private, *, domain=None):
+    san = f"DNS:{domain},DNS:*.{domain}" if domain else "IP:127.0.0.1"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=" + san,
                     "-keyout", private, "-out", cert], check=True, stderr=subprocess.PIPE)

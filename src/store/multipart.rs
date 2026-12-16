@@ -122,6 +122,9 @@ pub(super) async fn create_multipart_upload(
                 .map_err(write_error)?;
             }
             if let Some(lock) = versions::Lock::headers(
+                &tx,
+                &i.bucket,
+                &i.key,
                 i.object_lock_mode,
                 i.object_lock_retain_until_date,
                 i.object_lock_legal_hold_status,
@@ -309,6 +312,7 @@ pub(super) async fn upload_part_copy(
                 version_id.as_deref(),
                 download::Conditions {
                     event_only: false,
+                    lock_info: false,
                     if_match: i.copy_source_if_match,
                     if_none_match: i.copy_source_if_none_match,
                     if_modified_since: i.copy_source_if_modified_since,
@@ -367,17 +371,12 @@ pub(super) async fn abort_multipart_upload(
     }
     store
         .run(move |db| {
-            if db
-                .execute(
-                    "DELETE FROM uploads WHERE id=? AND bucket=? AND key=?
-                     AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))",
-                    params![i.upload_id, i.bucket, i.key, owner],
-                )
-                .map_err(write_error)?
-                == 0
-            {
-                return Err(s3_error!(NoSuchUpload));
-            }
+            let tx = versions::begin(db)?;
+            session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:AbortMultipartUpload")?;
+            tx.execute("DELETE FROM uploads WHERE id=?", [&i.upload_id])
+                .map_err(write_error)?;
+            tx.commit().map_err(write_error)?;
             Ok(Default::default())
         })
         .await
@@ -397,6 +396,7 @@ pub(super) async fn list_parts(
     store
         .run(move |db| {
             let mode = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            policy::check(db, &i.bucket, &i.key, "s3:ListMultipartUploadParts")?;
             let algorithm = mode.map(Mode::algorithm);
             let mut query = db
                 .prepare(
@@ -575,6 +575,15 @@ pub(super) async fn complete_multipart_upload(
             let mut previous = 0;
             let count = parts.len();
             let mut layout = Vec::new();
+            let lock = versions::Lock::staged(&tx, &i.upload_id)?;
+            if let Some(staged) = &lock {
+                if staged.hold {
+                    policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectLegalHold")?;
+                }
+                if staged.mode.is_some() {
+                    policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectRetention")?;
+                }
+            }
             let mut tags = Md5::new();
             for (idx, p) in parts.iter().enumerate() {
                 let number = p.part_number.ok_or_else(|| s3_error!(InvalidPart))?;
@@ -797,7 +806,6 @@ pub(super) async fn complete_multipart_upload(
             }
             let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
             let indexed = Instant::now();
-            let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             // Bind only the selected parts, before staged rows are removed.
             // The reference follows the completed version, including a later

@@ -2,10 +2,11 @@ use super::*;
 use hyper::body::Bytes;
 use tokio::sync::mpsc;
 
-const CHUNK: usize = 256 * 1024;
+pub(super) const CHUNK: usize = 256 * 1024;
 
 pub(super) struct Conditions {
     pub event_only: bool,
+    pub lock_info: bool,
     pub part_number: Option<i32>,
     pub version_id: Option<String>,
     pub if_match: Option<ETagCondition>,
@@ -320,7 +321,21 @@ impl Store {
             }
             policy::read(&db, &b, &k, conditions.version_id.as_deref())?;
             let version = versions::resolve(&db, &b, &k, conditions.version_id.as_deref())?;
-            let lock = version.as_ref().and_then(|v| v.lock.as_ref());
+            let lock = version
+                .as_ref()
+                .and_then(|v| v.lock.as_ref())
+                .filter(|_| conditions.lock_info);
+            let hold = if lock.is_some() && !policy::denied(&db, &b, &k, "s3:GetObjectLegalHold")? {
+                lock
+            } else {
+                None
+            };
+            let retention =
+                if lock.is_some() && !policy::denied(&db, &b, &k, "s3:GetObjectRetention")? {
+                    lock
+                } else {
+                    None
+                };
             let seq = version.as_ref().map(|v| v.seq);
             let table = if seq.is_some() { "history" } else { "objects" };
             let sql = if seq.is_some() {
@@ -410,9 +425,9 @@ impl Store {
             Ok(GetObjectOutput {
                 tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
-                object_lock_legal_hold_status: lock.map(versions::Lock::legal),
-                object_lock_mode: lock.and_then(|l| l.mode.clone()).map(Into::into),
-                object_lock_retain_until_date: lock.and_then(versions::Lock::date),
+                object_lock_legal_hold_status: hold.map(versions::Lock::legal),
+                object_lock_mode: retention.and_then(|l| l.mode.clone()).map(Into::into),
+                object_lock_retain_until_date: retention.and_then(versions::Lock::date),
                 body: payload,
                 checksum_type,
                 checksum_crc32c: crc32c.filter(|_| include_checksum),
@@ -438,7 +453,7 @@ impl Store {
 
 // Called on a blocking worker. Small reads finish before returning to Hyper.
 // For larger reads, closing the channel releases the transaction on disconnect.
-fn stream_blob(
+pub(super) fn stream_blob(
     db: Connection,
     table: &'static str,
     row: i64,

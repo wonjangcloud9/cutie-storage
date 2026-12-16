@@ -919,3 +919,22 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 임시 데이터로 restic 전체·증분 복원과 정리, DuckDB 100만 행, PyIceberg 충돌 재시도와 복구, SoftHSM과 로컬 KMS, Linux ARM64 오프라인 CLI 및 macOS ARM64 classic 하이브리드 전송을 확인했다. 실물 장비는 미검증이며 macOS 자동 전송의 하이브리드 협상 실패는 남아 있다.
 
 계획용 RICE는 도달 × 영향 × 확신 ÷ 노력 순서다. 외부 본문 복구 7 × 3 × 0.8 ÷ 5 = 3.36, GetPart 5 × 2 × 0.8 ÷ 3 = 2.67, 단일 호스트 이전 6 × 3 × 0.7 ÷ 5 = 2.52로 추정했다. 실제 고객 수와 공수는 측정하지 않았다. 다음 우선순위는 대용량 복구와 외부 쓰기 차단이며 운영 환경에서 검증되기 전까지 [다섯 시나리오](adoption.md)를 계속 추적한다.
+
+## 2026-12-17 · 64차 GetPart 메모리와 65차 도메인 전환
+
+- 2026-12-17 확인한 [AWS GetPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPart.html), [SQLite WAL과 체크포인트](https://sqlite.org/wal.html), [Tokio 제한 채널](https://docs.rs/tokio/latest/tokio/sync/mpsc/fn.channel.html)을 기준으로 검증 후 동일 트랜잭션에서 256 KiB씩 전송한다. [Go SDK 메모리 이슈 #2694](https://github.com/aws/aws-sdk-go-v2/issues/2694)는 업로드 클라이언트 사례로 참고했다.
+- [동시 읽기 시험](../tests/health.py)에서 macOS ARM64 로컬 서버에 32 MiB 파트 읽기 16건을 열고 한 바이트씩 읽은 뒤 멈췄다. 직전 커밋 9ce972f의 RSS는 168→615 MiB, 변경 후 168→191 MiB였다. `CUTIE_MEASURE_RSS=1` 단일 실행의 표본이며 최대 메모리 보장은 없다. 변경 후 두 포트의 헬스체크 10번 중 최대 0.5 ms, 추가 읽기 503, 전송 중 교체와 기존 본문 보존을 확인했다. 검증과 전송으로 두 번 읽는 비용과 장시간 WAL 증가량은 운영 부하에서 확인해야 한다.
+- [AWS 가상 호스팅](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html), [s3s #643](https://github.com/s3s-project/s3s/issues/643)과 [호스트 처리](https://docs.rs/s3s/latest/s3s/host/index.html)를 조사했다. 명시한 도메인에서 기본 이름과 버킷 하위 도메인을 구분한다. 네 SDK에서 임시 DNS와 인증서로 하이브리드 TLS 요청을 검사했다. [실제 설치 조건](security.md#버킷-하위-도메인)에 따라 와일드카드 인증서, 포트와 프록시 구성을 확인해야 한다.
+
+## 2026-12-17 · 66차 보존 변경 검증과 67차 명시적 거부
+
+- 2026-12-17 확인한 AWS [기본 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectLockConfiguration.html), [기한](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectRetention.html), [법적 보존](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectLegalHold.html), [보존 권한과 우회](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)를 적용했다. 9ce972f에서 본문과 다른 Content-MD5를 넣은 세 요청이 모두 HTTP 200이었고 시험 객체의 법적 보존이 OFF로 바뀌었다. 같은 요청에서 이제 모두 BadDigest를 받고 보존은 ON이다. 인증된 요청으로 재현했다.
+- [보존 정책 시험](../tests/lock_policy.py)은 체크섬·중복 XML 거부, GET·HEAD 보존 정보 제한, 우회 플래그와 일괄 삭제, 명시적 보존을 설정하는 복사와 완료 시점의 재검사를 포함한다. [독립 키 3개 시험](../tests/part_recovery.py)에서 96 MiB 보존 이력과 32 MiB 진행 중 파트를 재암호화하고 실행 중 스냅샷에서 복원해 하이브리드 GetPart 다섯 건과 두 버전의 삭제 거부를 확인했다.
+
+## 2026-12-17 · 68차 객체 인벤토리와 배달 복구
+
+- [AWS 구성](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketInventoryConfiguration.html), [조회와 페이지](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBucketInventoryConfigurations.html), [열과 키 인코딩](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html), [파일 위치와 매니페스트](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory-location.html)를 2026-12-17 확인했다. 같은 설치의 관리자 전용 버킷에 목록을 실제 배달한다. [제한과 사용 예](bucket-controls.md#객체-인벤토리)에 설정, 주기와 상한을 기록했다.
+- [인수 시험](../tests/inventory.py)에서 9ce972f 자료 이관, 이전 버전과 삭제 마커, 101개 설정 페이지, 마지막 파일 거부 시 전체 롤백, 암호화 사본 재기동과 COMPLIANCE 적용, 손상된 설정 거부를 확인했다. 임시 DB에서 기한을 앞당겨 재시도했다. 실제 7일 연속 운영, 대규모 분할 보고서와 외부 분석 서비스는 미검증이다.
+- [직접 호출](s3.md)은 119개 중 Python 74개, JavaScript 67개, Go와 Java 각각 51개다. Python은 서버 작업 70종에서 범위 밖 키와 별도 오류를 확인했고 추가 오류 고정은 41개다. 네 SDK에서 인벤토리 설정 생성·조회·목록·삭제와 실제 gzip 내용까지 확인했다. 나머지 작업과 옵션별 권한 조합은 계속 검증한다.
+
+RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로 추정했다. 보존 결함은 P0로 먼저 수정한다. GetPart 메모리 7 × 3 × 0.9 ÷ 2 = 9.45, 하위 도메인 7 × 2 × 0.8 ÷ 3 = 3.73, 보존 정책 6 × 3 × 0.8 ÷ 4 = 3.6, 인벤토리 5 × 2 × 0.7 ÷ 5 = 1.4다. 인벤토리는 동일한 버전·보존·재시도 시험을 공유해 함께 구현했다. 다음 우선 과제는 512 MiB를 넘는 본문의 실제 전송·보존·복구, 다중 호스트 쓰기 차단이다.

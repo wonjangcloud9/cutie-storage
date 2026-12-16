@@ -3,6 +3,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,10 +15,12 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -222,21 +225,76 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: dest}))
 }
 
+func inventory(ctx context.Context, client *s3.Client, bucket *string) {
+	dest, id := aws.String("reports"), aws.String("check")
+	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: dest}))
+	plan := types.InventoryConfiguration{Id: id, IsEnabled: aws.Bool(true), IncludedObjectVersions: "Current",
+		Destination: &types.InventoryDestination{S3BucketDestination: &types.InventoryS3BucketDestination{Bucket: aws.String("arn:aws:s3:::reports"), Format: "CSV"}},
+		Schedule:    &types.InventorySchedule{Frequency: "Weekly"}, OptionalFields: []types.InventoryOptionalField{"Size"}}
+	must(client.PutBucketInventoryConfiguration(ctx, &s3.PutBucketInventoryConfigurationInput{Bucket: bucket, Id: id, InventoryConfiguration: &plan}))
+	get := &s3.GetBucketInventoryConfigurationInput{Bucket: bucket, Id: id}
+	saved := must(client.GetBucketInventoryConfiguration(ctx, get)).InventoryConfiguration
+	require(saved.Schedule.Frequency == "Weekly" && aws.ToBool(saved.IsEnabled), "inventory plan")
+	page := must(client.ListBucketInventoryConfigurations(ctx, &s3.ListBucketInventoryConfigurationsInput{Bucket: bucket}))
+	require(len(page.InventoryConfigurationList) == 1 && *page.InventoryConfigurationList[0].Id == *id, "inventory list")
+	var report *string
+	for n := 0; n < 40; n++ {
+		page := must(client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: dest, Prefix: aws.String("go-hybrid/check/data/")}))
+		if len(page.Contents) == 1 {
+			report = page.Contents[0].Key
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	require(report != nil, "inventory delivery")
+	body := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: dest, Key: report})).Body
+	defer body.Close()
+	gz := must(gzip.NewReader(body))
+	defer gz.Close()
+	require(string(must(io.ReadAll(gz))) == `"go-hybrid","archive%20%2B%201.bin","9"`+"\n", "inventory data")
+	must(client.DeleteBucketInventoryConfiguration(ctx, &s3.DeleteBucketInventoryConfigurationInput{Bucket: bucket, Id: id}))
+	_, err := client.GetBucketInventoryConfiguration(ctx, get)
+	var api smithy.APIError
+	require(errors.As(err, &api) && api.ErrorCode() == "NoSuchConfiguration", "inventory delete")
+}
+
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 	roots := x509.NewCertPool()
 	require(roots.AppendCertsFromPEM(must(os.ReadFile(os.Args[2]))), "missing test CA")
 	secret := string(must(io.ReadAll(os.Stdin)))
+	virtual := len(os.Args) == 4 && os.Args[3] == "virtual"
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	var resolved atomic.Bool
+	if virtual {
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			require(err == nil && (host == "go-hybrid.s3.cutie.test" || host == "reports.s3.cutie.test"), "unexpected test host")
+			if host == "go-hybrid.s3.cutie.test" {
+				resolved.Store(true)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		}
+	}
 	cfg := must(config.LoadDefaultConfig(ctx, config.WithRegion("us-east-1"),
-		config.WithHTTPClient(&http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}),
+		config.WithHTTPClient(&http.Client{Transport: transport}),
 		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: secret}, nil
 		}))))
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(os.Args[1])
-		o.UsePathStyle = true
+		o.UsePathStyle = !virtual
 	})
+	if virtual {
+		bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
+		must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
+		must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader([]byte("123456789"))}))
+		verifyChecksumCopies(ctx, client, bucket, key)
+		inventory(ctx, client, bucket)
+		require(resolved.Load(), "expected virtual-host routing")
+		return
+	}
 	if len(os.Args) == 4 && os.Args[3] == "overwrite" {
 		checkOverwrite(ctx, client)
 		return

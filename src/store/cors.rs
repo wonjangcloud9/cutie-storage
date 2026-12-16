@@ -137,7 +137,11 @@ impl BrowserRequest {
         let decoded = percent_encoding::percent_decode_str(req.uri().path())
             .decode_utf8()
             .ok()?;
-        let path = s3s::path::parse_path_style(&decoded).ok()?;
+        let host_bucket = req
+            .extensions()
+            .get::<crate::addressing::Bucket>()
+            .map(|b| b.0.as_str());
+        let path = s3s::path::parse_virtual_hosted_style(host_bucket, &decoded).ok()?;
         let bucket = path.get_bucket_name()?.to_string();
         let mut requested = Vec::new();
         let method = if req.method() == Method::OPTIONS {

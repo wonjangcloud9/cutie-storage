@@ -15,7 +15,7 @@ model = botocore.session.get_session().get_service_model("s3")
 scripts = ("tests/smoke.py", "tests/versions.py", "tests/copy_object.py", "tests/part_copy.py",
            "tests/delete_objects.py", "tests/attachments.py", "tests/cors.py", "tests/tags.py",
            "tests/bucket_controls.py", "tests/annotations.py", "tests/access_logging.py",
-           "tests/notifications.py", "tests/crc64.py", "tests/crc_modes.py", "tests/get_part.py")
+           "tests/notifications.py", "tests/crc64.py", "tests/crc_modes.py", "tests/get_part.py", "tests/inventory.py")
 tree = ast.parse("\n".join(Path(p).read_text() for p in scripts))
 calls = {node.func.attr for node in ast.walk(tree)
          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -51,7 +51,7 @@ if sys.argv[1:] in (["--verify"], ["--record-errors"]):
     print(f"Verified expected non-403 client errors for {len(expected)} operations")
     sys.exit(0)
 
-js = Path("tests/js/sdk.test.mjs").read_text()
+js = "\n".join(Path(p).read_text() for p in ("tests/js/sdk.test.mjs", "tests/js/virtual.mjs"))
 js_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", js))
 js_covered = [name for name in model.operation_names if name[0].lower()+name[1:] in js_calls]
 java = "\n".join(p.read_text() for p in Path("tests/java").glob("*.java"))

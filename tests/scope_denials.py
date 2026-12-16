@@ -44,7 +44,10 @@ def check(names):
             admin.put_object_annotation(**obj, AnnotationName="review", AnnotationPayload=b"kept")
             session = dict(**obj, UploadId=admin.create_multipart_upload(**obj)["UploadId"])
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
-            values = dict(**session, PartNumber=1, CopySource=permitted, BucketLoggingStatus={}, NotificationConfiguration={},
+            values = dict(**session, PartNumber=1, Id="audit",
+                InventoryConfiguration=dict(Id="audit", IsEnabled=True, IncludedObjectVersions="Current",
+                    Destination={"S3BucketDestination":{"Bucket":"arn:aws:s3:::reports","Format":"CSV"}},
+                    Schedule={"Frequency":"Daily"}), CopySource=permitted, BucketLoggingStatus={}, NotificationConfiguration={},
                 Delete={"Objects":[{"Key":"report"}]}, ObjectAttributes=["ObjectSize"],
                 AnnotationName="review", AnnotationPayload=b"changed",
                 CORSConfiguration={"CORSRules":[dict(AllowedOrigins=["https://files.example.org"], AllowedMethods=["GET"])]},

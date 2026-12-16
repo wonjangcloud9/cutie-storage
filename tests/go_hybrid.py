@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from batch_hybrid import prepare_batch, verify_batch
-from hybrid_server import hybrid_server
+from hybrid_server import hybrid_server, virtual_server
 from local_store import binary, start
 from recovery import secret
 
@@ -65,6 +65,11 @@ with tempfile.TemporaryDirectory() as directory:
                        prepare=prepare_batch,
                        verify=lambda root, events: verify_batch(root, events, "CRC64NVME")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
+                       input=secret, text=True, check=True, timeout=90)
+
+    with virtual_server("Go") as (endpoint, cert):
+        subprocess.run([executable, endpoint, cert, "virtual"],
+                       env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 
     with hybrid_server("Go overwrite", expected_errors=[412, 412], partial_reads=6) as (endpoint, cert):

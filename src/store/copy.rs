@@ -196,6 +196,7 @@ pub(super) fn execute(
         version_id.as_deref(),
         download::Conditions {
             event_only: false,
+            lock_info: false,
             if_match: i.copy_source_if_match,
             if_none_match: i.copy_source_if_none_match,
             if_modified_since: i.copy_source_if_modified_since,
@@ -230,6 +231,9 @@ pub(super) fn execute(
         return Err(s3_error!(NotImplemented));
     }
     let lock = versions::Lock::headers(
+        &tx,
+        &i.bucket,
+        &i.key,
         i.object_lock_mode,
         i.object_lock_retain_until_date,
         i.object_lock_legal_hold_status,
