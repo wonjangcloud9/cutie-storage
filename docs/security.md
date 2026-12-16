@@ -198,6 +198,23 @@ umask 077
 
 4. 원본과 분리한 백업 사본에서 재기동과 객체 복원을 확인한다. 키를 감싼 파일과 컨텍스트, HSM의 해당 키가 모두 필요하다. 소프트웨어 토큰으로 검증했으며 물리 장비의 지원 메커니즘과 장애 시 동작은 장비별 확인이 필요하다.
 
+#### 같은 토큰에서 보호 키 교체
+
+운영 서버와 별도인 관리 환경에서 기존 키의 복호화 권한과 새 키의 암복호화 권한을 준비한다. 같은 토큰 안에 독립적으로 생성한 두 번째 AES 키가 필요하다. 레이블은 서로 달라야 하며 각각 한 키만 가리켜야 한다.
+
+```sh
+/opt/cutie/.venv/bin/python /opt/cutie/tools/pkcs11_key.py \
+  --module /opt/vendor/libpkcs11.so --token storage --label wrapping \
+  --pin-file /run/secrets/hsm-pin --context site-a \
+  /run/cutie/database.wrapped --rewrap wrapping-next /run/cutie/database.next
+```
+
+- `--rewrap`은 기존 암호문을 인증하고 동일한 DB 키를 새 보호 키로 감싼다. DB 키는 관리 프로세스 메모리에 평문으로 존재한다. 평문 파일이나 표준 출력으로 내보내지 않는다. 서로 다른 레이블과 객체 핸들만으로 키 재료의 독립성을 입증할 수 없다. DB 키가 노출됐다면 새 DB 키와 `--encrypt-copy`를 사용한다.
+- **업그레이드 시 주의**. `--seal`과 `--rewrap` 모두 새 암호문을 만들 때 대상 키의 TOKEN과 SENSITIVE가 참이고 EXTRACTABLE이 거짓이며 VALUE_LEN이 32바이트인지 검사한다. 속성을 읽을 수 없거나 생성한 암호문을 다시 복호화해 원본과 대조할 수 없으면 실패한다. 기존 60바이트 암호문의 기동용 읽기 형식은 유지한다.
+- 출력은 하드 링크를 지원하는 로컬 파일시스템의 접근 제한 디렉터리에 둔다. 검증한 암호문을 비공개 임시 파일에 기록하고 동기화한 뒤 새 이름에 연결한다. 원본과 기존 대상 파일은 교체하지 않는다.
+- 새 프로필에서 `--label`을 `wrapping-next`로, 입력을 `/run/cutie/database.next`로 함께 바꾼다. 기동 명령에는 관리 옵션을 넣지 않는다. 컨텍스트를 유지하고 [복원 인수 절차](#재포장-후-복원-인수)를 따른다. 이전 백업이 의존하는 토큰 키와 암호문, 프로필도 보관한다.
+- [AWS CloudHSM의 IV 처리](https://docs.aws.amazon.com/cloudhsm/latest/userguide/pkcs11-mechanisms.html)처럼 장비가 초기화 벡터를 직접 생성하는 경우가 있다. 이 도구는 애플리케이션이 전달한 12바이트 IV를 사용하는 SoftHSM에서 시험했다. 실제 장비에서 동작 여부와 장애 시 복원은 별도 검증이 필요하다.
+
 ### AWS KMS 키 발급과 교체
 
 [운영 도구](../tools/kms_key.py)의 관리 명령은 서버 밖에서 별도 권한으로 실행한다. 대칭 KMS 키와 하드 링크가 가능한 비공개 디렉터리를 준비한다. 예시의 별칭은 작업 중 변경하지 말고 운영 환경에서는 키 ARN으로 고정하는 것을 권장한다.

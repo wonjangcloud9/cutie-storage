@@ -62,6 +62,8 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 
 기본 검사에서 임시 CA를 신뢰하도록 구성한 JavaScript SDK와 boto3가 같은 HTTPS 서버를 사용해 사용자 권한과 키 교체를 확인합니다. Linux의 전용 64 MiB 마운트 검사는 평문과 SQLCipher에서 차례로 실행합니다.
 
+기본 CI의 [PKCS#11 오류 주입 검사](tests/pkcs11_publish.py)는 모의 제공자가 잘못된 키를 돌려줬을 때 새 파일이 생성되지 않는지 확인합니다. 실제 AES-GCM 연산과 키 교체 후 백업 복원은 [SoftHSM 검사](tests/softhsm.py)에서 다룹니다.
+
 추가로 SoftHSM 2.7.0과 `python-pkcs11==0.10.1`을 설치한 테스트 환경에서 `.venv/bin/python tests/softhsm.py /path/to/libsofthsm2.so`를 실행할 수 있습니다. PATH에 softhsm2-util이 필요합니다. 전용 임시 토큰을 초기화하므로 SoftHSM 테스트 모듈만 지정하세요. 기본 CI에는 이 선택 검사가 포함되지 않습니다.
 
 ## 보존과 외부 키 검증

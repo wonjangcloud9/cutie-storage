@@ -3,13 +3,21 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
 
-import boto3
 import pkcs11
+from botocore.exceptions import ClientError
 from local_store import binary, test_certificate
+from recovery import secret, server
+
+
+def manage(cmd, *args, success=True):
+    result = subprocess.run([*cmd, *args], capture_output=True, timeout=15)
+    assert (result.returncode == 0) == success and not result.stdout, result.stderr
+
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
@@ -27,42 +35,80 @@ with tempfile.TemporaryDirectory() as directory:
     pin.write_text("123456")
     token = pkcs11.lib(str(module)).get_token(token_label="fixture")
     with token.open(user_pin="123456", rw=True) as session:
-        session.generate_key(pkcs11.KeyType.AES, 256, label="wrapping", store=True,
-                             template={pkcs11.Attribute.EXTRACTABLE: False,
-                                       pkcs11.Attribute.SENSITIVE: True})
+        for label in ("wrapping", "next", "short", "exportable", "duplicate", "duplicate"):
+            session.generate_key(pkcs11.KeyType.AES, 128 if label == "short" else 256,
+                                 label=label, store=True,
+                                 template={pkcs11.Attribute.EXTRACTABLE: label == "exportable",
+                                           pkcs11.Attribute.SENSITIVE: True})
+
+    def command(label, path, context="site-1"):
+        return [sys.executable, str(Path("tools/pkcs11_key.py").resolve()), "--module", str(module),
+                "--token", "fixture", "--label", label, "--pin-file", str(pin),
+                "--context", context, str(path)]
+
     raw = root / "db.key"
     raw.write_bytes(secrets.token_bytes(32))
-    wrapped = root / "db.wrapped"
-    cmd = [sys.executable, str(Path("tools/pkcs11_key.py").resolve()), "--module", str(module),
-           "--token", "fixture", "--label", "wrapping", "--pin-file", str(pin),
-           "--context", "site-1", str(wrapped)]
-    subprocess.run([*cmd, "--seal", raw], check=True)
-    assert subprocess.check_output(cmd) == raw.read_bytes()
+    wrapped, rotated = root / "db.wrapped", root / "db.next"
+    old_cmd, new_cmd = command("wrapping", wrapped), command("next", rotated)
+    manage(old_cmd, "--seal", raw)
+    assert subprocess.check_output(old_cmd) == raw.read_bytes()
     raw.unlink()
-    cert, private, profile = root / "cert", root / "private", root / "profile"
-    test_certificate(cert, private)
-    profile.write_text(json.dumps(dict(certificate=str(cert), private_key=str(private),
-                                       db_key_command=cmd, hybrid_only=False, users=[], protected_buckets=[])))
-    env = dict(os.environ, CUTIE_SECURITY_FILE=str(profile), CUTIE_DATA=str(root / "data"),
-               CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32), CUTIE_BIND="127.0.0.1:0")
-    for attempt in range(2):
-        proc = subprocess.Popen([binary], env=env, stdout=subprocess.PIPE)
-        try:
-            line = proc.stdout.readline().decode()
-            assert "HTTPS " in line
-            endpoint = "https://" + line.split("HTTPS ")[1].split()[0]
-            client = boto3.client("s3", endpoint_url=endpoint, verify=str(cert), region_name="us-east-1",
-                                  aws_access_key_id="test", aws_secret_access_key=env["CUTIE_SECRET_KEY"])
-            target = dict(Bucket="hsm-fixture", Key="sample")
-            if attempt == 0:
-                client.create_bucket(Bucket=target["Bucket"])
-                client.put_object(**target, Body=b"sealed")
-            assert client.get_object(**target)["Body"].read() == b"sealed"
-        finally:
-            proc.terminate()
-            proc.wait(timeout=12)
     ciphertext = wrapped.read_bytes()
-    wrapped.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
-    denied = subprocess.run([binary], env=env, capture_output=True, timeout=15)
-    assert denied.returncode != 0 and b"HTTPS " not in denied.stdout
-    print("SoftHSM non-exportable AES key, restart and tamper rejection passed")
+    assert len(ciphertext) == 60 and wrapped.stat().st_mode & 0o077 == 0
+    test_certificate(root / "cert", root / "private")
+    profile = root / "profile.json"
+    hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
+
+    def configure(cmd):
+        profile.write_text(json.dumps(dict(certificate=str(root / "cert"), private_key=str(root / "private"),
+                                           db_key_command=cmd, hybrid_only=hybrid, users=[], protected_buckets=[])))
+
+    source, copy = root / "data", root / "restored"
+    target = dict(Bucket="hsm-fixture", Key="sample")
+    configure(old_cmd)
+    with (root / "audit").open("wb") as log, server(source, security=root, error_log=log) as (client, _):
+        client.create_bucket(Bucket=target["Bucket"], ObjectLockEnabledForBucket=True)
+        version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
+        held = dict(**target, VersionId=version)
+        client.put_object(**target, Body=b"latest")
+    shutil.copytree(source, copy)
+    damaged = root / "damaged"
+    damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
+    for label in ("wrapping", "missing", "short", "exportable", "duplicate"):
+        manage(old_cmd, "--rewrap", label, rotated, success=False)
+        assert not rotated.exists()
+    for bad in (command("wrapping", damaged), command("wrapping", wrapped, "wrong")):
+        manage(bad, "--rewrap", "next", rotated, success=False)
+        assert not rotated.exists()
+
+    manage(old_cmd, "--rewrap", "next", rotated)
+    saved = rotated.read_bytes()
+    assert len(saved) == 60 and saved != ciphertext and rotated.stat().st_mode & 0o077 == 0
+    manage(old_cmd, "--rewrap", "next", rotated, success=False)
+    manage(old_cmd, "--rewrap", "next", wrapped, success=False)
+    assert wrapped.read_bytes() == ciphertext and rotated.read_bytes() == saved
+
+    env = dict(os.environ, CUTIE_SECURITY_FILE=str(profile), CUTIE_DATA=str(copy),
+               CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret, CUTIE_BIND="127.0.0.1:0")
+    for bad in (command("wrapping", damaged), command("wrapping", rotated), command("next", wrapped)):
+        configure(bad)
+        denied = subprocess.run([binary], env=env, capture_output=True, timeout=15)
+        assert denied.returncode and not denied.stdout and b"provider failed" in denied.stderr
+
+    for store, cmd in ((copy, new_cmd), (source, old_cmd)):
+        configure(cmd)
+        with (root / "audit").open("ab") as log, server(store, security=root, error_log=log) as (client, _):
+            assert client.get_object(**target)["Body"].read() == b"latest"
+            assert client.get_object(**held)["Body"].read() == b"sealed"
+            assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
+            try:
+                client.delete_object(**held, BypassGovernanceRetention=True)
+            except ClientError as exc:
+                assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            else:
+                raise AssertionError("lost legal hold after rewrap")
+    events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
+    assert [e["status"] for e in events if e["status"] >= 400] == [403, 403]
+    if hybrid:
+        assert all(e["tls_group"] == "X25519MLKEM768" for e in events)
+    print("SoftHSM seal, rewrap, policy checks, tamper rejection, version restore and rollback passed")
