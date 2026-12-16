@@ -11,7 +11,7 @@ src=$stage/src
 mkdir "$src"
 git archive --format=tar -o "$stage/source.tar" "$revision"
 tar -C "$src" -xf "$stage/source.tar"
-docker build --build-arg "CUTIE_REVISION=$revision" -t "$image" "$src"
+docker build --build-arg "CUTIE_BASE_REGISTRY=${CUTIE_BASE_REGISTRY:-docker.io}" --build-arg "CUTIE_REVISION=$revision" -t "$image" "$src"
 platform=$(docker image inspect --format '{{.Os}}-{{.Architecture}}' "$image")
 bundle=cutie-storage-0.1.0-$platform-$revision
 dir=$stage/$bundle

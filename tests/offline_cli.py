@@ -21,7 +21,60 @@ parser.add_argument("--classic", action="store_true")
 capacity = parser.add_mutually_exclusive_group()
 capacity.add_argument("--disk-full", action="store_true", help="exercise rollback on an isolated 384 MiB tmpfs")
 capacity.add_argument("--large-put", action="store_true", help="exercise a 256 MiB retained PUT and copy")
+capacity.add_argument("--copy-part", action="store_true", help="exercise a 101 MiB policy-controlled part copy")
 options = parser.parse_args()
+
+
+def copy_part(aws, shared):
+    bucket = ["--bucket", "archive"]
+    src = [*bucket, "--key", "receipt"]
+    dst = [*bucket, "--key", "verified"]
+    config = json.loads(aws("s3api", "get-bucket-default-storage-class", *bucket))
+    assert config["DefaultStorageClassConfiguration"]["DefaultStorageClass"] == "STANDARD"
+    expected = hashlib.sha256()
+    with (shared / "large").open("wb") as f:
+        for _ in range(101):
+            chunk = secrets.token_bytes(1024**2)
+            expected.update(chunk)
+            f.write(chunk)
+    aws("s3api", "put-object", *src, "--tagging", "department=internal", "--storage-class", "STANDARD", "--body", "/client/large")
+    upload = json.loads(aws("s3api", "create-multipart-upload", *dst, "--checksum-algorithm", "SHA256"))
+    session = [*dst, "--upload-id", upload["UploadId"]]
+    number = [*session, "--part-number", "1"]
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "s3:GetObject",
+            "Resource": "arn:aws:s3:::archive/*",
+            "Condition": {"StringEquals": {"s3:ExistingObjectTag/department": "internal"}},
+        }],
+    }
+    aws("s3api", "put-bucket-policy", *bucket, "--policy", json.dumps(policy))
+    copy = ["s3api", "upload-part-copy", *number, "--copy-source", "archive/receipt"]
+    try:
+        aws(*copy)
+    except subprocess.CalledProcessError as exc:
+        assert exc.returncode == 254
+    else:
+        raise AssertionError("tagged source read not blocked")
+    assert not json.loads(aws("s3api", "list-parts", *session)).get("Parts")
+    aws("s3api", "delete-bucket-policy", *bucket)
+    part = json.loads(aws(*copy))["CopyPartResult"]
+    assert part["ChecksumSHA256"] == base64.b64encode(expected.digest()).decode()
+    staged = json.loads(aws("s3api", "get-part", *number, "--checksum-mode", "ENABLED", "/client/staged"))
+    assert staged["MultipartUploadStatus"] == "IN_PROGRESS" and staged["ETag"] == part["ETag"]
+    assert staged["ChecksumSHA256"] == part["ChecksumSHA256"]
+    with (shared / "staged").open("rb") as f:
+        assert hashlib.file_digest(f, "sha256").digest() == expected.digest()
+    selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
+    aws("s3api", "complete-multipart-upload", *session, "--multipart-upload", json.dumps({"Parts": [selection]}))
+    done = json.loads(aws("s3api", "get-part", *number, "--range", "bytes=67108863-67108868", "/client/end"))
+    assert done["MultipartUploadStatus"] == "COMPLETED"
+    with (shared / "large").open("rb") as f:
+        f.seek(67108863)
+        assert (shared / "end").read_bytes() == f.read(6)
 
 
 def full_disk(aws, cid, shared):
@@ -147,6 +200,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     if options.disk_full:
         storage = ["--tmpfs", "/limited:rw,nodev,nosuid,noexec,size=384m,mode=1777",
                    "-e", "CUTIE_DATA=/limited/store", "-e", "CUTIE_PUT_MIB=40"]
+    elif options.copy_part:
+        storage.extend(["-e", "CUTIE_COPY_PART_MIB=128", "-e", "CUTIE_PUT_MIB=128"])
     elif options.large_put:
         storage.extend(["-e", "CUTIE_PUT_MIB=256"])
     cid = (
@@ -253,6 +308,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             full_disk(aws, cid, shared)
         elif options.large_put:
             large_put(aws, shared)
+        elif options.copy_part:
+            copy_part(aws, shared)
     finally:
         docker("stop", cid)
         lines = (
@@ -272,7 +329,12 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     events = [json.loads(line) for line in lines if line.startswith("{")]
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
-    assert [e["status"] for e in events if e["request"]["operation"] == "GetPart"] == [200, 206]
+    reads = [e["status"] for e in events if e["request"]["operation"] == "GetPart"]
+    assert reads == ([200, 206] * (2 if options.copy_part else 1))
+    if options.copy_part:
+        copies = [e["status"] for e in events if e["request"]["operation"] == "UploadPartCopy"]
+        assert copies[-2:] == [403, 200], copies
+        print("101 MiB copy denial, retry, staged SHA256 and completed range passed")
     if options.disk_full:
         assert [e["request"]["operation"] for e in events if e["status"] == 500] == ["PutObject", "CopyObject"]
         assert sum("SQLITE_FULL" in line for line in lines) >= 2

@@ -8,6 +8,8 @@
 ./tools/offline_bundle.sh
 ```
 
+빌드 시 기본 레지스트리는 Docker Hub다. CI와 같은 경로로 준비하려면 `CUTIE_BASE_REGISTRY=public.ecr.aws/docker ./tools/offline_bundle.sh`를 사용한다. 사내 미러도 스킴과 끝 슬래시를 생략한 호스트와 경로를 지정한다. 미러에는 `library/rust`와 `library/debian`의 [Dockerfile](../Dockerfile)에 고정한 다중 플랫폼 인덱스와 대상 아키텍처의 레이어가 있어야 한다. 태그가 바뀌어도 자동 갱신되지 않으므로 기반 이미지 패치 시 두 경로의 인덱스 다이제스트를 확인하고 고정값을 갱신한 뒤 재빌드와 복구 시험을 수행한다. 빌드 시 Cargo 의존성도 필요하다. 반입한 이미지 실행에는 레지스트리 연결이 필요 없다.
+
 `dist/cutie-storage-0.1.0-linux-<아키텍처>-<커밋>.tar.gz`를 전달한다. 이미지, 외부 빌드 설정을 제거한 Compose 파일, 키 생성 도구, 문서, 고지 파일과 검증 스크립트가 포함된다. 고객사 비밀 키는 현장에서 만든다. 아카이브 SHA-256을 별도 신뢰 경로로 전달해 반입 전 대조한다. 내부 체크섬만으로 배포자의 신원을 확인할 수 없다.
 
 선택 사항인 [하이브리드 TLS 점검](security.md#nodejs에서-하이브리드-tls-점검)에는 애플리케이션 호스트의 Node.js를 사용한다. `tools/check_tls.mjs`는 SHA256SUMS에 포함된다. npm 설치는 필요 없다. Node.js 런타임은 패키지에 포함되지 않는다.

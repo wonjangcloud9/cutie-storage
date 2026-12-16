@@ -153,14 +153,16 @@ Linux ARM64의 CLI 2.44.1 컨테이너에서 자동 선택과 classic 모두 하
 
 ### 용량 경계와 쓰기 실패
 
-아래 추가 시험은 각각 새 컨테이너에서 실행한다. 서버 이미지 이름을 실제 반입한 태그로 바꾸고 여유 디스크 4 GiB 이상을 확보한다. 두 시험은 기본 동기화와 GetPart 회귀도 실행한다.
+아래 추가 시험은 각각 새 컨테이너에서 실행한다. 서버 이미지 이름을 실제 반입한 태그로 바꾸고 여유 디스크 4 GiB 이상을 확보한다. Python 3.11 이상을 사용한다. 세 시험은 기본 동기화와 GetPart 회귀도 실행한다.
 
 ```sh
 .venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --disk-full
 .venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --large-put
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --copy-part
 ```
 
 - `--disk-full`은 전용 384 MiB tmpfs에 한해 여유 공간을 줄인다. 36 MiB PUT과 서버 복사에서 의도한 두 InternalError, 감사 상태 500과 SQLITE_FULL, 기존 버전 보존, 공간 반환 후 복사와 두 버전의 내용을 확인한다.
+- `--copy-part`는 PUT과 서버 복사 파트 한도를 각각 128 MiB로 조정한다. 기본 클래스 STANDARD를 확인하고 태그 정책으로 101 MiB 복사를 거부한 뒤 파트가 없는지 확인한다. 정책 제거 후 같은 세션에서 복사하고 완료 전 SHA256과 완료 후 64 MiB 경계를 가로지르는 범위를 대조한다.
 - `--large-put`은 단일 PUT 한도를 256 MiB로 올린다. 최대 크기의 파일을 업로드하고 원본 ETag를 지정해 복사한다. 양쪽의 법적 보존과 내려받은 복사본의 SHA256을 대조한다.
 
 ## 체크섬 형식과 업그레이드

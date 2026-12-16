@@ -1048,3 +1048,9 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [AWS 작업별 권한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html), [태그 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/tagging-and-policies.html), [조건의 대소문자](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition.html), [CLI 복사 이슈 #5375](https://github.com/aws/aws-cli/issues/5375)를 확인했다.
 - [태그 정책 시험](../tests/tag_policy.py)에서 현재·버전별 태그 작업 여섯 가지와 태그 수 노출, 복사, 멀티파트 생성 이후 정책 변경, 완료 거부 후 재시도, 이전 서명 URL과 암호화 재기동을 대조했다. 네 SDK에서 태그 변경 전후의 읽기 판단도 확인했다. 태그를 바꿀 수 있는 주체는 별도 통제한다.
 - RICE 가정은 태그 권한 8 × 3 × 0.9 ÷ 2 = 10.8, 읽기 조건 7 × 3 × 0.8 ÷ 3 = 5.6이다. 실제 고객 수·구매 의향은 미측정이다. 사용자별 허용문, 복합 조건, STS와 외부 장비 시험은 남아 있다.
+
+## 2026-12-17 · 89차 반입 이미지 빌드와 격리 복사 시험
+
+- [Linux 반입 CI](https://github.com/wonjangcloud9/cutie-storage/actions/runs/49897784325)가 Docker Hub 토큰 요청에서 두 번 HTTP 429로 중단됐다. [Docker 오류 안내](https://docs.docker.com/docker-hub/troubleshoot/), [기반 이미지 고정](https://docs.docker.com/build/building/best-practices/#pin-base-image-versions), [ECR Public](https://docs.aws.amazon.com/AmazonECR/latest/public/public-images.html)을 확인했다. 두 레지스트리의 Rust와 Debian 인덱스가 각각 일치하는지 확인하고 다이제스트를 고정했다. CI에서만 기본 경로를 변경했다. 대체 레지스트리의 가용성도 보장하지 않는다.
+- Linux ARM64에서 대체 경로로 빌드하고 격리 복구를 실행했다. [오프라인 CLI 시험](adoption.md)에서 AWS CLI 2.44.1 classic으로 101 MiB 파트 복사 거부와 재시도, 양쪽 GetPart를 확인했다. 감사 요청 42건 모두 하이브리드 TLS였다. 추가 SDK 작업으로 집계하지 않는다.
+- RICE 가정은 도달 8 × 영향 2 × 확신 0.9 ÷ 노력 1 = 14.4다. 실제 사내 미러와 다른 CPU에서의 CLI 시험은 남아 있다.

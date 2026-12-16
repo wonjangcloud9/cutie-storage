@@ -39,7 +39,7 @@ jobs:
         run: |
           python3 tests/import_image.py
           python3 -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheels" botocore==1.45.0
-          ./tools/offline_bundle.sh
+          CUTIE_BASE_REGISTRY=public.ecr.aws/docker ./tools/offline_bundle.sh
       - name: Remove the test tag and unpack in a fresh directory
         run: |
           image="cutie-storage:0.1.0-$GITHUB_SHA"
