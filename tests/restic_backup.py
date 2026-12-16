@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+from queue_replay import replay, subscribe
 from local_store import test_certificate
 from recovery import server
 
@@ -48,6 +49,7 @@ with tempfile.TemporaryDirectory() as folder:
 
     with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
         s3.create_bucket(Bucket="archive")
+        subscribe(s3, "archive")
         restic("init")
         restic("backup", ".", "--tag", "initial")
         (source / "문서.txt").write_text("second version")
@@ -77,4 +79,6 @@ with tempfile.TemporaryDirectory() as folder:
         restic("check", "--read-data")
         restic("restore", "latest", "--target", root / "pruned")
         assert digest(root / "pruned") == second
+        notices = replay(s3, "archive")
+        assert notices["ObjectRemoved:Delete"] > 0
     print("restic full and incremental snapshots, encrypted restart, complete check and both restores and prune passed")

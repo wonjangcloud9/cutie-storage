@@ -4,6 +4,7 @@ import shutil
 
 import duckdb
 
+from queue_replay import replay, subscribe
 from analytics_store import audit, fixture, running
 
 
@@ -25,6 +26,7 @@ def connect(endpoint, root, user, key):
 with fixture("writer") as root:
     with running(root, "db") as s3:
         s3.create_bucket(Bucket="reports")
+        subscribe(s3, "reports")
         with connect(s3.meta.endpoint_url, root, "writer", (root / "writer").read_text()) as db:
             for day in range(2):
                 db.execute(f"""COPY (SELECT i, md5(i::VARCHAR) AS value FROM range(500000) t(i))
@@ -37,6 +39,8 @@ with fixture("writer") as root:
                               FROM read_parquet('s3://reports/events/*/*.parquet', hive_partitioning=true)
                               GROUP BY day ORDER BY day""").fetchall()
             assert results == [(day, 500000, 499999*250000, 500000) for day in range(2)], results
+        notices = replay(s3, "reports")
+        assert notices["ObjectCreated:CompleteMultipartUpload"] == 2
     events = audit(root)
     assert events and all(e["tls_group"] == "X25519MLKEM768" and e["status"] != 403 for e in events)
     calls = [(e["request"]["actor"], e["request"]["operation"], e["status"]) for e in events]

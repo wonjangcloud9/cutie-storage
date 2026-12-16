@@ -1,18 +1,24 @@
 """Optional AWS CLI test with generated credentials, private files and local endpoint."""
+import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import secrets
 import shutil
 import subprocess
 import tempfile
 
-from local_store import start
+from local_store import start, test_certificate
+from recovery import secret, server
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--hybrid", action="store_true", help="Use a temporary CA, encrypted DB and hybrid-only TLS")
+parser.add_argument("--classic-crc32", action="store_true", help="Select classic transfers and explicitly request CRC32")
+options = parser.parse_args()
 
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
-    secret = secrets.token_hex(32)
     env = dict(PATH=os.environ["PATH"], HOME=folder, AWS_ACCESS_KEY_ID="test",
                AWS_SECRET_ACCESS_KEY=secret, AWS_DEFAULT_REGION="us-east-1",
                AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
@@ -21,8 +27,27 @@ with tempfile.TemporaryDirectory() as folder:
     if not executable:
         raise RuntimeError("Install AWS CLI on PATH to run this optional check")
     subprocess.run([executable, "--version"], env=env, check=True)
-    with start(root / "db", secret=secret) as (s3, _, _):
+    if options.classic_crc32:
+        config = root / "config"
+        config.write_text("[default]\ns3 =\n    preferred_transfer_client = classic\n")
+        env["AWS_CONFIG_FILE"] = str(config)
+    with ExitStack() as stack:
+        if options.hybrid:
+            test_certificate(root / "cert", root / "private")
+            (root / "key").write_bytes(os.urandom(32))
+            (root / "profile.json").write_text(json.dumps(dict(certificate=str(root/"cert"),
+                private_key=str(root/"private"), db_key_file=str(root/"key"), protected_buckets=[],
+                users=[], hybrid_only=True)))
+            env["AWS_CA_BUNDLE"] = str(root/"cert")
+            log = stack.enter_context((root/"audit").open("wb"))
+            s3, _ = stack.enter_context(server(root/"db", security=root, error_log=log))
+        else:
+            s3, _, _ = stack.enter_context(start(root / "db", secret=secret))
+
         def cli(*args):
+            if options.classic_crc32 and (args[:2] in (("s3api", "put-object"), ("s3", "cp"))
+                                          or args[:3] == ("s3", "sync", str(source))):
+                args = (*args, "--checksum-algorithm", "CRC32")
             return subprocess.check_output([executable, "--endpoint-url", s3.meta.endpoint_url, *args],
                                            timeout=90, env=env)
 
@@ -69,8 +94,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert not json.loads(cli("s3api", "get-object-tagging", *target))["TagSet"]
         cli("s3", "cp", "s3://archive/docs/large.bin", "s3://archive/big-copy")
         initial = s3.head_object(Bucket="archive", Key="big-copy")
-        print("Default multipart cp preserved both headers:",
-              all(h in initial for h in ("CacheControl", "ContentDisposition")))
+        preserved = (initial.get("CacheControl") == "private" and
+                     initial.get("ContentDisposition") == 'attachment; filename="document"')
+        print("Multipart cp preserved both headers without replacement:", preserved)
+        if options.classic_crc32:
+            assert preserved
         cli("s3", "cp", "s3://archive/docs/large.bin", "s3://archive/big-copy",
             "--metadata-directive", "REPLACE", "--cache-control", "private",
             "--content-disposition", 'attachment; filename="document"')
@@ -90,3 +118,8 @@ with tempfile.TemporaryDirectory() as folder:
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", "{}")
         assert s3.list_objects_v2(Bucket="archive-logs", Prefix="s3/")["KeyCount"] > 0
         print("CLI logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
+    if options.hybrid:
+        events = [json.loads(line) for line in (root/"audit").read_text().splitlines() if line.startswith("{")]
+        assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
+        assert any(e["request"]["operation"]=="CompleteMultipartUpload" and e["status"]==200 for e in events)
+        print(f"Hybrid CLI session verified across {len(events)} audit events")

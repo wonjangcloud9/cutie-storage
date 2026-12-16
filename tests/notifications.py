@@ -15,6 +15,7 @@ import boto3
 from botocore.exceptions import ClientError
 from local_store import binary, start, test_certificate
 from recovery import server
+from queue_replay import replay, subscribe
 
 
 def reject(code, call, **args):
@@ -213,3 +214,17 @@ with tempfile.TemporaryDirectory() as directory:
                                env=dict(os.environ,CUTIE_DATA=str(damaged)),timeout=10)
         assert check.returncode and not json.loads(check.stdout)["verified"]
     print("Rejected queue clock, route, receipt and checksum inconsistencies")
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    with start(root/"original") as (s3,_,_):
+        s3.create_bucket(**source)
+        subscribe(s3, source["Bucket"])
+        for i in range(12):
+            s3.put_object(**source,Key=f"folder/문서 + {i}",Body=bytes([i]))
+        s3.put_object(**source,Key="folder/문서 + 0",Body=b"updated")
+        s3.delete_objects(**source,Delete={"Objects":[dict(Key=f"folder/문서 + {i}") for i in (1,2,3)]})
+        s3.delete_object(**source,Key="absent")
+    shutil.copytree(root/"original",root/"restored")
+    with start(root/"restored") as (s3,_,_):
+        assert replay(s3,source["Bucket"]) == {"ObjectCreated:Put":13,"ObjectRemoved:Delete":3}

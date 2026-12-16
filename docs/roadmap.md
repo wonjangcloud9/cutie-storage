@@ -877,3 +877,10 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [AWS 조건부 삭제](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)에 따라 특정 ETag로 삭제할 때 단건·일괄 모두 현재 객체 읽기 거부 정책을 먼저 적용한다. 알림 수신자는 서버가 발행한 현재 객체만 볼 수 있고 ETag 일치 시에만 한 건씩 확인 삭제한다. 같은 이름으로 재작성한 일반 객체, 과거 버전, 와일드카드, 일괄 삭제를 거부한다. 활성 전송 대상의 Object Lock 전환도 차단한다.
 - [오프라인 수신 도구](../tools/receive_events.py)의 저장·재실행, 심볼릭 링크와 파일 충돌 시 원격 보존, SHA256 검사와 확인 삭제를 시험했다. Linux ARM64 네트워크 격리 환경에서 재기동 후 메시지 두 건을 읽었다. [이전 커밋](https://github.com/wonjangcloud9/cutie-storage/commit/614b9019d9346d2e6a523db2901ca9fc8a7a626d)의 암호화 저장소와 보존 버전, 진행 중인 업로드를 복구했다. 새 스키마에서는 증분 사본과 읽기 전용 대기 서버에서 알림을 읽고 순번·경로·연결·체크섬 이상 사본 네 종류를 거부했다. [로컬 KMS 시험](../tests/kms_recovery.py)은 이전 키를 끈 뒤 메시지와 법적 보존, 미완료 파트를 확인했다. 실물 장비 및 원격 장애 전환은 미검증이다.
 - RICE는 도입 후보 10팀 기준으로 도달 팀 수 × 영향 × 확신 ÷ 인주를 가정했다. 조건부 삭제 권한은 8 × 3 × 0.9 ÷ 1 = 21.6, 로컬 알림은 6 × 2 × 0.8 ÷ 2 = 4.8, 전용 수신과 복구는 5 × 2 × 0.8 ÷ 2 = 4다. 다음은 키 분리와 이전 키 복구 9 × 3 × 0.6 ÷ 6 = 2.7, 독립 노드 쓰기 차단 6 × 3 × 0.6 ÷ 5 = 2.16, 외부 전송 4 × 1 × 0.6 ÷ 3 = 0.8 순으로 본다. 현장 수요와 개발 기간의 실측치는 없다.
+
+## 2026-12-17 · 55차 실제 애플리케이션의 알림 대조와 CLI 전환
+
+- [AWS CLI 기본 무결성 변경 #9214](https://github.com/aws/aws-cli/issues/9214), [전송 클라이언트 선택](https://docs.aws.amazon.com/cli/latest/topic/s3-config.html#preferred-transfer-client), [cp 속성 복사](https://docs.aws.amazon.com/cli/latest/reference/s3/cp.html), [AWS 전체 객체와 합성 체크섬](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)을 검토했다.
+- CLI 2.44.1의 기본 CRC64NVME 업로드 실패를 확인했다. [호환 설정](adoption.md#aws-cli-v2-전환-시-확인할-설정)에서는 하이브리드 TLS 감사 이벤트 76건과 40 MiB 복사의 두 헤더를 확인했다. 1.46.3은 여전히 명시적 헤더 지정이 필요했다. SDK 작업 수는 그대로 유지한다.
+- [복원된 알림 재생](adoption.md#복원-후-알림-대조)이 세 애플리케이션의 최종 목록과 일치했다. 별도 시험에서 Moto 5.2.7의 KMS 중단 시 기동 거부, SoftHSM 2.7.0 키 재포장과 보존 버전 복원, Linux ARM64 반입 패키지 체크섬과 격리 재기동도 확인했다. 실물 HSM과 고객 계정은 미검증이다.
+- 분기 후보 10팀 중 8팀이 최신 CLI를 쓴다는 가정에서 기본 CRC64NVME 업로드의 RICE는 8 × 3 × 0.85 ÷ 4 = 5.1이다. 직접 쓰기와 멀티파트의 전체 본문 검증, 복사, 버전별 조회, 복원 검사를 함께 우선한다. 도달과 노력은 추정치이며 현장 사용률은 미상이다.

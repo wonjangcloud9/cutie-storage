@@ -47,12 +47,19 @@ CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/restic_backup.py
 
 [시험](../tests/restic_backup.py)은 임시 인증서, SQLCipher, 별도 backup 키와 전용 버킷을 사용한다. 20 MiB 난수 파일, 한글 파일명과 빈 파일을 백업하고 파일 변경·추가·삭제 후 다시 백업한다. 서버를 정지해 DB를 복사하고 원본 파일을 지운 뒤 다른 포트에서 사본을 연다. 캐시 없이 `check --read-data`와 두 시점의 파일별 SHA256을 확인한다. 첫 스냅샷을 `forget --prune`으로 제거한 뒤 전체 검사와 최신 복원을 반복한다. 해당 버킷에는 버전 관리와 Object Lock을 켜지 않았다. 사본은 같은 호스트에 있으며 독립된 재해 복구 시험은 남아 있다.
 
+## 복원 후 알림 대조
+
+restic, DuckDB, PyIceberg 시험은 비어 있는 버전 관리 미사용 버킷에 생성·삭제 알림을 켠다. 복원 후 [알림을 순서대로 읽어](../tests/queue_replay.py) 계산한 현재 키, 크기와 ETag를 실제 객체 목록과 비교한다. 2026-12-17 한 실행에서 시험 알림을 제외하고 restic 38건으로 객체 8개, DuckDB 2건으로 2개, PyIceberg 17건으로 13개를 대조했다. 알림만으로 객체 본문을 복구할 수 없다. 버전 관리와 여러 원본이 같은 큐를 쓰는 경우에는 이 시험의 연속 순번 가정을 적용하지 않는다.
+
 ## 첨부파일 인수 시험
 
 `./tools/check.sh`는 Rust 검사와 빌드 후 Python·JavaScript SDK 시험을 실행한다. 모든 시험은 임시 저장소를 사용한다. 다음 명령은 추가 로컬 시험이다. 순차 실행하며 여유 디스크 5 GiB 이상을 확보한다. CLI 시험에는 PATH에 AWS CLI가 필요하다. 암호화 시험에는 X25519MLKEM768을 지원하는 Python TLS 환경이 필요하다.
 
 ```sh
+# AWS CLI 1.46.3 기본 전송
 .venv/bin/python tests/cli_attachments.py
+# AWS CLI 2.44.1 호환 설정과 하이브리드 전용 TLS
+.venv/bin/python tests/cli_attachments.py --hybrid --classic-crc32
 .venv/bin/python tests/attachment_restore.py
 .venv/bin/python tests/multipart_limit.py
 ```
@@ -60,7 +67,7 @@ CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/restic_backup.py
 - [태그 시험](../tests/tags.py)은 이전 버전에서 생성한 객체, 버전 관리 활성화, 과거 버전 복사, 멀티파트 재시작, 권한과 암호화 복원을 확인한다. 이전 실행 파일 경로를 `CUTIE_PRE_TAGS_BIN`으로 지정하고 `.venv/bin/python tests/tags.py`를 실행한다. 기본 검사는 같은 바이너리로 재시작한다.
 - [버킷 CORS](security.md#브라우저-첨부파일과-cors) 관리 요청을 Python·JavaScript·Java·Go SDK와 CLI에서 확인했다. [Chrome 시험](../tests/browser_cors.py)은 임시 프로필과 별도 루프백 출처를 사용해 사전 서명 PUT, ETag 노출, GET과 미허용 헤더 차단을 확인한다. Chrome 또는 Chromium 실행 파일 경로를 `CUTIE_TEST_CHROME`으로 지정하고 `.venv/bin/python tests/browser_cors.py`를 실행한다. 이 시험은 로컬 HTTP로 동작한다. 하이브리드 TLS의 관리 요청은 별도 SDK 시험에서 확인했다.
 - [기본 호환성](../tests/attachments.py)에서 V1의 구분자 사용 여부에 따른 Marker 페이지 순회, GetBucketLocation, 표준 헤더와 사용자 메타데이터의 분리, 재기동 후 버전별 조회를 확인한다. 단일 논리 리전은 us-east-1이며 GetBucketLocation은 빈 LocationConstraint를 반환한다. V1의 소유자 정보와 리전별 배치는 지원하지 않는다.
-- [AWS CLI 1.46.3](../tests/cli_attachments.py)에서 sync, 단일 복사, 40 MiB 분할 복사, V1 페이지 순회와 일괄 삭제를 확인했다. 기본 분할 복사 시 Cache-Control과 Content-Disposition이 누락됐다. 두 속성이 필요하면 `--metadata-directive REPLACE`에 `--cache-control`과 `--content-disposition`을 함께 지정하고 유지할 다른 메타데이터도 전달한다. CLI v2의 동일 경로는 미검증이다.
+- [AWS CLI 1.46.3](../tests/cli_attachments.py)에서 sync, 단일 복사, 40 MiB 분할 복사, V1 페이지 순회와 일괄 삭제를 확인했다. 기본 분할 복사 시 Cache-Control과 Content-Disposition이 누락됐다. 두 속성이 필요하면 `--metadata-directive REPLACE`에 `--cache-control`과 `--content-disposition`을 함께 지정하고 유지할 다른 메타데이터도 전달한다.
 - [키 교체 시험](../tests/rotation_integrity.py)은 두 버킷의 평문 DB를 암호화하고 키를 교체한 뒤 이전 버전과 법적 보존, 정책, 태그, 미완료 업로드 재개를 확인한다. 보존 상태나 본문 등이 다른 사본 11개와 같은 파일을 가리키는 경로를 거부한다. `CUTIE_PRE_ROTATION_BIN`으로 버킷 정책을 지원하는 이전 실행 파일을 지정할 수 있다. 기본 검사는 같은 바이너리를 사용한다.
 - [본문 검사](../tests/check_bodies.py)는 평문과 암호화 사본의 집계 일치 및 본문 손상, 체크섬 변경, 파트 정보와 현재 행 누락, 미완료 파트 손상과 개별 파트 체크섬 변조·누락 등 10개 오류를 검사한다. `CUTIE_PRE_BODIES_BIN`에 이전 실행 파일 경로를 지정하면 이전 서버에서 만든 버킷을 검사한 뒤 새 서버로 연다.
 - [암호화 복원](../tests/attachment_restore.py)은 기본 boto3 전송 설정으로 300 MiB를 올린 뒤 현재 객체를 교체한다. 서버를 종료하고 복사한 DB에서 기동 전 본문 검사 후 이전 버전의 SHA256, 법적 보존과 다운로드 헤더를 확인한다. [용량 시험](../tests/multipart_limit.py)은 512 MiB 분할 업로드와 범위 복사, 1바이트 초과 거부를 검사한다. 단일 PUT과 개별 파트는 32 MiB까지다.
@@ -86,3 +93,14 @@ CORS 도입 이전 DB를 열면 정책 테이블을 추가한다. 기존 버킷�
 파일 공개 후 DB 커밋 전에 프로세스를 중단하면 참조가 없는 파일이 남는다. [읽기 전용 대조](../src/recovery/external/inventory.rs)는 시험용 DB의 모든 외부 참조를 읽고 파일 유무, 크기, SHA256을 확인한다. 삭제 마커 아래 보존 버전도 포함한다. 링크를 따라가지 않고 비정상 항목과 부분 파일을 따로 집계한다. 재시도 중 커밋 직전에는 미참조 파일 2개가 보였고 커밋 뒤에는 1개가 남았다. 디렉터리와 DB를 같은 시점에 고정할 수 없으므로 미참조 판정으로 삭제하지 않는다.
 
 운영 서버에는 외부 파일 쓰기와 읽기가 포함되지 않는다. 실제 전원 차단, 보존 버전과 진행 중인 읽기를 고려한 파일 회수, 키 교체, 증분 백업, 이전 DB 이관 검증이 남아 있다.
+
+## AWS CLI v2 전환 시 확인할 설정
+
+2026-12-17 macOS ARM64에서 AWS CLI 2.44.1의 기본 `s3api put-object`가 CRC64NVME를 전송해 HTTP와 HTTPS 모두 NotImplemented로 실패했다. CRC32를 명시하고 전송 클라이언트를 자동으로 선택하면 하이브리드 전용 TLS에서 `s3 sync` 협상이 실패했다. 이 조합의 기본 전환은 미지원이다.
+
+임시 프로필에서 다음 두 설정을 함께 적용하자 인증서 검증을 유지한 채 업로드, 다운로드, 단일 및 분할 복사, 목록 조회, 알림, 접근 로그와 일괄 삭제가 통과했다. 40 MiB 분할 복사에서 명시적으로 교체하지 않아도 Cache-Control과 Content-Disposition이 유지됐다.
+
+1. AWS CLI 프로필의 `s3` 항목 아래에 `preferred_transfer_client = classic`을 설정한다.
+2. `aws s3api put-object`, 업로드용 `aws s3 sync`와 복사용 `aws s3 cp`에 `--checksum-algorithm CRC32`를 지정한다.
+
+[시험 스크립트](../tests/cli_attachments.py)는 임시 디렉터리에 설정 파일을 생성한다. 기존 프로필을 수정하지 않는다. Linux 및 Windows의 같은 CLI 조합과 자동 선택 클라이언트의 TLS 실패 원인은 미검증이다.

@@ -6,6 +6,7 @@ import sqlite3
 import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 
+from queue_replay import replay, subscribe
 from analytics_store import audit, fixture, running
 
 
@@ -27,6 +28,7 @@ with fixture("object_manager") as root:
     os.environ["AWS_CONFIG_FILE"] = os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.devnull
     with running(root, "db") as s3:
         s3.create_bucket(Bucket="reports")
+        subscribe(s3, "reports")
         client = catalog(root, s3.meta.endpoint_url, "object_manager", "catalog.db")
         client.create_namespace("metrics")
         initial = pa.table({"id":range(10000), "value":["data"]*10000})
@@ -56,6 +58,8 @@ with fixture("object_manager") as root:
         expected = pa.concat_tables([initial, initial.slice(0, 123), initial.slice(0, 456)])
         assert current.sort_by("id").equals(expected.sort_by("id"))
         client.close()
+        notices = replay(s3, "reports")
+        assert notices["ObjectRemoved:Delete"] > 0
     events = audit(root)
     assert events and all(e["tls_group"] == "X25519MLKEM768" and e["status"] != 403 for e in events)
     deletes = [e for e in events if e["request"]["operation"] == "DeleteObjects"]
