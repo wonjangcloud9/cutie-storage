@@ -1,6 +1,6 @@
 //! Subprocess entry points for isolated recovery and publication tests.
 //! This entire module and its call sites are omitted from production builds.
-mod external;
+pub(crate) mod external;
 
 use rusqlite::Connection;
 use std::env;

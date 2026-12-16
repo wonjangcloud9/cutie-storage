@@ -519,6 +519,8 @@ pub(super) async fn complete_multipart_upload(
         .and_then(|m| m.parts)
         .filter(|p| !p.is_empty() && p.len() <= 10000)
         .ok_or_else(|| s3_error!(MalformedXML))?;
+    #[cfg(test)]
+    let db_key = store.key.clone();
     store
         .run(move |db| {
             let tx = db
@@ -536,9 +538,9 @@ pub(super) async fn complete_multipart_upload(
                     return Err(s3_error!(InvalidPartOrder));
                 }
                 previous = number;
-                let (tag, size, crc, sha) = tx
+                let (tag, size, crc, sha, part_row) = tx
                     .query_row(
-                        "SELECT etag,length(data),crc32,sha256 FROM upload_parts
+                        "SELECT etag,length(data),crc32,sha256,rowid FROM upload_parts
  WHERE upload=? AND number=?",
                         params![i.upload_id, number],
                         |r| {
@@ -547,6 +549,7 @@ pub(super) async fn complete_multipart_upload(
                                 r.get::<_, i64>(1)?,
                                 r.get::<_, Option<String>>(2)?,
                                 r.get::<_, Option<String>>(3)?,
+                                r.get::<_, i64>(4)?,
                             ))
                         },
                     )
@@ -573,7 +576,7 @@ pub(super) async fn complete_multipart_upload(
                 if idx + 1 < count && size < MIN_PART {
                     return Err(s3_error!(EntityTooSmall));
                 }
-                layout.push((number, total, size, crc, sha));
+                layout.push((number, total, size, crc, sha, part_row));
                 total += size;
             }
             if total > MAX_OBJECT {
@@ -598,30 +601,52 @@ pub(super) async fn complete_multipart_upload(
                     .blob_open("main", "objects", "data", rowid, false)
                     .map_err(write_error)?;
                 let mut offset = 0;
-                let mut fetch = tx
-                    .prepare(
-                        "SELECT data FROM upload_parts
- WHERE upload=? AND number=?",
-                    )
-                    .map_err(internal)?;
-                for part in parts {
-                    let data: Vec<u8> = fetch
-                        .query_row(params![i.upload_id, part.part_number], |row| row.get(0))
+                // Recheck staged bytes against the stored digests even when the
+                // completion request supplies only ETags. Roll back on any mismatch.
+                let mut buf = vec![0; 256 * 1024];
+                for (part, (_, _, size, crc, sha, part_row)) in parts.into_iter().zip(&layout) {
+                    let input = tx
+                        .blob_open("main", "upload_parts", "data", *part_row, true)
                         .map_err(internal)?;
-                    let md5 = Md5::digest(&data);
-                    if part.e_tag != Some(ETag::Strong(format!("{md5:x}"))) {
+                    let mut md5 = Md5::new();
+                    let mut crc_hash = crc32fast::Hasher::new();
+                    let mut sha_hash = sha2::Sha256::new();
+                    let mut pos = 0;
+                    while pos < *size as usize {
+                        let n = buf.len().min(*size as usize - pos);
+                        let chunk = &mut buf[..n];
+                        input.read_at_exact(chunk, pos).map_err(internal)?;
+                        md5.update(&*chunk);
+                        if crc.is_some() {
+                            crc_hash.update(chunk);
+                        }
+                        if sha.is_some() {
+                            sha_hash.update(&*chunk);
+                        }
+                        blob.write_at(chunk, offset).map_err(write_error)?;
+                        pos += n;
+                        offset += n;
+                    }
+                    let md5 = md5.finalize();
+                    let crc_bytes = crc_hash.finalize().to_be_bytes();
+                    let sha_bytes = sha_hash.finalize();
+                    if part.e_tag != Some(ETag::Strong(format!("{md5:x}")))
+                        || crc
+                            .as_ref()
+                            .is_some_and(|v| *v != STANDARD.encode(crc_bytes))
+                        || sha
+                            .as_ref()
+                            .is_some_and(|v| *v != STANDARD.encode(sha_bytes))
+                    {
                         return Err(s3_error!(BadDigest));
                     }
                     tags.update(md5);
                     match algorithm.as_deref() {
-                        Some("CRC32") => checksums.extend(crc32fast::hash(&data).to_be_bytes()),
-                        Some("SHA256") => checksums.extend(sha2::Sha256::digest(&data)),
-                        _ => {}
+                        Some("CRC32") if crc.is_some() => checksums.extend(crc_bytes),
+                        Some("SHA256") if sha.is_some() => checksums.extend(sha_bytes),
+                        None => {}
+                        _ => return Err(s3_error!(BadDigest)),
                     }
-                    if !data.is_empty() {
-                        blob.write_at(&data, offset).map_err(write_error)?
-                    }
-                    offset += data.len();
                     #[cfg(test)]
                     if offset < total as usize {
                         crate::recovery::interrupt("mid-copy");
@@ -660,7 +685,7 @@ pub(super) async fn complete_multipart_upload(
                 )
                 .map_err(write_error)?;
             }
-            for (number, start, size, crc, sha) in layout {
+            for (number, start, size, crc, sha, _) in layout {
                 tx.execute(
                     "INSERT INTO object_parts(bucket,key,number,start,size,crc32,sha256)
                     VALUES(?,?,?,?,?,?,?)",
@@ -671,6 +696,15 @@ pub(super) async fn complete_multipart_upload(
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             let tags = tags::staged(&tx, &i.upload_id)?;
+            #[cfg(test)]
+            crate::recovery::external::mirror(
+                &tx,
+                db_key.as_ref(),
+                version_id.as_deref(),
+                &i.bucket,
+                &i.key,
+            )
+            .map_err(internal)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(write_error)?;

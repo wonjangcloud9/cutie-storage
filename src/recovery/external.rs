@@ -45,12 +45,13 @@ fn verify(path: &Path, key: &DbKey, len: i64, hash: &[u8]) -> Result<(), Error> 
     Ok(())
 }
 
-fn publish(
-    root: &Path,
-    key: &DbKey,
-    db: &mut Connection,
-    mut input: impl Read,
-) -> Result<(), Error> {
+struct Sealed {
+    id: String,
+    len: i64,
+    hash: Vec<u8>,
+}
+
+fn seal(root: &Path, key: &DbKey, db: &Connection, mut input: impl Read) -> Result<Sealed, Error> {
     let id: String = db.query_row("SELECT lower(hex(randomblob(24)))", [], |r| r.get(0))?;
     let temp = root.join(format!("{id}.partial"));
     let dest = root.join(format!("{id}.body"));
@@ -81,6 +82,54 @@ fn publish(
     verify(&temp, key, len, &hash)?;
     publish_copy(&temp, &dest)?;
     super::interrupt("before-reference");
+    Ok(Sealed {
+        id,
+        len,
+        hash: hash.to_vec(),
+    })
+}
+
+// Shadow the real completion inside its transaction, leaving S3 reads on
+// the original BLOB. Only the encrypted recovery harness opts into this.
+pub(crate) fn mirror(
+    tx: &rusqlite::Transaction<'_>,
+    key: Option<&DbKey>,
+    version: Option<&str>,
+    bucket: &str,
+    object: &str,
+) -> Result<(), Error> {
+    if !matches!(
+        env::var("CUTIE_TEST_FAULT").as_deref(),
+        Ok("mirror" | "mirror-rollback")
+    ) {
+        return Ok(());
+    }
+    let key = key.ok_or("encrypted profile required")?;
+    let version = version.ok_or("version required")?;
+    let root = std::path::PathBuf::from(env::var_os("CUTIE_DATA").ok_or("missing data")?)
+        .canonicalize()?;
+    let seq: i64 = tx.query_row(
+        "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
+        params![bucket, object, version],
+        |r| r.get(0),
+    )?;
+    let input = tx.blob_open("main", "history", "data", seq, true)?;
+    let Sealed { id, len, hash } = seal(&root, key, tx, input)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mirrors(
+      seq INTEGER PRIMARY KEY REFERENCES history(seq) ON DELETE CASCADE,
+      id TEXT NOT NULL UNIQUE,len INTEGER NOT NULL,hash BLOB NOT NULL)",
+    )?;
+    tx.execute(
+        "INSERT INTO mirrors VALUES(?,?,?,?)",
+        params![seq, id, len, hash],
+    )?;
+    super::interrupt("mirror-rollback");
+    Ok(())
+}
+
+fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> Result<(), Error> {
+    let Sealed { id, len, hash } = seal(root, key, db, input)?;
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO versions(id,len,hash) VALUES(?,?,?)",
@@ -99,19 +148,27 @@ fn run() -> Result<(), Error> {
         .enable_all()
         .build()?
         .block_on(profile.key())?;
-    let catalog = root.join("catalog");
+
     let mode = env::var("CUTIE_EXPERIMENT_MODE")?;
+    let mirror = mode == "mirror";
+    let catalog = root.join(if mirror { "db/cutie.db" } else { "catalog" });
     if mode == "init" {
         fs::File::create_new(&catalog)?;
     }
-    let mut db = open(&catalog, &key, mode != "verify")?;
+    let mut db = open(&catalog, &key, mode != "verify" && !mirror)?;
     const SCHEMA: &str = "CREATE TABLE versions(
         seq INTEGER PRIMARY KEY,id TEXT NOT NULL UNIQUE,len INTEGER NOT NULL,hash BLOB NOT NULL)";
     match mode.as_str() {
         "init" => db.execute_batch(SCHEMA)?,
         "write" => publish(&root, &key, &mut db, std::io::stdin().lock())?,
-        "verify" => {
-            let mut stmt = db.prepare("SELECT id,len,hash FROM versions ORDER BY seq")?;
+        "verify" | "mirror" => {
+            let sql = if mirror {
+                "SELECT m.id,m.len,m.hash,h.id FROM mirrors m JOIN history h USING(seq) ORDER BY seq"
+            } else {
+                "SELECT id,len,hash,NULL FROM versions ORDER BY seq"
+            };
+            let mut stmt = db.prepare(sql)?;
+            let root = if mirror { root.join("db") } else { root };
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
@@ -122,7 +179,12 @@ fn run() -> Result<(), Error> {
                 let hash: Vec<u8> = row.get(2)?;
                 verify(&root.join(format!("{id}.body")), &key, len, &hash)?;
                 let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                println!("verified {len} {hex}");
+                if mirror {
+                    let version: String = row.get(3)?;
+                    println!("mirror {version} {len} {hex}");
+                } else {
+                    println!("verified {len} {hex}");
+                }
             }
         }
         _ => return Err("unknown mode".into()),

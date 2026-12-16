@@ -61,6 +61,8 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 
 SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
 
+CompleteMultipartUpload는 파트별 ETag만 전달한 경우에도 저장된 CRC32·SHA256을 다시 계산해 비교한다. 파트를 256 KiB 단위로 읽어 조립하며, 세션에서 요구한 체크섬이 없거나 저장값과 실제 본문이 다르면 BadDigest로 거부한다. 완료 요청에 적은 값이 저장값과 다르면 먼저 InvalidPart로 거부할 수 있다. [손상 시험](../tests/part_integrity.py)에서 이전 버전과 업로드 세션이 유지됐다. 오류가 반복되면 원본과 저장 매체를 확인하고 해당 파트를 원본에서 다시 업로드한다. 새 ETag와 체크섬으로 완료 요청을 갱신한다. 이미 완료된 객체는 별도 검사한다.
+
 CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽고 대상 버킷에 쓸 수 있어야 한다. 같은 사용자명으로 등록한 다른 키의 권한을 합치지 않는다. UploadPartCopy는 대상의 UploadId와 버킷, 키, 업로드 소유권까지 확인한다. 다른 writer의 작업은 NoSuchUpload로 응답한다. 원본 VersionId 지정과 명시적인 보존 헤더는 관리자 전용이다. ExpectedSourceBucketOwner와 ExpectedBucketOwner를 보내면 각각 설정된 소유자 ID와 비교한다. [복사한 버전의 보존 정책](versions.md#서버에서-객체-복사)은 대상에서 정한다.
 
 **프로필의 name은 멀티파트 소유자 식별자다.** 같은 이름을 쓰는 키는 업로드를 공유하므로 다른 사용자에게 이름을 재사용하지 않는다. 여러 계정이 공유하는 버킷에서 기존 객체까지 격리하려면 버킷을 분리한다. 키 교체 시 별도 access_key와 새 secret_file을 같은 사용자 이름으로 등록하고 재기동한다. 클라이언트 전환 후 구 키를 제거하고 다시 기동한다. 관리자 키 교체도 재기동이 필요하다.
