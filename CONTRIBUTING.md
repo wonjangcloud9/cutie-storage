@@ -96,7 +96,7 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 
 ### 임시 자격 증명 확장 검사
 
-`CUTIE_SESSION_MATRIX=1`은 기존 장기 키 검사 후 임시 키로 같은 권한 검사를 반복합니다. 네 SDK 모두 발급 지문과 실제 요청의 키 지문을 대조합니다. 아래 명령은 하이브리드 TLS가 가능한 도구 체인에서 실행합니다.
+`CUTIE_SESSION_MATRIX=1`은 기존 장기 키 검사 후 GetSessionToken과 AssumeRole로 각각 같은 권한 검사를 반복합니다. 네 SDK 모두 발급 지문과 실제 요청의 키 지문을 대조합니다. 아래 명령은 하이브리드 TLS가 가능한 도구 체인에서 실행합니다.
 
 ```sh
 (

@@ -15,7 +15,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 [보안 프로필과 데이터 전환](docs/security.md)을 먼저 확인하세요. `CUTIE_SECURITY_FILE`을 지정하면 TLS 1.3, SQLCipher 저장 암호화, 사용자별 버킷 권한, JSON 감사 로그를 함께 사용합니다. 보호 버킷, 하이브리드 키 교환 강제 여부, 외부 키 제공자의 제한 시간과 Unix 감사 수집기 연결을 프로필에서 정합니다. 기존 평문 DB는 별도 경로에 암호화 사본을 만들어 전환합니다. [감사 수신 확인](docs/security.md#감사-수신-확인과-누락-대조)을 켜면 수집기에서 처리 전 이벤트의 저장을 확인하지 못한 S3 요청을 503으로 거부합니다.
 
-보안 프로필에서 사용자별로 [로컬 STS 임시 키](docs/security.md#로컬-sts-임시-키)를 켤 수 있습니다. SDK 또는 AWS CLI의 `credential_process`로 발급하며 서버가 재시작되면 다시 발급해야 합니다. MFA와 AssumeRole은 지원하지 않습니다.
+보안 프로필에서 사용자별로 [로컬 STS 임시 키](docs/security.md#로컬-sts-임시-키)를 켤 수 있습니다. SDK 또는 AWS CLI의 `credential_process`로 발급하며 서버가 재시작되면 다시 발급해야 합니다. 장기 키로 직접 S3에 접근하지 않도록 [AssumeRole 전용 발급자](docs/security.md#발급-전용-키와-assumerole)를 구성할 수도 있습니다. MFA와 외부 IAM 연동은 지원하지 않습니다.
 
 [버전 관리와 삭제 복구](docs/versions.md)를 선택할 수 있습니다. Object Lock을 켜고 기본 보존 기간이나 법적 보존을 지정하세요. 버전 관리 활성화 후에는 구버전으로 되돌릴 수 없습니다. 전환 전 백업하고 Unix에서는 [콘솔이나 `./cutie-storage --check-versioning 버킷명`](docs/versions.md#전환-공간-점검)으로 여유 공간을 확인하세요.
 

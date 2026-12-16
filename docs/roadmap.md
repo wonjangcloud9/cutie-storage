@@ -1106,3 +1106,23 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 
 - [네 SDK 검사](security.md#버킷이-지정된-사용자의-역할-검사)에서 장기 키와 임시 키 각각 역할 거부 1,104건과 범위 밖 거부 304건을 확인했다. 관리자 오류와 기존 데이터도 대조했다. 서버 전체 4,096개와 발급 키별 64개 한도에서 동시 요청을 검증했다.
 - [실제 클라이언트](adoption.md#백업과-분석-클라이언트의-임시-키)로 두 백업 도구와 두 분석 도구의 재기동 후 복구를 확인했다. 임시 키는 시험 도우미가 새로 발급한다. 사용 중 클라이언트의 자동 갱신과 외부 신원 제공자 연동은 미검증이다. 새 S3 작업으로 집계하지 않는다.
+
+## 2026-12-17 · 99차 발급 전용 키와 역할 위임
+
+[AWS AssumeRole](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html), [ExternalId의 목적](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_common-scenarios_third-party.html), [역할 공급자](https://docs.aws.amazon.com/sdkref/latest/guide/feature-assume-role-credentials.html)를 확인했다. [AWS CLI #4463](https://github.com/aws/aws-cli/issues/4463)의 STS 경로 사례를 반영해 [서비스별 주소](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html)를 분리하고 로컬 발급 지문과 실제 S3 요청을 대조했다.
+
+| RICE 가정 | 도달 | 영향 | 확신 | 노력 인일 | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 발급자 직접 접근 차단과 역할 위임 | 8 | 3 | 0.85 | 2 | 10.2 |
+| 실제 클라이언트와 복구 시 소유권 회귀 | 7 | 3 | 0.85 | 2 | 8.9 |
+| 본문별 키 분리와 구형 사본 교체 시험 | 8 | 3 | 0.8 | 3 | 6.4 |
+| 운영 서버의 객체 암호화와 범위 읽기 | 8 | 3 | 0.7 | 6 | 2.8 |
+
+실측은 네 SDK에서 장기 키·GetSessionToken·AssumeRole 각각 역할 거부 1,104건과 범위 밖 거부 304건이다. 전체 4,224건은 반복한 권한 시나리오 수다. [발급·신원·권한 검사](security.md#발급-전용-키와-assumerole), [복구 인수](adoption.md#백업과-분석-클라이언트의-임시-키)에서 거부 후 데이터 보존, 서명 URL, 별도 역할과 발급자의 파트 격리, 만료와 발급 키 교체를 확인했다. AWS CLI 2.44.1과 boto3는 기본 역할 프로필과 credential_process 양쪽을 확인했다. 임시 키 발급과 별개로 S3 직접 성공은 119개 중 Python 79개, JavaScript·Go·Java 각 75개다.
+
+## 2026-12-17 · 100차 외부 본문 파일의 키 분리와 구형 사본 복구
+
+[AWS의 객체별 키 사용](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingServerSideEncryption.html), [RFC 5869의 salt와 info](https://www.rfc-editor.org/rfc/rfc5869.html), [SQLCipher 키 형식](https://www.zetetic.net/sqlcipher/sqlcipher-api/)을 참고했다. 시험용 외부 사본에만 파일별 HKDF-SHA256 키를 적용했다. 카탈로그 키와 파일 식별자에서 복구하며 별도 키를 평문으로 저장하지 않는다. 이미 사용 중인 AWS-LC 패키지를 시험 의존성으로 명시했고 재생성한 제3자 고지와 기존 파일이 일치했다.
+
+- 같은 평문의 암호문 교체를 탐지하고 대상 세대 공개를 거부했다. 이전 e5cc844 시험 바이너리로 만든 [혼합 세대와 멀티파트 사본](adoption.md#외부-본문-저장-실험)에서 빈 본문, 태그, 법적 보존, 이전 버전, 키 교체와 중단 후 복원을 확인했다.
+- 기존 운영 DB와 S3 암호화 응답에는 변경이 없다. 운영 본문의 별도 키 관리, 부분 읽기 검증, 삭제 중 파일 회수, 외부 장비와 실제 전원 차단, 별도 호스트의 자동 장애 전환은 남았다. 실험 결과를 SSE-S3 지원이나 다섯 시나리오 완료로 집계하지 않는다.

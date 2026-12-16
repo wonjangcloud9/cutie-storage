@@ -13,10 +13,10 @@ from recovery import test_binary
 from external_rotation import destination, install_reader_profile, rotate
 
 
-def run(root, mode, data=None, fault="", status=0):
+def run(root, mode, data=None, fault="", status=0, *, binary=None):
     env = dict(os.environ, CUTIE_TEST_FAULT=fault, CUTIE_EXPERIMENT_DIR=str(root),
                CUTIE_EXPERIMENT_MODE=mode)
-    args = [test_binary(), "--ignored", "--exact", "recovery::external::experiment", "--nocapture"]
+    args = [binary or test_binary(), "--ignored", "--exact", "recovery::external::experiment", "--nocapture"]
     res = subprocess.run(args, env=env, capture_output=True, timeout=180,
                          **({"input": data} if isinstance(data, bytes) else {"stdin": data}))
     assert res.returncode == status, (mode, fault, res.returncode, res.stderr[-500:])
@@ -36,6 +36,40 @@ with tempfile.TemporaryDirectory() as directory:
     base.mkdir()
     (base / "profile.json").write_text(json.dumps(dict(certificate="unused", private_key="unused",
         db_key_file=str(key), hybrid_only=False, users=[], protected_buckets=[])))
+    # A repeated plaintext has the same length and SHA256. Copying its first
+    # encrypted file over the second must still fail before publishing a rotation.
+    twins = root / "twins"
+    shutil.copytree(base, twins)
+    run(twins, "init")
+    payload = b"same private bytes" * 2000
+    for _ in range(2):
+        run(twins, "write", payload)
+    left, right = twins.glob("v2-*.body")
+    assert run(twins, "verify") == [expected(payload)] * 2
+    shutil.copyfile(left, right)
+    run(twins, "verify", status=87)
+    refused = destination(twins, root / "refused")
+    rotate(twins, refused, status=87)
+    assert not (refused / "db").exists()
+    print("Identical plaintext swap rejected before external generation publication")
+    if prior := os.getenv("CUTIE_PRE_EXTERNAL_TEST"):
+        legacy = root / "legacy"
+        shutil.copytree(base, legacy)
+        run(legacy, "init", binary=prior)
+        run(legacy, "write", payload, binary=prior)
+        original, = legacy.glob("*.body")
+        assert len(original.stem) == 48
+        assert run(legacy, "verify") == [expected(payload)]
+        run(legacy, "write", b"")
+        run(legacy, "verify", status=87, binary=prior)
+        assert run(legacy, "verify") == [expected(payload), expected(b"")]
+        upgraded = destination(legacy, root / "upgraded")
+        rotate(legacy, upgraded, size=len(payload))
+        install_reader_profile(upgraded)
+        assert len(list((upgraded/"db").glob("v2-*.body"))) == 2
+        assert run(upgraded/"db", "verify") == [expected(payload), expected(b"")]
+        assert original.exists() and run(legacy, "verify") == [expected(payload), expected(b"")]
+        print("Prior catalog, mixed key formats and empty-body migration passed")
     run(base, "init")
     old = b"private-previous-body" * 20000
     new = b"private-replacement" * 19000

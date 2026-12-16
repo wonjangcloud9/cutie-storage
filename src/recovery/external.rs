@@ -7,6 +7,9 @@ use std::{env, fs, io::Read, path::Path};
 type Error = Box<dyn std::error::Error>;
 const CHUNK: usize = 256 * 1024;
 
+mod keys;
+use keys::{body_key, versioned_id};
+
 fn open(path: &Path, key: &DbKey, write: bool) -> Result<Connection, Error> {
     let flags = if write {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -66,15 +69,16 @@ struct Sealed {
     hash: Vec<u8>,
 }
 
-fn seal(root: &Path, key: &DbKey, db: &Connection, mut input: impl Read) -> Result<Sealed, Error> {
-    let id: String = db.query_row("SELECT lower(hex(randomblob(24)))", [], |r| r.get(0))?;
+fn seal(root: &Path, master: &DbKey, mut input: impl Read) -> Result<Sealed, Error> {
+    let id = keys::fresh_id()?;
+    let key = body_key(master, &id)?;
     let temp = root.join(format!("{id}.partial"));
     let dest = root.join(format!("{id}.body"));
     fs::File::create_new(&temp)?;
     let mut sha = Sha256::new();
     let mut len = 0i64;
     {
-        let mut body = open(&temp, key, true)?;
+        let mut body = open(&temp, &key, true)?;
         let tx = body.transaction()?;
         tx.execute_batch("CREATE TABLE chunks(n INTEGER PRIMARY KEY,data BLOB NOT NULL)")?;
         let mut buf = vec![0; CHUNK];
@@ -94,7 +98,7 @@ fn seal(root: &Path, key: &DbKey, db: &Connection, mut input: impl Read) -> Resu
         tx.commit()?;
     }
     let hash = sha.finalize();
-    verify(&temp, key, len, &hash)?;
+    verify(&temp, &key, len, &hash)?;
     publish_copy(&temp, &dest)?;
     super::interrupt("before-reference");
     Ok(Sealed {
@@ -129,7 +133,7 @@ pub(crate) fn mirror(
         |r| r.get(0),
     )?;
     let input = tx.blob_open("main", "history", "data", seq, true)?;
-    let Sealed { id, len, hash } = seal(&root, key, tx, input)?;
+    let Sealed { id, len, hash } = seal(&root, key, input)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS mirrors(
       seq INTEGER PRIMARY KEY REFERENCES history(seq) ON DELETE CASCADE,
@@ -156,7 +160,7 @@ pub(crate) fn mirror(
 }
 
 fn publish(root: &Path, key: &DbKey, db: &mut Connection, input: impl Read) -> Result<(), Error> {
-    let Sealed { id, len, hash } = seal(root, key, db, input)?;
+    let Sealed { id, len, hash } = seal(root, key, input)?;
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO versions(id,len,hash) VALUES(?,?,?)",
@@ -216,7 +220,12 @@ fn run() -> Result<(), Error> {
                 }
                 let len: i64 = row.get(1)?;
                 let hash: Vec<u8> = row.get(2)?;
-                verify(&root.join(format!("{id}.body")), &key, len, &hash)?;
+                verify(
+                    &root.join(format!("{id}.body")),
+                    &body_key(&key, &id)?,
+                    len,
+                    &hash,
+                )?;
                 let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
                 if mirror {
                     let version: String = row.get(3)?;

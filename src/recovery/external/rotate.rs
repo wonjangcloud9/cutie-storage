@@ -7,16 +7,19 @@ fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: Sealed) -> R
     if !inventory::valid(&id) || len < 0 || hash.len() != 32 {
         return Err("invalid body reference".into());
     }
-    let target = stage.join(format!("{id}.body"));
+    let destination_id = versioned_id(&id);
+    let old = body_key(old, &id)?;
+    let new = body_key(new, &destination_id)?;
+    let target = stage.join(format!("{destination_id}.body"));
     fs::File::create_new(&target)?;
     {
-        let mut out = open(&target, new, true)?;
+        let mut out = open(&target, &new, true)?;
         let tx = out.transaction()?;
         tx.execute_batch("CREATE TABLE chunks(n INTEGER PRIMARY KEY,data BLOB NOT NULL)")?;
         let mut insert = tx.prepare("INSERT INTO chunks VALUES(?,?)")?;
         visit(
             &src.join(format!("{id}.body")),
-            old,
+            &old,
             len,
             &hash,
             |n, data| {
@@ -28,7 +31,7 @@ fn rewrap(src: &Path, old: &DbKey, stage: &Path, new: &DbKey, body: Sealed) -> R
         drop(insert);
         tx.commit()?;
     }
-    verify(&target, new, len, &hash)?;
+    verify(&target, &new, len, &hash)?;
     crate::recovery::interrupt("rotate-body");
     Ok(())
 }
@@ -81,7 +84,8 @@ pub(super) fn copy(root: &Path, old: &DbKey, mirrors: bool) -> Result<(), Error>
     };
     let mut rows = db.prepare(sql)?;
     let mut stream = rows.query([])?;
-    let out = open(&target, &new, !mirrors)?;
+    let mut out = open(&target, &new, true)?;
+    let tx = out.transaction()?;
     let mut total = 0u64;
     while let Some(row) = stream.next()? {
         let seq: i64 = row.get(0)?;
@@ -91,14 +95,23 @@ pub(super) fn copy(root: &Path, old: &DbKey, mirrors: bool) -> Result<(), Error>
             hash: row.get(3)?,
         };
         total += u64::try_from(body.len)?;
+        let next = versioned_id(&body.id);
         if !mirrors {
-            out.execute(
+            tx.execute(
                 "INSERT INTO versions VALUES(?,?,?,?)",
-                params![seq, body.id, body.len, body.hash],
+                params![seq, next, body.len, body.hash],
             )?;
+        } else if next != body.id
+            && tx.execute(
+                "UPDATE mirrors SET id=? WHERE seq=? AND id=?",
+                params![next, seq, body.id],
+            )? != 1
+        {
+            return Err("mirror generation changed".into());
         }
         rewrap(&src, old, &stage, &new, body)?;
     }
+    tx.commit()?;
     if mirrors {
         crate::store::bodies::validate_all(&target, Some(&new), false)?;
         inventory::report(&out, &stage, &new)?;

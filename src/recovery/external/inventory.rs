@@ -16,6 +16,7 @@ struct Inventory {
 }
 
 pub(super) fn valid(id: &str) -> bool {
+    let id = id.strip_prefix(keys::PREFIX).unwrap_or(id);
     id.len() == 48
         && id
             .bytes()
@@ -64,7 +65,9 @@ pub(super) fn report(db: &Connection, dir: &Path, key: &DbKey) -> Result<(), Err
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => counts.missing += 1,
             Err(e) => return Err(e.into()),
-            Ok(meta) if !meta.is_file() || verify(&path, key, len, &hash).is_err() => {
+            Ok(meta)
+                if !meta.is_file() || verify(&path, &body_key(key, &id)?, len, &hash).is_err() =>
+            {
                 counts.unverifiable += 1
             }
             Ok(_) => {}
