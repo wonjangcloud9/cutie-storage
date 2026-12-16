@@ -12,16 +12,21 @@ from local_store import binary, start
 from recovery import secret
 
 
-def legacy_copy(root, original):
+def encrypted_copy(root, original, mode):
     plain = root / "plain"
     bucket = dict(Bucket="legacy")
     obj = dict(**bucket, Key="private-stream")
-    with start(plain, Path(os.getenv("CUTIE_PRE_LAYOUT_BIN", binary))) as (client, _, _):
+    legacy = mode == "legacy"
+    previous = os.getenv("CUTIE_PRE_LAYOUT_BIN") if legacy else None
+    with start(plain, Path(previous) if previous else binary) as (client, _, _):
         client.create_bucket(**bucket)
         upload = client.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256")
         session = dict(**obj, UploadId=upload["UploadId"])
         parts = []
-        for number, size in enumerate((5 * 2**20 + 17, 9 * 2**20, 3 * 2**20), 1):
+        sizes = [5 * 2**20 + 17, 9 * 2**20]
+        if mode == "shrinking":
+            sizes.reverse()
+        for number, size in enumerate([*sizes, 3 * 2**20], 1):
             block = os.urandom(size)
             original.update(block)
             part = client.upload_part(**session, Body=block, PartNumber=number, ChecksumAlgorithm="SHA256")
@@ -30,7 +35,7 @@ def legacy_copy(root, original):
         client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
         client.put_object(**obj, Body=b"different latest version")
     source = plain / "cutie.db"
-    if not os.getenv("CUTIE_PRE_LAYOUT_BIN"):
+    if legacy and not previous:
         with sqlite3.connect(source) as db:
             db.execute("DROP TABLE object_parts")
             db.execute("DROP TABLE history_parts")
@@ -38,10 +43,15 @@ def legacy_copy(root, original):
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     subprocess.run([binary, "--encrypt-copy", source], env=env, check=True, timeout=30)
     report = subprocess.run([binary, "--check-parts", "legacy"], env=env, capture_output=True, timeout=15)
-    assert report.returncode and b"private-stream" not in report.stdout
+    assert (report.returncode != 0) == legacy and b"private-stream" not in report.stdout
     summary = json.loads(report.stdout)
-    assert not summary["ready"] and summary["noncurrent"]["missing"] == 1
+    assert summary["ready"] == (not legacy)
+    assert summary["noncurrent"]["missing"] == int(legacy)
+    assert summary["noncurrent"]["variable_nonfinal"] == int(not legacy)
     assert summary["current"]["multipart"] == 0
+    strict = subprocess.run([binary, "--check-parts", "legacy", "--require-fixed-stride"],
+                            env=env, capture_output=True, timeout=15)
+    assert strict.returncode and not json.loads(strict.stdout)["ready"]
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -53,9 +63,11 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 
-    original = hashlib.sha256()
-    with hybrid_server("Go legacy", expected_errors=[501], partial_reads=3,
-                       prepare=lambda root: legacy_copy(root, original)) as (endpoint, cert):
-        subprocess.run([executable, endpoint, cert, original.hexdigest()],
-                       env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
-                       input=secret, text=True, check=True, timeout=90)
+    for mode in ("legacy", "growing", "shrinking"):
+        original = hashlib.sha256()
+        errors = [501, 501] if mode == "legacy" else []
+        with hybrid_server("Go " + mode, expected_errors=errors, partial_reads=6,
+                           prepare=lambda root: encrypted_copy(root, original, mode)) as (endpoint, cert):
+            subprocess.run([executable, endpoint, cert, original.hexdigest(), mode],
+                           env={"HOME": directory, "TMPDIR": directory, "AWS_EC2_METADATA_DISABLED": "true"},
+                           input=secret, text=True, check=True, timeout=90)

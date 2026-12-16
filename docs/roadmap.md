@@ -642,3 +642,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [읽기 전용 점검](versions.md#업그레이드-전-파트-점검)에서 현재 및 이전 버전의 경계 누락, 비연속 번호, 잘못된 오프셋을 구분했다. 삭제 마커 복구와 버전 삭제 전후 집계를 확인했고 구버전 DB 파일의 점검 전후 SHA256이 같았다.
 - [Go 시험](../tests/go_hybrid.py)에서 d2e17ed로 5 MiB + 17바이트, 9 MiB, 3 MiB를 완료하고 버전 활성화 후 최신 값을 교체했다. SQLCipher 사본에서 이전 버전 한 건의 경계 누락을 감지했다. 기본 501과 범위 방식 HEAD 및 206 세 건 모두 X25519MLKEM768로 기록됐다. null 버전의 전체 SHA256이 업로드 전 값과 일치했다. 로컬 재현 시 CUTIE_PRE_LAYOUT_BIN에 구버전 경로를 지정한다. CI는 임시 DB에서 파트 테이블을 제거해 재현한다.
 - 분기 평가팀 10곳 기준 RICE 추정에서 구버전 범위 다운로드(4.2)를 완료했다. 다음은 불균등 파트 DownloadObject 무결성 R 4 × I 3 × C 60% ÷ E 2 = 3.6, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 도달 팀 수와 확신도는 가정이며 실물 장비와 고객 인증 환경은 미검증이다.
+
+## 2026-12-16 · 보안 26차 검증
+
+[AWS 멀티파트 조립 순서](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)와 [GetObject 파트 응답](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)을 확인했다. [Go 공개 이슈 #3526](https://github.com/aws/aws-sdk-go-v2/issues/3526)(2026-08-21)의 쓰기 위치 오류는 [v0.4.1 변경 기록](https://github.com/aws/aws-sdk-go-v2/blob/32a04c6505238a92bfca54d93c8f028d7c14759b/feature/s3/transfermanager/CHANGELOG.md#v041-2026-08-28)(2026-08-28)에 수정으로 기록됐다. [v0.6.8 구현](https://github.com/aws/aws-sdk-go-v2/blob/32a04c6505238a92bfca54d93c8f028d7c14759b/feature/s3/transfermanager/api_op_DownloadObject.go#L863)은 응답 Content-Range로 쓰기 위치를 보정한다.
+
+- 로컬 임시 모듈에서 S3 v1.119.1을 유지하고 전송 관리자만 v0.3.15로 교체했다. 기본 DownloadObject는 정상 종료하며 두 번 모두 17,825,809바이트를 보고했다. 실제 파일은 두 번째 파트가 더 크면 14,680,081바이트, 더 작으면 22,020,096바이트였다. 둘 다 SHA256 불일치, Range 방식은 둘 다 일치했다. v0.4.1 자체는 시험하지 않았다.
+- [v0.6.8 회귀 시험](../tests/go_hybrid.py)에서 SQLCipher 사본의 이전 버전을 고정하고 두 배치 모두 기본 및 Range 방식으로 임시 파일에 받았다. 실제 파일 길이와 업로드 전 SHA256을 대조했다. 경계 없는 구버전 객체의 기본 다운로드는 501로 거부됐고 Range 복구는 성공했다. Go 전체 응답 51건에서 X25519MLKEM768을 확인했다.
+- [점검 명령](versions.md#업그레이드-전-파트-점검)에 선택적 전환 차단 조건을 추가했다. 마지막 파트만 짧은 일반 객체는 통과한다. 기존 파트와 읽기 응답은 유지한다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 불균등 파트 다운로드(3.6)를 완료했다. 다음은 병렬 다운로드 중 덮어쓰기 발생 시 버전 혼합 방지 검증 R 4 × I 3 × C 65% ÷ E 2 = 3.9, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 도달 팀 수와 확신도는 실측값이 아니다.

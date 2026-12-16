@@ -32,6 +32,16 @@
 
 셋 중 하나라도 있으면 `ready=false`로 종료 코드가 0이 아니다. 명령 자체가 실패해도 전환을 보류한다. `ready=true`는 본문 무결성이나 복구 성공을 보장하지 않는다.
 
+**구형 다운로드 클라이언트가 있거나 SDK 버전을 확인할 수 없다면** 다음처럼 추가 점검한다.
+
+```sh
+./cutie-storage --check-parts archive-test --require-fixed-stride
+```
+
+`variable_nonfinal`은 마지막 파트를 제외한 나머지 파트의 크기가 서로 다른 버전 수다. 마지막 파트만 짧으면 집계하지 않는다. 비연속 번호와 중복 집계될 수 있다. 기본 점검에서는 이 값만으로 실패하지 않는다. 옵션을 붙이면 `require_fixed_stride=true`가 출력되고 현재 또는 이전 버전에 이런 객체가 하나라도 있으면 `ready=false`와 0이 아닌 종료 코드를 반환한다.
+
+이 구성은 유효한 멀티파트 업로드다. 다만 첫 파트 크기로 다음 파일 쓰기 위치를 계산하는 클라이언트는 성공을 반환하고도 잘못된 파일을 만들 수 있다. [실측 결과](security.md#go-sdk-검증-범위)를 참고해 SDK를 갱신하거나 Range로 내려받고 신뢰할 수 있는 원본 해시와 대조한다. 점검은 해당 시점의 버킷에만 적용된다. 이후 업로드의 파트 크기는 제한하지 않는다.
+
 Go 전송 관리자 v0.6.8의 기본 GetObject는 파트 정보가 없으면 501로 실패한다. [실행 예제](../tests/go/main.go)처럼 입력에 읽을 VersionID를 고정하고 호출별로 범위 방식을 선택할 수 있다. `tmtypes`는 `github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types`다.
 
 ```go

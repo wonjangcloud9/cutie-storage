@@ -63,16 +63,23 @@ async fn run(
     let path = std::path::Path::new(&dir).join("cutie.db");
     if let Some(arg) = args.next() {
         if arg == "--check-versioning" || arg == "--check-parts" {
-            if args.len() != 1 {
-                return Err("expected a single bucket name".into());
-            }
             let name = args
                 .next()
-                .unwrap()
+                .ok_or("expected a bucket name")?
                 .into_string()
                 .map_err(|_| "invalid bucket")?;
             if arg == "--check-parts" {
-                return store::download::report(&path, db_key.as_ref(), &name);
+                let fixed_stride = match args.next() {
+                    None => false,
+                    Some(flag) if flag == "--require-fixed-stride" && args.len() == 0 => true,
+                    _ => {
+                        return Err("expected --check-parts BUCKET [--require-fixed-stride]".into());
+                    }
+                };
+                return store::download::report(&path, db_key.as_ref(), &name, fixed_stride);
+            }
+            if args.len() != 0 {
+                return Err("expected --check-versioning BUCKET".into());
             }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }

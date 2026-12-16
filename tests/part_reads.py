@@ -17,13 +17,14 @@ obj = dict(**bucket, Key="archive")
 blocks = [os.urandom(5 * 1024 * 1024 + 29), b"last"]
 
 
-def coverage(root, ready=True):
+def coverage(root, ready=True, strict=False):
     env = dict(os.environ, CUTIE_DATA=str(root), CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32))
     env.pop("CUTIE_SECURITY_FILE", None)
-    run = subprocess.run([binary, "--check-parts", bucket["Bucket"]], env=env, capture_output=True, timeout=10)
+    flags = ["--require-fixed-stride"] if strict else []
+    run = subprocess.run([binary, "--check-parts", bucket["Bucket"], *flags], env=env, capture_output=True, timeout=10)
     assert (run.returncode == 0) == ready and b"archive" not in run.stdout, run.stderr
     report = json.loads(run.stdout)
-    assert report["ready"] is ready
+    assert report["ready"] is ready and report["require_fixed_stride"] is strict
     return report
 
 
@@ -69,11 +70,18 @@ with tempfile.TemporaryDirectory() as directory:
         complete(client, blocks)
         check(client, blocks)
         assert coverage(root)["current"]["multipart"] == 1
+        assert coverage(root, strict=True)["current"]["variable_nonfinal"] == 0
         reject(client, 400, PartNumber=1, Range="bytes=0-3")
         reject(client, 400, PartNumber=0)
         reject(client, 416, PartNumber=3)
         reject(client, 412, PartNumber=1, IfMatch='"stale"')
         assert "PartsCount" not in client.head_object(**obj)
+        complete(client, [blocks[0], blocks[0], blocks[1]])
+        assert coverage(root, strict=True)["current"]["variable_nonfinal"] == 0
+        complete(client, [blocks[0], blocks[0][:-1], blocks[1]])
+        assert coverage(root)["current"]["variable_nonfinal"] == 1
+        assert coverage(root, False, strict=True)["current"]["variable_nonfinal"] == 1
+        complete(client, blocks)
         client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
         replacement = [b"new version"]
         version = complete(client, replacement)["VersionId"]

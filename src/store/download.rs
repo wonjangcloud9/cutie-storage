@@ -63,6 +63,7 @@ enum Layout {
     Present {
         selected: Option<Part>,
         sparse: bool,
+        variable_nonfinal: bool,
     },
 }
 
@@ -92,6 +93,8 @@ fn layout(
     let mut seen = 0;
     let mut offset = 0;
     let mut sparse = false;
+    let mut first_size = None;
+    let mut variable_nonfinal = false;
     while let Some(row) = rows.next().map_err(internal)? {
         let start = row.get::<_, i64>(1).map_err(internal)? as u64;
         let len = row.get::<_, i64>(2).map_err(internal)? as u64;
@@ -102,6 +105,11 @@ fn layout(
         offset += len;
         seen += 1;
         sparse |= index != seen;
+        // A short final part never shifts a subsequent write. Older clients
+        // inferred every destination offset from the first part size.
+        if seen < count {
+            variable_nonfinal |= *first_size.get_or_insert(len) != len;
+        }
         if Some(index) == number {
             selected = Some(Part {
                 span: start..offset,
@@ -116,7 +124,11 @@ fn layout(
     } else if seen != count || offset != total {
         Layout::Invalid
     } else {
-        Layout::Present { selected, sparse }
+        Layout::Present {
+            selected,
+            sparse,
+            variable_nonfinal,
+        }
     })
 }
 
@@ -126,11 +138,15 @@ struct Coverage {
     missing: u64,
     invalid: u64,
     sparse: u64,
+    variable_nonfinal: u64,
 }
 
 impl Coverage {
-    fn ready(&self) -> bool {
-        self.missing == 0 && self.invalid == 0 && self.sparse == 0
+    fn ready(&self, fixed_stride: bool) -> bool {
+        self.missing == 0
+            && self.invalid == 0
+            && self.sparse == 0
+            && (!fixed_stride || self.variable_nonfinal == 0)
     }
 }
 
@@ -140,6 +156,7 @@ pub(crate) fn report(
     path: &std::path::Path,
     key: Option<&crate::security::DbKey>,
     name: &str,
+    fixed_stride: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     crate::security::unlock(&db, key)?;
@@ -191,15 +208,21 @@ pub(crate) fn report(
         )? {
             Layout::Missing => stats.missing += 1,
             Layout::Invalid => stats.invalid += 1,
-            Layout::Present { sparse: true, .. } => stats.sparse += 1,
-            Layout::Present { .. } => {}
+            Layout::Present {
+                sparse,
+                variable_nonfinal,
+                ..
+            } => {
+                stats.sparse += u64::from(sparse);
+                stats.variable_nonfinal += u64::from(variable_nonfinal);
+            }
         }
     }
-    let ready = current.ready() && noncurrent.ready();
+    let ready = current.ready(fixed_stride) && noncurrent.ready(fixed_stride);
     println!(
         "{}",
         serde_json::json!({"bucket":name, "current":current,
-        "noncurrent":noncurrent, "ready":ready})
+        "noncurrent":noncurrent, "require_fixed_stride":fixed_stride, "ready":ready})
     );
     if !ready {
         return Err("multipart layouts require review".into());

@@ -64,12 +64,46 @@ func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
 }
 
+// Compare the actual file after parallel WriterAt calls. A byte counter alone
+// cannot detect overlapping writes or holes caused by inferred part offsets.
+func download(ctx context.Context, manager *transfermanager.Client, input *transfermanager.GetObjectInput, expected string, ranges, missing bool) {
+	file := must(os.CreateTemp("", "cutie-download-*"))
+	defer os.Remove(file.Name())
+	defer file.Close()
+	var opts []func(*transfermanager.Options)
+	if ranges {
+		opts = append(opts, func(o *transfermanager.Options) { o.GetObjectType = tmtypes.GetObjectRanges })
+	}
+	out, err := manager.DownloadObject(ctx, &transfermanager.DownloadObjectInput{
+		Bucket: input.Bucket, Key: input.Key, VersionID: input.VersionID, WriterAt: file,
+	}, opts...)
+	if missing && !ranges {
+		var response interface{ HTTPStatusCode() int }
+		require(errors.As(err, &response) && response.HTTPStatusCode() == 501, "expected DownloadObject layout rejection")
+		require(must(file.Stat()).Size() == 0, "legacy download wrote partial output")
+		return
+	}
+	if err != nil {
+		panic(err)
+	}
+	require(aws.ToString(out.VersionID) == aws.ToString(input.VersionID), "wrong file version")
+	must(file.Seek(0, io.SeekStart))
+	digest := sha256.New()
+	size := must(io.Copy(digest, file))
+	require(size == aws.ToInt64(out.ContentLength) && hex.EncodeToString(digest.Sum(nil)) == expected, "DownloadObject file mismatch")
+}
+
 // Historical uploads have no recoverable part boundaries. Explicitly pin the
 // version and compare against a digest recorded independently before migration.
-func legacy(ctx context.Context, client *s3.Client, expected string) {
+func historical(ctx context.Context, client *s3.Client, expected string, missing bool) {
 	manager := transfermanager.New(client)
 	input := &transfermanager.GetObjectInput{
 		Bucket: aws.String("legacy"), Key: aws.String("private-stream"), VersionID: aws.String("null"),
+	}
+	download(ctx, manager, input, expected, false, missing)
+	download(ctx, manager, input, expected, true, missing)
+	if !missing {
+		return
 	}
 	_, err := manager.GetObject(ctx, input)
 	var response interface{ HTTPStatusCode() int }
@@ -98,8 +132,8 @@ func main() {
 		o.BaseEndpoint = aws.String(os.Args[1])
 		o.UsePathStyle = true
 	})
-	if len(os.Args) == 4 {
-		legacy(ctx, client, os.Args[3])
+	if len(os.Args) == 5 {
+		historical(ctx, client, os.Args[3], os.Args[4] == "legacy")
 		return
 	}
 	bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
