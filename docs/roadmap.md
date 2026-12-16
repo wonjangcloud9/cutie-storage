@@ -676,3 +676,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [토큰 내 보호 키 교체](security.md#같은-토큰에서-보호-키-교체)를 추가했다. 봉인과 재포장 시 대상 키 속성을 검사하고 새 암호문을 복호화해 원본과 대조한 뒤에만 새 파일을 만든다. [모의 제공자 시험](../tests/pkcs11_publish.py)에서 잘못된 길이, 전부 0인 값, 다른 키 반환 시 파일 생성을 거부했다.
 - [SoftHSM 2.7.0 시험](../tests/softhsm.py)에서 기존 평문 키 파일을 제거한 뒤 다른 AES-256 키로 재포장했다. SQLCipher 사본은 새 프로필로, 원본은 이전 프로필로 기동했다. 하이브리드 전용 TLS에서 두 번 모두 현재와 이전 본문을 확인했고 법적 보존 버전의 삭제는 403이었다. 동일·누락·중복 레이블, 128비트 키, 추출 가능 키, 틀린 컨텍스트와 변조된 태그는 거부했다. 물리 HSM과 토큰 간 이전은 미검증이다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 같은 토큰 내 키 교체와 복원(2.925)을 완료했다. 실물 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 장비와 권한이 필요하다. 다음 로컬 검증은 Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 도달 팀 수와 확신도는 시장 실측값이 아니다.
+
+## 2026-12-16 · 보안 30차 검증
+
+[AWS Java 비동기 멀티파트 설정](https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/s3-async-client-multipart.html), [CompleteMultipartUpload 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html), [Java SDK 체크섬 이슈 #4465](https://github.com/aws/aws-sdk-java-v2/issues/4465)(2023-09-22), [2.61.1 비동기 파트 정리 구현](https://github.com/aws/aws-sdk-java-v2/blob/2.61.1/services/s3/src/main/java/software/amazon/awssdk/services/s3/internal/multipart/GenericMultipartHelper.java#L118)을 확인했다.
+
+- [Java 비동기 시험](security.md#java-sdk-검증-범위)에서 버킷 한 곳의 writer로 길이 미지정 CRC32 업로드, 오래된 If-Match 거부, SHA256 조건부 갱신을 확인했다. 감사 로그에서 파트 전송 15건, 완료 성공 2건과 412 한 건, 자동 및 명시적 취소 각 한 건, 파트 읽기 10건, 삭제 거부 403 한 건을 대조했다. 모든 요청에서 X25519MLKEM768을 확인했다.
+- 초기 실험에서 412 직후 목록에 실패한 작업이 한 건 남았고 500ms 뒤 재조회 시 사라졌다. 회귀 시험에서는 같은 키의 다른 UploadId가 유지되는지 대조하며 정리 완료를 기다린다. 암호화 사본을 복원해 성공한 두 버전의 SHA256과 미완료 작업 및 삭제 마커 부재를 확인했다.
+- [SDK 직접 호출 목록](s3.md)의 Java 범위가 9개에서 11개로 늘었다. 지난 회차 CI에서 발생한 Maven 429에만 의존성 조회를 한 번 재시도한다. 로컬에서는 캐시를 사용해 오프라인으로 실행했고 모의 429와 일반 오류의 재시도 여부를 구분해 확인했다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 Java 비동기 전송(1.2)을 완료했다. 실제 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 장비와 계정이 필요하다. 다음 로컬 과제는 CopyObject의 원본 읽기 및 대상 쓰기 권한과 보존 정책 적용 4 × 3 × 65% ÷ 4 = 1.95, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 시장 실측값이 아니다.

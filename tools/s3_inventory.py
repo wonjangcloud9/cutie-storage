@@ -15,7 +15,7 @@ covered = [name for name in model.operation_names if xform_name(name) in calls]
 js = Path("tests/js/sdk.test.mjs").read_text()
 js_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", js))
 js_covered = [name for name in model.operation_names if name[0].lower()+name[1:] in js_calls]
-java = Path("tests/java/Hybrid.java").read_text()
+java = "\n".join(p.read_text() for p in Path("tests/java").glob("*.java"))
 java_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", java))
 if "getObjectAsBytes" in java_calls:
     java_calls.add("getObject")

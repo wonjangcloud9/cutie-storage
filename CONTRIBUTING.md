@@ -36,7 +36,9 @@ SDK CI에서 릴리스 빌드 후 별도 단계로 실행합니다. 로컬에서
 .venv/bin/python tests/java_hybrid.py
 ```
 
-처음에는 [테스트 의존성](tests/java/pom.xml)과 Maven 플러그인을 받습니다. 같은 Maven 캐시로 다시 실행할 때는 `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py`로 오프라인 확인이 가능합니다. 테스트 전용 인증서와 신뢰 저장소는 임시 디렉터리에 생성합니다. 서버 배포에는 JDK와 Maven이 필요하지 않습니다.
+[비동기 시험](tests/java/AsyncHybrid.java)은 버전 관리 버킷을 준비하고 암호화 사본을 다시 읽을 때 boto3를 사용하므로 Python의 TLS 런타임도 X25519MLKEM768을 지원해야 합니다. 별도 writer로 전송한 두 버전의 원본 해시와 복원본을 비교합니다.
+
+처음에는 [테스트 의존성](tests/java/pom.xml)과 Maven 플러그인을 받습니다. Maven이 HTTP 429를 반환할 때만 30초 후 의존성 확인을 한 번 재시도합니다. 같은 Maven 캐시로 다시 실행할 때는 `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py`로 오프라인 확인이 가능합니다. 테스트 전용 인증서와 신뢰 저장소는 임시 디렉터리에 생성합니다. 서버 배포에는 JDK와 Maven이 필요하지 않습니다.
 
 ## 멀티파트 장애 복구 검사
 
