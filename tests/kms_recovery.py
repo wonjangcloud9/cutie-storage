@@ -113,7 +113,21 @@ def exercise(root, kms, hybrid):
     manage(old, first, "site-a", "--rewrap", new, second, "--require-key-change")
     assert b64encode(first.read_bytes()).decode() == wrapped[old]
     assert b64encode(second.read_bytes()).decode() == wrapped[new]
+    original_profile = root / "original.json"
+    shutil.copyfile(profile, original_profile)
+    configure(new, second)
+    kms.enabled = {old, new}
+    verify_env = dict(os.environ, CUTIE_DATA=str(copy), CUTIE_SECURITY_FILE=str(profile),
+                      CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
+    result = subprocess.run([release, "--verify-copy", source / "cutie.db", original_profile],
+                            env=verify_env, capture_output=True, timeout=30)
+    assert result.returncode == 0 and result.stdout == b"Logical copy verified\n"
+    assert raw not in result.stderr and b64encode(raw) not in result.stderr
     kms.enabled = {new}
+    scan = subprocess.run([release, "--check-all"], env=verify_env, capture_output=True, timeout=15)
+    assert scan.returncode == 0
+    assert json.loads(scan.stdout) == dict(verified=True, buckets=1, failed_buckets=0,
+                                           pending_uploads=1, verified_bytes=2*len(payload) + 12)
     for key, path, context in [(old, first, "site-a"), (new, second, "wrong"), (new, first, "site-a")]:
         configure(key, path, context)
         env = dict(os.environ, CUTIE_DATA=str(copy), CUTIE_SECURITY_FILE=str(profile),

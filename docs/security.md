@@ -101,6 +101,8 @@ s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
 
 ## 암호화와 감사
 
+SQLCipher는 DB 전체에 적용된다. 객체마다 키를 분리하는 SSE-S3, SSE-KMS와 고객 제공 키 방식인 SSE-C는 지원하지 않는다. 읽기, 복사 원본과 멀티파트를 포함해 서명된 요청에서 `x-amz-server-side-encryption*`과 `x-amz-copy-source-server-side-encryption*` 헤더를 발견하면 불완전한 옵션도 거부한다. 기존에 일부 헤더가 무시되던 요청은 업그레이드 후 실패할 수 있다. 정책상 객체별 암호화가 필수이면 도입을 보류한다. 개발용 HTTP에는 실제 키를 보내지 않는다.
+
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
 - DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `result.delete_count`와 `result.delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `result.delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
@@ -226,18 +228,35 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 
 ## 복원 사본의 본문 검사
 
-서버를 시작하기 전에 **격리한 복원 사본**에서 버킷별로 실행한다. 기존 관리자 환경 변수와 복구용 프로필을 준비한다. 프로필의 인증서, 개인 키, DB 키 또는 키 제공 명령도 읽을 수 있어야 한다. 평문 사본이면 `CUTIE_SECURITY_FILE`을 해제한다.
+서버를 시작하기 전에 **격리한 복원 사본**에서 실행한다. 기존 관리자 환경 변수와 복구용 프로필을 준비한다. 프로필의 인증서, 개인 키, DB 키 또는 키 제공 명령도 읽을 수 있어야 한다. 평문 사본이면 `CUTIE_SECURITY_FILE`을 해제한다.
 
 ```sh
+CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
+  ./cutie-storage --check-all
 CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
   ./cutie-storage --check-bodies archive
 ```
 
+첫 명령은 하나의 스냅샷에서 SQLite 무결성과 외래 키를 확인하고 모든 버킷을 검사한다. `buckets`와 `pending_uploads`를 백업 시 기록한 수와 비교한다. 빈 DB도 무결성 검사를 통과할 수 있다. `verified_bytes`는 현재 본문, 보관 본문과 미완료 파트에서 대조에 성공한 바이트 합계다. `failed_buckets`가 0보다 크면 종료 코드가 0이 아니다. DB를 읽지 못하면 집계 없이 중단될 수 있다. 두 번째 명령으로 버킷 하나의 상세 집계를 확인한다.
+
 - 종료 코드 0과 JSON의 `verified: true`를 함께 확인한다. 키 이름은 출력하지 않는다. `live`는 현재 객체, `history`는 최신 버전을 포함한 모든 보관 본문을 집계한다. 삭제 마커는 제외한다. 두 집계에 최신 본문이 중복될 수 있다. 각각의 `bodies`와 `verified_bytes`를 백업 당시의 별도 기록과 비교한다. 빈 버킷도 검사를 통과할 수 있다.
-- DB를 읽기 전용으로 열고 하나의 스냅샷에서 256 KiB씩 읽어 이 서버의 ETag와 저장된 CRC32·SHA256을 다시 계산한다. 멀티파트는 저장한 경계에 따라 파트 해시를 합성한다. 전체 스캔 동안 쓰기가 계속되면 WAL이 늘어날 수 있다.
+- DB를 읽기 전용으로 열고 하나의 스냅샷에서 256 KiB씩 읽어 이 서버의 ETag와 저장된 CRC32·SHA256을 다시 계산한다. 멀티파트는 저장한 경계에 따라 개별 파트의 CRC32·SHA256을 대조한 뒤 파트 해시를 합성한다. 합성 체크섬에 필요한 파트 체크섬이 빠져도 실패한다. 전체 스캔 동안 쓰기가 계속되면 WAL이 늘어날 수 있다.
 - `mismatched`는 본문과 저장값의 불일치, `missing_layout`은 파트 경계 누락이다. 후자는 이전 형식에서도 발생한다. `projection_errors`는 버전 관리 버킷의 최신 이력과 현재 행 사이의 누락, 길이, ETag, 체크섬 또는 메타데이터 불일치 건수다. 읽기 실패나 잘못된 경계는 JSON 없이 종료될 수 있다. 실패하면 전환을 보류하고 원본과 다른 백업을 보존한다. 이 명령은 복구나 삭제를 수행하지 않는다.
 - `pending.uploads`는 해당 버킷의 미완료 세션 수, `pending.parts`는 저장된 파트 수다. 파트가 없는 세션도 유효하다. `pending.verified_bytes`는 ETag와 저장된 체크섬이 일치한 파트의 바이트 합계다. CRC32 또는 SHA256을 요구한 세션에서 해당 값이 누락되거나 저장값이 다르면 `pending.mismatched`가 증가하고 검사에 실패한다. 복원 전후의 ListMultipartUploads·ListParts 결과를 별도 기록과 비교한다. 아직 업로드하지 않은 파트와 사라진 파트는 저장된 정보만으로 구분할 수 없다.
-- 이 검사는 DB 내부의 일관성을 확인한다. 본문과 검증값이 함께 교체되거나 객체와 이력이 함께 사라지면 탐지하지 못할 수 있다. 미완료 업로드의 소유권, 완료 객체의 개별 파트 응답용 체크섬, 태그, 법적 보존과 권한은 별도 확인한다. 독립된 백업 목록 및 SHA256과 대조하고 복원 사본에서 S3 조회와 보존 동작을 확인한다.
+- 이 검사는 DB 내부의 일관성을 확인한다. 본문과 검증값이 함께 교체되거나 객체와 이력이 함께 사라지면 탐지하지 못할 수 있다. 미완료 업로드의 소유권, 태그, 법적 보존과 권한은 별도 확인한다. 독립된 백업 목록 및 SHA256과 대조하고 복원 사본에서 S3 조회와 보존 동작을 확인한다.
+
+## 원본과 복원 사본 대조
+
+서버를 정지하고 같은 백업 시점의 신뢰할 수 있는 원본과 복원 사본을 준비한다. 새 바이너리를 기동하면 스키마 변경이나 예약된 정리가 실행될 수 있으므로 먼저 대조한다. 원본 DB가 평문이면 마지막 프로필 인자를 생략한다. 대상 DB가 평문이면 환경에서 `CUTIE_SECURITY_FILE`을 해제한다.
+
+```sh
+CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
+  ./cutie-storage --verify-copy /backup/cutie.db /secure/old-profile.json
+```
+
+- 종료 코드 0과 `Logical copy verified`를 함께 확인한다. 두 파일을 각각 읽기 전용으로 열고 DB 무결성, 외래 키, 테이블·인덱스·트리거 정의, 시퀀스와 기본 키 순서의 모든 일반 테이블 행을 대조한다. 암호화에 따라 달라지는 파일 바이트와 내부 rowid는 비교하지 않는다. Unix에서는 같은 파일의 하드 링크끼리 비교할 수 없다.
+- 객체·버전·미완료 파트의 본문은 양쪽에서 256 KiB씩 읽어 비교한다. 버킷 설정, 권한 정책, 법적 보존, 태그, 삭제 마커와 업로드 소유권도 포함한다. 키 제공자를 사용하면 양쪽 프로필에서 각각 호출한다. 읽기 전용 연결도 SQLite WAL 조정 파일을 생성할 수 있다. 필요한 경우 격리한 작업용 사본에서 실행한다.
+- 두 DB를 모두 순회하는 동안 서비스 쓰기를 재개하지 않는다. 점검은 서버 프로필, 외부 감사 저널, 키 복구 자료, 독립 매체의 상태를 보증하지 않는다. 원본이 이미 손상됐다면 사본도 동일할 수 있으므로 `--check-all`과 별도로 보관한 해시도 확인한다. 버전이 다르거나 사용자 정의 테이블이 추가된 DB는 비교가 실패할 수 있다.
 
 ## 콜드 백업, 전환과 DB 키 교체
 
@@ -253,7 +272,7 @@ CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
 ./cutie-storage --encrypt-copy /backup/encrypted/cutie.db /secure/old-profile.json
 ```
 
-원본을 읽기 전용으로 열고 사본의 객체 수, 무결성과 외래 키를 검사한다. 기존 대상은 덮어쓰지 않는다. 검증한 파일을 동기화한 뒤 최종 이름을 하드 링크로 만든다. Unix에서는 최종 이름 생성 후와 임시 이름 삭제 후에 대상 디렉터리를 각각 동기화한다. 디렉터리 동기화를 지원하지 않는 Unix 파일시스템에서는 오류로 종료할 수 있다.
+암호화 변환과 DB 키 교체는 최종 이름을 만들기 전에 [원본과 사본 대조](#원본과-복원-사본-대조)를 자동 실행한다. Unix에서 대상 파일을 소유자만 읽고 쓸 수 있도록 생성한다. 기존 대상은 덮어쓰지 않는다. 검증한 파일을 동기화한 뒤 최종 이름을 하드 링크로 만든다. Unix에서는 최종 이름 생성 후와 임시 이름 삭제 후에 대상 디렉터리를 각각 동기화한다. 디렉터리 동기화를 지원하지 않는 Unix 파일시스템에서는 오류로 종료할 수 있다.
 
 종료 코드 0과 `Encrypted copy verified`가 모두 확인되기 전에는 전환하지 않는다. 실패 시 `cutie.encrypting`만 있거나 `cutie.db`와 함께 있거나 최종 이름만 남을 수도 있다. 임시 이름이 남으면 서버가 기동을 거부한다. 남은 파일을 임의로 삭제하거나 이름을 바꾸지 않는다. 대상 디렉터리를 격리하고 원본을 보존한 채 디스크 오류와 여유 공간을 확인한 후 새 경로에 다시 복사한다. [본문 검사](#복원-사본의-본문-검사)와 S3 복원 시험을 마치고 전환한다. 이전 백업에는 이전 키가 필요하다.
 

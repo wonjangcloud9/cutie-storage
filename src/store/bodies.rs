@@ -42,7 +42,7 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
                 stats.missing_layout += 1;
                 continue;
             }
-            match download::copy_sizes(db, name, &key, history.then_some(id), size, count) {
+            match download::copy_parts(db, name, &key, history.then_some(id), size, count) {
                 Ok(parts) => Some(parts),
                 Err(e) if e.code().as_str() == "NotImplemented" => {
                     stats.missing_layout += 1;
@@ -53,7 +53,21 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
         } else {
             None
         };
-        let (full, composite) = copy::transfer(db, table, id, None, size, sizes.as_deref())?;
+        let (full, composite) = match copy::transfer(
+            db,
+            table,
+            id,
+            None,
+            size,
+            sizes.as_deref(),
+            (crc.is_some(), sha.is_some()),
+        ) {
+            Err(e) if e.code().as_str() == "BadDigest" => {
+                stats.mismatched += 1;
+                continue;
+            }
+            other => other?,
+        };
         let checked = composite.unwrap_or(full);
         if etag != checked.etag
             || crc.is_some_and(|c| c != checked.crc)
@@ -99,7 +113,15 @@ fn staged(db: &Connection, name: &str) -> Result<Staged, Box<dyn std::error::Err
         let crc: Option<String> = row.get(3)?;
         let sha: Option<String> = row.get(4)?;
         let algorithm: Option<String> = row.get(5)?;
-        let (actual, _) = copy::transfer(db, "upload_parts", row.get(0)?, None, size, None)?;
+        let (actual, _) = copy::transfer(
+            db,
+            "upload_parts",
+            row.get(0)?,
+            None,
+            size,
+            None,
+            (false, false),
+        )?;
         let required = match algorithm.as_deref() {
             None => true,
             Some("CRC32") => crc.is_some(),
@@ -135,21 +157,23 @@ fn projection_errors(db: &Connection, name: &str) -> rusqlite::Result<i64> {
       [name],|r|r.get(0))
 }
 
-pub(crate) fn report(
-    path: &std::path::Path,
-    key: Option<&crate::security::DbKey>,
-    name: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    crate::security::unlock(&db, key)?;
-    db.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED")?;
-    bucket(&db, name)?;
-    let live = scan(&db, name, false)?;
-    let history = scan(&db, name, true)?;
-    let pending = staged(&db, name)?;
-    let versioned = versions::enabled(&db, name)?;
+#[derive(serde::Serialize)]
+struct Report {
+    verified: bool,
+    versioned: bool,
+    live: Scan,
+    history: Scan,
+    pending: Staged,
+    projection_errors: i64,
+}
+
+fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Error>> {
+    let live = scan(db, name, false)?;
+    let history = scan(db, name, true)?;
+    let pending = staged(db, name)?;
+    let versioned = versions::enabled(db, name)?;
     let projection_errors = if versioned {
-        projection_errors(&db, name)?
+        projection_errors(db, name)?
     } else {
         0
     };
@@ -159,9 +183,68 @@ pub(crate) fn report(
         && [&live, &history]
             .iter()
             .all(|s| s.mismatched == 0 && s.missing_layout == 0);
+    Ok(Report {
+        verified,
+        versioned,
+        live,
+        history,
+        pending,
+        projection_errors,
+    })
+}
+
+fn snapshot(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::security::unlock(&db, key)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED")?;
+    Ok(db)
+}
+
+pub(crate) fn report(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = snapshot(path, key)?;
+    bucket(&db, name)?;
+    let result = inspect(&db, name)?;
+    println!("{}", serde_json::to_string(&result)?);
+    if !result.verified {
+        return Err("body verification incomplete or inconsistent".into());
+    }
+    Ok(())
+}
+
+// Scan the whole snapshot without putting private bucket names in operator logs.
+pub(crate) fn all(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = snapshot(path, key)?;
+    let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if ok != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err("database failed integrity check".into());
+    }
+    let mut list = db.prepare("SELECT name FROM buckets")?;
+    let mut rows = list.query([])?;
+    let (mut buckets, mut failed, mut verified_bytes, mut uploads) = (0u64, 0u64, 0u64, 0i64);
+    while let Some(row) = rows.next()? {
+        let report = inspect(&db, &row.get::<_, String>(0)?)?;
+        buckets += 1;
+        failed += u64::from(!report.verified);
+        verified_bytes += report.live.verified_bytes
+            + report.history.verified_bytes
+            + report.pending.verified_bytes;
+        uploads += report.pending.uploads;
+    }
+    let verified = failed == 0;
     println!(
         "{}",
-        serde_json::json!({"verified":verified,"versioned":versioned,"live":live,"history":history,"pending":pending,"projection_errors":projection_errors})
+        serde_json::json!({"verified":verified,"buckets":buckets,"failed_buckets":failed,
+        "verified_bytes":verified_bytes,"pending_uploads":uploads})
     );
     if !verified {
         return Err("body verification incomplete or inconsistent".into());

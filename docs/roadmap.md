@@ -810,3 +810,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [DuckDB httpfs](https://duckdb.org/docs/stable/core_extensions/httpfs/s3api.html)와 [PyIceberg 설정](https://py.iceberg.apache.org/configuration/)을 참고해 [암호화 사본 복원 시험](adoption.md#duckdb와-pyiceberg)을 진행했다. 두 도구 모두 인증서 확인과 하이브리드 전용 연결에서 실행했다.
 - PyIceberg 0.12.0의 이전 상태를 가진 테이블에서 행을 추가하자 클라이언트가 충돌을 감지하고 재시도했다. writer로는 재시도 후 매니페스트 정리가 거부됐다. 전용 object_manager 역할을 추가하고 일괄 삭제 오류 수가 0인지 확인했다. 기존 writer와 backup의 권한은 유지했다. 버전 지정이 섞인 요청과 보호 버킷은 전체 거부하고 키별 정책 위반은 항목 단위로 거부했다.
 - 분기 평가팀 10곳을 가정한 RICE에서 데이터레이크 도구와 복구 시험은 3 × 3 × 70% ÷ 1.5 = 4.2로 추정했다. 실제 분산 처리와 장기 부하 시험은 남아 있다. 712932b의 300 MiB 암호화 시험은 한 번의 실행에서 완료 단계 8.811초와 복원 해시 일치를 확인했다. 장시간 응답 지연이 해소됐다고 판단하기에는 표본이 부족하다.
+
+## 2026-12-16 · 45차 키 교체, 보존 상태와 파트 검증
+
+- [SQLCipher 내보내기](https://www.zetetic.net/sqlcipher/sqlcipher-api/), [SQLCipher #609](https://github.com/sqlcipher/sqlcipher/issues/609)(2026-08-18, 인용한 대상 스키마 이름에서 일부만 전환된 사례), [SQLite BLOB 읽기](https://www.sqlite.org/c3ref/blob_open.html)를 확인했다. 해당 이슈와 다른 고정 스키마 이름을 사용한다. 기존 검사는 원본과 사본 사이에서 현재 객체 수만 직접 비교했다. 같은 수의 객체가 있어도 과거 버전의 법적 보존이나 버킷 정책은 달라질 수 있어 키 교체 전수 대조를 먼저 진행했다.
+- [AWS 합성 체크섬](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)과 [GetObjectAttributes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributes.html)를 참고했다. 이전에는 본문을 다시 읽어 합성값이 맞아도 개별 파트 응답용 체크섬의 변조를 놓칠 수 있었다. 복원 검사와 전체 원본 복사에서 개별 CRC32·SHA256도 대조한다. 부분 범위 복사로 전체 객체를 검증하지는 않는다.
+- [AWS SSE-S3의 객체별 키](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingServerSideEncryption.html)와 [Go SDK #3490](https://github.com/aws/aws-sdk-go-v2/issues/3490)(2026-07-22, 전송 관리자에서 SSE-C 옵션 누락)을 확인했다. DB 암호화와 객체별 키의 차이를 문서화하고, 불완전한 SSE 옵션을 포함한 요청의 거부와 기존 데이터 보존을 [별도 시험](../tests/rotation_integrity.py)했다. 클라이언트가 아예 전송하지 않은 옵션은 감지할 수 없다. 암호화 API는 성공 집계에 추가하지 않았다.
+- 로컬 임시 데이터에서 510343b로 생성한 저장소를 새 바이너리로 열어 암호화와 재키잉을 수행했다. [대조 시험](../tests/rotation_integrity.py)에서 불일치 사본 11개와 검증 불가한 테이블의 최종 파일 생성을 거부했다. [루프백 KMS](../tests/kms_recovery.py)에서는 이전 키와 새 키로 각각 열어 대조한 뒤 이전 키를 비활성화한 상태에서 사본 전체를 검사했다. 실물 장비와 외부 KMS 계정은 검증하지 않았다.
+- [300 MiB 시험](../tests/attachment_restore.py) 한 번에서 멀티파트 완료 8.219초, 정지한 SQLCipher 원본과 사본 대조 2.05초, 전체 본문 검사 2.79초를 기록했다. [네트워크를 끈 Linux ARM64 컨테이너](../tests/offline.py)의 1 MiB 복원은 대조·전체 검사·기동·읽기를 포함해 2.44초였다. 실서비스 복구 시간이나 지연 상한으로 일반화하지 않는다.
+- 분기 평가팀 10곳을 가정한 RICE에서 키 교체 시 보존 상태와 사본 검증은 7 × 3 × 85% ÷ 2 = 8.925, 암호화 요청 오인 방지는 5 × 3 × 80% ÷ 1 = 12로 추정했다. 다음은 대용량 완료 지연 3.5, 실제 객체별 키와 복구 설계 2.7, 독립 서버 복원과 복제 2.1이다. 현장 수요와 확신도는 실측하지 않았다.

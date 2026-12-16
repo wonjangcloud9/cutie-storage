@@ -170,6 +170,12 @@ with tempfile.TemporaryDirectory() as folder:
         assert check.digest() == full.digest()
         s3.put_object(**dst, Body=b"retain")
     with sqlite3.connect(root / "cutie.db") as db:
+        db.execute("UPDATE history_parts SET sha256='incorrect' WHERE number=2")
+    with start(root) as (s3, _, _):
+        reject(400, s3.copy_object, **dst, CopySource=src)
+        assert s3.get_object(**dst)["Body"].read() == b"retain"
+    with sqlite3.connect(root / "cutie.db") as db:
+        db.execute("UPDATE history_parts SET sha256=? WHERE number=2", (parts[1]["ChecksumSHA256"],))
         db.execute("UPDATE history SET data=zeroblob(length(data)) WHERE bucket='source'")
     with start(root) as (s3, _, _):
         reject(400, s3.copy_object, **dst, CopySource=src)

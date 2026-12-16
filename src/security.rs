@@ -1,3 +1,4 @@
+mod compare;
 use s3s::{
     S3Request, S3Result,
     access::{S3Access, S3AccessContext},
@@ -219,7 +220,16 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
     Ok(())
 }
 
-fn check_tag_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
+fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
+    // Whole-database encryption cannot honor per-object SSE or customer keys.
+    // Reject even partial headers, including requests whose DTO omits them.
+    if headers.keys().any(|h| {
+        let name = h.as_str();
+        name.starts_with("x-amz-server-side-encryption")
+            || name.starts_with("x-amz-copy-source-server-side-encryption")
+    }) {
+        return Err(s3_error!(NotImplemented));
+    }
     for (header, allowed) in [
         (
             "x-amz-tagging",
@@ -242,7 +252,7 @@ impl S3Access for DevelopmentAccess {
         if cx.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
-        check_tag_headers(cx.headers(), cx.s3_op().name())?;
+        check_storage_headers(cx.headers(), cx.s3_op().name())?;
         check_owner(cx.headers(), None)
     }
 }
@@ -303,7 +313,7 @@ impl S3Access for Policy {
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
-        check_tag_headers(cx.headers(), op)?;
+        check_storage_headers(cx.headers(), op)?;
         if bucket.is_some_and(|b| self.protected.contains(b))
             && matches!(
                 op,
@@ -517,6 +527,29 @@ pub(crate) fn publish_copy(
     Ok(())
 }
 
+pub fn verify_copy(
+    source: &std::path::Path,
+    source_key: Option<&DbKey>,
+    dest: &std::path::Path,
+    key: Option<&DbKey>,
+) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = source.metadata()?;
+        let b = dest.metadata()?;
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            return Err("expected independent database files".into());
+        }
+    }
+    if source.canonicalize()? == dest.canonicalize()? {
+        return Err("expected two different database paths".into());
+    }
+    compare::verify(source, source_key, dest, key)?;
+    println!("Logical copy verified");
+    Ok(())
+}
+
 pub fn encrypt_copy(
     source: &std::path::Path,
     source_key: Option<DbKey>,
@@ -533,7 +566,14 @@ pub fn encrypt_copy(
         return Err("destination already exists".into());
     }
     let staging = dest.with_extension("encrypting");
-    fs::File::create_new(&staging)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&staging)?;
     {
         let copy = Connection::open_with_flags(
             &staging,
@@ -545,22 +585,9 @@ pub fn encrypt_copy(
             "ATTACH DATABASE ?1 AS original KEY ?2",
             params![uri, previous],
         )?;
-        let count: i64 =
-            copy.query_row("SELECT count(*) FROM original.objects", [], |r| r.get(0))?;
         copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
-        let copied: i64 = copy.query_row("SELECT count(*) FROM main.objects", [], |r| r.get(0))?;
-        if count != copied {
-            return Err("object count mismatch".into());
-        }
     }
-    {
-        let copy = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        unlock(&copy, Some(&key))?;
-        let ok: String = copy.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        if ok != "ok" || copy.prepare("PRAGMA foreign_key_check")?.exists([])? {
-            return Err("encrypted copy failed integrity check".into());
-        }
-    }
+    compare::verify(&path, source_key.as_ref(), &staging, Some(&key))?;
     publish_copy(&staging, dest)?;
     println!("Encrypted copy verified");
     Ok(())

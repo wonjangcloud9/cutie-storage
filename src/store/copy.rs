@@ -89,12 +89,17 @@ impl Source {
             let mut hashes = Hashes::default();
             let full = if let Some((_, count)) = self.tag.split_once('-') {
                 let seq = self.version.as_ref().map(|v| v.seq);
-                let sizes = download::copy_sizes(db, bucket, key, seq, self.size, count)?;
+                let sizes = download::copy_parts(db, bucket, key, seq, self.size, count)?;
                 let mut offset = 0;
-                for len in sizes {
+                for expected in sizes {
+                    let len = expected.size;
                     let mut part = Hashes::default();
                     part.update(&data[offset..offset + len]);
-                    hashes.include_part(part);
+                    hashes.include_part(
+                        part,
+                        &expected,
+                        (self.crc.is_some(), self.sha.is_some()),
+                    )?;
                     offset += len;
                 }
                 hashes.finish(&format!("-{count}"))
@@ -231,7 +236,7 @@ pub(super) fn execute(
     };
     let sizes = tag
         .split_once('-')
-        .map(|(_, count)| download::copy_sizes(&tx, &source, &key, seq, size, count))
+        .map(|(_, count)| download::copy_parts(&tx, &source, &key, seq, size, count))
         .transpose()?;
     let table = if seq.is_some() { "history" } else { "objects" };
     let (full, composite) = transfer(
@@ -241,6 +246,7 @@ pub(super) fn execute(
         (!in_place).then_some(dest),
         size,
         sizes.as_deref(),
+        (crc.is_some(), sha.is_some()),
     )?;
     let checked = composite.as_ref().unwrap_or(&full);
     if checked.etag != tag
@@ -323,10 +329,31 @@ impl Hashes {
         self.sha.update(data);
     }
 
-    fn include_part(&mut self, part: Self) {
+    fn include_part(
+        &mut self,
+        part: Self,
+        expected: &download::StoredPart,
+        required: (bool, bool),
+    ) -> S3Result<()> {
+        let crc = part.crc.finalize().to_be_bytes();
+        let sha = part.sha.finalize();
+        if (required.0 && expected.crc.is_none())
+            || (required.1 && expected.sha.is_none())
+            || expected
+                .crc
+                .as_ref()
+                .is_some_and(|v| *v != STANDARD.encode(crc))
+            || expected
+                .sha
+                .as_ref()
+                .is_some_and(|v| *v != STANDARD.encode(sha))
+        {
+            return Err(s3_error!(BadDigest));
+        }
         self.md5.update(part.md5.finalize());
-        self.crc.update(&part.crc.finalize().to_be_bytes());
-        self.sha.update(part.sha.finalize());
+        self.crc.update(&crc);
+        self.sha.update(sha);
+        Ok(())
     }
 
     fn finish(self, suffix: &str) -> Digests {
@@ -345,7 +372,8 @@ pub(super) fn transfer(
     row: i64,
     destination: Option<i64>,
     size: usize,
-    sizes: Option<&[usize]>,
+    sizes: Option<&[download::StoredPart]>,
+    required: (bool, bool),
 ) -> S3Result<(Digests, Option<Digests>)> {
     let input = db
         .blob_open("main", table, "data", row, true)
@@ -358,8 +386,13 @@ pub(super) fn transfer(
     let mut composite = Hashes::default();
     let mut buffer = vec![0; 256 * 1024];
     let mut offset = 0;
-    for length in sizes.unwrap_or(&[size]) {
-        let end = offset + length;
+    let single = [download::StoredPart {
+        size,
+        crc: None,
+        sha: None,
+    }];
+    for expected in sizes.unwrap_or(&single) {
+        let end = offset + expected.size;
         let mut part = Hashes::default();
         while offset < end {
             let len = buffer.len().min(end - offset);
@@ -379,7 +412,7 @@ pub(super) fn transfer(
             }
         }
         if sizes.is_some() {
-            composite.include_part(part);
+            composite.include_part(part, expected, required)?;
         }
     }
     if let Some(out) = output {

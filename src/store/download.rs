@@ -81,17 +81,23 @@ enum Layout {
 enum Lookup<'a> {
     Inspect,
     Part(i32),
-    Copy(&'a mut Vec<usize>),
+    Copy(&'a mut Vec<StoredPart>),
 }
 
-pub(super) fn copy_sizes(
+pub(super) struct StoredPart {
+    pub size: usize,
+    pub crc: Option<String>,
+    pub sha: Option<String>,
+}
+
+pub(super) fn copy_parts(
     db: &Connection,
     bucket: &str,
     key: &str,
     seq: Option<i64>,
     total: usize,
     count: &str,
-) -> S3Result<Vec<usize>> {
+) -> S3Result<Vec<StoredPart>> {
     let mut sizes = Vec::new();
     match layout(
         db,
@@ -152,7 +158,11 @@ fn layout(
             variable_nonfinal |= *first_size.get_or_insert(len) != len;
         }
         if let Lookup::Copy(sizes) = &mut lookup {
-            sizes.push(len as usize);
+            sizes.push(StoredPart {
+                size: len as usize,
+                crc: row.get(3).map_err(internal)?,
+                sha: row.get(4).map_err(internal)?,
+            });
         }
         if matches!(lookup, Lookup::Part(number) if index == number) {
             selected = Some(Part {

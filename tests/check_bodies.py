@@ -97,6 +97,8 @@ if __name__ == "__main__":
             ("UPDATE history SET sha256='bad' WHERE sha256 IS NOT NULL", "history"),
             ("UPDATE objects SET data=zeroblob(4) WHERE key='live'", "live"),
             ("UPDATE object_checksums SET crc32='bad'", "live"),
+            ("UPDATE history_parts SET sha256='incorrect' WHERE number=1", "history"),
+            ("UPDATE history_parts SET sha256=NULL WHERE number=2", "history"),
             ("DELETE FROM history_parts", "missing_layout"),
             ("DELETE FROM objects WHERE key='live'", "projection_errors"),
             ("UPDATE objects SET mime='stale'", "projection_errors"),
@@ -118,4 +120,4 @@ if __name__ == "__main__":
                 assert report["history"][field] == 1
             else:
                 assert report[field]["mismatched"] == 1
-        print("Body verification passed encrypted copy and rejected eight inconsistent restore fixtures")
+        print("Body verification passed encrypted copy and rejected ten inconsistent restore fixtures")

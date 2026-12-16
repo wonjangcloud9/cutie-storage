@@ -80,7 +80,7 @@ pub(super) fn read(
     if wants("ObjectParts")
         && let Some((_, n)) = etag.split_once('-')
     {
-        let count = download::copy_sizes(db, b, k, seq, size as usize, n)?.len() as i32;
+        let count = download::copy_parts(db, b, k, seq, size as usize, n)?.len() as i32;
         let sql = if seq.is_some() {
             "SELECT number,size,crc32,sha256 FROM history_parts WHERE seq=?3 AND number>?4 ORDER BY number LIMIT ?5"
         } else {

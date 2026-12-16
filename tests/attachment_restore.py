@@ -3,14 +3,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
+import subprocess
 import tempfile
 import time
 
 from botocore.exceptions import ReadTimeoutError
 
 from check_bodies import check
-from local_store import test_certificate
+from local_store import binary, test_certificate
 from recovery import server
 
 
@@ -51,6 +53,17 @@ with tempfile.TemporaryDirectory() as folder:
         version = head["VersionId"]
         s3.put_object(**obj, Body=b"replacement")
     shutil.copytree(root / "db", root / "restore")
+    env = dict(os.environ, CUTIE_DATA=str(root / "restore"), CUTIE_SECURITY_FILE=str(root / "profile.json"),
+               CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32))
+    started = time.monotonic()
+    compared = subprocess.check_output([binary, "--verify-copy", root / "db" / "cutie.db", root / "profile.json"],
+                                       env=env, timeout=180)
+    assert compared == b"Logical copy verified\n"
+    elapsed = time.monotonic() - started
+    summary = json.loads(subprocess.check_output([binary, "--check-all"], env=env, timeout=180))
+    assert summary == dict(verified=True, buckets=1, failed_buckets=0, pending_uploads=0,
+                           verified_bytes=300 * 1024**2 + 2 * len(b"replacement"))
+    print(f"Logical comparison {elapsed:.2f}s, full body scan {time.monotonic() - started - elapsed:.2f}s")
     report = check(root / "restore", obj["Bucket"], profile=root / "profile.json")
     assert report["history"]["verified_bytes"] == 300 * 1024 * 1024 + len(b"replacement")
     assert report["live"]["verified_bytes"] == len(b"replacement")

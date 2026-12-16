@@ -2,6 +2,7 @@
 import argparse
 import base64
 import hashlib
+import json
 import os
 import secrets
 import subprocess
@@ -95,6 +96,19 @@ def run(image):
         t = time.monotonic()
         docker("run", "--rm", "-i", *flags, "-v", f"{restored}:/data",
                "--entrypoint", "tar", image_id, "-C", "/data", "-xf", "-", data=backup)
+        # Both disposable volumes are stopped. Read-only SQLite connections can
+        # still need to create WAL coordination files beside the databases.
+        verify_flags = ["run", "--rm", *flags, "-v", f"{restored}:/data",
+                        "-e", "CUTIE_ACCESS_KEY", "-e", "CUTIE_SECRET_KEY"]
+        comparison = docker(*verify_flags, "-v", f"{source}:/source", image_id,
+                            "--verify-copy", "/source/cutie.db", env=env)
+        if comparison.strip() != b"Logical copy verified":
+            raise RuntimeError("Restored volume differs from source")
+        report = json.loads(docker(*verify_flags, image_id, "--check-all", env=env))
+        if report != dict(verified=True, buckets=1, failed_buckets=0,
+                          verified_bytes=len(payload), pending_uploads=0):
+            raise RuntimeError("Restored body verification failed")
+        print("Offline comparison and full volume body scan passed")
         verify(start(restored))
         print(f"Restore + health + read: {time.monotonic()-t:.2f}s")
         print(f"Restart and restore passed: SHA256 {digest}")
