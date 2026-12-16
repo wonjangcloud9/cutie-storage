@@ -238,16 +238,19 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
 요청을 기록한 뒤 수집기를 교체하면 응답이 다음 저널에 기록될 수 있다. 같은 서버에서 각각 새로 시작한 수신 확인 저널을 오래된 순서대로 검사한다. 수집을 중지한 원본이나 변경되지 않는 사본을 사용한다. 실행 중인 파일을 복사한 뒤 잘라내거나 하나의 HMAC 체인을 임의로 나누면 안 된다.
 
 1. 교체 때마다 마지막으로 동기화한 순번과 인증값을 외부 기록과 대조한다. 저널마다 사용한 32바이트 키를 분리 보관한다.
-2. 아래 예시의 검증값을 실제 마지막 검증값으로 바꾸고 절대 경로를 사용한다. 목록은 1 MiB 이하의 UTF-8 JSON 배열이다. 목록, 저널, 키는 소유자만 접근 가능한 일반 파일로 준비한다. 키 내용은 목록에 넣지 않는다.
+2. 외부에 보관한 각 파일의 마지막 검증값(`순번:64자리인증값`)을 `DAY1_TIP`, `DAY2_TIP`에 넣는다. 저널과 키는 소유자만 접근 가능한 일반 파일로 준비하고 절대 경로를 사용한다. 보관 담당자만 쓸 수 있는 디렉터리에서 새로운 파일명으로 목록을 생성한다.
 
-```json
-[
-  {"journal":"/archive/day1.log","key_file":"/keys/day1.key","checkpoint":"42:<마지막 인증값 64자리>"},
-  {"journal":"/archive/day2.log","key_file":"/keys/day2.key","checkpoint":"53:<마지막 인증값 64자리>"}
-]
+```sh
+python3 tools/audit_log.py --create-manifest /archive/manifest.json \
+  --segment /archive/day1.log /keys/day1.key "$DAY1_TIP" \
+  --segment /archive/day2.log /keys/day2.key "$DAY2_TIP"
 ```
 
-3. 보관 담당자가 교체 기록과 전체 목록을 대조하고 `sha256sum /archive/manifest.json`의 첫 필드를 독립된 신뢰 경로로 보관한다. 검사 시 그 값을 `TRUSTED_SHA256`에 넣는다. 검사 직전에 검사 대상에서 다시 계산해 넣으면 목록 교체를 탐지할 수 없다.
+각 `--segment`의 전체 HMAC 체인과 마지막 검증값을 확인한다. 생성되는 1 MiB 이하의 UTF-8 JSON 배열에 저널 경로(`journal`), 키 경로(`key_file`), 외부 검증값(`checkpoint`)을 입력 순서대로 기록한다. 키 내용은 저장하지 않는다. 운영체제의 명령줄 길이 제한도 적용된다.
+
+도구는 같은 디렉터리의 임시 파일을 동기화하고 하드 링크로 완성된 목록을 만든 뒤 디렉터리를 동기화한다. 기존 파일과 심볼릭 링크는 덮어쓰지 않는다. 하드 링크와 디렉터리 동기화를 지원하는 파일시스템에서 실행한다. 생성 도중 중단되면 파일이 남을 수 있다. 성공 출력과 종료 코드 0을 모두 확인하지 못했다면 해당 파일을 신뢰하지 말고 원인을 확인한 뒤 새 이름으로 다시 생성한다.
+
+3. 생성 결과의 파일 수(`journals`), 기록 수(`records`), 파일 순서를 교체 기록과 대조한다. 누락된 파일과 순서 오류는 입력만으로 판별할 수 없다. 출력의 `manifest_sha256`을 독립된 신뢰 경로로 보관한다. 나중에 검사할 때 그 값을 `TRUSTED_SHA256`에 넣는다. 검사 직전에 검사 대상에서 다시 계산해 넣으면 목록 교체를 탐지할 수 없다. 요청과 응답의 일치 여부는 아래 대조 단계에서 확인한다.
 
 ```sh
 python3 tools/audit_log.py --reconcile --manifest /archive/manifest.json \

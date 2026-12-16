@@ -19,6 +19,7 @@ import tempfile
 
 LIMIT = 65536
 MAX_STREAMS = 16
+MANIFEST_LIMIT = 1024 * 1024
 GENESIS = bytes(32)
 
 
@@ -313,11 +314,15 @@ def read_key(path):
 def verify_manifest(path, expected, pairs):
     # Authenticate the operator's ordered inventory before opening any listed path.
     with private_file(path) as stream:
-        data = stream.read(1024 * 1024 + 1)
-    if (len(data) > 1024 * 1024 or not re.fullmatch(r"[0-9a-f]{64}", expected)
+        data = stream.read(MANIFEST_LIMIT + 1)
+    if (len(data) > MANIFEST_LIMIT or not re.fullmatch(r"[0-9a-f]{64}", expected)
             or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), expected)):
         raise ValueError("oversized manifest or untrusted manifest digest")
     entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    return verify_entries(entries, expected, pairs)
+
+
+def verify_entries(entries, expected, pairs=None):
     if not isinstance(entries, list) or not entries:
         raise ValueError("expected a nonempty journal list")
     seen = set()
@@ -338,6 +343,28 @@ def verify_manifest(path, expected, pairs):
             raise ValueError(f"final checkpoint mismatch at entry {number}")
         total += count
     return dict(manifest_sha256=expected, journals=len(entries), records=total)
+
+
+def create_manifest(path, segments):
+    entries = [dict(journal=journal, key_file=key, checkpoint=tip)
+               for journal, key, tip in segments]
+    data = (json.dumps(entries, indent=2) + "\n").encode()
+    if len(data) > MANIFEST_LIMIT:
+        raise ValueError("manifest exceeds 1 MiB")
+    # Never derive trusted checkpoints from the files being inventoried.
+    summary = verify_entries(entries, hashlib.sha256(data).hexdigest())
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Publish the complete file once, without replacing an existing name.
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cutie-manifest-") as temp:
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.link(temp.name, path)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    print(json.dumps(summary))
 
 
 def reconcile(args):
@@ -373,6 +400,9 @@ def reconcile(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("journal", type=Path, nargs="?")
+    parser.add_argument("--create-manifest", type=Path, help="write a new inventory of closed journals")
+    parser.add_argument("--segment", nargs=3, action="append", metavar=("JOURNAL", "KEY_FILE", "CHECKPOINT"),
+                        help="repeat in collection order with independently saved final checkpoints")
     parser.add_argument("--manifest", type=Path, help="ordered list of closed journals for reconciliation")
     parser.add_argument("--manifest-sha256", help="trusted SHA-256 of the exact manifest bytes")
     parser.add_argument("--key-file", type=Path)
@@ -385,6 +415,15 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="parent directory for a private reconciliation index")
     parser.add_argument("--max-index-mib", type=int, help="limit the SQLite comparison index in MiB")
     args = parser.parse_args()
+    os.umask(0o077)
+    if args.create_manifest or args.segment:
+        if not args.create_manifest or not args.segment:
+            parser.error("--create-manifest and --segment must be used together")
+        if (args.journal or args.key_file or args.anchor is not None or args.socket or args.ack
+                or args.manifest or args.manifest_sha256 is not None or args.reconcile
+                or args.server_log or args.work_dir or args.max_index_mib is not None):
+            parser.error("manifest creation cannot be combined with collection or reconciliation")
+        return create_manifest(args.create_manifest, args.segment)
     if args.manifest:
         if not args.reconcile or not args.manifest_sha256 or args.journal or args.key_file or args.anchor is not None:
             parser.error("--manifest requires --manifest-sha256 and --reconcile without single journal arguments")
@@ -400,7 +439,6 @@ def main():
         parser.error("--ack requires --socket")
     if args.reconcile and args.socket:
         parser.error("--reconcile requires a stopped journal or copy")
-    os.umask(0o077)
     if args.reconcile:
         return reconcile(args)
     key = read_key(args.key_file)

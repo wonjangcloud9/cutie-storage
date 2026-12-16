@@ -93,3 +93,42 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     log.chmod(0o600)
     assert check(entries, trusted=digest, success=True)["matched"] == 2
     print("Rotated audit journals, key change, cross-file pairs, replay and sealed tips passed")
+
+    def command(destination, segments):
+        args = [*tool, "--create-manifest", destination]
+        for item in segments:
+            args.extend(["--segment", item["journal"], item["key_file"], item["checkpoint"]])
+        return args
+
+    target = root / "sealed.json"
+    for bad in ([first, dict(last, checkpoint=prefix)],
+                [first, dict(last, key_file=first["key_file"])],
+                [first, first], [first, dict(last, journal="relative")]):
+        failed = subprocess.run(command(target, bad), capture_output=True, timeout=10)
+        assert failed.returncode == 1 and not failed.stdout and not target.exists()
+    for extra in (["--socket", root / "unused"], ["--reconcile"], ["--anchor", prefix]):
+        invalid = subprocess.run(command(target, entries) + extra, capture_output=True, timeout=10)
+        assert invalid.returncode == 2 and not target.exists()
+    # Contending archive jobs must not replace each other's inventories.
+    writers = [subprocess.Popen(command(target, entries), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+               for _ in range(2)]
+    results = [writer.communicate(timeout=10) for writer in writers]
+    codes = [writer.returncode for writer in writers]
+    assert sorted(codes) == [0, 1], results
+    assert not results[codes.index(1)][0]
+    created = json.loads(results[codes.index(0)][0])
+    sealed = target.read_bytes()
+    assert target.stat().st_mode & 0o777 == 0o600 and json.loads(sealed) == entries
+    assert created == dict(journals=2, records=4, manifest_sha256=hashlib.sha256(sealed).hexdigest())
+    assert not list(root.glob(".cutie-manifest-*"))
+    verified = subprocess.run([*tool, "--reconcile", "--manifest", target, "--manifest-sha256",
+                               created["manifest_sha256"], "--server-log", server],
+                              check=True, capture_output=True, timeout=10)
+    assert json.loads(verified.stdout)["matched"] == 2
+    link = root / "alias"
+    link.symlink_to(target)
+    for destination in (target, link):
+        refused = subprocess.run(command(destination, [replay]), capture_output=True, timeout=10)
+        assert refused.returncode == 1 and not refused.stdout and target.read_bytes() == sealed
+    assert link.is_symlink() and not list(root.glob(".cutie-manifest-*"))
+    print("Verified manifest generation, competing writers, symlink refusal and reconciliation passed")
