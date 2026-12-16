@@ -1,5 +1,7 @@
-//! Subprocess entry point used only by tests/recovery.py.
+//! Subprocess entry points for isolated recovery and publication tests.
 //! This entire module and its call sites are omitted from production builds.
+mod external;
+
 use rusqlite::Connection;
 use std::env;
 
@@ -46,4 +48,15 @@ pub(super) fn pause_after_capacity_check() {
         }
         panic!("test did not release capacity check");
     }
+}
+
+#[test]
+#[ignore = "interrupted offline conversion launched by tests/check_bodies.py"]
+fn convert() {
+    let path = env::var_os("CUTIE_TEST_SOURCE").unwrap();
+    let args = [std::ffi::OsString::from("--encrypt-copy"), path];
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::run(args.into_iter()))
+        .unwrap();
 }

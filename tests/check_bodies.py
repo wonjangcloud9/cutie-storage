@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from local_store import binary, start, test_certificate
+from recovery import test_binary
 
 
 def check(folder, bucket, *, profile=None, verified=True):
@@ -65,6 +66,24 @@ if __name__ == "__main__":
                    CUTIE_SECRET_KEY=secrets.token_hex(32), CUTIE_SECURITY_FILE=str(profile))
         subprocess.run([binary, "--encrypt-copy", source / "cutie.db"], env=env, check=True, timeout=30)
         assert check(encrypted, "archive", profile=profile) == good
+        for point in ["file-synced", "link-synced"]:
+            interrupted = root / point
+            crash_env = dict(env, CUTIE_TEST_FAULT=point, CUTIE_DATA=str(interrupted),
+                             CUTIE_TEST_SOURCE=str(source / "cutie.db"))
+            result = subprocess.run([test_binary(), "--ignored", "--exact", "recovery::convert"],
+                                    env=crash_env, capture_output=True, timeout=30)
+            assert result.returncode == 86, result.stderr
+            staging = interrupted / "cutie.encrypting"
+            final = interrupted / "cutie.db"
+            assert staging.exists() and final.exists() == (point == "link-synced")
+            if final.exists():
+                assert final.samefile(staging)
+                assert check(interrupted, "archive", profile=profile) == good
+            refused = subprocess.run([binary], env=dict(crash_env, CUTIE_BIND="127.0.0.1:0"),
+                                     capture_output=True, timeout=10)
+            assert refused.returncode and b"unfinished encrypted copy" in refused.stderr
+            assert digest(source) == before
+        print("Interrupted encrypted conversion refused startup before and after final link")
         for i, (sql, field) in enumerate([
             ("UPDATE history SET data=zeroblob(length(data)) WHERE sha256 IS NOT NULL", "history"),
             ("UPDATE history SET sha256='bad' WHERE sha256 IS NOT NULL", "history"),

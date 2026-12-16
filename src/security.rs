@@ -447,6 +447,35 @@ pub fn unlock(db: &rusqlite::Connection, key: Option<&DbKey>) -> rusqlite::Resul
     Ok(())
 }
 
+// Keep the staging name until the final link has been synced. A late failure
+// is ambiguous to the caller, so never replace or roll back an existing file.
+pub(crate) fn publish_copy(
+    staging: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let directory = fs::File::open(
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new(".")),
+    )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(staging)?
+        .sync_all()?;
+    #[cfg(test)]
+    crate::recovery::interrupt("file-synced");
+    fs::hard_link(staging, dest)?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    #[cfg(test)]
+    crate::recovery::interrupt("link-synced");
+    fs::remove_file(staging)?;
+    #[cfg(unix)]
+    directory.sync_all()?;
+    Ok(())
+}
+
 pub fn encrypt_copy(
     source: &std::path::Path,
     source_key: Option<DbKey>,
@@ -491,8 +520,7 @@ pub fn encrypt_copy(
             return Err("encrypted copy failed integrity check".into());
         }
     }
-    fs::hard_link(&staging, dest)?;
-    fs::remove_file(staging)?;
+    publish_copy(&staging, dest)?;
     println!("Encrypted copy verified");
     Ok(())
 }

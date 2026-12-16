@@ -23,6 +23,7 @@ cargo build --locked --release
 .venv/bin/python tests/versions.py
 .venv/bin/python tests/part_reads.py
 .venv/bin/python tests/check_bodies.py
+.venv/bin/python tests/external_bodies.py
 .venv/bin/python tests/copy_object.py
 .venv/bin/python tests/part_copy.py
 .venv/bin/python tests/delete_objects.py
