@@ -79,6 +79,21 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(obj);
   });
 
+  await t.test("annotation payload and conditional deletion", async () => {
+    const obj = { Bucket, Key: "file" };
+    const note = { ...obj, AnnotationName: "review" };
+    const { ETag } = await s3.putObject({ ...obj, Body: "parent" });
+    const saved = await s3.putObjectAnnotation({ ...note, AnnotationPayload: Buffer.from("checked"), ObjectIfMatch: ETag });
+    const got = await s3.getObjectAnnotation(note);
+    assert.equal(await got.AnnotationPayload.transformToString(), "checked");
+    assert.equal(got.ETag, saved.ETag);
+    assert.equal((await s3.listObjectAnnotations(obj)).AnnotationCount, 1);
+    await assert.rejects(s3.deleteObjectAnnotation({ ...note, ObjectIfMatch: '"stale"' }), { name: "PreconditionFailed" });
+    await s3.deleteObjectAnnotation({ ...note, ObjectIfMatch: ETag });
+    assert.equal((await s3.listObjectAnnotations(obj)).AnnotationCount, 0);
+    await s3.deleteObject(obj);
+  });
+
   await t.test("CORS configuration, preflight and rule removal", async () => {
     const origin = "https://files.example.org";
     const rule = { AllowedOrigins: [origin], AllowedMethods: ["GET", "PUT"],

@@ -88,6 +88,13 @@ class Hybrid {
             s3.deleteBucketOwnershipControls(b -> b.bucket(bucket));
             var attrs = s3.getObjectAttributes(b -> b.bucket(bucket).key(key).objectAttributesWithStrings("ObjectSize", "ETag", "Checksum"));
             require(attrs.objectSize() == data.length && attrs.checksum().checksumCRC32().equals(put.checksumCRC32()), "attributes");
+            var note = s3.putObjectAnnotation(b -> b.bucket(bucket).key(key).annotationName("review"),
+                    RequestBody.fromString("approved"));
+            var readNote = s3.getObjectAnnotationAsBytes(b -> b.bucket(bucket).key(key).annotationName("review"));
+            require(readNote.asUtf8String().equals("approved") && note.eTag().equals(readNote.response().eTag()), "annotation");
+            var annotations = s3.listObjectAnnotations(b -> b.bucket(bucket).key(key));
+            require(annotations.annotationCount() == 1 && annotations.annotations().size() == 1, "annotation count");
+            s3.deleteObjectAnnotation(b -> b.bucket(bucket).key(key).annotationName("review"));
             var acl = s3.getObjectAcl(b -> b.bucket(bucket).key(key));
             require(acl.owner().equals(s3.getBucketAcl(b -> b.bucket(bucket)).owner()) && acl.grants().size() == 1, "ACL");
             var get = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));

@@ -83,6 +83,16 @@ pub fn inventory(db: &Connection, bucket: &str) -> rusqlite::Result<Inventory> {
     } else {
         0
     };
+    let annotation_bytes: i64 = if db.table_exists(None, "annotations")? {
+        db.query_row(
+            "SELECT coalesce(sum(octet_length(payload)+octet_length(name)+octet_length(key)+256),0)
+            FROM annotations WHERE live=?",
+            [bucket],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
     db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=?1),
         count(*),coalesce(sum(length(data)),0),
@@ -95,7 +105,9 @@ pub fn inventory(db: &Connection, bucket: &str) -> rusqlite::Result<Inventory> {
             versioned: row.get(0)?,
             objects: row.get(1)?,
             body_bytes: row.get(2)?,
-            copy_bytes: (row.get::<_, i64>(3)? as u64).saturating_add(tag_bytes as u64),
+            copy_bytes: (row.get::<_, i64>(3)? as u64)
+                .saturating_add(tag_bytes as u64)
+                .saturating_add(annotation_bytes as u64),
         })
     })
 }

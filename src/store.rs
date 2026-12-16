@@ -11,10 +11,12 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod annotations;
 mod attributes;
 mod batch;
 pub(crate) mod bodies;
 pub(crate) mod capacity;
+mod checkpoint;
 mod controls;
 mod copy;
 pub(crate) mod cors;
@@ -89,6 +91,7 @@ impl Store {
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         db.execute_batch(tags::SCHEMA)?;
+        db.execute_batch(annotations::SCHEMA)?;
         db.create_scalar_function(
             "cutie_history_writer",
             0,
@@ -681,6 +684,30 @@ impl S3 for Store {
         })
         .await
     }
+    async fn get_object_annotation(
+        &self,
+        r: S3Request<GetObjectAnnotationInput>,
+    ) -> S3Result<S3Response<GetObjectAnnotationOutput>> {
+        annotations::get(self, r).await.map(S3Response::new)
+    }
+    async fn list_object_annotations(
+        &self,
+        r: S3Request<ListObjectAnnotationsInput>,
+    ) -> S3Result<S3Response<ListObjectAnnotationsOutput>> {
+        annotations::list(self, r).await.map(S3Response::new)
+    }
+    async fn put_object_annotation(
+        &self,
+        r: S3Request<PutObjectAnnotationInput>,
+    ) -> S3Result<S3Response<PutObjectAnnotationOutput>> {
+        annotations::put(self, r).await.map(S3Response::new)
+    }
+    async fn delete_object_annotation(
+        &self,
+        r: S3Request<DeleteObjectAnnotationInput>,
+    ) -> S3Result<S3Response<DeleteObjectAnnotationOutput>> {
+        annotations::delete(self, r).await.map(S3Response::new)
+    }
     async fn get_object_tagging(
         &self,
         r: S3Request<GetObjectTaggingInput>,
@@ -710,6 +737,24 @@ impl S3 for Store {
         &self,
         r: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
+        if r.headers
+            .get_all("x-amz-object-annotation-directive")
+            .iter()
+            .count()
+            > 1
+            || r.uri.query().is_some_and(|q| {
+                q.split('&').any(|arg| {
+                    let name = percent_encoding::percent_decode_str(
+                        arg.split('=').next().unwrap_or_default(),
+                    )
+                    .decode_utf8_lossy();
+                    name.eq_ignore_ascii_case("x-amz-object-annotation-directive")
+                        || name.eq_ignore_ascii_case("annotationDirective")
+                })
+            })
+        {
+            return Err(s3_error!(NotImplemented));
+        }
         if r.headers.get_all("x-amz-copy-source").iter().count() != 1 {
             return Err(s3_error!(InvalidRequest));
         }
@@ -1044,7 +1089,6 @@ fn decode_metadata(value: &str) -> S3Result<StoredMetadata> {
 pub(crate) struct XmlBody(pub hyper::body::Bytes);
 
 fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
-    use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
     let body = &req
         .extensions
         .get::<XmlBody>()
@@ -1065,6 +1109,7 @@ fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
     }) {
         return Err(s3_error!(NotImplemented));
     }
+    use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
     // MD5 can accompany an SDK checksum. Validate both if supplied.
     let md5 = headers.get("content-md5");
     if let Some(value) = md5
@@ -1120,6 +1165,13 @@ const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'.');
 async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput, Vec<u8>, String)> {
+    bounded_body(r, LIMIT).await
+}
+
+async fn bounded_body(
+    r: S3Request<PutObjectInput>,
+    limit: usize,
+) -> S3Result<(PutObjectInput, Vec<u8>, String)> {
     let mut i = r.input;
     let trailer = r
         .headers
@@ -1170,7 +1222,7 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
             return Err(s3_error!(BadDigest));
         }
     }
-    if i.content_length.unwrap_or(0) > LIMIT as i64 {
+    if i.content_length.unwrap_or(0) > limit as i64 {
         return Err(s3_error!(EntityTooLarge));
     }
     if (i.if_match.is_some() && i.if_none_match.is_some())
@@ -1200,7 +1252,7 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
             .await
             .map_err(|_| s3_error!(IncompleteBody))?
         {
-            if data.len() + part.len() > LIMIT {
+            if data.len() + part.len() > limit {
                 return Err(s3_error!(EntityTooLarge));
             }
             data.extend_from_slice(&part)

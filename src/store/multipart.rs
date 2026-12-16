@@ -540,8 +540,8 @@ pub(super) async fn complete_multipart_upload(
     let db_key = store.key.clone();
     use std::time::Instant;
     let start = Instant::now();
-    let (output, phases) = store
-        .run(move |db| {
+    let ((output, phases), deferred) = store
+        .run_completion(move |db, checkpoint| {
             let acquired = Instant::now();
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -732,7 +732,7 @@ pub(super) async fn complete_multipart_upload(
             #[cfg(test)]
             crate::recovery::interrupt("before-commit");
             let cleaned = Instant::now();
-            tx.commit().map_err(write_error)?;
+            checkpoint.commit(tx, total)?;
             let committed = Instant::now();
             #[cfg(test)]
             crate::recovery::interrupt("after-commit");
@@ -762,6 +762,6 @@ pub(super) async fn complete_multipart_upload(
             ))
         })
         .await?;
-    let _ = crate::audit::CURRENT.try_with(|event| event.multipart(phases));
+    let _ = crate::audit::CURRENT.try_with(|event| event.multipart(phases, deferred));
     Ok(output)
 }

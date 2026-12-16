@@ -131,7 +131,6 @@ pub(super) fn execute(
         return Err(s3_error!(NotImplemented));
     };
     if i.acl.is_some()
-        || i.annotation_directive.is_some()
         || i.bucket_key_enabled.is_some()
         || i.content_encoding.is_some()
         || i.content_language.is_some()
@@ -158,6 +157,11 @@ pub(super) fn execute(
     let replace = match i.metadata_directive.as_ref().map(|v| v.as_str()) {
         Some("COPY") | None => false,
         Some("REPLACE") => true,
+        _ => return Err(s3_error!(InvalidArgument)),
+    };
+    let include_annotations = match i.annotation_directive.as_ref().map(|d| d.as_str()) {
+        None | Some("COPY") => true,
+        Some("EXCLUDE") => false,
         _ => return Err(s3_error!(InvalidArgument)),
     };
     let tx = versions::begin(db)?;
@@ -286,6 +290,12 @@ pub(super) fn execute(
         .map_err(write_error)?;
     }
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
+    annotations::copy(
+        &tx,
+        (&source, &key, version.as_ref().map(|v| v.id.as_str())),
+        (&i.bucket, &i.key, destination_version.as_deref()),
+        include_annotations,
+    )?;
     tags::save(
         &tx,
         &i.bucket,

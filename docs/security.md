@@ -50,10 +50,14 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
-| reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging |
-| writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
+| reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging, GetObjectAnnotation, ListObjectAnnotations |
+| writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging과 PutObjectAnnotation·DeleteObjectAnnotation, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
 | backup | writer 권한과 지정 버킷의 현재 객체 단건 삭제. 버전 ID 지정, GOVERNANCE 우회와 일괄 삭제는 거부 |
 | object_manager | backup 권한과 현재 객체 일괄 삭제. 버킷 관리, 버전 ID 지정과 GOVERNANCE 우회는 거부 |
+
+[주석](versions.md#객체-주석)은 부모 객체에 적용된 GetObject 또는 GetObjectVersion 거부 정책을 따른다. 쓰기와 삭제에는 PutObject 거부 정책도 적용한다. 전용 IAM 권한은 지원하지 않는다. writer도 다른 사람이 작성한 현재 객체의 주석을 교체·삭제할 수 있다. 보호 버킷과 법적 보존 또는 보존 기간이 유효한 버전에서는 주석 직접 변경을 차단한다. 단건 주석 요청의 감사 필드 `annotation_query_sha256`은 URL 쿼리 전체의 해시다. 서명과 인자 순서에 따라 달라지므로 고정 식별자로 사용할 수 없다.
+
+주석은 객체와 같은 DB에 저장된다. SQLCipher 설정이 없으면 평문이다. `--check-all`과 `--check-bodies`는 주석의 부모 연결과 체크섬도 검사한다. 검사 바이트 합계에는 주석 본문을 포함하지 않는다.
 
 **backup과 object_manager는 지정 버킷의 다른 사용자가 작성한 현재 객체도 삭제할 수 있다.** 백업 도구나 분석 작업마다 전용 버킷과 별도 키를 사용한다. 버전 관리가 없으면 삭제 시 데이터가 사라진다. 보호 버킷에서는 잠금 파일 삭제도 거부되므로 [restic 시험](adoption.md#restic-백업과-복원)은 별도 버킷을 사용한다. 기존 reader와 writer의 권한은 늘어나지 않도록 삭제 작업을 분리했다.
 
@@ -206,6 +210,8 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 - 소켓 전송 성공은 수집기가 영구 저장했다는 보장이 없다. 저장소와 분리된 보존 정책, 수집기 큐와 디스크 감시, 누락 경보를 별도로 운영한다. 수집기 중단 시 S3 가용성에 영향을 주므로 전환 전에 장애 리허설을 진행한다.
 
 ## 멀티파트 완료 지연과 재시도
+
+32 MiB 이상 완료 시 WAL의 FULL 동기화 커밋이 끝나면 응답 처리를 시작한다. `result.checkpoint_deferred`가 참이면 같은 쓰기 잠금을 유지한 채 PASSIVE 체크포인트를 수행한다. 다음 쓰기는 이 작업을 기다릴 수 있다. 체크포인트 결과는 별도 표준 오류의 `multipart WAL checkpoint` 행에서 확인한다. 읽기가 오래 지속되면 checkpointed가 frames보다 작을 수 있다. WAL 증가와 디스크 여유를 함께 감시한다. 비정상 종료 후 DB 파일만 옮기거나 WAL을 삭제하면 커밋된 데이터를 잃을 수 있다. 모든 프로세스를 중지하고 WAL을 포함한 디렉터리 사본에서 복구한다.
 
 보안 프로필의 CompleteMultipartUpload 성공 응답 감사 이벤트에서 `result.multipart_ms`를 확인한다. 값은 단조 시계로 측정하고 밀리초 미만을 버린다. `total`은 저장 요청을 쓰기 작업으로 넘긴 시점부터 DB 커밋이 돌아올 때까지의 시간이다. 네트워크 전송, 요청 파싱, 인증과 감사 수집기 대기는 포함하지 않는다. 각 단계에서 반올림 없이 버린 시간이 있으므로 합계가 조금 다를 수 있다.
 

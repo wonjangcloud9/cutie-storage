@@ -167,6 +167,7 @@ with tempfile.TemporaryDirectory() as folder:
     events = [json.loads(line) for line in audit.splitlines() if line.startswith("{")]
     completions = [e for e in events if (e["request"] or {}).get("operation") == "CompleteMultipartUpload"]
     success, = [e for e in completions if e["status"] == 200]
+    assert success["result"]["checkpoint_deferred"] is False
     phases = success["result"]["multipart_ms"]
     assert set(phases) == {"queue", "validation", "allocation", "assembly", "index", "history", "cleanup", "commit", "total"}
     assert all(isinstance(t, int) and t >= 0 for t in phases.values())

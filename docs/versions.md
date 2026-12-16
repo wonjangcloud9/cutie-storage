@@ -250,3 +250,24 @@ print(s3.get_object_tagging(**obj)["TagSet"])
 - 키는 중복 없이 1~128, 값은 0~256 UTF-16 코드 단위로 제한한다. 최대 10개다. 문자와 숫자, 공백, `_.:/=+-@`를 허용한다. `aws:` 접두사는 대소문자에 관계없이 거부한다. URL 인코딩에서 더하기 기호는 `%2B`로 보낸다. 사전 서명 PUT에서는 실제 전송할 `x-amz-tagging` 헤더를 서명에 포함한다.
 - CopyObject는 기본적으로 원본 버전의 태그를 복사한다. 새 태그는 `TaggingDirective="REPLACE"`와 함께 보낸다. 이때 Tagging을 생략하면 빈 집합이다. MetadataDirective와 독립적으로 동작한다. 멀티파트 복사는 CreateMultipartUpload에서 태그를 지정한다. 개별 파트의 원본 태그는 상속하지 않는다.
 - 보호 버킷이나 보존 중인 버전은 최초 저장 후 태그 변경을 차단한다. 이는 이 서버의 추가 제한이다. 태그 기반 접근 정책과 자동 만료는 지원하지 않는다. [권한과 감사](security.md)를 참고한다.
+
+## 객체 주석
+
+객체의 본문을 교체하지 않고 버전마다 검토 결과 같은 UTF-8 텍스트를 최대 1000개까지 저장한다. 다음 예시는 boto3 1.45.0 클라이언트와 이미 저장된 객체를 사용한다.
+
+```python
+obj = dict(Bucket="archive", Key="docs/report")
+note = dict(**obj, AnnotationName="review.ko")
+etag = s3.head_object(**obj)["ETag"]
+s3.put_object_annotation(**note, ObjectIfMatch=etag,
+                         AnnotationPayload="검토 완료".encode(), ChecksumAlgorithm="SHA256")
+page = s3.list_object_annotations(**obj, AnnotationPrefix="review.")
+result = s3.get_object_annotation(**note, ChecksumMode="ENABLED")
+print(result["AnnotationPayload"].read().decode())
+s3.delete_object_annotation(**note, ObjectIfMatch=etag)
+```
+
+- 이름은 1~512바이트다. 문자, ASCII 숫자, 밑줄, 점, 하이픈을 허용하고 대소문자 구분 없이 aws와 s3로 시작하는 이름은 거절한다. 본문은 1바이트~1 MiB다. CRC32와 SHA256을 지원한다. 목록은 MaxAnnotationResults로 제한하고 다음 페이지에 NextContinuationToken 값을 ContinuationToken으로 전달한다.
+- 같은 이름에 다시 쓰면 이전 주석이 교체된다. ObjectIfMatch는 부모 객체의 ETag를 비교한다. 동일한 ETag를 가진 다른 버전이나 동시 주석 편집을 구별하지 못한다. 관리자는 VersionId로 대상을 고정할 수 있다.
+- 버전 관리 전에는 부모 객체 교체·삭제 시 주석도 사라진다. 버전 관리를 켜면 기존 주석은 null 버전으로 옮겨지고 이후 새 버전에 자동 상속되지 않는다. 과거 버전을 영구 삭제하면 해당 주석도 사라진다. CopyObject는 기본적으로 주석을 복사한다. 제외하려면 AnnotationDirective="EXCLUDE"를 지정한다. 파트 복사로 구성된 멀티파트 업로드는 주석을 옮기지 않는다.
+- 새 테이블은 기동 시 추가된다. 업그레이드 전 별도 사본을 확보한다. 주석을 쓴 후 이전 바이너리로 되돌리면 버전 전환 시 주석이 누락될 수 있다. 롤백은 업그레이드 전 사본을 사용한다. 이전 실행 파일을 CUTIE_PRE_ANNOTATIONS_BIN으로 지정해 `python tests/annotations.py`로 임시 저장소 전환을 시험할 수 있다.

@@ -34,6 +34,10 @@ with tempfile.TemporaryDirectory() as folder:
         s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
         attempt = os.urandom(16).hex()
         timed_out = False
+        calls = []
+        def attempt_started(**kwargs):
+            calls.append(time.monotonic())
+        s3.meta.events.register("before-call.s3.CompleteMultipartUpload", attempt_started)
         try:
             s3.upload_file(str(root / "report"), **obj, ExtraArgs={
                 "CacheControl": "private", "ContentDisposition": 'attachment; filename="report.bin"',
@@ -47,11 +51,15 @@ with tempfile.TemporaryDirectory() as folder:
                     print("No version observed within 30 seconds after SDK timeout")
                     raise
                 time.sleep(0.25)
+        assert len(calls)==1
+        print(f"Client completion {time.monotonic()-calls[0]:.3f}s, timeout={timed_out}")
         head = s3.head_object(**obj)
         assert head["Metadata"]["attempt"] == attempt
         assert head["ContentLength"] == 300 * 1024 * 1024
         version = head["VersionId"]
+        start_write = time.monotonic()
         s3.put_object(**obj, Body=b"replacement")
+        print(f"Following PUT {time.monotonic()-start_write:.3f}s")
     shutil.copytree(root / "db", root / "restore")
     env = dict(os.environ, CUTIE_DATA=str(root / "restore"), CUTIE_SECURITY_FILE=str(root / "profile.json"),
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32))
@@ -81,6 +89,10 @@ with tempfile.TemporaryDirectory() as folder:
     if timed_out:
         raise AssertionError("SDK timeout, but committed version, hold and SHA256 verified after restore")
     completion, = [e for e in events if (e["request"] or {}).get("operation") == "CompleteMultipartUpload"]
+    if completion["result"].get("checkpoint_deferred"):
+        checkpoint, = [line for line in (root / "audit").read_text().splitlines()
+                       if line.startswith("multipart WAL checkpoint:")]
+        print(checkpoint)
     times = completion["result"]["multipart_ms"]
     assert 0 <= times["total"] - sum(v for k, v in times.items() if k != "total") < 8
     print("Completion phases (ms)", times)

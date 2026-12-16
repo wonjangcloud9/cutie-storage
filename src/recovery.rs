@@ -60,3 +60,18 @@ fn convert() {
         .block_on(super::run(args.into_iter()))
         .unwrap();
 }
+
+pub(super) fn pause_checkpoint() {
+    if env::var("CUTIE_TEST_FAULT").as_deref() == Ok("pause-checkpoint") {
+        let marker = std::path::PathBuf::from(env::var_os("CUTIE_DATA").unwrap())
+            .join("awaiting-checkpoint");
+        std::fs::File::create_new(&marker).unwrap();
+        for _ in 0..2000 {
+            if !marker.try_exists().unwrap() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("test did not release checkpoint");
+    }
+}

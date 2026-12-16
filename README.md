@@ -91,6 +91,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
 | [버킷 관리](docs/bucket-controls.md) | 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
+| [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, GetObjectAttributes, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |

@@ -284,6 +284,12 @@ impl S3Access for Policy {
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
                 });
+                if op.ends_with("ObjectAnnotation")
+                    && let Some(query) = cx.uri().query()
+                {
+                    request["annotation_query_sha256"] =
+                        format!("{:x}", Sha256::digest(query.as_bytes())).into();
+                }
                 if let Some(tags) = cx.headers().get("x-amz-tagging") {
                     request["tagging_header_sha256"] =
                         format!("{:x}", Sha256::digest(tags.as_bytes())).into();
@@ -320,6 +326,8 @@ impl S3Access for Policy {
                 "DeleteObject"
                     | "DeleteBucket"
                     | "DeleteObjects"
+                    | "PutObjectAnnotation"
+                    | "DeleteObjectAnnotation"
                     | "PutObjectTagging"
                     | "DeleteObjectTagging"
             )
@@ -349,10 +357,14 @@ impl S3Access for Policy {
             | "HeadObject"
             | "GetObject"
             | "GetObjectTagging"
+            | "GetObjectAnnotation"
+            | "ListObjectAnnotations"
             | "GetObjectAttributes" => Ok(()),
             "DeleteObject" if matches!(user.role, Role::Backup | Role::ObjectManager) => Ok(()),
             "DeleteObjects" if matches!(user.role, Role::ObjectManager) => Ok(()),
-            "PutObjectTagging"
+            "PutObjectAnnotation"
+            | "DeleteObjectAnnotation"
+            | "PutObjectTagging"
             | "DeleteObjectTagging"
             | "PutObject"
             | "CopyObject"

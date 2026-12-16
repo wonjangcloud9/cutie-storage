@@ -12,7 +12,7 @@ from botocore import xform_name
 model = botocore.session.get_session().get_service_model("s3")
 scripts = ("tests/smoke.py", "tests/versions.py", "tests/copy_object.py", "tests/part_copy.py",
            "tests/delete_objects.py", "tests/attachments.py", "tests/cors.py", "tests/tags.py",
-           "tests/bucket_controls.py")
+           "tests/bucket_controls.py", "tests/annotations.py")
 tree = ast.parse("\n".join(Path(p).read_text() for p in scripts))
 calls = {node.func.attr for node in ast.walk(tree)
          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -36,6 +36,8 @@ js_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", js))
 js_covered = [name for name in model.operation_names if name[0].lower()+name[1:] in js_calls]
 java = "\n".join(p.read_text() for p in Path("tests/java").glob("*.java"))
 java_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", java))
+if "getObjectAnnotationAsBytes" in java_calls:
+    java_calls.add("getObjectAnnotation")
 if "getObjectAsBytes" in java_calls:
     java_calls.add("getObject")
 java_covered = [name for name in model.operation_names if name[0].lower()+name[1:] in java_calls]

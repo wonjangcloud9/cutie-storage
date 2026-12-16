@@ -141,6 +141,15 @@ func checkControls(ctx context.Context, client *s3.Client, bucket, key *string, 
 	controls := must(client.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{Bucket: bucket})).OwnershipControls
 	require(len(controls.Rules) == 1 && controls.Rules[0].ObjectOwnership == "BucketOwnerEnforced", "owner controls")
 	must(client.DeleteBucketOwnershipControls(ctx, &s3.DeleteBucketOwnershipControlsInput{Bucket: bucket}))
+	name := aws.String("review")
+	note := []byte("approved")
+	written := must(client.PutObjectAnnotation(ctx, &s3.PutObjectAnnotationInput{Bucket: bucket, Key: key, AnnotationName: name, AnnotationPayload: bytes.NewReader(note)}))
+	read := must(client.GetObjectAnnotation(ctx, &s3.GetObjectAnnotationInput{Bucket: bucket, Key: key, AnnotationName: name}))
+	body := must(io.ReadAll(read.AnnotationPayload))
+	require(read.AnnotationPayload.Close() == nil && bytes.Equal(body, note) && aws.ToString(read.ETag) == aws.ToString(written.ETag), "annotation payload")
+	listed := must(client.ListObjectAnnotations(ctx, &s3.ListObjectAnnotationsInput{Bucket: bucket, Key: key}))
+	require(aws.ToInt32(listed.AnnotationCount) == 1 && len(listed.Annotations) == 1, "annotation count")
+	must(client.DeleteObjectAnnotation(ctx, &s3.DeleteObjectAnnotationInput{Bucket: bucket, Key: key, AnnotationName: name}))
 	attrs := must(client.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{Bucket: bucket, Key: key, ObjectAttributes: []types.ObjectAttributes{"ETag", "ObjectSize", "Checksum"}}))
 	require(aws.ToInt64(attrs.ObjectSize) == int64(size) && attrs.Checksum.ChecksumCRC32 != nil && attrs.ETag != nil, "object attributes")
 	owner := must(client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: bucket})).Owner

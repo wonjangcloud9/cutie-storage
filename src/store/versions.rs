@@ -202,6 +202,8 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
         )
         .map_err(write_error)?;
         db.execute("INSERT INTO history_tags SELECT h.seq,t.tags FROM object_tags t JOIN history h USING(bucket,key) WHERE t.bucket=? AND h.id='null'",[b]).map_err(write_error)?;
+        db.execute("UPDATE annotations SET live=NULL,version='null',seq=(SELECT seq FROM history h
+            WHERE h.bucket=annotations.bucket AND h.key=annotations.key AND h.id='null') WHERE live=?", [b]).map_err(write_error)?;
         db.execute("DELETE FROM object_tags WHERE bucket=?", [b])
             .map_err(write_error)?;
     } else if locked {

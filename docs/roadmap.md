@@ -819,3 +819,15 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 로컬 임시 데이터에서 510343b로 생성한 저장소를 새 바이너리로 열어 암호화와 재키잉을 수행했다. [대조 시험](../tests/rotation_integrity.py)에서 불일치 사본 11개와 검증 불가한 테이블의 최종 파일 생성을 거부했다. [루프백 KMS](../tests/kms_recovery.py)에서는 이전 키와 새 키로 각각 열어 대조한 뒤 이전 키를 비활성화한 상태에서 사본 전체를 검사했다. 실물 장비와 외부 KMS 계정은 검증하지 않았다.
 - [300 MiB 시험](../tests/attachment_restore.py) 한 번에서 멀티파트 완료 8.219초, 정지한 SQLCipher 원본과 사본 대조 2.05초, 전체 본문 검사 2.79초를 기록했다. [네트워크를 끈 Linux ARM64 컨테이너](../tests/offline.py)의 1 MiB 복원은 대조·전체 검사·기동·읽기를 포함해 2.44초였다. 실서비스 복구 시간이나 지연 상한으로 일반화하지 않는다.
 - 분기 평가팀 10곳을 가정한 RICE에서 키 교체 시 보존 상태와 사본 검증은 7 × 3 × 85% ÷ 2 = 8.925, 암호화 요청 오인 방지는 5 × 3 × 80% ÷ 1 = 12로 추정했다. 다음은 대용량 완료 지연 3.5, 실제 객체별 키와 복구 설계 2.7, 독립 서버 복원과 복제 2.1이다. 현장 수요와 확신도는 실측하지 않았다.
+
+## 2026-12-17 · 46차 멀티파트 완료 후 WAL 처리
+
+- [S3 완료 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html), [SQLite WAL](https://www.sqlite.org/wal.html), [PASSIVE 동작](https://www.sqlite.org/c3ref/wal_checkpoint_v2.html)을 확인했다. [rusqlite #1708](https://github.com/rusqlite/rusqlite/issues/1708)(2025-06-11)은 iOS 프로세스 종료와 잠금 때문에 체크포인트 시점을 제어하려 한 사례다. 서버 성능의 근거로 쓰지 않았다.
+- 32 MiB 이상 완료 시 FULL 커밋을 확인한 뒤 응답 처리와 체크포인트를 분리했다. [종료 복구 시험](../tests/checkpoint_recovery.py)은 암호화 저장소에서 200을 받은 뒤 체크포인트 전에 프로세스를 강제 종료하고 WAL을 포함한 복원본에서 보존 중인 두 버전을 대조한다. 디스크 손실과 정전 시험은 남았다.
+- [300 MiB 시험](../tests/attachment_restore.py)으로 da73825와 체크포인트 변경만 적용한 빌드를 로컬에서 각각 3회 실행했다. 클라이언트 완료 시간 중앙값은 7.439초에서 5.676초로 줄었고 바로 다음 PUT은 1.393초에서 1.748초로 늘었다. PASSIVE는 각 1045·705·720 ms, 모두 235249 프레임을 반영했다. 여섯 번 모두 복원에 성공했다. 다음 쓰기로 옮겨간 비용이 있고 이전 15초 타임아웃의 재발 가능성은 남아 있다.
+
+## 2026-12-17 · 47차 버전별 주석과 복구
+
+- [주석 이름과 제한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/annotations-overview.html), [PutObjectAnnotation](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectAnnotation.html), [CopyObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CopyObject.html)를 검토했다. 네 SDK에서 주석 생성·조회·목록·삭제를 시험하고 [Python 시험](../tests/annotations.py)에서 권한, 보존, 원본 손상 시 복사 중단, 1000건 경계, da73825 저장소 전환과 키 교체를 확인했다. 전용 IAM 동작과 객체별 암호화는 남았다.
+- 분기 평가팀 10곳을 가정한 RICE는 도달 팀 수 × 영향 × 확신 ÷ 개발 인주로 계산했다. 완료 지연은 5 × 3 × 70% ÷ 3 = 3.5, 주석은 4 × 2 × 70% ÷ 2 = 2.8이다. 수요와 노력은 추정이다. 다음은 동시 쓰기 중 완료 및 후속 쓰기 지연 분포, 객체별 키와 복구(2.7), 독립 서버 복원 및 복제(2.1)다.
+- 두 변경을 합친 릴리스 빌드에서 300 MiB 완료 6.064초, 후속 PUT 1.829초를 한 번 관측했다. 512 MiB SHA256 대조와 1바이트 초과 거부, restic 복원, DuckDB 100만 행과 Iceberg 스냅샷 세 개의 복원도 통과했다. 기존 CLI 기본 멀티파트 복사의 헤더 두 개 동시 보존 실패는 재현됐다. [직접 호출 목록](s3.md)에서 Python 66개에 오류 없는 성공 응답을 확인했다. 기준 119개 중 53개는 Python 성공 기록이 없고 호출된 작업도 세부 호환 검증이 남아 있다.

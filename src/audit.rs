@@ -136,8 +136,10 @@ impl Context {
         }
     }
 
-    pub fn multipart(&self, phases: Value) {
-        self.result.replace(Some(json!({"multipart_ms":phases})));
+    pub fn multipart(&self, phases: Value, deferred: bool) {
+        self.result.replace(Some(
+            json!({"multipart_ms":phases, "checkpoint_deferred":deferred}),
+        ));
     }
 
     pub fn batch(&self, count: usize, failed: usize, algorithm: &str) {
