@@ -49,7 +49,7 @@ jobs:
           GOTOOLCHAIN: local
         run: |
           go version
-          test -z "$(gofmt -l tests/go/main.go)"
+          test -z "$(gofmt -l tests/go/*.go)"
           go -C tests/go mod download
           go -C tests/go mod verify
           go -C tests/go vet -mod=readonly ./...

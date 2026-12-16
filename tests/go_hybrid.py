@@ -63,6 +63,11 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 
+    with hybrid_server("Go overwrite", expected_errors=[412, 412], partial_reads=6) as (endpoint, cert):
+        subprocess.run([executable, endpoint, cert, "overwrite"],
+                       env={"HOME": directory, "TMPDIR": directory, "AWS_EC2_METADATA_DISABLED": "true"},
+                       input=secret, text=True, check=True, timeout=90)
+
     for mode in ("legacy", "growing", "shrinking"):
         original = hashlib.sha256()
         errors = [501, 501] if mode == "legacy" else []

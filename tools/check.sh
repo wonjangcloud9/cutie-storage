@@ -23,6 +23,7 @@ cargo build --locked --release
 .venv/bin/python tests/version_capacity.py
 .venv/bin/python tests/smoke.py
 .venv/bin/python tests/downloads.py
+.venv/bin/python tests/verified_download.py
 .venv/bin/python tests/backlog.py
 .venv/bin/python tests/upload_order.py
 .venv/bin/python tests/multipart_race.py

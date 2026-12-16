@@ -651,3 +651,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [v0.6.8 회귀 시험](../tests/go_hybrid.py)에서 SQLCipher 사본의 이전 버전을 고정하고 두 배치 모두 기본 및 Range 방식으로 임시 파일에 받았다. 실제 파일 길이와 업로드 전 SHA256을 대조했다. 경계 없는 구버전 객체의 기본 다운로드는 501로 거부됐고 Range 복구는 성공했다. Go 전체 응답 51건에서 X25519MLKEM768을 확인했다.
 - [점검 명령](versions.md#업그레이드-전-파트-점검)에 선택적 전환 차단 조건을 추가했다. 마지막 파트만 짧은 일반 객체는 통과한다. 기존 파트와 읽기 응답은 유지한다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 불균등 파트 다운로드(3.6)를 완료했다. 다음은 병렬 다운로드 중 덮어쓰기 발생 시 버전 혼합 방지 검증 R 4 × I 3 × C 65% ÷ E 2 = 3.9, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 도달 팀 수와 확신도는 실측값이 아니다.
+
+## 2026-12-16 · 보안 27차 검증
+
+[AWS GetObject의 If-Match와 412](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [특정 버전 읽기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/RetrievingObjectVersions.html)를 확인했다. [Go SDK 이슈 #4986](https://github.com/aws/aws-sdk-go/issues/4986)(2023-09-12)과 [s3transfer 이슈 #86](https://github.com/boto/s3transfer/issues/86)(2017-05-16)은 다운로드 도중 원본이 변경되는 운영 사례다. [Go v2 전송 관리자](https://github.com/aws/aws-sdk-go-v2/blob/32a04c6505238a92bfca54d93c8f028d7c14759b/feature/s3/transfermanager/api_op_DownloadObject.go#L790)는 버전 미지정 시 앞서 받은 ETag를 후속 요청에 사용한다.
+
+- [Go 시험](../tests/go/overwrite.go)에서 8 MiB + 4 KiB 객체의 두 번째 GET 직전에 동일 크기의 다른 본문으로 교체했다. 기본 파트와 Range 모두 버전 미지정 시 412, 버전 고정 시 원본 일치였다. 매번 최신 본문도 대조했다. Go 1.26.12와 전송 관리자 v0.6.8로 감사 이벤트 50건 모두 X25519MLKEM768을 확인했다. 로컬 Go 경쟁 상태 검사도 통과했다. 조건을 누락하는 임의의 클라이언트에는 이 결과를 적용할 수 없다.
+- [검증 다운로드](versions.md#검증-다운로드)를 반입 패키지에 추가했다. SQLCipher와 하이브리드 전용 HTTPS에서 HEAD 직후 교체 시 412, reader의 과거 버전 접근 시 403, SHA256 불일치 시 파일 미생성, 관리자 원본 복구, 기존 파일 보존, reader의 빈 현재 객체 복구를 확인했다. Go 직접 호출 목록에 PutBucketVersioning을 추가했다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 병렬 읽기 중 버전 혼합 검증(3.9)을 완료했다. 다음은 외부 키 재포장 후 암호화 사본과 과거 버전의 통합 복원 시험 R 3 × I 3 × C 70% ÷ E 2 = 3.15, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 팀 수와 확신도는 추정치다. 키 공급자 모의 시험과 실물 장비 인수는 별도로 추적한다.

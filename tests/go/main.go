@@ -132,6 +132,10 @@ func main() {
 		o.BaseEndpoint = aws.String(os.Args[1])
 		o.UsePathStyle = true
 	})
+	if len(os.Args) == 4 && os.Args[3] == "overwrite" {
+		checkOverwrite(ctx, client)
+		return
+	}
 	if len(os.Args) == 5 {
 		historical(ctx, client, os.Args[3], os.Args[4] == "legacy")
 		return

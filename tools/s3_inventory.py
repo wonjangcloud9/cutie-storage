@@ -20,7 +20,7 @@ java_calls = set(re.findall(r"\bs3\.([a-zA-Z0-9]+)\(", java))
 if "getObjectAsBytes" in java_calls:
     java_calls.add("getObject")
 java_covered = [name for name in model.operation_names if name[0].lower()+name[1:] in java_calls]
-go = Path("tests/go/main.go").read_text()
+go = "\n".join(p.read_text() for p in Path("tests/go").glob("*.go"))
 go_calls = set(re.findall(r"\bclient\.([A-Z][a-zA-Z0-9]+)\(", go))
 go_covered = [name for name in model.operation_names if name in go_calls]
 print("# S3 작업별 검증 목록\n")
