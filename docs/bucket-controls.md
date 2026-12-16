@@ -54,12 +54,46 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 }
 ```
 
-- Statement마다 StringEquals 또는 StringNotEquals 한 개와 기존 객체의 ASCII 태그 키 하나, 문자열 값 하나만 허용한다. 키의 대소문자는 구분하지 않고 값은 구분한다. 대소문자만 다른 키가 함께 있으면 거부한다. StringEquals는 태그 누락 시 일치하지 않는다. 조건 배열, 변수 치환, 쓰기·삭제 조건은 지원하지 않는다.
+- 한 Statement의 조건 연산자와 여러 키를 모두 만족하면 거부한다. 별도 Statement는 하나라도 일치하면 거부한다. `StringEquals`는 나열한 문자열 중 하나와 일치해야 하고 `StringNotEquals`는 모두 달라야 한다. 누락된 키는 각각 거짓과 참이다. `Null`의 값은 문자열 `"true"`(키 없음) 또는 `"false"`(키 있음)다.
+- 태그별 조건의 키 이름은 ASCII로 대소문자를 구분하지 않는다. 값은 대소문자를 구분한다. 조건이 참조하는 키에 대소문자 변형이 둘 이상 있으면 거부한다. 중복 연산자·키, 빈 배열, 변수 치환, 다른 연산자와 지원하지 않는 작업 조합은 정책 등록 시 거부한다.
 - [회귀 시험](../tests/tag_policy.py)은 기존 서명 URL, 복사 원본, 객체 속성, 진행 중·완료 파트와 과거 버전을 검사한다. GetPart는 진행 중인 업로드의 지정 태그 또는 완료한 버전의 태그를 사용한다. 정책을 넣어도 객체 목록과 태그 자체가 자동으로 숨겨지지 않는다.
 - 태그를 직접 변경하거나 객체를 덮어쓸 수 있는 사용자는 읽기 조건에 영향을 줄 수 있다. 승인된 자료를 별도 버킷에 게시하고 일반 소비자에게 reader만 부여한다. 정책 자체를 변경할 수 있는 관리자와 운영체제 소유자는 신뢰 경계 안에 있다.
 - 태그 조회·설정·삭제 거부는 각각 `s3:GetObjectTagging`, `s3:PutObjectTagging`, `s3:DeleteObjectTagging`이다. 요청에 versionId를 지정하면 각각 `s3:GetObjectVersionTagging`, `s3:PutObjectVersionTagging`, `s3:DeleteObjectVersionTagging`을 사용한다. 빈 태그 집합 PUT에는 설정과 삭제 권한이 모두 필요하다.
 - 조회를 거부하면 GET·HEAD의 태그 수를 생략하고 CopyObject의 기본 태그 복사를 거절한다. 태그를 전달하지 않으려면 TaggingDirective를 REPLACE로 지정한다. 새 태그를 넣는 PUT·복사·멀티파트 생성에는 PutObjectTagging을 검사하며 완료할 때 다시 검사한다. 삭제 거부만으로 다른 태그로 교체하거나 객체를 새로 쓰는 행위까지 막을 수 없다.
 - DB 형식 변경은 없다. 새 정책을 이해하지 못하는 이전 버전에서는 정책 평가가 실패할 수 있다. 정책을 임의로 지우지 말고 호환되는 버전에서 정책과 접근 시험을 함께 복원한다.
+
+### 요청 태그로 쓰기 제한
+
+아래는 새 자료에 `state` 값으로 `pending` 또는 `sealed`를 요구하고, `team` 외의 다른 키를 추가하지 못하게 한다. 태그 삭제도 별도로 제한한다. 기존 역할의 쓰기 권한이 있어야 하며 정책 등록 전 자료는 일괄 변경되지 않는다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny", "Principal": "*",
+      "Action": ["s3:PutObject", "s3:PutObjectTagging", "s3:PutObjectVersionTagging"],
+      "Resource": "arn:aws:s3:::reports/in/*",
+      "Condition": {"StringNotEquals": {"s3:RequestObjectTag/state": ["pending", "sealed"]}}
+    },
+    {
+      "Effect": "Deny", "Principal": "*",
+      "Action": ["s3:PutObject", "s3:PutObjectTagging", "s3:PutObjectVersionTagging"],
+      "Resource": "arn:aws:s3:::reports/in/*",
+      "Condition": {"ForAnyValue:StringNotEquals": {"s3:RequestObjectTagKeys": ["state", "team"]}}
+    },
+    {
+      "Effect": "Deny", "Principal": "*",
+      "Action": ["s3:DeleteObjectTagging", "s3:DeleteObjectVersionTagging"],
+      "Resource": "arn:aws:s3:::reports/in/*"
+    }
+  ]
+}
+```
+
+- `s3:RequestObjectTagKeys`는 키 목록의 대소문자를 구분한다. `ForAnyValue`는 적어도 한 키가, `ForAllValues`는 모든 키가 `StringEquals` 또는 `StringNotEquals` 조건을 만족하는지 검사한다. 빈 집합에서는 각각 거짓과 참이다. 필수 태그에는 별도 조건을 사용한다.
+- 이 서버는 복사 시 실제 전달할 태그를 검사한다. COPY는 원본에서 가져오며 REPLACE는 새 태그만 사용한다. 멀티파트의 PutObject 검사는 시작 시 받은 태그를 파트 업로드·파트 복사·완료 시점의 정책과 대조한다. 중간에 정책이 변경되면 기존 파트는 보존하고 쓰기를 거절할 수 있다. 중단 후 재개 또는 취소 여부를 결정한다.
+- 태그 없는 내부 알림, 인벤토리, 로그 전달이나 주석 쓰기도 PutObject 제한에 걸릴 수 있다. 별도 버킷이나 접두사를 사용한다. 위 정책은 태그 값 사이의 상태 전환을 통제하지 않는다. 승인 담당자 분리에는 별도 버킷 권한을 사용한다. 이 동작은 AWS 전체 IAM 조건과 동등하다고 가정하지 않는다.
 
 ## 미완료 업로드 정리
 

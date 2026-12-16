@@ -359,8 +359,11 @@ class Hybrid {
             var tagRule = """
                 {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",
                 "Action":"s3:GetObject","Resource":"arn:aws:s3:::%s/*",
-                "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"reports"}}}]}
-                """.formatted(bucket);
+                "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":["reports","sealed"]},
+                "Null":{"s3:ExistingObjectTag/team":"false"}}},{"Effect":"Deny","Principal":"*",
+                "Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%s/*",
+                "Condition":{"StringNotEquals":{"s3:RequestObjectTag/team":["public","review"]}}}]}
+                """.formatted(bucket, bucket);
             s3.putBucketPolicy(b -> b.bucket(bucket).policy(tagRule));
             try {
                 s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3"));
@@ -368,6 +371,15 @@ class Hybrid {
             } catch (S3Exception e) {
                 require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "tag condition");
             }
+            try {
+                s3.putObjectTagging(b -> b.bucket(bucket).key(key).tagging(t -> t.tagSet(tag)));
+                throw new AssertionError("disallowed tag accepted");
+            } catch (S3Exception e) {
+                require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "request tag condition");
+            }
+            var approved = tag.toBuilder().value("review").build();
+            s3.putObjectTagging(b -> b.bucket(bucket).key(key).tagging(t -> t.tagSet(approved)));
+            require(s3.getObjectTagging(query).tagSet().equals(java.util.List.of(approved)), "permitted tag");
             s3.deleteObjectTagging(b -> b.bucket(bucket).key(key));
             require(Arrays.equals(s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).range("bytes=-3")).asByteArray(),
                     new byte[]{1, 2, 3}), "tag transition");

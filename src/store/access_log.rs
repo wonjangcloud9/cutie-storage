@@ -276,7 +276,7 @@ fn deliver_one(db: &mut Connection, record: &Record, status: u16) -> S3Result<()
         "{prefix}{year:04}-{:02}-{day:02}-{hour:02}-{minute:02}-{second:02}-{id}",
         month as u8
     );
-    policy::check(&tx, &target, &key, "s3:PutObject")?;
+    policy::write(&tx, &target, &key, "s3:PutObject", &vec![])?;
     let month = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ][month as usize - 1];

@@ -81,7 +81,8 @@ pub(super) async fn create_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            let tags = tags::parse(i.tagging.as_deref())?;
+            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
             let sequence: i64 = tx
                 .query_row(
                     "INSERT INTO upload_sequence(singleton,value) VALUES(1,1)
@@ -105,7 +106,6 @@ pub(super) async fn create_multipart_upload(
                     |r| r.get(0),
                 )
                 .map_err(write_error)?;
-            let tags = tags::parse(i.tagging.as_deref())?;
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             if !tags.is_empty() {
                 tx.execute(
@@ -184,7 +184,13 @@ pub(super) async fn upload_part(
                 .map_err(write_error)?;
             let mode = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            policy::write(
+                &tx,
+                &i.bucket,
+                &i.key,
+                "s3:PutObject",
+                &tags::staged(&tx, &id)?,
+            )?;
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
                 i.checksum_crc32c.as_deref(),
@@ -330,7 +336,7 @@ pub(super) async fn upload_part_copy(
             let tx = versions::begin(db)?;
             let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags::staged(&tx, &i.upload_id)?)?;
             let source = copy::resolve(
                 &tx,
                 &bucket,
@@ -589,13 +595,13 @@ pub(super) async fn complete_multipart_upload(
                 .map_err(write_error)?;
             let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            let staged_tags = tags::staged(&tx, &i.upload_id)?;
+            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &staged_tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
             let mut previous = 0;
             let count = parts.len();
             let mut layout = Vec::new();
-            let staged_tags = tags::staged(&tx, &i.upload_id)?;
             tags::check_new(&tx,&i.bucket,&i.key,&staged_tags)?;
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             if let Some(staged) = &lock {

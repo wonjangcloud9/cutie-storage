@@ -149,18 +149,107 @@ with tempfile.TemporaryDirectory() as tmp:
         reject(s3.get_object, **scope)
         s3.put_object_tagging(**scope, Tagging=dict(TagSet=[dict(Key="state", Value="Open")]))
         reject(s3.get_object, **scope)
+        # Combine operators and keys with AND, positive lists with OR, negative lists with NOR.
+        compound = dict(protected, Condition={
+            "StringEquals": {"s3:ExistingObjectTag/state": ["sealed", "pending"]},
+            "StringNotEquals": {"s3:ExistingObjectTag/team": ["public", "review"]},
+            "Null": {"s3:ExistingObjectTag/team": "false"},
+        })
+        apply(compound)
+        assert s3.get_object(**source)["Body"].read() == b"current"
+        sample = dict(**bucket, Key="sample")
+        s3.put_object(**sample, Body=b"ok", Tagging="state=pending&team=secret")
+        reject(s3.get_object, **sample)
+        s3.put_object(**sample, Body=b"ok", Tagging="state=pending&team=review")
+        assert s3.get_object(**sample)["Body"].read() == b"ok"
+        apply(dict(protected, Condition={"StringEquals": {
+            "s3:ExistingObjectTag/state": "pending", "s3:ExistingObjectTag/team": "review"}}))
+        reject(s3.get_object, **sample)
+        assert s3.get_object(**source)["Body"].read() == b"current"
+        apply(dict(protected, Condition={"Null": {"s3:ExistingObjectTag/team": "true"}}))
+        reject(s3.get_object, **old)
+        assert s3.get_object(**sample)["Body"].read() == b"ok"
+
+        target = dict(**bucket, Key="classified")
+        required = dict(statement(["s3:PutObject", "s3:PutObjectTagging",
+                                   "s3:PutObjectVersionTagging"], "classified"),
+                        Condition={"StringNotEquals": {"s3:RequestObjectTag/state": ["sealed", "pending"]}})
+        s3.put_object(**target, Body=b"prior", Tagging=header)
+        pending = dict(**target, UploadId=s3.create_multipart_upload(**target)["UploadId"])
+        piece = s3.upload_part(**pending, PartNumber=1, Body=b"keep")
+        apply(required, statement(["s3:DeleteObjectTagging", "s3:DeleteObjectVersionTagging"], "classified"))
+        reject(s3.put_object, **target, Body=b"untagged")
+        reject(s3.put_object, **target, Body=b"ambiguous", Tagging="state=sealed&State=pending")
+        reject(s3.create_multipart_upload, **target, Tagging="state=public")
+        reject(s3.copy_object, **target, CopySource=bare)
+        reject(s3.copy_object, **target, CopySource=source, TaggingDirective="REPLACE")
+        reject(s3.upload_part, **pending, PartNumber=1, Body=b"bad")
+        reject(s3.upload_part_copy, **pending, PartNumber=1, CopySource=source)
+        reject(finish, client=s3, upload=pending, part=piece)
+        assert s3.get_part(**pending, PartNumber=1)["Body"].read() == b"keep"
+        assert s3.get_object(**target)["Body"].read() == b"prior"
+        s3.abort_multipart_upload(**pending)
+        v = s3.copy_object(**target, CopySource=source)["VersionId"]
+        assert s3.get_object_tagging(**target)["TagSet"] == tags["TagSet"]
+        s3.copy_object(**target, CopySource=bare, TaggingDirective="REPLACE", Tagging="state=pending")
+        for selector in (target, dict(**target, VersionId=v)):
+            reject(s3.put_object_tagging, **selector, Tagging={"TagSet": [dict(Key="state", Value="open")]})
+            reject(s3.put_object_tagging, **selector, Tagging={"TagSet": []})
+            reject(s3.delete_object_tagging, **selector)
+            s3.put_object_tagging(**selector, Tagging=tags)
+            assert s3.get_object_tagging(**selector)["TagSet"] == tags["TagSet"]
+        ok = dict(**target, UploadId=s3.create_multipart_upload(**target, Tagging=header)["UploadId"])
+        finish(s3, ok, s3.upload_part(**ok, PartNumber=1, Body=b"good"))
+        assert s3.get_object(**target)["Body"].read() == b"good"
+        key_rule = statement(["s3:PutObject", "s3:PutObjectTagging"], "classified")
+        for op, blocked, allowed in [
+            ("ForAnyValue:StringNotEquals", "state=sealed&Team=x", "team=a&state=pending"),
+            ("ForAnyValue:StringEquals", "state=sealed&secret=x", "secret=x"),
+            ("ForAllValues:StringNotEquals", "secret=x", "secret=x&team=b"),
+            ("ForAllValues:StringEquals", "state=open&team=b", "state=open&secret=x"),
+        ]:
+            apply(dict(key_rule, Condition={op: {"s3:RequestObjectTagKeys": ["state", "team"]}}))
+            reject(s3.put_object, **target, Tagging=blocked, Body=b"blocked")
+            if op.startswith("ForAllValues"):
+                reject(s3.put_object, **target, Body=b"no tags")
+            else:
+                s3.put_object(**target, Body=b"no tags")
+            s3.put_object(**target, Tagging=allowed, Body=b"accepted")
+            assert s3.get_object(**target)["Body"].read() == b"accepted"
+        restrict = dict(key_rule, Condition={"ForAnyValue:StringNotEquals": {
+            "s3:RequestObjectTagKeys": ["state", "team"]}})
+        apply(required, restrict)
+        reject(s3.put_object_tagging, **target, Tagging=dict(TagSet=tags["TagSet"]+[dict(Key="extra", Value="x")]))
+        s3.put_object(**sample, Body=b"x", Tagging="state=sealed&extra=x")
+        reject(s3.copy_object, **target, CopySource=sample)
+        for op, key, value in [
+            ("StringEquals", "s3:RequestObjectTagKeys", "team"),
+            ("ForAnyValue:StringEquals", "s3:RequestObjectTag/state", "team"),
+            ("ForAllValues:StringEquals", "s3:RequestObjectTagKeys", []),
+            ("ForAllValues:StringEquals", "s3:RequestObjectTagKeys", "aws:secret"),
+        ]:
+            reject(apply_one, code="MalformedPolicy", rule=dict(key_rule, Condition={op: {key: value}}))
+        apply(open_rule, required)
         for bad in [None, {}, "Always", {"StringLike": {"s3:ExistingObjectTag/state": "*"}},
-                    {"StringEquals": {"s3:ExistingObjectTag/state": ["open"]}},
-                    {"StringEquals": {"s3:ExistingObjectTag/state": "open", "s3:ExistingObjectTag/id": "x"}},
+                    {"StringEquals": {"s3:ExistingObjectTag/state": []}},
+                    {"StringEquals": {"s3:RequestObjectTag/state": "sealed"}},
+                    {"Null": {"s3:ExistingObjectTag/state": ["true"]}},
+                    {"Null": {"s3:ExistingObjectTag/state": "TRUE"}},
+                    {"StringEquals": {}, "Null": {"s3:ExistingObjectTag/id": "true"}},
+                    {"StringEquals": {"s3:ExistingObjectTag/state": "open", "s3:ExistingObjectTag/STATE": "x"}},
                     {"StringEquals": {"s3:ExistingObjectTag/state": "${aws:username}"}}]:
             reject(apply_one, code="MalformedPolicy", rule=dict(protected, Condition=bad))
         reject(apply_one, code="MalformedPolicy", rule=dict(protected, Action="s3:PutObject"))
         duplicate = json.dumps(dict(Version="2012-10-17", Statement=[protected])).replace(
             '"s3:ExistingObjectTag/state": "sealed"', '"s3:ExistingObjectTag/state":"x","s3:ExistingObjectTag/state":"sealed"')
         reject(s3.put_bucket_policy, code="MalformedPolicy", **bucket, Policy=duplicate)
-        assert json.loads(s3.get_bucket_policy(**bucket)["Policy"])["Statement"] == [open_rule]
+        repeated = json.dumps(dict(Version="2012-10-17", Statement=[protected])).replace(
+            '"StringEquals":', '"StringEquals":{"s3:ExistingObjectTag/id":"x"},"StringEquals":')
+        reject(s3.put_bucket_policy, code="MalformedPolicy", **bucket, Policy=repeated)
+        assert json.loads(s3.get_bucket_policy(**bucket)["Policy"])["Statement"] == [open_rule, required]
 
     with (root / "audit").open("ab") as log, server(root / "db", security=root, error_log=log) as (s3, _):
+        reject(s3.put_object, **target, Body=b"missing")
         reject(s3.get_part, **staged, PartNumber=1)
         reject(s3.get_object, **old)
         s3.delete_bucket_policy(**bucket)

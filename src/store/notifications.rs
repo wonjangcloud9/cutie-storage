@@ -234,7 +234,7 @@ fn next(tx: &Connection) -> S3Result<(String, String, String)> {
     ))
 }
 fn publish(tx: &Connection, target: &str, key: &str, body: serde_json::Value) -> S3Result<()> {
-    policy::check(tx, target, key, "s3:PutObject")?;
+    policy::write(tx, target, key, "s3:PutObject", &vec![])?;
     let data = serde_json::to_vec(&body).map_err(internal)?;
     tx.execute(
         "INSERT INTO objects(bucket,key,updated,etag,mime,metadata,data)

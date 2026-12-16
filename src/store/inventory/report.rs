@@ -193,7 +193,7 @@ fn build(db: &Connection, job: &Job) -> S3Result<Report> {
 
 fn publish(tx: &Connection, target: &str, file: File) -> S3Result<()> {
     let File { key, mime, data } = file;
-    policy::check(tx, target, &key, "s3:PutObject")?;
+    policy::write(tx, target, &key, "s3:PutObject", &vec![])?;
     // In particular, do not replace a manifest after a same-minute change.
     let sql = "INSERT INTO objects(bucket,key,updated,etag,mime,metadata,data)
         VALUES(?,?,unixepoch(),?,?,?,?) ON CONFLICT(bucket,key) DO NOTHING";

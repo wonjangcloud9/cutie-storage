@@ -39,92 +39,189 @@ struct Statement {
     condition: Condition,
 }
 
-#[derive(Default, Deserialize)]
-enum Condition {
-    #[default]
-    #[serde(skip)]
-    Always,
-    StringEquals(TagMatch),
-    StringNotEquals(TagMatch),
+#[derive(Default)]
+struct Condition(Vec<TagMatch>);
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+enum Operator {
+    StringEquals,
+    StringNotEquals,
+    Null,
+    #[serde(rename = "ForAnyValue:StringEquals")]
+    AnyEqual,
+    #[serde(rename = "ForAnyValue:StringNotEquals")]
+    AnyOther,
+    #[serde(rename = "ForAllValues:StringEquals")]
+    AllEqual,
+    #[serde(rename = "ForAllValues:StringNotEquals")]
+    AllOther,
+}
+
+impl Operator {
+    fn set(self) -> bool {
+        matches!(
+            self,
+            Self::AnyEqual | Self::AnyOther | Self::AllEqual | Self::AllOther
+        )
+    }
 }
 
 struct TagMatch {
+    op: Operator,
+    request: bool,
     key: String,
-    value: String,
+    values: Many<String>,
 }
 
-// Do not deserialize into a map that silently keeps the last duplicate.
-impl<'de> Deserialize<'de> for TagMatch {
+// Keep duplicate entries visible until we can reject them, including differently
+// capitalized spellings of a key under the same operator.
+struct Entries<K, V>(Vec<(K, V)>);
+
+impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de> for Entries<K, V> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{Error, MapAccess, Visitor};
-        struct OneTag;
-        impl<'de> Visitor<'de> for OneTag {
-            type Value = TagMatch;
+        struct NonEmpty<K, V>(std::marker::PhantomData<(K, V)>);
+        impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Visitor<'de> for NonEmpty<K, V> {
+            type Value = Entries<K, V>;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("one existing object tag and a string value")
+                f.write_str("nonempty condition object")
             }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<TagMatch, M::Error> {
-                let (name, value) = map
-                    .next_entry::<String, String>()?
-                    .ok_or_else(|| M::Error::custom("missing tag condition"))?;
-                let key = name
-                    .strip_prefix("s3:ExistingObjectTag/")
-                    .ok_or_else(|| M::Error::custom("unsupported tag condition"))?;
-                if map.next_key::<String>()?.is_some()
-                    || !key.is_ascii()
-                    || tags::validate(
-                        &vec![Tag {
-                            key: Some(key.to_owned()),
-                            value: Some(value.clone()),
-                        }],
-                        1,
-                    )
-                    .is_err()
-                {
-                    return Err(M::Error::custom("invalid tag condition"));
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = vec![];
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
                 }
-                Ok(TagMatch {
-                    key: key.to_owned(),
-                    value,
-                })
+                if entries.is_empty() {
+                    return Err(M::Error::custom("empty condition"));
+                }
+                Ok(Entries(entries))
             }
         }
-        deserializer.deserialize_map(OneTag)
+        deserializer.deserialize_map(NonEmpty(std::marker::PhantomData))
+    }
+}
+
+impl<'de> Deserialize<'de> for Condition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let operators =
+            Entries::<Operator, Entries<String, Many<String>>>::deserialize(deserializer)?;
+        let mut result = Self::default();
+        for (op, keys) in operators.0 {
+            if result.0.iter().any(|r| r.op == op) {
+                return Err(D::Error::custom("duplicate operator"));
+            }
+            for (name, values) in keys.0 {
+                let (request, key) = if op.set() {
+                    if name != "s3:RequestObjectTagKeys" {
+                        return Err(D::Error::custom("unsupported set condition"));
+                    }
+                    (true, name.as_str())
+                } else if let Some(k) = name.strip_prefix("s3:RequestObjectTag/") {
+                    (true, k)
+                } else if let Some(k) = name.strip_prefix("s3:ExistingObjectTag/") {
+                    (false, k)
+                } else {
+                    return Err(D::Error::custom("unsupported tag condition"));
+                };
+                if !key.is_ascii()
+                    || result
+                        .0
+                        .iter()
+                        .any(|r| r.op == op && r.key.eq_ignore_ascii_case(key))
+                    || values.items().is_empty()
+                    || (op == Operator::Null
+                        && !matches!(&values, Many::Single(v) if v == "true" || v == "false"))
+                    || values.items().iter().any(|v| {
+                        tags::validate(
+                            &vec![Tag {
+                                key: Some(if op.set() { v.clone() } else { key.to_owned() }),
+                                value: Some(if op.set() { String::new() } else { v.clone() }),
+                            }],
+                            1,
+                        )
+                        .is_err()
+                    })
+                {
+                    return Err(D::Error::custom("invalid tag condition"));
+                }
+                result.0.push(TagMatch {
+                    op,
+                    request,
+                    key: key.to_owned(),
+                    values,
+                });
+            }
+        }
+        Ok(result)
     }
 }
 
 impl Condition {
+    fn supports(&self, action: &str) -> bool {
+        self.0.iter().all(|r| {
+            if r.request {
+                matches!(
+                    action,
+                    "s3:PutObject" | "s3:PutObjectTagging" | "s3:PutObjectVersionTagging"
+                )
+            } else {
+                matches!(action, "s3:GetObject" | "s3:GetObjectVersion")
+            }
+        })
+    }
+
     fn denies(&self, tags: &TagSet) -> bool {
-        let (rule, negate) = match self {
-            Self::Always => return true,
-            Self::StringEquals(rule) => (rule, false),
-            Self::StringNotEquals(rule) => (rule, true),
-        };
-        let mut matching = tags.iter().filter(|tag| {
-            tag.key
-                .as_ref()
-                .is_some_and(|k| k.eq_ignore_ascii_case(&rule.key))
-        });
-        let value = matching.next().and_then(|tag| tag.value.as_ref());
-        // Ambiguous case variants may never weaken an explicit denial.
-        matching.next().is_some() || ((value == Some(&rule.value)) != negate)
+        let mut deny = true;
+        for rule in &self.0 {
+            if rule.op.set() {
+                let equal = matches!(rule.op, Operator::AnyEqual | Operator::AllEqual);
+                let compare = |tag: &Tag| {
+                    tag.key
+                        .as_ref()
+                        .is_some_and(|k| rule.values.items().contains(k))
+                        == equal
+                };
+                deny &= if matches!(rule.op, Operator::AnyEqual | Operator::AnyOther) {
+                    tags.iter().any(compare)
+                } else {
+                    tags.iter().all(compare)
+                };
+                continue;
+            }
+            let mut matching = tags.iter().filter(|tag| {
+                tag.key
+                    .as_ref()
+                    .is_some_and(|k| k.eq_ignore_ascii_case(&rule.key))
+            });
+            let value = matching.next().and_then(|tag| tag.value.as_ref());
+            // A second spelling is ambiguous even when another condition is false.
+            if matching.next().is_some() {
+                return true;
+            }
+            let matches = value.is_some_and(|v| rule.values.items().contains(v));
+            deny &= match rule.op {
+                Operator::StringEquals => matches,
+                Operator::StringNotEquals => !matches,
+                Operator::Null => value.is_none() == (rule.values.items()[0] == "true"),
+                _ => return true,
+            };
+        }
+        deny
     }
 }
 
 fn parse(b: &str, s: &str) -> S3Result<Document> {
+    if s.len() > 20480 {
+        return Err(s3_error!(MalformedPolicy));
+    }
     let doc: Document = serde_json::from_str(s).map_err(|_| s3_error!(MalformedPolicy))?;
-    if s.len() > 20480 || doc.version != "2012-10-17" || doc.statement.items().is_empty() {
+    if doc.version != "2012-10-17" || doc.statement.items().is_empty() {
         return Err(s3_error!(MalformedPolicy));
     }
     let arn = format!("arn:aws:s3:::{b}/");
     for st in doc.statement.items() {
-        if !matches!(st.condition, Condition::Always)
-            && st
-                .action
-                .items()
-                .iter()
-                .any(|a| !matches!(a.as_str(), "s3:GetObject" | "s3:GetObjectVersion"))
-        {
+        if st.action.items().iter().any(|a| !st.condition.supports(a)) {
             return Err(s3_error!(MalformedPolicy));
         }
         if st.principal != "*"
@@ -219,7 +316,7 @@ fn denied_with(
         {
             continue;
         }
-        if matches!(st.condition, Condition::Always) {
+        if st.condition.0.is_empty() {
             return Ok(true);
         }
         if tags.is_none() {
@@ -232,6 +329,19 @@ fn denied_with(
         }
     }
     Ok(false)
+}
+
+pub(super) fn write(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    action: &str,
+    tags: &TagSet,
+) -> S3Result<()> {
+    if denied_with(db, b, k, action, || Ok(tags.clone()))? {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
 }
 
 fn check_read(

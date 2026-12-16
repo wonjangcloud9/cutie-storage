@@ -71,12 +71,17 @@ func managed(ctx context.Context, client *s3.Client, bucket *string, data []byte
 	query := &s3.GetObjectTaggingInput{Bucket: bucket, Key: key}
 	got := must(client.GetObjectTagging(ctx, query)).TagSet
 	require(len(got) == 1 && aws.ToString(got[0].Value) == "reports", "managed tag")
-	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"reports"}}}]}`
+	policy := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/team":["reports","sealed"]},"Null":{"s3:ExistingObjectTag/team":"false"}}},{"Effect":"Deny","Principal":"*","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringNotEquals":{"s3:RequestObjectTag/team":["public","review"]}}}]}`
 	must(client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: bucket, Policy: aws.String(policy)}))
 	probe := &s3.GetObjectInput{Bucket: bucket, Key: key, Range: aws.String("bytes=0-2")}
 	_, err := client.GetObject(ctx, probe)
 	var api smithy.APIError
 	require(errors.As(err, &api) && api.ErrorCode() == "AccessDenied", "tag condition")
+	_, err = client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, Tagging: tags})
+	require(errors.As(err, &api) && api.ErrorCode() == "AccessDenied", "request tag condition")
+	tags.TagSet[0].Value = aws.String("review")
+	must(client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: bucket, Key: key, Tagging: tags}))
+	require(aws.ToString(must(client.GetObjectTagging(ctx, query)).TagSet[0].Value) == "review", "permitted tag")
 	must(client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: bucket, Key: key}))
 	after := must(client.GetObject(ctx, probe))
 	require(bytes.Equal(must(io.ReadAll(after.Body)), data[:3]), "tag transition")

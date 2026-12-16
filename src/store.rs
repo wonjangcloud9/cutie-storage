@@ -1003,7 +1003,7 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
-            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;

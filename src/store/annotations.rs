@@ -95,7 +95,7 @@ fn parent(
     condition: Option<&str>,
 ) -> S3Result<Parent> {
     if write {
-        policy::check(db, b, k, "s3:PutObject")?;
+        policy::write(db, b, k, "s3:PutObject", &vec![])?;
     }
     policy::read(db, b, k, id)?;
     let version = tags::target(db, b, k, id)?;

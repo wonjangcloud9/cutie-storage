@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local")
     subprocess.run(["go", "build", "-mod=readonly", "-o", executable, "."],
                    cwd="tests/go", env=env, check=True, timeout=240)
-    with hybrid_server("Go", expected_errors=[404, 403, 403, 403, 404, 404, 400, 412, 403, 403], partial_reads=7,
+    with hybrid_server("Go", expected_errors=[404, 403, 403, 403, 404, 404, 400, 412, 403, 403, 403], partial_reads=7,
                        prepare=prepare_batch, successes=successes,
                        verify=lambda root, events: verify_batch(root, events, "CRC64NVME")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},

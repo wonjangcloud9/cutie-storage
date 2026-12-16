@@ -191,9 +191,18 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, TagSet);
     await s3.putBucketPolicy({ Bucket, Policy: JSON.stringify({
       Version: "2012-10-17", Statement: [{ Effect: "Deny", Principal: "*", Action: "s3:GetObject",
-        Resource: "arn:aws:s3:::" + Bucket + "/*", Condition: { StringEquals: { "s3:ExistingObjectTag/team": "reports" } } }]
+        Resource: "arn:aws:s3:::" + Bucket + "/*", Condition: {
+          StringEquals: { "s3:ExistingObjectTag/team": ["reports", "sealed"] },
+          Null: { "s3:ExistingObjectTag/team": "false" }
+        } }, { Effect: "Deny", Principal: "*", Action: "s3:PutObjectTagging",
+          Resource: "arn:aws:s3:::" + Bucket + "/*",
+          Condition: { StringNotEquals: { "s3:RequestObjectTag/team": ["public", "review"] } } }]
     }) });
     await assert.rejects(s3.getObject({ ...obj, Range: "bytes=0-2" }), { name: "AccessDenied" });
+    await assert.rejects(s3.putObjectTagging({ ...obj, Tagging: { TagSet } }), { name: "AccessDenied" });
+    const permitted = [{ Key: "team", Value: "review" }];
+    await s3.putObjectTagging({ ...obj, Tagging: { TagSet: permitted } });
+    assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, permitted);
     await s3.deleteObjectTagging(obj);
     assert.equal(await (await s3.getObject({ ...obj, Range: "bytes=0-2" })).Body.transformToString(), "123");
     await s3.deleteBucketPolicy({ Bucket });

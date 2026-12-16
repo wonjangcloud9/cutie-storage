@@ -151,7 +151,7 @@ pub(super) fn read_action(version: Option<&str>) -> &'static str {
 // destination bucket assigns it a new version ID.
 pub(super) fn check_new(db: &Connection, b: &str, k: &str, tags: &TagSet) -> S3Result<()> {
     if !tags.is_empty() {
-        policy::check(db, b, k, "s3:PutObjectTagging")?;
+        policy::write(db, b, k, "s3:PutObjectTagging", tags)?;
     }
     Ok(())
 }
@@ -185,7 +185,7 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             if replace {
-                policy::check(
+                policy::write(
                     &tx,
                     &b,
                     &k,
@@ -194,6 +194,7 @@ impl Store {
                     } else {
                         "s3:PutObjectTagging"
                     },
+                    &tags,
                 )?;
             }
             // An empty PUT also removes every existing tag.

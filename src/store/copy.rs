@@ -324,7 +324,7 @@ pub(super) fn execute(
         Some("REPLACE") => tags::parse(i.tagging.as_deref())?,
         _ => return Err(s3_error!(InvalidArgument)),
     };
-    policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
+    policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
