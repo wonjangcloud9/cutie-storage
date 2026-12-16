@@ -21,6 +21,8 @@ LIMIT = 65536
 MAX_STREAMS = 16
 MANIFEST_LIMIT = 1024 * 1024
 GENESIS = bytes(32)
+HYBRID = "X25519MLKEM768"
+TLS_GROUPS = (HYBRID, "X25519", "secp256r1", "secp384r1")
 
 
 def mac(key, previous, sequence, payload):
@@ -122,13 +124,23 @@ class Pairs:
         self.responses = responses
         self.db = db
         self.db.execute("CREATE TABLE pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID")
+        self.tls_groups = dict.fromkeys((*TLS_GROUPS, "missing", "other"), 0)
+        self.matched_successes = 0
         self.matched = self.unexpected = self.duplicates = self.changed = 0
 
     def observe(self, payload):
         event = json.loads(payload, object_pairs_hook=unique_fields)
+        if not isinstance(event, dict) or event.get("event") not in ("s3_authenticated", "s3", "console", "audit_start"):
+            raise ValueError("unexpected journal event")
         kind = event["event"]
-        if self.responses is not None and kind in ("s3", "console"):
-            self.responses.add(event, "journal")
+        if kind in ("s3", "console"):
+            if self.responses is not None:
+                self.responses.add(event, "journal")
+            # Do not turn arbitrary journal strings into output or unbounded labels.
+            group = event.get("tls_group")
+            if group not in TLS_GROUPS:
+                group = "missing" if group is None else "other"
+            self.tls_groups[group] += 1
         if kind == "s3_authenticated":
             if not isinstance(event.get("request"), dict):
                 raise ValueError("missing authenticated request details")
@@ -147,6 +159,9 @@ class Pairs:
                 self.changed += 1
             else:
                 self.matched += 1
+                status = event.get("status")
+                if isinstance(status, int) and 200 <= status < 300:
+                    self.matched_successes += 1
 
     def summary(self):
         remaining = self.db.execute("SELECT count(*) FROM pending").fetchone()[0]
@@ -370,7 +385,7 @@ def create_manifest(path, segments):
 def reconcile(args):
     with ExitStack() as stack:
         db, page_size = scratch_index(stack, args.work_dir, args.max_index_mib)
-        responses = Responses(db) if args.server_log or args.manifest else None
+        responses = Responses(db) if args.server_log or args.manifest or args.require_hybrid else None
         pairs = Pairs(db, responses)
         if args.manifest:
             source = verify_manifest(args.manifest, args.manifest_sha256, pairs)
@@ -381,8 +396,10 @@ def reconcile(args):
             if not sequence:
                 raise ValueError("empty journal")
             source = dict(checkpoint=checkpoint(sequence, previous))
+            if args.require_hybrid and source["checkpoint"] != args.anchor:
+                raise ValueError("hybrid check requires the final checkpoint")
         summary = pairs.summary()
-        if args.manifest:
+        if args.manifest or args.require_hybrid:
             summary["duplicate_responses"] = responses.duplicates["journal"]
         failed = any(value for field, value in summary.items() if field != "matched")
         if args.server_log:
@@ -391,10 +408,17 @@ def reconcile(args):
             comparison = responses.summary()
             summary["responses"] = comparison
             failed |= any(value for field, value in comparison.items() if field != "identical")
+        summary["tls_groups"] = pairs.tls_groups
+        summary["matched_successes"] = pairs.matched_successes
+        if args.require_hybrid:
+            summary["hybrid_passed"] = (not failed and pairs.matched_successes > 0
+                                        and sum(pairs.tls_groups.values()) == pairs.tls_groups[HYBRID])
         summary["index_bytes"] = db.execute("PRAGMA page_count").fetchone()[0] * page_size
         print(json.dumps(dict(**source, **summary)))
         if failed:
             raise ValueError("unpaired or inconsistent audit records")
+        if args.require_hybrid and not summary["hybrid_passed"]:
+            raise ValueError("expected a matched S3 success and only X25519MLKEM768 responses")
 
 
 def main():
@@ -410,12 +434,16 @@ def main():
     parser.add_argument("--socket", type=Path, help="collect after verification (default: verify only)")
     parser.add_argument("--ack", action="store_true", help="use stream receipts after fsync")
     parser.add_argument("--reconcile", action="store_true", help="verify request and response pairs")
+    parser.add_argument("--require-hybrid", action="store_true",
+                        help="require a matched S3 success and X25519MLKEM768 on all journal responses")
     parser.add_argument("--server-log", type=Path, action="append",
                         help="compare against raw service stderr, repeat for rotated files")
     parser.add_argument("--work-dir", type=Path, help="parent directory for a private reconciliation index")
     parser.add_argument("--max-index-mib", type=int, help="limit the SQLite comparison index in MiB")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.require_hybrid and (not args.reconcile or not (args.manifest or args.anchor)):
+        parser.error("--require-hybrid needs --reconcile and a final --anchor or trusted manifest")
     if args.create_manifest or args.segment:
         if not args.create_manifest or not args.segment:
             parser.error("--create-manifest and --segment must be used together")

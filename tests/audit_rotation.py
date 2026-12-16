@@ -135,3 +135,37 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
         assert refused.returncode == 1 and not refused.stdout and target.read_bytes() == sealed
     assert link.is_symlink() and not list(root.glob(".cutie-manifest-*"))
     print("Verified manifest generation, competing writers, symlink refusal and reconciliation passed")
+
+    hybrid = "X25519MLKEM768"
+    strict = "--require-hybrid"
+    start = record(root, 5, [dict(event="audit_start"), dict(request, tls_group=hybrid)])
+    finish = record(root, 6, [dict(response, tls_group=hybrid)])
+    joined = check([start, finish], strict, success=True)
+    assert joined["hybrid_passed"] and joined["matched_successes"] == 1
+    assert sum(joined["tls_groups"].values()) == joined["tls_groups"][hybrid] == 1
+    assert not check([start, finish], strict, "--server-log", server)["hybrid_passed"]
+    assert not check(entries, strict)["hybrid_passed"]
+    assert summary["tls_groups"]["missing"] == 2
+    console = dict(event="console", status=401, request=None)
+    mixed = record(root, 7, [dict(console, id=f"12-2-{i}", tls_group=group)
+                             for i, group in enumerate(("X25519", "secp256r1", "secp384r1",
+                                                        None, "untrusted-group-name"))])
+    report = check([start, finish, mixed], strict)
+    assert report["tls_groups"] == {hybrid: 1, "X25519": 1, "secp256r1": 1,
+                                    "secp384r1": 1, "missing": 1, "other": 1}
+    assert "untrusted-group-name" not in json.dumps(report) and not report["hybrid_passed"]
+    denied = record(root, 8, [dict(request, tls_group=hybrid), dict(response, tls_group=hybrid, status=403)])
+    assert not check([denied], strict)["hybrid_passed"]
+    assert not check([record(root, 9, [dict(event="audit_start")])], strict)["hybrid_passed"]
+    pair = [dict(request, tls_group=hybrid), dict(response, tls_group=hybrid)]
+    for index, events in enumerate((pair, pair * 2), 10):
+        item = record(root, index, events)
+        args = [*tool, item["journal"], "--key-file", item["key_file"], "--reconcile", strict]
+        assert subprocess.run(args, capture_output=True).returncode == 2
+        prefix = "1:" + Path(item["journal"]).read_bytes().split(b" ", 1)[0].decode()
+        stale = subprocess.run([*args, "--anchor", prefix], capture_output=True)
+        assert stale.returncode == 1 and not stale.stdout
+        result = subprocess.run([*args, "--anchor", item["checkpoint"]], capture_output=True)
+        assert result.returncode == index - 10
+        assert json.loads(result.stdout)["hybrid_passed"] == (index == 10)
+    print("Hybrid audit policy, cross-file pairs, mixed groups, denied-only and replay checks passed")

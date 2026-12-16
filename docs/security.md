@@ -76,6 +76,22 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 3. 전용 모드로 바꾸기 전에 각 런타임에서 검증한다. Python은 `python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'`으로 애플리케이션이 사용하는 라이브러리를 확인한다. `openssl` 명령의 버전과 다를 수 있다. 연결 실패 시 인증서 신뢰와 그룹 지원을 먼저 확인한다.
 4. 수신 확인 저널을 `--reconcile`로 검사할 때 동일 요청의 처리 전 기록과 응답에서 그룹이 달라지면 `mismatched_requests`에 포함된다. 양쪽 모두 필드가 없는 구버전 로그는 기존처럼 대조한다.
 
+### 감사 저널에서 하이브리드 사용 확인
+
+`--reconcile` 결과의 `tls_groups`는 저널의 S3와 콘솔 **응답 기록 수**다. 연결 하나에서 여러 요청을 처리하면 각각 집계한다. 거부된 요청과 중복 응답도 포함한다. 처리 전 이벤트와 수집 시작 이벤트는 세지 않는다. X25519MLKEM768, X25519, secp256r1, secp384r1을 각각 집계하고 필드 누락과 null은 `missing`, 나머지는 `other`로 표시한다. `matched_successes`는 인증된 요청과 응답이 일치한 S3 작업 중 HTTP 2xx를 반환한 건수다.
+
+전용 모드 인수 시험에서는 수집을 중지한 뒤 외부에 보관한 마지막 검증값을 사용한다.
+
+```sh
+python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
+  --anchor "$TRUSTED_TIP" --reconcile --require-hybrid \
+  --server-log /separate/server.log
+```
+
+- `--require-hybrid`는 저널의 모든 응답이 X25519MLKEM768이고 인증된 S3 성공이 한 건 이상이며 대조 오류가 없어야 통과한다. 종료 코드 0과 `hybrid_passed: true`를 함께 확인한다. 단일 파일은 중간 검증값을 거부한다. [교체 저널](#교체된-감사-저널을-함께-대조하기)도 신뢰한 목록으로 같은 옵션을 사용할 수 있다.
+- 중복 응답 검사를 위해 임시 인덱스에 응답 ID와 해시를 저장한다. `--server-log`를 생략하면 저널에 도착하지 않은 응답은 비교할 수 없다. 누락을 확인하려면 같은 기간의 별도 서버 기록을 대조한다.
+- 이 결과는 검사한 구간에 기록된 요청에만 해당한다. 핸드셰이크 실패, 접속하지 않은 클라이언트, 프록시 앞단은 별도 검증한다. 전용 모드 설정 자체나 인증서 서명 방식도 별도로 확인한다.
+
 ### Node.js에서 하이브리드 TLS 점검
 
 애플리케이션 호스트에서 실제 서비스 주소와 신뢰할 CA 인증서 파일을 사용한다. [점검 도구](../tools/check_tls.mjs)는 Node.js 내장 모듈로 TLS 1.3 연결과 인증서 체인 및 호스트 이름을 검사한다. S3 키나 HTTP 요청 없이 실행할 수 있다.

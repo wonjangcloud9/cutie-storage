@@ -593,3 +593,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [격리 시험](../tests/security.py)에서 로컬 boto3 1.45.0과 OpenSSL 3.5.9로 하이브리드 전용 서버에 32 MiB 단일 PUT을 실행했다. 1바이트 초과 시 거부와 원본 보존을 확인했다. 32 MiB + 123바이트 관리형 전송은 5개 파트의 SHA256 합성값, 5회 범위 요청과 다운로드 본문을 대조했다. 이 구간의 응답 기록 21건 모두 [협상 그룹](security.md#실제-sdk-연결의-키-교환-확인)이 X25519MLKEM768이었다. 일반 허용 모드에서 X25519 단독 연결도 별도 확인했다.
 - 새 감사 필드의 요청·응답 불일치를 탐지하고 구버전 저널을 대조했다. 실제 TLS 종료 프록시, Java 및 Go SDK, 실물 KMS·HSM은 미검증이다.
 - 분기 평가팀 10곳 기준 RICE 추정으로 boto3 전용 모드 전송(2.1)을 완료했다. 실제 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 환경이 필요하다. 다음 로컬 과제는 기존 로그에 하이브리드 사용 근거가 없던 점을 반영한 키 교환 그룹별 감사 집계 4 × 2 × 70% ÷ 2 = 2.8, 감사 목록 저장 중단 복구 3 × 2 × 60% ÷ 2 = 1.8이다. 팀 수와 확신도는 시장 실측값이 아니다.
+
+## 2026-12-16 · 보안 20차 검증
+
+[AWS S3 접근 로그 필드](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html), [CloudTrail TLS 기록](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-event-reference-record-contents.html), [Prometheus Blackbox Exporter의 협상 그룹 요청 #1654](https://github.com/prometheus/blackbox_exporter/issues/1654)(2026-08-03), [Prometheus 집계 항목 설계](https://prometheus.io/docs/practices/naming/)를 확인했다. TLS 버전만으로 키 교환 그룹을 판정할 수 없어 실제 협상 그룹을 고정된 여섯 항목으로 집계했다.
+
+- [감사 확인 옵션](security.md#감사-저널에서-하이브리드-사용-확인)을 구현했다. 실제 임시 HTTPS 서버와 수신 확인 저널에서 GET 성공과 보존 객체 삭제 거부를 대조했다. 응답 2건 모두 X25519MLKEM768이고 일치한 S3 성공은 1건이었다. 24,000쌍의 구버전 합성 로그는 그룹 정보 누락 24,000건으로 집계됐다.
+- [교체 저널 시험](../tests/audit_rotation.py)은 파일 경계를 넘는 하이브리드 요청을 통과시켰다. 일반 그룹 혼용, 알 수 없는 값, 시작 이벤트만 있는 구간, 거부만 있는 구간, 중간 검증값, 응답 재기록 및 서버 로그 불일치는 통과하지 못했다. 실제 고객사 프록시 및 외부 장비는 미검증이다.
+- 분기 평가팀 10곳 기준 RICE 추정에서 그룹 집계(2.8)를 완료했다. 실제 KMS·HSM 인수 R 3 × I 3 × C 50% ÷ E 2 = 2.25는 외부 환경이 필요하다. 다음 로컬 과제는 감사 목록 저장 중단 복구 3 × 2 × 60% ÷ 2 = 1.8, Java SDK 하이브리드 전송 검증 3 × 2 × 55% ÷ 2 = 1.65다. 도달과 확신도는 시장 실측값이 아니다.

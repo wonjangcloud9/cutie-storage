@@ -516,6 +516,11 @@ with tempfile.TemporaryDirectory() as folder:
             assert proc.returncode == 0 and len(tips) == 5
             result = json.loads(subprocess.check_output([*verify, "--reconcile", "--anchor", tips[-1]]))
             assert result["matched"] == 2 and result["missing_responses"] == 0
+            assert result["matched_successes"] == 1 and sum(result["tls_groups"].values()) == 2
+            if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
+                strict = json.loads(subprocess.check_output(
+                    [*verify, "--reconcile", "--anchor", tips[-1], "--require-hybrid"]))
+                assert strict["hybrid_passed"] and strict["tls_groups"]["X25519MLKEM768"] == 2
             # A valid chain prefix can still end with an unpaired request.
             lines = journal.read_bytes().splitlines(keepends=True)
             journal.write_bytes(b"".join(lines[:-1]))

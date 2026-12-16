@@ -81,6 +81,7 @@ with tempfile.TemporaryDirectory() as folder:
     run = subprocess.run([*check, "16"], capture_output=True, check=True, timeout=90)
     report = json.loads(run.stdout)
     assert report["matched"] == report["responses"]["identical"] == COUNT
+    assert report["tls_groups"]["missing"] == report["matched_successes"] == COUNT
     assert 1024**2 < report["index_bytes"] <= 16 * 1024**2
     assert report["checkpoint"] == anchor and not any(scratch.iterdir())
     assert digest(journal) == before
