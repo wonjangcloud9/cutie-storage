@@ -1,6 +1,7 @@
 """Exercise the actual acknowledged journal while HTTPS requests overlap."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from botocore.exceptions import ClientError
 from local_store import test_certificate
@@ -156,3 +158,40 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(4)
     assert report["matched"] == 16 and report["mismatched_requests"] == 0, report
     assert compare(stderr)["identical"] == 16
     print("Partial batch deletion reconciled with the authenticated journal")
+
+    # Stream checkpoints to a file so a full stdout pipe cannot stall fsync receipts.
+    prefix = root / "rotating"
+    transcript = root / "rotation.log"
+    manifest = root / "rotation.json"
+    source = [sys.executable, "tools/audit_log.py", prefix, "--key-file", root / "mac"]
+    with transcript.open("xb") as output:
+        transcript.chmod(0o600)
+        proc = subprocess.Popen([*source, "--socket", path, "--ack", "--rotate-mib", "1"], stdout=output)
+        try:
+            deadline = time.monotonic() + 5
+            while not transcript.stat().st_size and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.01)
+            assert transcript.read_bytes() == b"ready\n"
+            with ExitStack() as active:
+                log = active.enter_context(stderr.open("wb"))
+                main, _ = active.enter_context(server(root / "data", security=root, error_log=log))
+                workers = tls_workers(active, main, root, 4)
+
+                def read_version(n):
+                    for _ in range(350):
+                        head = workers[n].head_object(**bucket, Key="0", VersionId=ids[0])
+                        assert head["VersionId"] == ids[0]
+
+                burst(pool, read_version)
+        finally:
+            proc.terminate()
+            assert proc.wait(timeout=5) == 0
+    trusted = hashlib.sha256(transcript.read_bytes()).hexdigest()
+    sealed = json.loads(subprocess.check_output([
+        *source, "--create-manifest", manifest, "--rotation-log", transcript, "--rotation-sha256", trusted]))
+    assert sealed["journals"] >= 2, sealed
+    summary = json.loads(subprocess.check_output([
+        sys.executable, "tools/audit_log.py", "--manifest", manifest,
+        "--manifest-sha256", sealed["manifest_sha256"], "--reconcile", "--server-log", stderr]))
+    assert summary["matched"] == summary["responses"]["identical"] == 1400, summary
+    print("Concurrent HTTPS reads reconciled over", sealed["journals"], "rotated journals")

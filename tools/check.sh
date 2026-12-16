@@ -21,6 +21,7 @@ cargo build --locked --release
 .venv/bin/python tests/tls_parallel.py
 .venv/bin/python tests/tls_diagnostics.py
 .venv/bin/python tests/audit_rotation.py
+.venv/bin/python tests/audit_segments.py
 .venv/bin/python tests/metrics_security.py
 .venv/bin/python tests/credential_expiry.py
 .venv/bin/python tests/audit_backlog.py

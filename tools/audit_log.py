@@ -282,7 +282,29 @@ def valid_event(payload):
     return kind in ("s3_authenticated", "s3", "console") and isinstance(event.get("id"), str)
 
 
-def collect(path, stream, key, sequence, previous, acknowledge):
+class Segments:
+    """One writer, fresh segment names, no automatic removal or truncation."""
+
+    def __init__(self, stack, prefix, limit_mib):
+        self.prefix = prefix
+        self.limit = limit_mib * 1024 * 1024
+        self.number = 0
+        self.directory = os.open(prefix.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, self.directory)
+        self.active = stack.enter_context(ExitStack())
+
+    def open_next(self):
+        self.active.close()
+        self.number += 1
+        self.path = self.prefix.with_name(f"{self.prefix.name}.{self.number:08d}")
+        stream = self.active.enter_context(private_file(
+            self.path.name, append=True, exclusive=True, dir_fd=self.directory))
+        # The directory entry must be durable before any receipt for this file.
+        os.fsync(self.directory)
+        return stream
+
+
+def collect(path, stream, key, sequence, previous, acknowledge, segments=None):
     if not path.is_absolute():
         raise ValueError("absolute socket path required")
     stopping = False
@@ -306,6 +328,10 @@ def collect(path, stream, key, sequence, previous, acknowledge):
                 if not valid_event(payload):
                     print("invalid audit event discarded", file=sys.stderr)
                     continue
+                # 64 hex characters, separator and final newline. Never split an event.
+                if segments and stream.tell() + len(payload) + 66 > segments.limit:
+                    stream = segments.open_next()
+                    sequence, previous = 0, GENESIS
                 sequence += 1
                 previous = mac(key, previous, sequence, payload)
                 line = previous.hex().encode() + b" " + payload + b"\n"
@@ -318,15 +344,20 @@ def collect(path, stream, key, sequence, previous, acknowledge):
                         conn.sendall(hashlib.sha256(payload).digest())
                     except OSError:
                         print(f"receipt delivery failed at record {sequence}", file=sys.stderr)
-                print(checkpoint(sequence, previous), flush=True)
+                tip = checkpoint(sequence, previous)
+                if segments:
+                    tip = json.dumps(dict(journal=str(segments.path), checkpoint=tip))
+                print(tip, flush=True)
         finally:
             path.unlink(missing_ok=True)
 
 
 @contextmanager
-def private_file(path, *, append=False, create=False, dir_fd=None):
+def private_file(path, *, append=False, create=False, exclusive=False, dir_fd=None):
     flags = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
-    if create:
+    if exclusive:
+        flags |= os.O_CREAT | os.O_EXCL
+    elif create:
         flags |= os.O_CREAT
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     with os.fdopen(fd, "a+b" if append else "rb") as stream:
@@ -395,6 +426,44 @@ def resume_manifest(directory, name, expected):
         if not os.path.samestat(current, os.fstat(stream.fileno())):
             raise ValueError("manifest changed during recovery")
     return True
+
+
+def rotation_segments(prefix, key_file, receipt_file, expected):
+    """Use only caller-selected paths and an independently saved, ordered transcript."""
+    digest = hashlib.sha256()
+    segments = []
+    size = 0
+    sequence = 0
+    with private_file(receipt_file) as stream:
+        if stream.readline(7) != b"ready\n":
+            raise ValueError("missing rotation readiness line")
+        digest.update(b"ready\n")
+        while line := stream.readline(LIMIT + 1):
+            if len(line) > LIMIT or not line.endswith(b"\n"):
+                raise ValueError("oversized or incomplete rotation receipt")
+            digest.update(line)
+            item = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
+            if (not isinstance(item, dict) or set(item) != {"journal", "checkpoint"}
+                    or not isinstance(item["checkpoint"], str)
+                    or not re.fullmatch(r"[1-9][0-9]{0,19}:[0-9a-f]{64}", item["checkpoint"])):
+                raise ValueError("invalid rotation receipt")
+            if not segments or item["journal"] != segments[-1][0]:
+                name = str(prefix.with_name(f"{prefix.name}.{len(segments) + 1:08d}"))
+                if item["journal"] != name:
+                    raise ValueError("unexpected journal name or order")
+                size += len(name) + len(str(key_file)) + 66
+                if size > MANIFEST_LIMIT:
+                    raise ValueError("manifest exceeds 1 MiB")
+                segments.append([name, str(key_file), None])
+                sequence = 0
+            sequence += 1
+            if not item["checkpoint"].startswith(f"{sequence}:"):
+                raise ValueError("rotation receipt out of sequence")
+            segments[-1][2] = item["checkpoint"]
+    if (not segments or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or not hmac.compare_digest(digest.hexdigest(), expected)):
+        raise ValueError("empty or untrusted rotation transcript")
+    return segments
 
 
 def create_manifest(path, segments, resume):
@@ -477,6 +546,10 @@ def main():
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--anchor", help="previous trusted sequence:tag")
     parser.add_argument("--socket", type=Path, help="collect after verification (default: verify only)")
+    parser.add_argument("--rotation-log", type=Path, help="externally saved output of a stopped rotating collector")
+    parser.add_argument("--rotation-sha256", help="trusted SHA-256 of that exact rotation log")
+    parser.add_argument("--rotate-mib", type=int,
+                        help="collect into new numbered journal files under an absolute prefix, never prune")
     parser.add_argument("--ack", action="store_true", help="use stream receipts after fsync")
     parser.add_argument("--reconcile", action="store_true", help="verify request and response pairs")
     parser.add_argument("--require-hybrid", action="store_true",
@@ -487,8 +560,22 @@ def main():
     parser.add_argument("--max-index-mib", type=int, help="limit the SQLite comparison index in MiB")
     args = parser.parse_args()
     os.umask(0o077)
+    if args.rotate_mib is not None:
+        if (not args.socket or not args.socket.is_absolute() or not args.ack or args.anchor is not None
+                or not args.journal or not args.journal.is_absolute() or not args.journal.name
+                or not 1 <= args.rotate_mib <= 1048576):
+            parser.error("--rotate-mib needs 1..1048576, absolute prefix and socket, --ack and no --anchor")
     if args.require_hybrid and (not args.reconcile or not (args.manifest or args.anchor)):
         parser.error("--require-hybrid needs --reconcile and a final --anchor or trusted manifest")
+    if args.rotation_log is not None or args.rotation_sha256 is not None:
+        if (not args.create_manifest or not args.rotation_log or not args.rotation_sha256 or args.segment
+                or not args.journal or not args.journal.is_absolute() or not args.journal.name
+                or not args.key_file or not args.key_file.is_absolute() or args.anchor is not None
+                or args.socket or args.ack or args.manifest or args.manifest_sha256 is not None
+                or args.reconcile or args.server_log or args.work_dir or args.max_index_mib is not None):
+            parser.error("rotation manifest needs an absolute prefix, absolute key file and trusted rotation log")
+        segments = rotation_segments(args.journal, args.key_file, args.rotation_log, args.rotation_sha256)
+        return create_manifest(args.create_manifest, segments, args.resume)
     if args.create_manifest or args.segment or args.resume:
         if not args.create_manifest or not args.segment:
             parser.error("--create-manifest and --segment must be used together")
@@ -515,6 +602,10 @@ def main():
     if args.reconcile:
         return reconcile(args)
     key = read_key(args.key_file)
+    if args.rotate_mib is not None:
+        with ExitStack() as stack:
+            segments = Segments(stack, args.journal, args.rotate_mib)
+            return collect(args.socket, segments.open_next(), key, 0, GENESIS, True, segments)
     with private_file(args.journal, append=bool(args.socket), create=args.socket and not args.anchor) as stream:
         sequence, previous = verify(stream, key, args.anchor)
         if args.socket:
