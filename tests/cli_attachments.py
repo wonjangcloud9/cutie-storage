@@ -73,6 +73,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert len(entries["Contents"]) == 2
         cli("s3api","put-bucket-notification-configuration","--bucket","archive","--notification-configuration","{}")
         cli("s3api","delete-object","--bucket","archive","--key","notice")
+        rule = dict(Id="reports", Filter={"Prefix": "reports/"})
+        config = ("--bucket", "archive", "--id", "reports")
+        cli("s3api", "put-bucket-metrics-configuration", *config, "--metrics-configuration", json.dumps(rule))
+        saved = json.loads(cli("s3api", "get-bucket-metrics-configuration", *config))
+        assert saved["MetricsConfiguration"] == rule
+        page = json.loads(cli("s3api", "list-bucket-metrics-configurations", "--bucket", "archive"))
+        assert page["MetricsConfigurationList"] == [rule]
+        cli("s3api", "delete-bucket-metrics-configuration", *config)
+        assert not json.loads(cli("s3api", "list-bucket-metrics-configurations", "--bucket", "archive")).get("MetricsConfigurationList")
         logging = dict(LoggingEnabled=dict(TargetBucket="archive-logs", TargetPrefix="s3/"))
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", json.dumps(logging))
         assert json.loads(cli("s3api", "get-bucket-logging", "--bucket", "archive")) == logging
@@ -127,7 +136,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert not s3.list_objects_v2(Bucket="archive").get("Contents")
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", "{}")
         assert s3.list_objects_v2(Bucket="archive-logs", Prefix="s3/")["KeyCount"] > 0
-        print("CLI logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
+        print("CLI metrics, logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
     if options.hybrid:
         events = [json.loads(line) for line in (root/"audit").read_text().splitlines() if line.startswith("{")]
         assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)

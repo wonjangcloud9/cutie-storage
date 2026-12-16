@@ -27,6 +27,7 @@ pub(crate) mod cors;
 pub(crate) mod download;
 mod inventory;
 mod lifecycle;
+mod metrics;
 mod multipart;
 mod notifications;
 pub(crate) mod part;
@@ -38,9 +39,12 @@ mod versions;
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 
+pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) multipart_limit: i64,
     pub(crate) inventory_target: Option<Arc<str>>,
+    metrics: metrics::Index,
     logs: access_log::Index,
     writer: Arc<Mutex<Connection>>,
     path: Arc<std::path::PathBuf>,
@@ -121,6 +125,8 @@ impl Store {
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
             inventory_target: None,
+            multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
+            metrics: metrics::Index::load(&db)?,
             logs: access_log::Index::load(&db)?,
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
@@ -143,6 +149,8 @@ impl Store {
         }
         Ok(Self {
             inventory_target: None,
+            multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
+            metrics: metrics::Index::load(&db)?,
             logs: access_log::Index::default(),
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
@@ -192,6 +200,37 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn put_bucket_metrics_configuration(
+        &self,
+        r: S3Request<PutBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketMetricsConfigurationOutput>> {
+        metrics::put(self, r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_metrics_configuration(
+        &self,
+        r: S3Request<GetBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetricsConfigurationOutput>> {
+        self.snapshot(move |db| metrics::get(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn list_bucket_metrics_configurations(
+        &self,
+        r: S3Request<ListBucketMetricsConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketMetricsConfigurationsOutput>> {
+        self.snapshot(move |db| metrics::list(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn delete_bucket_metrics_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetricsConfigurationOutput>> {
+        metrics::delete(self, r.input).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
     async fn put_bucket_inventory_configuration(
         &self,
         r: S3Request<PutBucketInventoryConfigurationInput>,
@@ -743,6 +782,7 @@ impl S3 for Store {
         r: S3Request<DeleteBucketInput>,
     ) -> S3Result<S3Response<DeleteBucketOutput>> {
         let index = self.logs.clone();
+        let metrics = self.metrics.clone();
         self.run(move |db| {
             let b = r.input.bucket;
             bucket(db, &b)?;
@@ -761,6 +801,7 @@ impl S3 for Store {
                 return Err(s3_error!(BucketNotEmpty));
             }
             index.remove(&b);
+            metrics.remove(&b);
             Ok(S3Response::new(Default::default()))
         })
         .await

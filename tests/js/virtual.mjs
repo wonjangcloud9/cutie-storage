@@ -26,6 +26,7 @@ try {
   await assert.rejects(s3.getPart({ ...part, PartNumber: 2 }), { name: "NoSuchPart" });
   assert.equal(seen.size, 2);
   await assert.rejects(s3.listBucketInventoryConfigurations({ Bucket: part.Bucket }), { name: "AccessDenied" });
+  await assert.rejects(s3.listBucketMetricsConfigurations({ Bucket: part.Bucket }), { name: "AccessDenied" });
   await inventory();
 
 } finally {
@@ -44,6 +45,14 @@ async function inventory() {
     Destination: { S3BucketDestination: { Bucket: "arn:aws:s3:::reports", Format: "CSV" } },
     Schedule: { Frequency: "Daily" } };
   try {
+    const rule = { Id, Filter: { Prefix: "private/" } };
+    await s3.putBucketMetricsConfiguration({ Bucket, Id, MetricsConfiguration: rule });
+    const saved = await s3.getBucketMetricsConfiguration({ Bucket, Id });
+    assert.deepEqual(saved.MetricsConfiguration, rule);
+    const metrics = await s3.listBucketMetricsConfigurations({ Bucket });
+    assert.deepEqual(metrics.MetricsConfigurationList, [rule]);
+    await s3.deleteBucketMetricsConfiguration({ Bucket, Id });
+    await assert.rejects(s3.getBucketMetricsConfiguration({ Bucket, Id }), { name: "NoSuchConfiguration" });
     await s3.createBucket({ Bucket: dest });
     await s3.putBucketInventoryConfiguration({ Bucket, Id, InventoryConfiguration: config });
     const get = await s3.getBucketInventoryConfiguration({ Bucket, Id });

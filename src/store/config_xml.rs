@@ -15,7 +15,7 @@ pub(super) fn verify_optional_checksum<T>(request: &S3Request<T>) -> S3Result<()
 }
 
 pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
-    if root == "InventoryConfiguration" {
+    if matches!(root, "InventoryConfiguration" | "MetricsConfiguration") {
         verify_optional_checksum(request)?;
     } else {
         verify_xml(request)?;
@@ -48,6 +48,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                         | "Filter"
                         | "Destination",
                     )
+                    | ("MetricsConfiguration", "Id" | "Filter")
                     | ("Schedule", "Frequency")
                     | ("OptionalFields", "Field")
                     | ("Filter", "Prefix")

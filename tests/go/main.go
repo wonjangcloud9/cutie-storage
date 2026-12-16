@@ -227,6 +227,17 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 
 func inventory(ctx context.Context, client *s3.Client, bucket *string) {
 	dest, id := aws.String("reports"), aws.String("check")
+	rule := types.MetricsConfiguration{Id: id, Filter: &types.MetricsFilterMemberPrefix{Value: "private/"}}
+	must(client.PutBucketMetricsConfiguration(ctx, &s3.PutBucketMetricsConfigurationInput{Bucket: bucket, Id: id, MetricsConfiguration: &rule}))
+	query := &s3.GetBucketMetricsConfigurationInput{Bucket: bucket, Id: id}
+	result := must(client.GetBucketMetricsConfiguration(ctx, query)).MetricsConfiguration
+	require(result.Filter.(*types.MetricsFilterMemberPrefix).Value == "private/", "metrics prefix")
+	filters := must(client.ListBucketMetricsConfigurations(ctx, &s3.ListBucketMetricsConfigurationsInput{Bucket: bucket})).MetricsConfigurationList
+	require(len(filters) == 1 && *filters[0].Id == *id, "metrics list")
+	must(client.DeleteBucketMetricsConfiguration(ctx, &s3.DeleteBucketMetricsConfigurationInput{Bucket: bucket, Id: id}))
+	_, missing := client.GetBucketMetricsConfiguration(ctx, query)
+	var problem smithy.APIError
+	require(errors.As(missing, &problem) && problem.ErrorCode() == "NoSuchConfiguration", "metrics delete")
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: dest}))
 	plan := types.InventoryConfiguration{Id: id, IsEnabled: aws.Bool(true), IncludedObjectVersions: "Current",
 		Destination: &types.InventoryDestination{S3BucketDestination: &types.InventoryS3BucketDestination{Bucket: aws.String("arn:aws:s3:::reports"), Format: "CSV"}},

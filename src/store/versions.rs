@@ -213,10 +213,23 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
         db.execute(
             "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256)
         SELECT bucket,key,'null',updated,etag,mime,metadata,data,crc32,sha256
-        FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=?",
-            [b],
+        FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND length(data)<=?",
+            params![b,download::CHUNK as i64],
         )
         .map_err(write_error)?;
+        // Only history changes while this cursor traverses the live table.
+        let mut large = db
+            .prepare("SELECT rowid,key,length(data) FROM objects WHERE bucket=? AND length(data)>?")
+            .map_err(internal)?;
+        let mut rows = large
+            .query(params![b, download::CHUNK as i64])
+            .map_err(internal)?;
+        while let Some(item) = rows.next().map_err(internal)? {
+            let row: i64 = item.get(0).map_err(internal)?;
+            let key: String = item.get(1).map_err(internal)?;
+            let size: u32 = item.get(2).map_err(internal)?;
+            store_large_version(db, b, &key, row, size as usize, None)?;
+        }
         db.execute(
             "INSERT INTO history_parts
             SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256
@@ -242,6 +255,69 @@ pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
             .map_err(write_error)?;
     }
     Ok(())
+}
+
+// Keep both handles inside the writer transaction. A SELECT carrying the entire
+// body can materialize multiple copies in SQLite's in-memory temporary storage.
+// None identifies the initial null version when versioning is first enabled.
+fn store_large_version(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    row: i64,
+    size: usize,
+    settings: Option<&Lock>,
+) -> S3Result<String> {
+    let initial = settings.is_none();
+    let unlocked = Lock::default();
+    let lock = settings.unwrap_or(&unlocked);
+    let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
+    VALUES(?1,?2,coalesce(?8,lower(hex(randomblob(20)))),(SELECT updated FROM objects WHERE rowid=?3),
+    (SELECT etag FROM objects WHERE rowid=?3),(SELECT mime FROM objects WHERE rowid=?3),
+    (SELECT metadata FROM objects WHERE rowid=?3),zeroblob(?4),
+    (SELECT crc32 FROM object_checksums WHERE bucket=?1 AND key=?2),
+    (SELECT sha256 FROM object_checksums WHERE bucket=?1 AND key=?2),?5,?6,?7)";
+    db.execute(
+        sql,
+        params![
+            b,
+            k,
+            row,
+            size as i64,
+            lock.hold,
+            lock.mode,
+            lock.until,
+            initial.then_some("null")
+        ],
+    )
+    .map_err(write_error)?;
+    let seq = db.last_insert_rowid();
+    let id: String = db
+        .query_row("SELECT id FROM history WHERE seq=?", [seq], |r| r.get(0))
+        .map_err(internal)?;
+    {
+        let input = db
+            .blob_open("main", "objects", "data", row, true)
+            .map_err(internal)?;
+        let mut output = db
+            .blob_open("main", "history", "data", seq, false)
+            .map_err(write_error)?;
+        if input.len() != size || output.len() != size {
+            return Err(s3_error!(InternalError));
+        }
+        let mut buf = vec![0; download::CHUNK];
+        for offset in (0..size).step_by(download::CHUNK) {
+            let chunk = &mut buf[..(size - offset).min(download::CHUNK)];
+            input.read_at_exact(chunk, offset).map_err(internal)?;
+            output.write_at(chunk, offset).map_err(write_error)?;
+            #[cfg(test)]
+            if offset + chunk.len() < size {
+                crate::recovery::interrupt("history-copy");
+            }
+        }
+        output.close().map_err(write_error)?;
+    }
+    Ok(id)
 }
 pub fn record(
     db: &Connection,
@@ -275,14 +351,27 @@ pub fn record(
             _ => return Err(s3_error!(InternalError)),
         };
     }
-    let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
+    let (row, size): (i64, u32) = db
+        .query_row(
+            "SELECT rowid,length(data) FROM objects WHERE bucket=? AND key=?",
+            params![b, k],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    let size = size as usize;
+    let id = if size > download::CHUNK {
+        store_large_version(db, b, k, row, size, Some(&lock))?
+    } else {
+        let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
       SELECT bucket,key,lower(hex(randomblob(20))),updated,etag,mime,metadata,data,crc32,sha256,?,?,?
       FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key=? RETURNING id";
-    let id: String = db
-        .query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
-            r.get(0)
-        })
-        .map_err(write_error)?;
+        let id: String = db
+            .query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
+                r.get(0)
+            })
+            .map_err(write_error)?;
+        id
+    };
     db.execute(
         "INSERT INTO history_parts
         SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256

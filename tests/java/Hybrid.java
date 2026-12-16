@@ -118,6 +118,19 @@ class Hybrid {
     static void inventory(S3Client s3, String bucket) throws Exception {
         var dest = "reports";
         var id = "check";
+        var rule = MetricsConfiguration.builder().id(id).filter(f -> f.prefix("private/")).build();
+        s3.putBucketMetricsConfiguration(b -> b.bucket(bucket).id(id).metricsConfiguration(rule));
+        var read = s3.getBucketMetricsConfiguration(b -> b.bucket(bucket).id(id)).metricsConfiguration();
+        require("private/".equals(read.filter().prefix()), "metrics prefix");
+        var filters = s3.listBucketMetricsConfigurations(b -> b.bucket(bucket)).metricsConfigurationList();
+        require(filters.size() == 1 && id.equals(filters.getFirst().id()), "metrics list");
+        s3.deleteBucketMetricsConfiguration(b -> b.bucket(bucket).id(id));
+        try {
+            s3.getBucketMetricsConfiguration(b -> b.bucket(bucket).id(id));
+            throw new AssertionError("metrics delete");
+        } catch (S3Exception e) {
+            require("NoSuchConfiguration".equals(e.awsErrorDetails().errorCode()), "metrics missing");
+        }
         s3.createBucket(b -> b.bucket(dest));
         var plan = InventoryConfiguration.builder().id(id).isEnabled(true)
                 .includedObjectVersions("Current").optionalFieldsWithStrings("Size")

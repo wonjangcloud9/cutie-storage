@@ -1,4 +1,6 @@
-"""Optional 300 MiB managed upload, encrypted restore and legal hold. Allow 5 GiB free."""
+"""Optional Encrypted upload and legal hold. Allow 8 GiB free with --extended."""
+import argparse
+import threading
 import hashlib
 import json
 import os
@@ -16,6 +18,23 @@ from local_store import binary, test_certificate
 from recovery import server
 
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--extended", action="store_true")
+parser.add_argument("--rss", action="store_true", help="sample server RSS via ps on macOS/Linux")
+args = parser.parse_args()
+mib = 768 if args.extended else 300
+os.environ.pop("CUTIE_MULTIPART_MIB", None)
+if args.extended:
+    os.environ["CUTIE_MULTIPART_MIB"] = str(mib)
+
+
+def watch(proc, stop, usage):
+    while not stop.wait(.25):
+        output = subprocess.run(["ps", "-p", str(proc.pid), "-o", "rss="], capture_output=True)
+        if output.returncode == 0:
+            usage.append(int(output.stdout.strip()) // 1024)
+
+
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     test_certificate(root / "cert", root / "private")
@@ -26,11 +45,12 @@ with tempfile.TemporaryDirectory() as folder:
     obj = dict(Bucket="archive", Key="report.bin")
     expected = hashlib.sha256()
     with (root / "report").open("wb") as out:
-        for n in range(300):
+        for n in range(mib):
             block = os.urandom(1024 * 1024)
             expected.update(block)
             out.write(block)
-    with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
+    with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log,
+            read_timeout=60 if args.extended else 15) as (s3, proc):
         s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
         attempt = os.urandom(16).hex()
         timed_out = False
@@ -38,6 +58,10 @@ with tempfile.TemporaryDirectory() as folder:
         def attempt_started(**kwargs):
             calls.append(time.monotonic())
         s3.meta.events.register("before-call.s3.CompleteMultipartUpload", attempt_started)
+        if args.rss:
+            stop, usage = threading.Event(), []
+            sampler = threading.Thread(target=watch, args=(proc, stop, usage), daemon=True)
+            sampler.start()
         try:
             s3.upload_file(str(root / "report"), **obj, ExtraArgs={
                 "CacheControl": "private", "ContentDisposition": 'attachment; filename="report.bin"',
@@ -51,15 +75,22 @@ with tempfile.TemporaryDirectory() as folder:
                     print("No version observed within 30 seconds after SDK timeout")
                     raise
                 time.sleep(0.25)
+        finally:
+            if args.rss:
+                stop.set()
+                sampler.join()
+                print("Upload peak sampled server RSS (MiB)", max(usage))
         assert len(calls)==1
         print(f"Client completion {time.monotonic()-calls[0]:.3f}s, timeout={timed_out}")
         head = s3.head_object(**obj)
         assert head["Metadata"]["attempt"] == attempt
-        assert head["ContentLength"] == 300 * 1024 * 1024
+        assert head["ContentLength"] == mib * 1024 * 1024
         version = head["VersionId"]
         start_write = time.monotonic()
         s3.put_object(**obj, Body=b"replacement")
         print(f"Following PUT {time.monotonic()-start_write:.3f}s")
+    # Read retained data on the original default limit after restart.
+    os.environ.pop("CUTIE_MULTIPART_MIB", None)
     shutil.copytree(root / "db", root / "restore")
     env = dict(os.environ, CUTIE_DATA=str(root / "restore"), CUTIE_SECURITY_FILE=str(root / "profile.json"),
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32))
@@ -70,10 +101,10 @@ with tempfile.TemporaryDirectory() as folder:
     elapsed = time.monotonic() - started
     summary = json.loads(subprocess.check_output([binary, "--check-all"], env=env, timeout=180))
     assert summary == dict(verified=True, buckets=1, failed_buckets=0, pending_uploads=0,
-                           verified_bytes=300 * 1024**2 + 2 * len(b"replacement"))
+                           verified_bytes=mib * 1024**2 + 2 * len(b"replacement"))
     print(f"Logical comparison {elapsed:.2f}s, full body scan {time.monotonic() - started - elapsed:.2f}s")
     report = check(root / "restore", obj["Bucket"], profile=root / "profile.json")
-    assert report["history"]["verified_bytes"] == 300 * 1024 * 1024 + len(b"replacement")
+    assert report["history"]["verified_bytes"] == mib * 1024 * 1024 + len(b"replacement")
     assert report["live"]["verified_bytes"] == len(b"replacement")
     with (root / "audit").open("ab") as log, server(root / "restore", security=root, error_log=log) as (s3, _):
         assert s3.get_object(**obj)["Body"].read() == b"replacement"
@@ -96,4 +127,4 @@ with tempfile.TemporaryDirectory() as folder:
     times = completion["result"]["multipart_ms"]
     assert 0 <= times["total"] - sum(v for k, v in times.items() if k != "total") < 8
     print("Completion phases (ms)", times)
-    print("300 MiB managed upload, offline body check, encrypted restart, retained version SHA256 and headers passed")
+    print(f"{mib} MiB managed upload, offline body check, encrypted restart, retained version SHA256 and headers passed")

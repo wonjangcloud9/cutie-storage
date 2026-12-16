@@ -6,7 +6,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
-단일 PUT은 최대 32 MiB, 멀티파트 업로드는 최대 512 MiB이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
+단일 PUT은 최대 32 MiB, 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
 [시나리오별 도입 점검표](docs/adoption.md)에서 검증된 범위와 남은 제약을 확인할 수 있습니다. 운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
@@ -91,7 +91,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
-| [버킷 관리](docs/bucket-controls.md) | [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
+| [버킷 관리](docs/bucket-controls.md) | [요청 지표](docs/bucket-controls.md#요청-지표), [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
@@ -116,7 +116,7 @@ PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최�
 
 관리자는 DeleteObject의 `IfMatch` 또는 DeleteObjects의 항목별 `ETag`로 삭제 조건을 지정할 수 있습니다. [일괄 삭제](docs/versions.md#조건부-삭제와-일괄-삭제)는 한 번에 최대 1,000건까지 처리하며 HTTP 200에서도 `Errors`를 확인해야 합니다. [Go와 Java SDK 검증 결과](docs/security.md#go와-java의-일괄-삭제)에서 기본 체크섬과 보존 대상 처리 방식을 확인하세요.
 
-CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 파트당 최대 32 MiB, 합계 최대 512 MiB입니다.
+CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 파트당 최대 32 MiB, 합계는 기본 512 MiB입니다.
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 
@@ -169,7 +169,7 @@ console.log((await upload.done()).ETag);
 기본 설정에서는 SDK가 실패한 멀티파트 업로드를 중단하려고 시도합니다. 수동 복구를 위해 `leavePartsOnError: true`를 선택하면 실패 시 `upload.uploadId`를 기록하세요. 412가 발생하면 다른 쓰기가 있었는지 확인하고 덮어쓰기가 허용될 때만 기존 파트로 완료를 재시도하세요. 사용하지 않을 파트는 직접 정리해야 합니다.
 
 - 이 버전에서 완료한 멀티파트 객체는 GetObject와 HeadObject의 `PartNumber`로 파트별 본문과 크기, 전체 파트 수를 조회할 수 있습니다. 이전 버전에서 완료해 경계 정보가 없는 객체는 파트 조회 시 501을 반환합니다. 전체 GET과 Range는 계속 사용할 수 있습니다. 전환 전에 [`--check-parts`로 이전 버전까지 점검](docs/versions.md#업그레이드-전-파트-점검)하세요. 구형 Go 전송 관리자에서 파트 크기가 다르면 다운로드 성공 후에도 파일이 손상될 수 있어 `--require-fixed-stride` 옵션을 권장합니다.
-- 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 512 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
+- 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드에 보관하는 파트의 합계는 기본 512 MiB입니다. 서버 환경 변수 `CUTIE_MULTIPART_MIB`로 32~768 MiB 범위에서 조정할 수 있습니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
 - 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. 체크섬 알고리즘을 지정하면 1부터 연속 번호를 사용하세요. CRC64NVME는 FULL_OBJECT, SHA256은 COMPOSITE를 지원합니다. CRC32와 CRC32C는 두 방식을 지원하며 기본값은 COMPOSITE입니다. [업그레이드와 복구 절차](docs/adoption.md#체크섬-형식과-업그레이드)를 확인하세요.
 - 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 커밋 전 실패하면 이전 객체와 파트가 유지됩니다. 완료 응답이 유실된 경우 아래 절차로 확인하세요.
 - 기본값에서는 미완료 업로드가 만료되지 않습니다. [수명주기 규칙](docs/bucket-controls.md#미완료-업로드-정리)을 설정하면 자동으로 중단할 수 있습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.

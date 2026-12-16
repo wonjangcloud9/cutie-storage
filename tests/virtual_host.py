@@ -119,7 +119,7 @@ with (
         assert path.get_object(**obj)["Body"].read() == b"report"
         deny(writer.get_object, **other)
         deny(writer.copy_object, **obj, CopySource=other)
-        for key in ("_health", "_cutie/", "archive/file"):
+        for key in ("_health", "_cutie/", "_cutie/metrics", "archive/file"):
             writer.put_object(**bucket, Key=key, Body=b"ordinary")
             assert writer.get_object(**bucket, Key=key)["Body"].read() == b"ordinary"
         assert request(base, "/_health")[2] == b"ok"

@@ -126,3 +126,23 @@ pub(super) fn private_acl(db: &Connection) -> S3Result<(Owner, Grants)> {
     };
     Ok((owner, vec![grant]))
 }
+
+pub(super) fn valid_config_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        && !matches!(id, "." | "..")
+}
+fn config_error(name: &'static str, status: hyper::StatusCode) -> S3Error {
+    let mut err = S3Error::new(s3s::S3ErrorCode::Custom(name.into()));
+    err.set_status_code(status);
+    err
+}
+pub(super) fn missing_config() -> S3Error {
+    config_error("NoSuchConfiguration", hyper::StatusCode::NOT_FOUND)
+}
+
+pub(super) fn too_many_configs() -> S3Error {
+    config_error("TooManyConfigurations", hyper::StatusCode::BAD_REQUEST)
+}

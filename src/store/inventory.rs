@@ -24,22 +24,6 @@ struct Plan {
 }
 
 const FIELDS: [&str; 4] = ["Size", "LastModifiedDate", "ETag", "StorageClass"];
-fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-        && !matches!(id, "." | "..")
-}
-fn error(name: &'static str, status: hyper::StatusCode) -> S3Error {
-    let mut err = S3Error::new(s3s::S3ErrorCode::Custom(name.into()));
-    err.set_status_code(status);
-    err
-}
-fn missing() -> S3Error {
-    error("NoSuchConfiguration", hyper::StatusCode::NOT_FOUND)
-}
-
 impl Plan {
     fn validate(&self) -> S3Result<()> {
         if !matches!(self.frequency.as_str(), "Daily" | "Weekly")
@@ -98,7 +82,7 @@ pub(super) async fn put(
     let i = r.input;
     let c = i.inventory_configuration;
     let dest = c.destination.s3_bucket_destination;
-    if !valid_id(&i.id) || i.id != c.id {
+    if !controls::valid_config_id(&i.id) || i.id != c.id {
         return Err(s3_error!(InvalidArgument));
     }
     if dest.format.as_str() != "CSV" || dest.encryption.is_some() || dest.account_id.is_some() {
@@ -134,7 +118,7 @@ pub(super) async fn put(
             |r|r.get(0),
         ).map_err(internal)?;
         if n>=1000 {
-            return Err(error("TooManyConfigurations",hyper::StatusCode::BAD_REQUEST));
+            return Err(controls::too_many_configs());
         }
         let sql = "INSERT INTO inventory_jobs(source,id,target,config,ticket,due)
             VALUES(?1,?2,?3,?4,lower(hex(randomblob(16))),CASE WHEN ?5 THEN unixepoch() END)
@@ -152,7 +136,7 @@ pub(super) fn get(
 ) -> S3Result<GetBucketInventoryConfigurationOutput> {
     bucket(db, &i.bucket)?;
     if !db.table_exists(None, "inventory_jobs").map_err(internal)? {
-        return Err(missing());
+        return Err(controls::missing_config());
     }
     let (target, json): (String, String) = db
         .query_row(
@@ -162,7 +146,7 @@ pub(super) fn get(
         )
         .optional()
         .map_err(internal)?
-        .ok_or_else(missing)?;
+        .ok_or_else(controls::missing_config)?;
     let plan: Plan = serde_json::from_str(&json).map_err(internal)?;
     Ok(GetBucketInventoryConfigurationOutput {
         inventory_configuration: Some(plan.dto(i.id, target)),
@@ -180,7 +164,7 @@ pub(super) fn list(
             .map_err(|_| s3_error!(InvalidArgument))?;
         let (source, id): (String, String) =
             serde_json::from_slice(&data).map_err(|_| s3_error!(InvalidArgument))?;
-        if source != i.bucket || !valid_id(&id) {
+        if source != i.bucket || !controls::valid_config_id(&id) {
             return Err(s3_error!(InvalidArgument));
         }
         id
@@ -227,7 +211,7 @@ pub(super) fn delete(
         .map_err(write_error)?
         == 0
     {
-        return Err(missing());
+        return Err(controls::missing_config());
     }
     tx.commit().map_err(write_error)
 }
@@ -251,7 +235,7 @@ pub(super) fn valid(db: &Connection, source: &str) -> rusqlite::Result<bool> {
         let due: Option<i64> = row.get(4)?;
         count += 1;
         if count > 1000
-            || !valid_id(&id)
+            || !controls::valid_config_id(&id)
             || source == target
             || !s3s::path::check_bucket_name(&target)
             || ticket.len() != 32

@@ -272,6 +272,14 @@ async fn run(
     {
         return Err("expected an administrator-only inventory destination".into());
     }
+    let multipart_mib = match env::var_os("CUTIE_MULTIPART_MIB") {
+        None => store::DEFAULT_MULTIPART_MIB,
+        Some(raw) => raw
+            .to_str()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|n| (32..=768).contains(n))
+            .ok_or("CUTIE_MULTIPART_MIB must be an integer from 32 to 768")?,
+    };
     let mut db = if let Some(expected) = archive {
         let db_key = db_key.ok_or("security profile required")?;
         // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
@@ -282,6 +290,7 @@ async fn run(
     } else {
         store::Store::open(path, db_key)?
     };
+    db.multipart_limit = multipart_mib * 1024 * 1024;
     db.inventory_target = target.map(Into::into);
     let mut builder = S3ServiceBuilder::new(db.clone());
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
@@ -417,8 +426,9 @@ async fn run(
                         *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
                         return Ok(response);
                     };
-                    let console =
-                        !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_cutie/";
+                    let console = !virtual_bucket
+                        && req.method() == "GET"
+                        && matches!(req.uri().path(), "/_cutie/" | "/_cutie/metrics");
                     let health =
                         !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_health";
                     let serve = async move {
@@ -479,6 +489,7 @@ async fn run(
                                 || ([
                                     "cors",
                                     "inventory",
+                                    "metrics",
                                     "object-lock",
                                     "versioning",
                                     "ownershipControls",

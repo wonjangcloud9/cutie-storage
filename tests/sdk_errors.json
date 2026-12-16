@@ -20,6 +20,9 @@
   "DeleteBucketInventoryConfiguration": [
     "404"
   ],
+  "DeleteBucketMetricsConfiguration": [
+    "404"
+  ],
   "DeleteObject": [
     "412"
   ],
@@ -45,6 +48,9 @@
     "404"
   ],
   "GetBucketLogging": [
+    "404"
+  ],
+  "GetBucketMetricsConfiguration": [
     "404"
   ],
   "GetBucketOwnershipControls": [
@@ -84,6 +90,9 @@
   "ListBucketInventoryConfigurations": [
     "400"
   ],
+  "ListBucketMetricsConfigurations": [
+    "400"
+  ],
   "ListBuckets": [
     "400"
   ],
@@ -100,6 +109,9 @@
     "400"
   ],
   "PutBucketLogging": [
+    "400"
+  ],
+  "PutBucketMetricsConfiguration": [
     "400"
   ],
   "PutBucketNotificationConfiguration": [

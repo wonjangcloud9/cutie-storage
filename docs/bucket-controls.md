@@ -149,3 +149,24 @@ print(s3.list_bucket_inventory_configurations(Bucket=job["Bucket"]))
 - 네 파일과 다음 실행 시각은 트랜잭션 하나로 기록한다. 대상의 PutObject 거부, 이름 충돌, 용량 초과 시 부분 보고서를 남기지 않는다. 일반 생성 실패는 5분 뒤 다시 시도한다. 감사 이벤트는 InventoryDelivery다. 대상의 버전 관리와 기본 보존은 적용하며 내부 기록에서 추가 알림을 만들지 않는다.
 - 버킷당 설정 1,000개, 한 페이지 100개다. 목록이 잘리면 NextContinuationToken을 다음 ContinuationToken으로 전달한다. ID는 영숫자와 점·밑줄·하이픈으로 최대 64자다. 대상 접두사는 같은 문자와 슬래시로 최대 512바이트다. 소스 필터는 UTF-8 접두사만 지원한다.
 - 보고서 한 건은 최대 10만 행, CSV와 gzip 각각 32 MiB다. 선택 열은 예제의 네 개로 한정한다. 계정 지정, 외부 목적지, 객체별 암호화 지정, Parquet·ORC, 대규모 분할 보고서는 지원하지 않는다. 전체 목록 검사가 진행되는 동안 WAL 사용량이 증가할 수 있다. [보고서 검증과 복구 시험](../tests/inventory.py)을 참고한다.
+
+## 요청 지표
+
+관리자는 전체 버킷이나 객체 키의 접두사 하나를 기준으로 요청 수를 집계할 수 있다. 아래 예시에서 `s3`는 관리용 boto3 클라이언트다.
+
+```python
+rule = {"Id": "monthly", "Filter": {"Prefix": "reports/"}}
+s3.put_bucket_metrics_configuration(Bucket="archive", Id=rule["Id"], MetricsConfiguration=rule)
+print(s3.get_bucket_metrics_configuration(Bucket="archive", Id="monthly"))
+```
+
+서버의 기본 호스트에서 관리자 콘솔과 같은 Basic 인증으로 `GET /_cutie/metrics`를 요청하면 Prometheus 텍스트 형식으로 응답한다. 운영 환경에서는 HTTPS와 신뢰할 CA를 사용한다. 별도 상태 점검 포트에는 노출하지 않는다. 로그 수집기에 관리자 키를 배포하면 전체 저장소 권한도 전달되므로 전용 읽기 권한이 필요한 환경에서는 직접 연결을 보류한다.
+
+```text
+cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
+```
+
+- 인증을 거쳐 S3 접근 검사에 진입한 요청의 응답 상태를 2xx·3xx·4xx·5xx로 나누어 집계한다. 서명 검증 전 거절, 콘솔, 상태 점검, 내부 배달과 CORS 사전 요청은 제외한다. 응답 시작 뒤 전송이 끊겨도 이미 집계한 상태는 바뀌지 않는다. 접두사 규칙은 키가 있는 요청만 집계한다. 필터가 겹치면 규칙마다 한 번씩 센다.
+- 프로세스가 재시작되면 설정은 유지되고 카운터는 0부터 시작한다. 같은 설정을 재전송하면 집계를 유지한다. 필터 교체와 삭제 후 재생성은 새 집계를 시작한다. 변경 전 요청의 늦은 응답은 새 집계에 포함되지 않는다.
+- ListBucketMetricsConfigurations는 ID 순으로 최대 100개씩 반환한다. IsTruncated가 참이면 NextContinuationToken을 다음 요청의 ContinuationToken으로 전달한다. DeleteBucketMetricsConfiguration은 버킷과 ID를 받는다.
+- 버킷별 1,000개, 설치 전체 10,000개까지다. ID는 ASCII 영문·숫자·점·밑줄·하이픈 1~64자로 제한하고 점 하나나 두 개만 있는 값은 제외한다. 키 접두사는 1~1,024바이트다. 태그·복합 조건·액세스 포인트 필터, CloudWatch 전송, 장기 시계열 저장은 지원하지 않는다. [시험](../tests/metrics.py)은 실제 응답 수, 재시작, 암호화 이관과 설정 손상을 확인한다.

@@ -129,7 +129,7 @@ fn build(db: &Connection, job: &Job) -> S3Result<Report> {
     let plan: Plan = serde_json::from_str(&job.config).map_err(internal)?;
     plan.validate()?;
     if !plan.enabled
-        || !valid_id(&job.id)
+        || !controls::valid_config_id(&job.id)
         || job.source == job.target
         || !s3s::path::check_bucket_name(&job.source)
     {

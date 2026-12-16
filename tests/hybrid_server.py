@@ -60,7 +60,7 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
 @contextmanager
 def virtual_server(runtime):
     with hybrid_server(
-        runtime + " virtual", expected_errors=[403, 404, 404, 404], partial_reads=0, domain="s3.cutie.test"
+        runtime + " virtual", expected_errors=[403, 404, 404, 404, 404], partial_reads=0, domain="s3.cutie.test"
     ) as (endpoint, cert):
         yield endpoint, cert
         rows = [
@@ -69,3 +69,13 @@ def virtual_server(runtime):
             if line.startswith("{")
         ]
         assert [r["status"] for r in rows if r["request"]["operation"] == "GetPart"] == [200, 403, 404, 206]
+        assert [
+            (r["request"]["operation"], r["status"]) for r in rows
+            if "MetricsConfiguration" in r["request"]["operation"]
+        ] == [
+            ("PutBucketMetricsConfiguration", 200),
+            ("GetBucketMetricsConfiguration", 200),
+            ("ListBucketMetricsConfigurations", 200),
+            ("DeleteBucketMetricsConfiguration", 204),
+            ("GetBucketMetricsConfiguration", 404),
+        ]

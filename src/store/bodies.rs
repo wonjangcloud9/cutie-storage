@@ -226,6 +226,7 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
     };
     let verified = locks_valid(db, Some(name))?
         && inventory::valid(db, name)?
+        && metrics::verified(db, name)?
         && annotations::valid(db, name)?
         && notifications::valid(db, name)?
         && projection_errors == 0

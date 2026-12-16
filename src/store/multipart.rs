@@ -2,7 +2,6 @@ use super::crc::Mode;
 use super::*;
 use rusqlite::TransactionBehavior;
 
-const MAX_OBJECT: i64 = 512 * 1024 * 1024;
 const MIN_PART: i64 = 5 * 1024 * 1024;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS upload_sequence(
@@ -148,6 +147,7 @@ pub(super) async fn upload_part(
     store: &Store,
     r: S3Request<UploadPartInput>,
 ) -> S3Result<UploadPartOutput> {
+    let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let number = r.input.part_number;
     if !(1..=10000).contains(&number) {
@@ -195,7 +195,15 @@ pub(super) async fn upload_part(
             if algorithm.is_some() && algorithm != supplied {
                 return Err(s3_error!(InvalidRequest));
             }
-            save_part(&tx, &id, number, &etag, &crc, &i.checksum_sha256, &data)?;
+            save_part(
+                &tx,
+                &id,
+                number,
+                &etag,
+                (&crc, &i.checksum_sha256),
+                &data,
+                limit,
+            )?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
@@ -214,9 +222,9 @@ fn save_part(
     id: &str,
     number: i32,
     etag: &str,
-    crc: &Option<Crc>,
-    sha: &Option<String>,
+    (crc, sha): (&Option<Crc>, &Option<String>),
     data: &[u8],
+    limit: i64,
 ) -> S3Result<i64> {
     let held: i64 = tx
         .query_row(
@@ -226,7 +234,7 @@ fn save_part(
             |r| r.get(0),
         )
         .map_err(internal)?;
-    if held + data.len() as i64 > MAX_OBJECT {
+    if held + data.len() as i64 > limit {
         return Err(s3_error!(EntityTooLarge));
     }
     let updated = tx
@@ -269,6 +277,7 @@ pub(super) async fn upload_part_copy(
     store: &Store,
     r: S3Request<UploadPartCopyInput>,
 ) -> S3Result<UploadPartCopyOutput> {
+    let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let i = r.input;
     if !(1..=10000).contains(&i.part_number)
@@ -335,9 +344,9 @@ pub(super) async fn upload_part_copy(
                 &i.upload_id,
                 i.part_number,
                 &tag,
-                &crc,
-                &checksum_sha256,
+                (&crc, &checksum_sha256),
                 &data,
+                limit,
             )?;
             #[cfg(test)]
             crate::recovery::interrupt("part-copy");
@@ -530,6 +539,7 @@ pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<CompleteMultipartUploadOutput> {
+    let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let i = r.input;
     if r.headers.keys().any(|h| {
@@ -655,7 +665,7 @@ pub(super) async fn complete_multipart_upload(
             {
                 return Err(s3_error!(InvalidRequest));
             }
-            if total > MAX_OBJECT {
+            if total > limit {
                 return Err(s3_error!(EntityTooLarge));
             }
             if i.mpu_object_size.is_some_and(|expected| expected != total) {
@@ -667,8 +677,8 @@ pub(super) async fn complete_multipart_upload(
             // No reader can see the placeholder or a partially assembled object.
             tx.execute(
                 "INSERT OR REPLACE INTO objects(bucket,key,updated,etag,mime,metadata,data)
-              SELECT bucket,key,unixepoch(),?,mime,metadata,zeroblob(?) FROM uploads WHERE id=?",
-                params![tag, total, i.upload_id],
+              VALUES(?4,?5,unixepoch(),?1,(SELECT mime FROM uploads WHERE id=?3),(SELECT metadata FROM uploads WHERE id=?3),zeroblob(?2))",
+                params![tag, total, i.upload_id,i.bucket,i.key],
             )
             .map_err(write_error)?;
             let allocated = Instant::now();

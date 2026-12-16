@@ -33,6 +33,8 @@ impl Index {
 #[derive(Clone)]
 pub(crate) struct Probe {
     routes: Index,
+    metrics: metrics::Index,
+    matches: Arc<OnceLock<Vec<Arc<metrics::Counters>>>>,
     record: Arc<OnceLock<Record>>,
 }
 struct Record {
@@ -70,6 +72,9 @@ pub(crate) fn capture_operation(
     operation: &str,
     access_key: &str,
 ) {
+    probe
+        .matches
+        .get_or_init(|| probe.metrics.matching(source, key));
     let routes = probe.routes.0.read().unwrap_or_else(|e| e.into_inner());
     if let Some(revision) = routes.get(source) {
         let _ = probe.record.set(Record {
@@ -185,11 +190,14 @@ impl Store {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+            && self.metrics.is_empty()
         {
             return None;
         }
         Some(Probe {
             routes: self.logs.clone(),
+            metrics: self.metrics.clone(),
+            matches: Arc::default(),
             record: Arc::default(),
         })
     }
@@ -224,6 +232,11 @@ impl Store {
 
 impl Probe {
     pub(crate) fn submit(self, queue: &tokio::sync::mpsc::Sender<(Probe, u16)>, status: u16) {
+        if let Some(matches) = self.matches.get() {
+            for counters in matches {
+                counters.submit(status);
+            }
+        }
         if self.record.get().is_some() && queue.try_send((self, status)).is_err() {
             eprintln!("S3 server access log queue unavailable, record dropped");
         }

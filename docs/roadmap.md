@@ -938,3 +938,15 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [직접 호출](s3.md)은 119개 중 Python 74개, JavaScript 67개, Go와 Java 각각 51개다. Python은 서버 작업 70종에서 범위 밖 키와 별도 오류를 확인했고 추가 오류 고정은 41개다. 네 SDK에서 인벤토리 설정 생성·조회·목록·삭제와 실제 gzip 내용까지 확인했다. 나머지 작업과 옵션별 권한 조합은 계속 검증한다.
 
 RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로 추정했다. 보존 결함은 P0로 먼저 수정한다. GetPart 메모리 7 × 3 × 0.9 ÷ 2 = 9.45, 하위 도메인 7 × 2 × 0.8 ÷ 3 = 3.73, 보존 정책 6 × 3 × 0.8 ÷ 4 = 3.6, 인벤토리 5 × 2 × 0.7 ÷ 5 = 1.4다. 인벤토리는 동일한 버전·보존·재시도 시험을 공유해 함께 구현했다. 다음 우선 과제는 512 MiB를 넘는 본문의 실제 전송·보존·복구, 다중 호스트 쓰기 차단이다.
+
+## 2026-12-17 · 69~70차 대용량 멀티파트와 보존 버전 복구
+
+- 2026-12-17에 [AWS 완료 응답](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html), [SQLite 증분 BLOB](https://www.sqlite.org/c3ref/blob_open.html), [rclone 동시 멀티파트 메모리 제보](https://github.com/rclone/rclone/issues/9616)를 확인했다. 외부 제보의 원인은 이 서버에서 입증되지 않았다. 기존 48fba49와 새 버전에서 같은 300 MiB 암호화·법적 보존 시나리오를 각각 한 번 측정했다. macOS ARM64의 250 ms 표본에서 최고 RSS는 2,249 → 963 MiB, 완료 시간은 7.57 → 9.39초였다. 실행 중 다른 시험 부하가 달라 처리량 비교로 쓰지 않는다.
+- 큰 객체의 버전 복사와 버전 관리 최초 활성화에 증분 쓰기를 적용했다. [보존 이력 복사 도중 종료](../tests/multipart_capacity.py), [버전 관리 활성화 중단](../tests/version_capacity.py), SQLCipher 재기동, 초과 파트 거부와 재시도를 검증했다. [용량 설정과 실측](adoption.md#멀티파트-용량-설정)에 768 MiB를 선택한 경우의 메모리와 응답 지연을 기록했다. 512 MiB 기본값을 유지한다. 더 큰 객체, 대량 동시 완료와 실제 전원 장애는 미검증이다.
+
+## 2026-12-17 · 71차 요청 지표와 운영 가시성
+
+- 2026-12-17에 [AWS 요청 지표 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketMetricsConfiguration.html), [목록 페이지](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBucketMetricsConfigurations.html), [Prometheus 레이블 지침](https://prometheus.io/docs/practices/naming/)을 확인했다. [요청 지표](bucket-controls.md#요청-지표)는 객체 이름 대신 설정 ID와 응답 상태 등급을 사용한다. 시간에 따른 집계는 외부 수집기가 담당한다.
+- [실제 집계 시험](../tests/metrics.py)에서 동시 요청, 다른 접두사 제외, 관리자 인증, 설정 교체, 101건 페이지, 암호화 이관과 손상 거부를 확인했다. Python, JavaScript, Go, Java 및 AWS CLI 2.44.1에서 설정과 조회·목록·삭제를 확인했다. 실제 Prometheus 장기 수집과 전용 권한은 미검증이다.
+- [119개 작업](s3.md) 중 Python 78개에서 정상 응답·범위 밖 접근 거절·기본 오류를 확인했다. 서버 작업은 74종이고 추가 오류 상태를 기록한 작업은 45개다. JavaScript 71개, Go·Java 각각 55개는 직접 호출 건수다. 5개 [도입 시나리오](adoption.md)에 모두 남은 항목이 있다.
+- RICE 가정은 분기 평가 팀 10곳 기준으로 보존 버전 메모리와 중단 복구 8 × 3 × 0.9 ÷ 2 = 10.8, 멀티파트 상한 조정 7 × 3 × 0.8 ÷ 2 = 8.4, 버킷 지표 6 × 2 × 0.8 ÷ 2 = 4.8이다. 고객 조사나 실측 점수가 아니다. 다음은 보존 중인 외부 본문과 백업 세대의 안전한 회수, 다중 호스트 쓰기 차단, 지표 전용 읽기 권한을 검증한다.

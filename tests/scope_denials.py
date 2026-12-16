@@ -45,6 +45,7 @@ def check(names):
             session = dict(**obj, UploadId=admin.create_multipart_upload(**obj)["UploadId"])
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
             values = dict(**session, PartNumber=1, Id="audit",
+                MetricsConfiguration=dict(Id="audit"),
                 InventoryConfiguration=dict(Id="audit", IsEnabled=True, IncludedObjectVersions="Current",
                     Destination={"S3BucketDestination":{"Bucket":"arn:aws:s3:::reports","Format":"CSV"}},
                     Schedule={"Frequency":"Daily"}), CopySource=permitted, BucketLoggingStatus={}, NotificationConfiguration={},

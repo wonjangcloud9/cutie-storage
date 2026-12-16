@@ -27,6 +27,14 @@ pub async fn render(
             .body(Body::empty())
             .unwrap();
     }
+    if req.uri().path() == "/_cutie/metrics" {
+        return Response::builder()
+            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::from(db.request_metrics()))
+            .unwrap();
+    }
     let database_size = db
         .database_bytes()
         .map(|bytes| units(bytes as i64))
