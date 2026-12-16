@@ -177,7 +177,9 @@ impl S3Route for Route {
             .extensions
             .remove::<Input>()
             .ok_or_else(|| s3_error!(AccessDenied))?;
-        self.db.snapshot(move |db| read(db, input)).await
+        let (mut out, payload) = self.db.snapshot(move |db| read(db, input)).await?;
+        out.output = payload.ready().await?.into();
+        Ok(out)
     }
 }
 
@@ -273,7 +275,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
     Ok((part, version))
 }
 
-fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
+fn read(db: Connection, i: Input) -> S3Result<(S3Response<Body>, download::PendingBody)> {
     let (p, version) = find(&db, &i)?;
     if p.size > MAX_COPY_PART {
         return Err(s3_error!(InternalError));
@@ -355,13 +357,12 @@ fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
         }
     }
     set("content-length", bounds.len().to_string())?;
-    out.output = download::stream_blob(
+    let payload = download::stream_blob(
         db,
         p.table,
         p.row,
         p.start + bounds.start,
         p.start + bounds.end,
-    )?
-    .into();
-    Ok(out)
+    )?;
+    Ok((out, payload))
 }

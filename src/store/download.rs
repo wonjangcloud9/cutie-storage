@@ -332,7 +332,7 @@ impl Store {
         checksum_mode: bool,
         conditions: Conditions,
     ) -> S3Result<GetObjectOutput> {
-        self.snapshot(move |db| {
+        let snapshot = self.snapshot(move |db| {
             bucket(&db, &b)?;
             if conditions.event_only {
                 notifications::require_message(&db, &b, &k)?;
@@ -444,13 +444,13 @@ impl Store {
             let (crc32, crc32c, crc64nvme) = Crc::fields(crc32);
             let StoredMetadata(metadata, cache_control, content_disposition) =
                 decode_metadata(&metadata)?;
-            Ok(GetObjectOutput {
+            let output = GetObjectOutput {
                 tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
                 object_lock_legal_hold_status: hold.map(versions::Lock::legal),
                 object_lock_mode: retention.and_then(|l| l.mode.clone()).map(Into::into),
                 object_lock_retain_until_date: retention.and_then(versions::Lock::date),
-                body: payload,
+                body: None,
                 checksum_type,
                 checksum_crc32c: crc32c.filter(|_| include_checksum),
                 checksum_crc64nvme: crc64nvme.filter(|_| include_checksum),
@@ -467,38 +467,72 @@ impl Store {
                 cache_control,
                 content_disposition,
                 ..Default::default()
-            })
-        })
-        .await
+            };
+            Ok((output, payload))
+        });
+        let (mut output, payload) = snapshot.await?;
+        if let Some(payload) = payload {
+            output.body = Some(payload.ready().await?);
+        }
+        Ok(output)
     }
 }
 
-// Called on a blocking worker. Small reads finish before returning to Hyper.
-// For larger reads, closing the channel releases the transaction on disconnect.
+pub(super) enum PendingBody {
+    Complete(Bytes),
+    Streaming(mpsc::Receiver<Result<Bytes, std::io::Error>>),
+}
+
+impl PendingBody {
+    // Report the first read failure before committing response headers.
+    // Await on the async task so no blocking worker waits on another worker.
+    pub(super) async fn ready(self) -> S3Result<StreamingBlob> {
+        use futures_util::StreamExt;
+        let mut rx = match self {
+            Self::Complete(bytes) => return Ok(StreamingBlob::from_bytes(bytes)),
+            Self::Streaming(rx) => rx,
+        };
+        let first = rx
+            .recv()
+            .await
+            .ok_or_else(|| s3_error!(InternalError))?
+            .map_err(internal)?;
+        let rest = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        Ok(StreamingBlob::wrap(
+            futures_util::stream::once(async move { Ok(first) }).chain(rest),
+        ))
+    }
+}
+
+// Keep one SQLite BLOB cursor for the entire range. Reopening after the first
+// chunk walks the overflow chain back to the same offset on large objects.
 pub(super) fn stream_blob(
     db: Connection,
     table: &'static str,
     row: i64,
     start: usize,
     end: usize,
-) -> S3Result<StreamingBlob> {
-    let first_end = (start + CHUNK).min(end);
-    let mut first = vec![0; first_end - start];
-    if !first.is_empty() {
-        let blob = db
-            .blob_open("main", table, "data", row, true)
-            .map_err(internal)?;
-        blob.read_at_exact(&mut first, start).map_err(internal)?;
+) -> S3Result<PendingBody> {
+    if end - start <= CHUNK {
+        let mut bytes = vec![0; end - start];
+        if !bytes.is_empty() {
+            let blob = db
+                .blob_open("main", table, "data", row, true)
+                .map_err(internal)?;
+            blob.read_at_exact(&mut bytes, start).map_err(internal)?;
+        }
+        return Ok(PendingBody::Complete(bytes.into()));
     }
-    if first_end == end {
-        return Ok(StreamingBlob::from_bytes(first.into()));
-    }
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(1);
-    tx.try_send(Ok(first.into())).map_err(internal)?;
+    let (tx, rx) = mpsc::channel(1);
     tokio::task::spawn_blocking(move || {
         let produce = || -> rusqlite::Result<()> {
             let blob = db.blob_open("main", table, "data", row, true)?;
-            for pos in (first_end..end).step_by(CHUNK) {
+            for pos in (start..end).step_by(CHUNK) {
+                if tx.is_closed() {
+                    break;
+                }
                 let mut bytes = vec![0; (end - pos).min(CHUNK)];
                 blob.read_at_exact(&mut bytes, pos)?;
                 if tx.blocking_send(Ok(bytes.into())).is_err() {
@@ -512,8 +546,35 @@ pub(super) fn stream_blob(
             let _ = tx.blocking_send(Err(std::io::Error::other("object read failed")));
         }
     });
-    Ok(StreamingBlob::wrap(futures_util::stream::unfold(
-        rx,
-        |mut rx| async move { rx.recv().await.map(|chunk| (chunk, rx)) },
-    )))
+    Ok(PendingBody::Streaming(rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_stream_read_must_succeed_before_response() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE objects(data BLOB); INSERT INTO objects VALUES(zeroblob(4));",
+        )
+        .unwrap();
+        let body = stream_blob(db, "objects", 1, 1, CHUNK + 2).unwrap();
+        assert!(body.ready().await.is_err());
+    }
+    #[tokio::test]
+    async fn late_read_error_is_not_a_clean_eof() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE objects(data BLOB)", []).unwrap();
+        db.execute("INSERT INTO objects VALUES(zeroblob(?))", [CHUNK as i64])
+            .unwrap();
+        let mut body = stream_blob(db, "objects", 1, 0, CHUNK + 1)
+            .unwrap()
+            .ready()
+            .await
+            .unwrap();
+        assert_eq!(body.try_next().await.unwrap().unwrap().len(), CHUNK);
+        assert!(body.try_next().await.is_err());
+    }
 }
