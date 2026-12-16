@@ -21,6 +21,7 @@ pub(super) fn resolve(
     conditions: download::Conditions,
 ) -> S3Result<Source> {
     bucket(tx, source)?;
+    policy::read(tx, source, key, version_id)?;
     let version = versions::resolve(tx, source, key, version_id)?;
     let seq = version.as_ref().map(|v| v.seq);
     let sql = if seq.is_some() {
@@ -185,6 +186,7 @@ pub(super) fn execute(
         Some("REPLACE") => tags::parse(i.tagging.as_deref())?,
         _ => return Err(s3_error!(InvalidArgument)),
     };
+    policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
     if same && !replace && (version_id.is_none() || seq.is_none()) {

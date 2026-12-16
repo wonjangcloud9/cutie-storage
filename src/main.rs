@@ -195,6 +195,21 @@ async fn run(
     let reads = Arc::new(Semaphore::new(16));
     let writes = Arc::new(Semaphore::new(12));
     let control = Arc::new(Semaphore::new(8));
+    let (halt, mut stopping) = tokio::sync::oneshot::channel::<()>();
+    let worker_db = db.clone();
+    let worker_audit = audit.clone();
+    let worker = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _=&mut stopping=>break,
+                _=tick.tick()=>if let Err(e)=worker_db.sweep(&worker_audit).await{
+                    eprintln!("multipart lifecycle sweep failed: {e}");
+                },
+            }
+        }
+    });
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -301,7 +316,15 @@ async fn run(
                             Some(8 * 1024 * 1024)
                         } else if req.method() == "PUT"
                             && (has_query("tagging")
-                                || (has_query("cors")
+                                || ([
+                                    "cors",
+                                    "ownershipControls",
+                                    "publicAccessBlock",
+                                    "policy",
+                                    "lifecycle",
+                                ]
+                                .iter()
+                                .any(|q| has_query(q))
                                     && !req.uri().path().trim_matches('/').contains('/')))
                         {
                             Some(64 * 1024)
@@ -357,6 +380,8 @@ async fn run(
         });
     }
     drop(listener);
+    let _ = halt.send(());
+    worker.await?;
     if let Some(task) = health_task {
         task.abort();
     }

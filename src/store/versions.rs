@@ -338,6 +338,16 @@ pub(super) fn delete_one(
     i: DeleteObjectInput,
 ) -> S3Result<DeleteObjectOutput> {
     let (b, k) = (&i.bucket, &i.key);
+    policy::check(
+        tx,
+        b,
+        k,
+        if i.version_id.is_some() {
+            "s3:DeleteObjectVersion"
+        } else {
+            "s3:DeleteObject"
+        },
+    )?;
     // A missing current object (including a delete marker) fails a delete
     // precondition without creating another marker.
     check_write(tx, b, k, i.if_match, None).map_err(|err| {

@@ -10,8 +10,8 @@ CREATE TABLE IF NOT EXISTS history_tags(
 CREATE TABLE IF NOT EXISTS upload_tags(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,tags TEXT NOT NULL);";
 
-fn validate(tags: &TagSet) -> S3Result<()> {
-    if tags.len() > 10 {
+pub(super) fn validate(tags: &TagSet, limit: usize) -> S3Result<()> {
+    if tags.len() > limit {
         return Err(s3_error!(InvalidTag));
     }
     let mut keys = std::collections::HashSet::new();
@@ -52,7 +52,7 @@ pub(super) fn parse(header: Option<&str>) -> S3Result<TagSet> {
             });
         }
     }
-    validate(&tags)?;
+    validate(&tags, 10)?;
     Ok(tags)
 }
 
@@ -118,7 +118,7 @@ pub(super) fn save(
     Ok(())
 }
 
-fn target(
+pub(super) fn target(
     db: &Connection,
     b: &str,
     k: &str,
@@ -161,7 +161,7 @@ impl Store {
         id: Option<String>,
         tags: TagSet,
     ) -> S3Result<Option<String>> {
-        validate(&tags)?;
+        validate(&tags, 10)?;
         self.run(move |db| {
             let tx = versions::begin(db)?;
             let v = target(&tx, &b, &k, id.as_deref())?;

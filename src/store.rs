@@ -11,13 +11,17 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+mod attributes;
 mod batch;
 pub(crate) mod bodies;
 pub(crate) mod capacity;
+mod controls;
 mod copy;
 pub(crate) mod cors;
 pub(crate) mod download;
+mod lifecycle;
 mod multipart;
+mod policy;
 mod tags;
 mod versions;
 
@@ -81,6 +85,7 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(cors::SCHEMA)?;
+        db.execute_batch(controls::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         db.execute_batch(tags::SCHEMA)?;
@@ -323,6 +328,9 @@ impl S3 for Store {
             {
                 return Err(s3_error!(BucketAlreadyOwnedByYou));
             }
+            if let Some(mode) = r.input.object_ownership {
+                controls::save(&tx, &b, "ownership", &controls::ownership(mode)?)?;
+            }
             if r.input.object_lock_enabled_for_bucket == Some(true) {
                 versions::enable(&tx, &b, true)?
             }
@@ -333,6 +341,253 @@ impl S3 for Store {
             }))
         })
         .await
+    }
+    async fn put_bucket_policy(
+        &self,
+        r: S3Request<PutBucketPolicyInput>,
+    ) -> S3Result<S3Response<PutBucketPolicyOutput>> {
+        policy::put(self, r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_policy(
+        &self,
+        r: S3Request<GetBucketPolicyInput>,
+    ) -> S3Result<S3Response<GetBucketPolicyOutput>> {
+        Ok(S3Response::new(GetBucketPolicyOutput {
+            policy: Some(self.setting(r.input.bucket, "policy").await?),
+        }))
+    }
+    async fn delete_bucket_policy(
+        &self,
+        r: S3Request<DeleteBucketPolicyInput>,
+    ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
+        self.clear_setting(r.input.bucket, "policy").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_policy_status(
+        &self,
+        r: S3Request<GetBucketPolicyStatusInput>,
+    ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
+        self.setting::<String>(r.input.bucket, "policy").await?;
+        Ok(S3Response::new(GetBucketPolicyStatusOutput {
+            policy_status: Some(PolicyStatus {
+                is_public: Some(false),
+            }),
+        }))
+    }
+    async fn put_bucket_lifecycle_configuration(
+        &self,
+        r: S3Request<PutBucketLifecycleConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        let rules = i
+            .lifecycle_configuration
+            .ok_or_else(|| s3_error!(MalformedXML))?
+            .rules;
+        lifecycle::validate(&rules)?;
+        self.set_setting(i.bucket, "lifecycle", rules).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_lifecycle_configuration(
+        &self,
+        r: S3Request<GetBucketLifecycleConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketLifecycleConfigurationOutput>> {
+        Ok(S3Response::new(GetBucketLifecycleConfigurationOutput {
+            rules: Some(self.setting(r.input.bucket, "lifecycle").await?),
+            ..Default::default()
+        }))
+    }
+    async fn delete_bucket_lifecycle(
+        &self,
+        r: S3Request<DeleteBucketLifecycleInput>,
+    ) -> S3Result<S3Response<DeleteBucketLifecycleOutput>> {
+        self.clear_setting(r.input.bucket, "lifecycle").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_tagging(
+        &self,
+        r: S3Request<GetBucketTaggingInput>,
+    ) -> S3Result<S3Response<GetBucketTaggingOutput>> {
+        Ok(S3Response::new(GetBucketTaggingOutput {
+            tag_set: self.setting(r.input.bucket, "tags").await?,
+        }))
+    }
+    async fn put_bucket_tagging(
+        &self,
+        r: S3Request<PutBucketTaggingInput>,
+    ) -> S3Result<S3Response<PutBucketTaggingOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        if i.tagging.tag_set.is_empty() {
+            return Err(s3_error!(InvalidTag));
+        }
+        tags::validate(&i.tagging.tag_set, 50)?;
+        self.set_setting(i.bucket, "tags", i.tagging.tag_set)
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket_tagging(
+        &self,
+        r: S3Request<DeleteBucketTaggingInput>,
+    ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
+        self.clear_setting(r.input.bucket, "tags").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_ownership_controls(
+        &self,
+        r: S3Request<GetBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<GetBucketOwnershipControlsOutput>> {
+        Ok(S3Response::new(GetBucketOwnershipControlsOutput {
+            ownership_controls: Some(OwnershipControls {
+                rules: vec![OwnershipControlsRule {
+                    object_ownership: controls::ownership(
+                        self.setting::<String>(r.input.bucket, "ownership")
+                            .await?
+                            .into(),
+                    )?
+                    .into(),
+                }],
+            }),
+        }))
+    }
+    async fn put_bucket_ownership_controls(
+        &self,
+        r: S3Request<PutBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<PutBucketOwnershipControlsOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        let mut rules = i.ownership_controls.rules;
+        if rules.len() != 1 {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let controls = controls::ownership(rules.remove(0).object_ownership)?;
+        self.set_setting(i.bucket, "ownership", controls).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket_ownership_controls(
+        &self,
+        r: S3Request<DeleteBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<DeleteBucketOwnershipControlsOutput>> {
+        self.clear_setting(r.input.bucket, "ownership").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_public_access_block(
+        &self,
+        r: S3Request<GetPublicAccessBlockInput>,
+    ) -> S3Result<S3Response<GetPublicAccessBlockOutput>> {
+        Ok(S3Response::new(GetPublicAccessBlockOutput {
+            public_access_block_configuration: Some(self.setting(r.input.bucket, "public").await?),
+        }))
+    }
+    async fn put_public_access_block(
+        &self,
+        r: S3Request<PutPublicAccessBlockInput>,
+    ) -> S3Result<S3Response<PutPublicAccessBlockOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        let v = i.public_access_block_configuration;
+        if [
+            v.block_public_acls,
+            v.ignore_public_acls,
+            v.block_public_policy,
+            v.restrict_public_buckets,
+        ]
+        .iter()
+        .any(Option::is_none)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.set_setting(i.bucket, "public", v).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_public_access_block(
+        &self,
+        r: S3Request<DeletePublicAccessBlockInput>,
+    ) -> S3Result<S3Response<DeletePublicAccessBlockOutput>> {
+        self.clear_setting(r.input.bucket, "public").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_logging(
+        &self,
+        r: S3Request<GetBucketLoggingInput>,
+    ) -> S3Result<S3Response<GetBucketLoggingOutput>> {
+        self.existing(r.input.bucket).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_request_payment(
+        &self,
+        r: S3Request<GetBucketRequestPaymentInput>,
+    ) -> S3Result<S3Response<GetBucketRequestPaymentOutput>> {
+        self.existing(r.input.bucket).await?;
+        Ok(S3Response::new(GetBucketRequestPaymentOutput {
+            payer: Some(Payer::from_static("BucketOwner")),
+        }))
+    }
+    async fn get_bucket_accelerate_configuration(
+        &self,
+        r: S3Request<GetBucketAccelerateConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketAccelerateConfigurationOutput>> {
+        self.existing(r.input.bucket).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_notification_configuration(
+        &self,
+        r: S3Request<GetBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
+        self.existing(r.input.bucket).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_abac(
+        &self,
+        r: S3Request<GetBucketAbacInput>,
+    ) -> S3Result<S3Response<GetBucketAbacOutput>> {
+        self.existing(r.input.bucket).await?;
+        Ok(S3Response::new(GetBucketAbacOutput {
+            abac_status: Some(AbacStatus {
+                status: Some(BucketAbacStatus::from_static("Disabled")),
+            }),
+        }))
+    }
+    async fn get_bucket_acl(
+        &self,
+        r: S3Request<GetBucketAclInput>,
+    ) -> S3Result<S3Response<GetBucketAclOutput>> {
+        let (owner, grants) = self
+            .snapshot(move |db| {
+                bucket(&db, &r.input.bucket)?;
+                controls::private_acl(&db)
+            })
+            .await?;
+        Ok(S3Response::new(GetBucketAclOutput {
+            owner: Some(owner),
+            grants: Some(grants),
+        }))
+    }
+    async fn get_object_acl(
+        &self,
+        r: S3Request<GetObjectAclInput>,
+    ) -> S3Result<S3Response<GetObjectAclOutput>> {
+        let i = r.input;
+        let (owner, grants) = self
+            .snapshot(move |db| {
+                tags::target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
+                controls::private_acl(&db)
+            })
+            .await?;
+        Ok(S3Response::new(GetObjectAclOutput {
+            owner: Some(owner),
+            grants: Some(grants),
+            ..Default::default()
+        }))
+    }
+    async fn get_object_attributes(
+        &self,
+        r: S3Request<GetObjectAttributesInput>,
+    ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+        self.snapshot(move |db| attributes::read(&db, r.input))
+            .await
+            .map(S3Response::new)
     }
     async fn get_bucket_cors(
         &self,
@@ -478,6 +733,7 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             tx.execute(
                 "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",

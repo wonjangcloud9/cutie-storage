@@ -144,6 +144,15 @@ with tempfile.TemporaryDirectory(dir="/tmp") as folder:
     joined = check([start, finish], strict, success=True)
     assert joined["hybrid_passed"] and joined["matched_successes"] == 1
     assert sum(joined["tls_groups"].values()) == joined["tls_groups"][hybrid] == 1
+    internal = dict(second, peer=None, tls_group=None,
+                    request=dict(actor="lifecycle", operation="LifecycleAbortMultipartUpload"))
+    done = dict(internal, event="s3", status=204)
+    cleanup = record(root, 81, [internal, done])
+    assert not check([cleanup], strict)["hybrid_passed"]
+    combined = check([start, cleanup, finish], strict, success=True)
+    assert combined["lifecycle_responses"] == 1 and combined["matched_successes"] == 1
+    wrong = record(root, 82, [internal, dict(done, peer="127.0.0.1:1234")])
+    assert not check([start, wrong, finish], strict)["hybrid_passed"]
     assert not check([start, finish], strict, "--server-log", server)["hybrid_passed"]
     assert not check(entries, strict)["hybrid_passed"]
     assert summary["tls_groups"]["missing"] == 2

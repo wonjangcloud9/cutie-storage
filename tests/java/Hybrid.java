@@ -73,6 +73,23 @@ class Hybrid {
             s3.deleteBucketCors(b -> b.bucket(bucket));
             var put = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromBytes(data));
             require(put.checksumCRC32() != null, "missing default CRC32");
+            var bucketTag = Tag.builder().key("team").value("storage").build();
+            s3.putBucketTagging(b -> b.bucket(bucket).tagging(t -> t.tagSet(bucketTag)));
+            require(s3.getBucketTagging(b -> b.bucket(bucket)).tagSet().equals(java.util.List.of(bucketTag)), "bucket tags");
+            s3.deleteBucketTagging(b -> b.bucket(bucket));
+            var accessBlock = PublicAccessBlockConfiguration.builder().blockPublicAcls(true).ignorePublicAcls(true)
+                    .blockPublicPolicy(true).restrictPublicBuckets(true).build();
+            s3.putPublicAccessBlock(b -> b.bucket(bucket).publicAccessBlockConfiguration(accessBlock));
+            require(accessBlock.equals(s3.getPublicAccessBlock(b -> b.bucket(bucket)).publicAccessBlockConfiguration()), "public accessBlock");
+            s3.deletePublicAccessBlock(b -> b.bucket(bucket));
+            var ownership = OwnershipControlsRule.builder().objectOwnership("BucketOwnerEnforced").build();
+            s3.putBucketOwnershipControls(b -> b.bucket(bucket).ownershipControls(c -> c.rules(ownership)));
+            require(s3.getBucketOwnershipControls(b -> b.bucket(bucket)).ownershipControls().rules().contains(ownership), "ownership");
+            s3.deleteBucketOwnershipControls(b -> b.bucket(bucket));
+            var attrs = s3.getObjectAttributes(b -> b.bucket(bucket).key(key).objectAttributesWithStrings("ObjectSize", "ETag", "Checksum"));
+            require(attrs.objectSize() == data.length && attrs.checksum().checksumCRC32().equals(put.checksumCRC32()), "attributes");
+            var acl = s3.getObjectAcl(b -> b.bucket(bucket).key(key));
+            require(acl.owner().equals(s3.getBucketAcl(b -> b.bucket(bucket)).owner()) && acl.grants().size() == 1, "ACL");
             var get = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
             require(put.checksumCRC32().equals(get.response().checksumCRC32()), "CRC32 mismatch");
             require(Arrays.equals(data, get.asByteArray()), "GET mismatch");

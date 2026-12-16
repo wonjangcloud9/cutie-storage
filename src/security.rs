@@ -63,6 +63,7 @@ struct User {
 enum Role {
     Reader,
     Writer,
+    Backup,
 }
 
 #[derive(Clone)]
@@ -279,7 +280,8 @@ impl S3Access for Policy {
                     let field = match op {
                         "PutBucketCors" => "cors_body_sha256",
                         "PutObjectTagging" => "tagging_body_sha256",
-                        _ => "delete_body_sha256",
+                        "DeleteObjects" => "delete_body_sha256",
+                        _ => "configuration_body_sha256",
                     };
                     request[field] = format!("{:x}", Sha256::digest(&body.0)).into();
                 }
@@ -334,7 +336,9 @@ impl S3Access for Policy {
             | "ListObjectsV2"
             | "HeadObject"
             | "GetObject"
-            | "GetObjectTagging" => Ok(()),
+            | "GetObjectTagging"
+            | "GetObjectAttributes" => Ok(()),
+            "DeleteObject" if matches!(user.role, Role::Backup) => Ok(()),
             "PutObjectTagging"
             | "DeleteObjectTagging"
             | "PutObject"
@@ -346,7 +350,7 @@ impl S3Access for Policy {
             | "ListParts"
             | "ListMultipartUploads"
             | "AbortMultipartUpload"
-                if matches!(user.role, Role::Writer) =>
+                if matches!(user.role, Role::Writer | Role::Backup) =>
             {
                 Ok(())
             }
@@ -357,6 +361,12 @@ impl S3Access for Policy {
         Ok(())
     }
 
+    async fn get_object_attributes(
+        &self,
+        req: &mut S3Request<s3s::dto::GetObjectAttributesInput>,
+    ) -> S3Result<()> {
+        Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
     async fn get_object_tagging(
         &self,
         req: &mut S3Request<s3s::dto::GetObjectTaggingInput>,
@@ -368,6 +378,17 @@ impl S3Access for Policy {
         req: &mut S3Request<s3s::dto::PutObjectTaggingInput>,
     ) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn delete_object(
+        &self,
+        req: &mut S3Request<s3s::dto::DeleteObjectInput>,
+    ) -> S3Result<()> {
+        if !matches!(req.extensions.get::<Principal>(), Some(Principal::Admin))
+            && (req.input.version_id.is_some() || req.input.bypass_governance_retention.is_some())
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
     }
     async fn delete_object_tagging(
         &self,

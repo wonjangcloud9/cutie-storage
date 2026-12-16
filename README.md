@@ -84,15 +84,16 @@ curl -fsS http://127.0.0.1:9000/_health
 
 ## 호환 범위
 
-[SDK 작업별 검증 목록](docs/s3.md) · [기업 도입 우선순위와 근거](docs/roadmap.md)
+[restic 백업과 복원 시험](docs/adoption.md#restic-백업과-복원) · [SDK 작업별 검증 목록](docs/s3.md) · [기업 도입 우선순위와 근거](docs/roadmap.md)
 
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
+| [버킷 관리](docs/bucket-controls.md) | 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
-| 객체 | PutObject, GetObject, HeadObject, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
+| 객체 | PutObject, GetObject, HeadObject, GetObjectAttributes, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjects(V1)와 marker, ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
 | 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
@@ -122,7 +123,7 @@ AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
-길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, IAM 정책 문서, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, 전체 IAM 정책 문법, 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
 
 ## 멀티파트 업로드
@@ -176,7 +177,7 @@ console.log((await upload.done()).ETag);
 3. 기대한 결과가 없고 ListParts에 기존 파트가 그대로 남아 있다면 실패 원인을 해결하고 같은 UploadId와 조건으로 완료를 재시도하세요. 기존 객체를 교체할 때는 처음 확인한 ETag를 If-Match로 보내 다른 작업의 변경을 보호하세요.
 4. 객체와 파트가 모두 예상과 다르면 자동 덮어쓰기와 취소를 멈추고 다른 쓰기나 취소 기록부터 확인하세요. UploadId가 없다는 사실만으로 완료와 취소를 구분할 수 없습니다.
 
-같은 키로 여러 업로드가 진행 중이면 각 작업은 자체 UploadId를 사용합니다. 보안 프로필에서 writer는 본인이 시작한 미완료 업로드만 볼 수 있습니다. **업그레이드 이전에 소유자 정보 없이 시작한 작업은 관리자가 처리하세요.** 키를 교체할 때 같은 사용자라면 프로필의 name을 유지하세요. 쓰기 조건은 완료 요청에서 검사합니다. 412를 받으면 조건을 제거해 덮어쓰기 전에 최종 객체와 작업 ID를 대조하세요. 직접 완료를 요청한 경우 실패한 작업의 파트는 남아 있고, SDK의 자동 전송 기능은 오류 후 파트를 취소할 수 있습니다. Java 비동기 전송에서는 412가 반환된 직후에도 정리가 진행 중일 수 있습니다. 같은 키의 다른 작업을 취소하지 않도록 UploadId를 대조하고 목록을 다시 확인하세요.
+같은 키로 여러 업로드가 진행 중이면 각 작업은 자체 UploadId를 사용합니다. 보안 프로필에서 writer와 backup은 본인이 시작한 미완료 업로드만 볼 수 있습니다. **업그레이드 이전에 소유자 정보 없이 시작한 작업은 관리자가 처리하세요.** 키를 교체할 때 같은 사용자라면 프로필의 name을 유지하세요. 쓰기 조건은 완료 요청에서 검사합니다. 412를 받으면 조건을 제거해 덮어쓰기 전에 최종 객체와 작업 ID를 대조하세요. 직접 완료를 요청한 경우 실패한 작업의 파트는 남아 있고, SDK의 자동 전송 기능은 오류 후 파트를 취소할 수 있습니다. Java 비동기 전송에서는 412가 반환된 직후에도 정리가 진행 중일 수 있습니다. 같은 키의 다른 작업을 취소하지 않도록 UploadId를 대조하고 목록을 다시 확인하세요.
 
 ### 미완료 업로드 점검
 

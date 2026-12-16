@@ -125,7 +125,7 @@ class Pairs:
         self.db = db
         self.db.execute("CREATE TABLE pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID")
         self.tls_groups = dict.fromkeys((*TLS_GROUPS, "missing", "other"), 0)
-        self.matched_successes = 0
+        self.matched_successes = self.lifecycle_responses = 0
         self.matched = self.unexpected = self.duplicates = self.changed = 0
 
     def observe(self, payload):
@@ -133,6 +133,11 @@ class Pairs:
         if not isinstance(event, dict) or event.get("event") not in ("s3_authenticated", "s3", "console", "audit_start"):
             raise ValueError("unexpected journal event")
         kind = event["event"]
+        request = event.get("request")
+        internal = (kind in ("s3_authenticated", "s3") and isinstance(request, dict)
+                    and request.get("actor") == "lifecycle"
+                    and request.get("operation") == "LifecycleAbortMultipartUpload"
+                    and event.get("peer", False) is None and event.get("tls_group", False) is None)
         if kind in ("s3", "console"):
             if self.responses is not None:
                 self.responses.add(event, "journal")
@@ -140,11 +145,14 @@ class Pairs:
             group = event.get("tls_group")
             if group not in TLS_GROUPS:
                 group = "missing" if group is None else "other"
-            self.tls_groups[group] += 1
+            if internal:
+                self.lifecycle_responses += 1
+            else:
+                self.tls_groups[group] += 1
         if kind == "s3_authenticated":
             if not isinstance(event.get("request"), dict):
                 raise ValueError("missing authenticated request details")
-            params = (request_id(event), fingerprint((event["request"], event.get("tls_group"))))
+            params = (request_id(event), fingerprint((event["request"], event.get("tls_group"), internal)))
             if not self.db.execute("INSERT OR IGNORE INTO pending VALUES(?,?)", params).rowcount:
                 self.duplicates += 1
                 self.db.execute("UPDATE pending SET digest=?2 WHERE id=?1", params)
@@ -155,12 +163,12 @@ class Pairs:
                 self.unexpected += 1
                 return
             self.db.execute("DELETE FROM pending WHERE id=?", ident)
-            if original[0] != fingerprint((event["request"], event.get("tls_group"))):
+            if original[0] != fingerprint((event["request"], event.get("tls_group"), internal)):
                 self.changed += 1
             else:
                 self.matched += 1
                 status = event.get("status")
-                if isinstance(status, int) and 200 <= status < 300:
+                if not internal and isinstance(status, int) and 200 <= status < 300:
                     self.matched_successes += 1
 
     def summary(self):
@@ -429,6 +437,7 @@ def reconcile(args):
             comparison = responses.summary()
             summary["responses"] = comparison
             failed |= any(value for field, value in comparison.items() if field != "identical")
+        summary["lifecycle_responses"] = pairs.lifecycle_responses
         summary["tls_groups"] = pairs.tls_groups
         summary["matched_successes"] = pairs.matched_successes
         if args.require_hybrid:

@@ -125,6 +125,29 @@ func historical(ctx context.Context, client *s3.Client, expected string, missing
 	require(aws.ToString(out.VersionID) == "null", "wrong legacy version")
 }
 
+func checkControls(ctx context.Context, client *s3.Client, bucket, key *string, size int) {
+	data := &types.Tagging{TagSet: []types.Tag{{Key: aws.String("team"), Value: aws.String("storage")}}}
+	must(client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{Bucket: bucket, Tagging: data}))
+	tags := must(client.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: bucket})).TagSet
+	require(len(tags) == 1 && aws.ToString(tags[0].Value) == "storage", "bucket tags")
+	must(client.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: bucket}))
+	block := &types.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(true), BlockPublicPolicy: aws.Bool(true), IgnorePublicAcls: aws.Bool(true), RestrictPublicBuckets: aws.Bool(true)}
+	must(client.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{Bucket: bucket, PublicAccessBlockConfiguration: block}))
+	config := must(client.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: bucket}))
+	require(aws.ToBool(config.PublicAccessBlockConfiguration.RestrictPublicBuckets), "public access")
+	must(client.DeletePublicAccessBlock(ctx, &s3.DeletePublicAccessBlockInput{Bucket: bucket}))
+	own := &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: "BucketOwnerEnforced"}}}
+	must(client.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: bucket, OwnershipControls: own}))
+	controls := must(client.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{Bucket: bucket})).OwnershipControls
+	require(len(controls.Rules) == 1 && controls.Rules[0].ObjectOwnership == "BucketOwnerEnforced", "owner controls")
+	must(client.DeleteBucketOwnershipControls(ctx, &s3.DeleteBucketOwnershipControlsInput{Bucket: bucket}))
+	attrs := must(client.GetObjectAttributes(ctx, &s3.GetObjectAttributesInput{Bucket: bucket, Key: key, ObjectAttributes: []types.ObjectAttributes{"ETag", "ObjectSize", "Checksum"}}))
+	require(aws.ToInt64(attrs.ObjectSize) == int64(size) && attrs.Checksum.ChecksumCRC32 != nil && attrs.ETag != nil, "object attributes")
+	owner := must(client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: bucket})).Owner
+	acl := must(client.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: bucket, Key: key}))
+	require(aws.ToString(owner.ID) == aws.ToString(acl.Owner.ID) && len(acl.Grants) == 1, "private ACL")
+}
+
 func checkCors(ctx context.Context, client *s3.Client, bucket *string) {
 	rule := types.CORSRule{
 		AllowedOrigins: []string{"https://files.example.org"},
@@ -174,6 +197,7 @@ func main() {
 	checkCors(ctx, client, bucket)
 	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
+	checkControls(ctx, client, bucket, key, len(data))
 	require(aws.ToString(put.ChecksumCRC32) == expected, "default CRC32")
 	_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key,
 		Body: bytes.NewReader([]byte("reject")), ChecksumCRC32: aws.String("AAAAAA=="),

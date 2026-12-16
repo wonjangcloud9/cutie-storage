@@ -44,6 +44,13 @@ with tempfile.TemporaryDirectory() as folder:
             "--tagging", json.dumps(tags))
         cli("s3", "cp", "s3://archive/docs/note.txt", "s3://archive/copy")
         target = ["--bucket", "archive", "--key", "copy"]
+        attributes = json.loads(cli("s3api", "get-object-attributes", *target, "--object-attributes",
+                                    "ETag", "ObjectSize", "StorageClass"))
+        assert attributes["ObjectSize"] == (source / "note.txt").stat().st_size
+        assert attributes["StorageClass"] == "STANDARD" and attributes["ETag"]
+        cli("s3api", "put-bucket-tagging", "--bucket", "archive", "--tagging", json.dumps(tags))
+        assert json.loads(cli("s3api", "get-bucket-tagging", "--bucket", "archive")) == tags
+        cli("s3api", "delete-bucket-tagging", "--bucket", "archive")
         assert json.loads(cli("s3api", "get-object-tagging", *target)) == tags
         cli("s3api", "delete-object-tagging", *target)
         assert not json.loads(cli("s3api", "get-object-tagging", *target))["TagSet"]

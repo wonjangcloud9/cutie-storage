@@ -83,6 +83,7 @@ pub(super) async fn create_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             let sequence: i64 = tx
                 .query_row(
                     "INSERT INTO upload_sequence(singleton,value) VALUES(1,1)
@@ -175,6 +176,7 @@ pub(super) async fn upload_part(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             let algorithm = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             if (i.checksum_crc32.is_some() && i.checksum_sha256.is_some())
                 || (algorithm.as_deref() == Some("CRC32") && i.checksum_crc32.is_none())
                 || (algorithm.as_deref() == Some("SHA256") && i.checksum_sha256.is_none())
@@ -295,6 +297,7 @@ pub(super) async fn upload_part_copy(
         .run(move |db| {
             let tx = versions::begin(db)?;
             let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             let source = copy::resolve(
                 &tx,
                 &bucket,
@@ -544,6 +547,7 @@ pub(super) async fn complete_multipart_upload(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
             let mut previous = 0;

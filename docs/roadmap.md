@@ -795,3 +795,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [시간 초과 후 커밋 시험](../tests/completion_timeout.py)에서 재시도를 끈 클라이언트의 대기가 끝난 뒤 한 버전이 커밋됐다. 기존 UploadId로 다시 완료하면 NoSuchUpload였고 재시작 후 두 보존 버전이 유지됐다. 300 MiB 시간 초과 건의 커밋 여부는 이 별도 시험으로 판정할 수 없다.
 - 추가로 300 MiB 시험이 시간 초과 후에도 식별자와 길이를 확인하고 복원한 SHA256을 대조하도록 개선했다. 변경본의 별도 실행은 9.85초에 성공했다. 로컬 시험에서만 읽기 제한을 4초로 줄이자 4.01초에 시간 초과가 발생했지만 해당 요청의 버전과 법적 보존 및 복원 SHA256이 일치했다. 이 경우 응답 시험은 계속 실패로 처리한다. 앞선 15초 초과 건의 결과는 미확인이다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 완료 지연 측정과 시간 초과 후 확인(3.75)을 마쳤다. 다음은 암호화 대용량 완료의 지연 분포와 디스크 쓰기량 측정 R 5 × I 3 × C 70% ÷ E 3 = 3.5, 외부 암호화 사본의 버전별 Range 읽기 5 × 3 × 65% ÷ 4 = 2.44, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25다.
+
+## 2026-12-16 · 보안 43차와 백업 제품 인수 시험
+
+[GetObjectAttributes](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObjectAttributes.html), [Go SDK의 헤더 직렬화 사례 #1620](https://github.com/aws/aws-sdk-go-v2/issues/1620), [정책 작업과 권한](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html), [미완료 업로드 정리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)와 [restic 저장소 검사](https://restic.readthedocs.io/en/stable/045_working_with_repos.html#checking-integrity-and-consistency)를 참고했다.
+
+- [SDK 목록](s3.md)의 Python 직접 호출이 35개에서 62개로 늘었다. [검사기](../tests/sdk_observer.py)는 임시 서버에서 각 작업의 2xx 응답을 확인한다. 부분 실패가 있는 일괄 요청은 성공으로 세지 않는다. 비활성 상태 조회와 구형 API를 포함하므로 전체 호환성 비율로 해석할 수 없다.
+- [버킷 관리](bucket-controls.md)는 소유자 전용 접근, 관리자 설정과 거부 정책부터 지원한다. 멀티파트 시작 후 정책이 바뀌면 완료 시 다시 검사한다. 복사 원본의 읽기 거부, 대상의 쓰기 거부, 개별 삭제 결과, 이전 DB와 암호화 사본을 시험했다.
+- [restic 인수 시험](adoption.md#restic-백업과-복원)에서 전용 역할로 백업과 복원, 정리를 확인했다. 두 번째 스냅샷의 부모가 첫 스냅샷이고 추가한 데이터가 1 MiB보다 작았다. 300 MiB 전송의 간헐적 완료 시간 초과는 별도 과제로 남아 있다.
+- 분기 평가팀 10곳을 가정한 RICE에서 버킷 관리와 권한 검사 8 × 3 × 80% ÷ 4 = 4.8, 백업 도구 복원 4 × 3 × 75% ÷ 2 = 4.5를 진행했다. 다음 후보는 300 MiB 완료 지연 5 × 3 × 70% ÷ 3 = 3.5, 객체별 암호화 요청 6 × 3 × 60% ÷ 4 = 2.7, 독립 서버 복원과 복제 7 × 3 × 60% ÷ 6 = 2.1이다. 도달 팀 수와 확신도는 추정치다.

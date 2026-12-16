@@ -40,6 +40,45 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await s3.headBucket({ Bucket });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
 
+  await t.test("private bucket configuration and object attributes", async () => {
+    const Tagging = { TagSet: [{ Key: "team", Value: "storage" }] };
+    await s3.putBucketTagging({ Bucket, Tagging });
+    assert.deepEqual((await s3.getBucketTagging({ Bucket })).TagSet, Tagging.TagSet);
+    await s3.deleteBucketTagging({ Bucket });
+    const PublicAccessBlockConfiguration = {
+      BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true
+    };
+    await s3.putPublicAccessBlock({ Bucket, PublicAccessBlockConfiguration });
+    assert.deepEqual((await s3.getPublicAccessBlock({ Bucket })).PublicAccessBlockConfiguration,
+      PublicAccessBlockConfiguration);
+    await s3.deletePublicAccessBlock({ Bucket });
+    const OwnershipControls = { Rules: [{ ObjectOwnership: "BucketOwnerEnforced" }] };
+    await s3.putBucketOwnershipControls({ Bucket, OwnershipControls });
+    assert.deepEqual((await s3.getBucketOwnershipControls({ Bucket })).OwnershipControls, OwnershipControls);
+    await s3.deleteBucketOwnershipControls({ Bucket });
+    const rule = { ID: "abandon", Status: "Enabled", Filter: { Prefix: "incoming/" },
+      AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 } };
+    await s3.putBucketLifecycleConfiguration({ Bucket, LifecycleConfiguration: { Rules: [rule] } });
+    assert.deepEqual((await s3.getBucketLifecycleConfiguration({ Bucket })).Rules, [rule]);
+    await s3.deleteBucketLifecycle({ Bucket });
+    const obj = { Bucket, Key: "controlled" };
+    const put = await s3.putObject({ ...obj, Body: "example" });
+    const attributes = await s3.getObjectAttributes({ ...obj, ObjectAttributes: ["ETag", "Checksum", "ObjectSize"] });
+    assert.equal(attributes.ETag, put.ETag.slice(1, -1));
+    assert.equal(attributes.ObjectSize, 7);
+    assert.equal(attributes.Checksum.ChecksumCRC32, put.ChecksumCRC32);
+    assert.deepEqual((await s3.getObjectAcl(obj)).Grants, (await s3.getBucketAcl({ Bucket })).Grants);
+    const Policy = JSON.stringify({ Version: "2012-10-17", Statement: [
+      { Principal: "*", Effect: "Deny", Action: "s3:DeleteObject", Resource: "arn:aws:s3:::" + Bucket + "/*" }
+    ] });
+    await s3.putBucketPolicy({ Bucket, Policy });
+    assert.equal((await s3.getBucketPolicy({ Bucket })).Policy, Policy);
+    assert.equal((await s3.getBucketPolicyStatus({ Bucket })).PolicyStatus.IsPublic, false);
+    await assert.rejects(s3.deleteObject(obj), { name: "AccessDenied" });
+    await s3.deleteBucketPolicy({ Bucket });
+    await s3.deleteObject(obj);
+  });
+
   await t.test("CORS configuration, preflight and rule removal", async () => {
     const origin = "https://files.example.org";
     const rule = { AllowedOrigins: [origin], AllowedMethods: ["GET", "PUT"],

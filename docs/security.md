@@ -50,14 +50,19 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
-| reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectTagging |
+| reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging |
 | writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
+| backup | writer 권한과 지정 버킷의 현재 객체 단건 삭제. 버전 ID 지정, GOVERNANCE 우회와 일괄 삭제는 거부 |
+
+**backup은 지정 버킷의 다른 사용자가 작성한 현재 객체도 삭제할 수 있다.** 백업 도구마다 전용 버킷과 별도 키를 사용한다. 버전 관리가 없으면 삭제 시 데이터가 사라진다. 보호 버킷에서는 잠금 파일 삭제도 거부되므로 [restic 시험](adoption.md#restic-백업과-복원)은 별도 버킷을 사용한다. 기존 reader와 writer의 권한은 늘어나지 않도록 삭제 작업을 분리했다.
+
+[버킷별 거부 정책](bucket-controls.md)은 관리자와 사용자 모두에게 적용한다. 감사 로그는 버킷 설정 본문의 SHA256을 configuration_body_sha256으로 기록한다.
 
 [일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)는 관리자만 호출할 수 있다. 보호 버킷은 요청 전체가 거부된다. 허용 버킷에서도 각 버전의 법적 보존과 보존 기간을 검사한다. GOVERNANCE 우회 요청은 목록의 모든 항목에 적용되므로 별도 승인을 받은 항목끼리만 묶는다.
 
 [객체 태그](versions.md#객체-태그)에 VersionId를 명시하려면 관리자 권한이 필요하다. 보호 버킷과 법적 보존 또는 보존 기간이 유효한 버전에서는 관리자도 기존 태그를 변경하거나 제거할 수 없다. 태그는 허용된 버킷의 다른 사용자도 읽을 수 있으므로 비밀이나 개인정보를 넣지 않는다. 감사 요청은 태그 XML과 업로드 태그 헤더에 각각 `tagging_body_sha256`, `tagging_header_sha256`을 기록한다. 추측 가능한 값은 해시로도 식별될 수 있다.
 
-일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
+reader와 writer는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer와 backup은 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
 
 SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
 
@@ -122,7 +127,8 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
   --server-log /separate/server.log
 ```
 
-- `--require-hybrid`는 저널의 모든 응답이 X25519MLKEM768이고 인증된 S3 성공이 한 건 이상이며 대조 오류가 없어야 통과한다. 종료 코드 0과 `hybrid_passed: true`를 함께 확인한다. 단일 파일은 중간 검증값을 거부한다. [교체 저널](#교체된-감사-저널을-함께-대조하기)도 신뢰한 목록으로 같은 옵션을 사용할 수 있다.
+- 미완료 업로드 자동 정리는 네트워크 연결 없이 실행된다. 감사 도구는 원격 주소와 TLS 그룹이 명시적으로 비어 있는 lifecycle의 LifecycleAbortMultipartUpload 요청 및 응답을 대조하고 lifecycle_responses로 별도 집계한다. 내부 정리만으로 하이브리드 검사를 통과할 수 없다.
+- `--require-hybrid`는 저널의 모든 네트워크 응답이 X25519MLKEM768이고 인증된 S3 성공이 한 건 이상이며 대조 오류가 없어야 통과한다. 종료 코드 0과 `hybrid_passed: true`를 함께 확인한다. 단일 파일은 중간 검증값을 거부한다. [교체 저널](#교체된-감사-저널을-함께-대조하기)도 신뢰한 목록으로 같은 옵션을 사용할 수 있다.
 - 중복 응답 검사를 위해 임시 인덱스에 응답 ID와 해시를 저장한다. `--server-log`를 생략하면 저널에 도착하지 않은 응답은 비교할 수 없다. 누락을 확인하려면 같은 기간의 별도 서버 기록을 대조한다.
 - 이 결과는 검사한 구간에 기록된 요청에만 해당한다. 핸드셰이크 실패, 접속하지 않은 클라이언트, 프록시 앞단은 별도 검증한다. 전용 모드 설정 자체나 인증서 서명 방식도 별도로 확인한다.
 
