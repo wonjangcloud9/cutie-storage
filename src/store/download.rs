@@ -14,7 +14,14 @@ pub(super) struct Conditions {
 }
 
 impl Conditions {
-    fn check(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
+    pub(super) fn check_copy(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
+        if self.unchanged(tag, modified)? {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        Ok(())
+    }
+
+    fn unchanged(self, tag: &ETag, modified: &Timestamp) -> S3Result<bool> {
         // RFC 9110 section 13.2.2: each ETag condition overrides its paired date.
         let failed = match self.if_match {
             Some(ETagCondition::Any) => false,
@@ -31,7 +38,11 @@ impl Conditions {
             Some(ETagCondition::ETag(expected)) => tag.weak_cmp(&expected),
             None => self.if_modified_since.is_some_and(|date| modified <= &date),
         };
-        if unchanged {
+        Ok(unchanged)
+    }
+
+    fn check(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
+        if self.unchanged(tag, modified)? {
             let mut headers = hyper::HeaderMap::new();
             headers.insert(hyper::header::ETAG, tag.to_http_header().map_err(internal)?);
             let mut date = Vec::new();
@@ -67,6 +78,36 @@ enum Layout {
     },
 }
 
+enum Lookup<'a> {
+    Inspect,
+    Part(i32),
+    Copy(&'a mut Vec<usize>),
+}
+
+pub(super) fn copy_sizes(
+    db: &Connection,
+    bucket: &str,
+    key: &str,
+    seq: Option<i64>,
+    total: usize,
+    count: &str,
+) -> S3Result<Vec<usize>> {
+    let mut sizes = Vec::new();
+    match layout(
+        db,
+        bucket,
+        key,
+        seq,
+        Lookup::Copy(&mut sizes),
+        total as u64,
+        count,
+    )? {
+        Layout::Missing => Err(s3_error!(NotImplemented)),
+        Layout::Invalid => Err(s3_error!(InternalError)),
+        Layout::Present { .. } => Ok(sizes),
+    }
+}
+
 // Read the layout and the blob from the same snapshot. A legacy multipart ETag
 // tells us the part count but cannot tell us where any particular part ends.
 fn layout(
@@ -74,7 +115,7 @@ fn layout(
     bucket: &str,
     key: &str,
     seq: Option<i64>,
-    number: Option<i32>,
+    mut lookup: Lookup<'_>,
     total: u64,
     count: &str,
 ) -> S3Result<Layout> {
@@ -110,7 +151,10 @@ fn layout(
         if seen < count {
             variable_nonfinal |= *first_size.get_or_insert(len) != len;
         }
-        if Some(index) == number {
+        if let Lookup::Copy(sizes) = &mut lookup {
+            sizes.push(len as usize);
+        }
+        if matches!(lookup, Lookup::Part(number) if index == number) {
             selected = Some(Part {
                 span: start..offset,
                 count,
@@ -202,7 +246,7 @@ pub(crate) fn report(
             name,
             &object,
             row.get(3)?,
-            None,
+            Lookup::Inspect,
             row.get::<_, i64>(2)? as u64,
             count,
         )? {
@@ -284,7 +328,7 @@ impl Store {
             let mut sha256 = sha256;
             let span = match (part, tag.value().split_once('-'), range.as_ref()) {
                 (Some(number), Some((_, count)), _) => {
-                    let selected = match layout(&db, &b, &k, seq, Some(number), n, count)? {
+                    let selected = match layout(&db, &b, &k, seq, Lookup::Part(number), n, count)? {
                         Layout::Missing => return Err(s3_error!(NotImplemented)),
                         Layout::Invalid => return Err(s3_error!(InternalError)),
                         Layout::Present { selected, .. } => {

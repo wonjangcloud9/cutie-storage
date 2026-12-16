@@ -2,7 +2,9 @@ use s3s::{
     S3Request, S3Result,
     access::{S3Access, S3AccessContext},
     auth::SimpleAuth,
-    dto::{CompleteMultipartUploadInput, ETagCondition, PutObjectInput},
+    dto::{
+        CompleteMultipartUploadInput, CopyObjectInput, CopySource, ETagCondition, PutObjectInput,
+    },
     s3_error,
 };
 use serde::Deserialize;
@@ -199,11 +201,16 @@ impl Profile {
 
 // An explicit owner assertion must be verifiable even for the administrator.
 fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result<()> {
-    let mut values = headers.get_all("x-amz-expected-bucket-owner").iter();
-    if let Some(value) = values.next()
-        && (values.next().is_some() || Some(value.as_bytes()) != configured.map(str::as_bytes))
-    {
-        return Err(s3_error!(AccessDenied));
+    for header in [
+        "x-amz-expected-bucket-owner",
+        "x-amz-source-expected-bucket-owner",
+    ] {
+        let mut values = headers.get_all(header).iter();
+        if let Some(value) = values.next()
+            && (values.next().is_some() || Some(value.as_bytes()) != configured.map(str::as_bytes))
+        {
+            return Err(s3_error!(AccessDenied));
+        }
     }
     Ok(())
 }
@@ -242,10 +249,22 @@ impl S3Access for Policy {
                     .s3_path()
                     .get_object_key()
                     .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
-                event.authenticated(serde_json::json!({
+                let mut request = serde_json::json!({
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
-                }))
+                });
+                if op == "CopyObject"
+                    && let Some(CopySource::Bucket { bucket, key, .. }) = cx
+                        .headers()
+                        .get("x-amz-copy-source")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| CopySource::parse(s).ok())
+                {
+                    request["source_bucket"] = bucket.into_string().into();
+                    request["source_key_sha256"] =
+                        format!("{:x}", Sha256::digest(key.as_bytes())).into();
+                }
+                event.authenticated(request)
             })
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
@@ -274,6 +293,7 @@ impl S3Access for Policy {
                 Ok(())
             }
             "PutObject"
+            | "CopyObject"
             | "CreateMultipartUpload"
             | "UploadPart"
             | "CompleteMultipartUpload"
@@ -296,6 +316,32 @@ impl S3Access for Policy {
     }
     async fn head_object(&self, req: &mut S3Request<s3s::dto::HeadObjectInput>) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn copy_object(&self, req: &mut S3Request<CopyObjectInput>) -> S3Result<()> {
+        let input = &req.input;
+        self.require_create(&input.bucket, input.if_none_match.as_ref())?;
+        let CopySource::Bucket {
+            bucket, version_id, ..
+        } = &input.copy_source
+        else {
+            return Err(s3_error!(NotImplemented));
+        };
+        // The general access check covered the destination. Use the same parsed
+        // source as the storage transaction and the exact signing credential.
+        match req.extensions.get::<Principal>() {
+            Some(Principal::Admin) => Ok(()),
+            Some(Principal::User(_))
+                if version_id.is_none()
+                    && req
+                        .credentials
+                        .as_ref()
+                        .and_then(|c| self.users.get(&c.access_key))
+                        .is_some_and(|u| u.buckets.contains(bucket.as_ref())) =>
+            {
+                Ok(())
+            }
+            _ => Err(s3_error!(AccessDenied)),
+        }
     }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
         self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())

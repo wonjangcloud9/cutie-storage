@@ -91,7 +91,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 버킷 | CreateBucket, HeadBucket, ListBuckets, DeleteBucket |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
-| 객체 | PutObject, GetObject, HeadObject, DeleteObject, 단일 Range 읽기 |
+| 객체 | PutObject, GetObject, HeadObject, CopyObject, DeleteObject, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
 | 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
@@ -101,7 +101,9 @@ GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면
 
 `If-Modified-Since`와 `If-Unmodified-Since`는 초 단위로 비교합니다. 같은 초에 내용이 바뀔 수 있으면 ETag를 사용하세요. ETag 조건은 단일 값 또는 `*`를 지원합니다.
 
-PutObject와 CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
+PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최초 생성만 허용하거나 `If-Match`에 기존 ETag를 지정해 갱신할 수 있습니다. 충돌 시 412, If-Match 대상이 없으면 404를 반환합니다. 조건을 생략한 쓰기는 최신 값을 교체합니다. 버전 관리를 켠 버킷은 이전 값도 보관합니다.
+
+CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. UploadPartCopy와 파트 경계가 없는 구버전 멀티파트 객체의 서버 측 복사는 지원하지 않습니다.
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 

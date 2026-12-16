@@ -1,6 +1,6 @@
 # 버전 관리와 삭제 복구
 
-버전 관리는 버킷별로 선택한다. 새 일반 버킷에서는 같은 키에 쓰면 이전 값을 교체한다. 버전 관리를 켜면 이후 성공한 PutObject와 CompleteMultipartUpload마다 별도 VersionId를 발급한다. 전환 시 남아 있는 객체에는 문자열 `null`을 버전 ID로 부여한다. 이미 사라진 데이터는 복구할 수 없다.
+버전 관리는 버킷별로 선택한다. 새 일반 버킷에서는 같은 키에 쓰면 이전 값을 교체한다. 버전 관리를 켜면 이후 성공한 PutObject, CopyObject, CompleteMultipartUpload마다 별도 VersionId를 발급한다. 전환 시 남아 있는 객체에는 문자열 `null`을 버전 ID로 부여한다. 이미 사라진 데이터는 복구할 수 없다.
 
 ## 전환 전에 확인할 사항
 
@@ -138,6 +138,26 @@ print(s3.get_object_lock_configuration(**bucket))
 ```python
 s3.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
 ```
+
+## 서버에서 객체 복사
+
+같은 인스턴스에서 boto3의 `copy_object`를 사용한다. 아래 예제는 원본 버킷을 읽고 대상 버킷에 쓸 수 있는 계정으로 실행한다.
+
+```python
+source = {"Bucket": "source", "Key": "reports/결산 + 1.csv"}
+head = s3.head_object(**source)
+result = s3.copy_object(
+    Bucket="archive", Key="reports/결산 + 1.csv",
+    CopySource=source, CopySourceIfMatch=head["ETag"],
+    IfNoneMatch="*", ChecksumAlgorithm="SHA256",
+)
+```
+
+- 원본 조건과 대상 쓰기 조건을 한 트랜잭션에서 확인한다. 원본 ETag가 바뀌거나 대상 키가 이미 있으면 예제는 412로 실패한다. 동일 본문으로 메타데이터만 바꾸면 ETag가 유지될 수 있다. 정확한 버전이 필요하면 관리자가 CopySource에 VersionId를 추가한다.
+- 기본 COPY는 Content-Type과 사용자 메타데이터를 유지한다. REPLACE는 전달한 값으로 교체하므로 유지할 항목도 모두 명시한다. 같은 키의 현재 값을 같은 키로 복사하려면 MetadataDirective="REPLACE"를 지정한다. 관리자는 과거 버전을 같은 키에 복사해 새 버전을 만들 수 있다. 이때 기존 버전과 삭제 마커는 남는다.
+- 원본 버전의 보존 기간과 법적 보존은 원본에 유지한다. 사본에는 대상 버킷의 기본 정책과 관리자가 복사 요청에 지정한 보존 설정을 적용한다. 원본과 같은 보존이 필요하면 대상 설정과 새 VersionId의 상태를 확인한다. 보호 버킷은 관리자도 IfNoneMatch="*"가 필요하다.
+- 원본 ETag와 저장된 CRC32 또는 SHA256을 검증한다. 멀티파트 원본은 파트별 길이를 이용해 합성값을 재계산한다. 사본은 단일 객체로 기록하므로 ETag와 체크섬이 달라질 수 있다. 알고리즘을 생략하면 원본에 저장된 알고리즘을 사용한다. 파트 경계가 없는 구버전 원본은 501로 거부한다. 이 경우 전체 GET으로 내려받아 원본 해시를 검증한 뒤 새 키에 업로드한다.
+- 256 KiB씩 읽고 쓰는 동안 다른 쓰기는 대기한다. 대상 버전 이력과 WAL까지 고려해 여유 공간을 확보한다. UploadPartCopy, 액세스 포인트 ARN, ACL, 별도 SSE 요청과 태그 교체는 지원하지 않는다. SDK 고수준 복사 함수는 크기에 따라 UploadPartCopy를 선택할 수 있다.
 
 ## 삭제 복구
 

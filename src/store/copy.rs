@@ -1,0 +1,281 @@
+//! Single-object copy. Resolve both keys under the same write lock so neither
+//! the source snapshot nor the destination precondition can change mid-copy.
+use super::*;
+
+pub(super) fn execute(
+    db: &mut Connection,
+    i: CopyObjectInput,
+) -> S3Result<S3Response<CopyObjectOutput>> {
+    let CopySource::Bucket {
+        bucket: source,
+        key,
+        version_id,
+    } = i.copy_source
+    else {
+        return Err(s3_error!(NotImplemented));
+    };
+    if i.acl.is_some()
+        || i.annotation_directive.is_some()
+        || i.bucket_key_enabled.is_some()
+        || i.cache_control.is_some()
+        || i.content_disposition.is_some()
+        || i.content_encoding.is_some()
+        || i.content_language.is_some()
+        || i.expires.is_some()
+        || i.grant_full_control.is_some()
+        || i.grant_read.is_some()
+        || i.grant_read_acp.is_some()
+        || i.grant_write_acp.is_some()
+        || i.copy_source_sse_customer_algorithm.is_some()
+        || i.copy_source_sse_customer_key.is_some()
+        || i.copy_source_sse_customer_key_md5.is_some()
+        || i.sse_customer_algorithm.is_some()
+        || i.sse_customer_key.is_some()
+        || i.sse_customer_key_md5.is_some()
+        || i.ssekms_encryption_context.is_some()
+        || i.ssekms_key_id.is_some()
+        || i.server_side_encryption.is_some()
+        || i.tagging.is_some()
+        || i.request_payer.is_some()
+        || i.website_redirect_location.is_some()
+        || i.tagging_directive.is_some_and(|v| v.as_str() != "COPY")
+        || i.storage_class.is_some_and(|v| v.as_str() != "STANDARD")
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    let replace = match i.metadata_directive.as_ref().map(|v| v.as_str()) {
+        Some("COPY") | None => false,
+        Some("REPLACE") => true,
+        _ => return Err(s3_error!(InvalidArgument)),
+    };
+    let tx = versions::begin(db)?;
+    bucket(&tx, &source)?;
+    bucket(&tx, &i.bucket)?;
+    let version = versions::resolve(&tx, &source, &key, version_id.as_deref())?;
+    let seq = version.as_ref().map(|v| v.seq);
+    let sql = if seq.is_some() {
+        "SELECT seq,updated,etag,mime,metadata,length(data),crc32,sha256
+         FROM history WHERE bucket=? AND key=? AND seq=?"
+    } else {
+        "SELECT objects.rowid,updated,etag,mime,metadata,length(data),crc32,sha256
+         FROM objects LEFT JOIN object_checksums USING(bucket,key)
+         WHERE bucket=? AND key=? AND ? IS NULL"
+    };
+    let (row, updated, tag, mut mime, mut metadata, size, crc, sha) = tx
+        .query_row(sql, params![source.as_ref(), key.as_ref(), seq], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| s3_error!(NoSuchKey))?;
+    download::Conditions {
+        if_match: i.copy_source_if_match,
+        if_none_match: i.copy_source_if_none_match,
+        if_modified_since: i.copy_source_if_modified_since,
+        if_unmodified_since: i.copy_source_if_unmodified_since,
+        part_number: None,
+        version_id: None,
+    }
+    .check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
+    check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+    let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
+    if same && !replace && (version_id.is_none() || seq.is_none()) {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if replace {
+        mime = i.content_type;
+        metadata = serde_json::to_string(&i.metadata).map_err(internal)?;
+    }
+    let algorithm = i
+        .checksum_algorithm
+        .as_ref()
+        .map(|v| v.as_str())
+        .or_else(|| {
+            if sha.is_some() {
+                Some("SHA256")
+            } else if crc.is_some() {
+                Some("CRC32")
+            } else {
+                None
+            }
+        });
+    if !matches!(algorithm, None | Some("CRC32" | "SHA256")) {
+        return Err(s3_error!(NotImplemented));
+    }
+    let lock = versions::Lock::headers(
+        i.object_lock_mode,
+        i.object_lock_retain_until_date,
+        i.object_lock_legal_hold_status,
+    )?;
+    // A versioned source lives in history even when the two names coincide.
+    let in_place = same && seq.is_none();
+    let dest = if in_place {
+        row
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),'',?,?,zeroblob(?))",
+            params![i.bucket, i.key, mime, metadata, size],
+        )
+        .map_err(write_error)?;
+        tx.last_insert_rowid()
+    };
+    let size = usize::try_from(size).map_err(internal)?;
+    let sizes = tag
+        .split_once('-')
+        .map(|(_, count)| download::copy_sizes(&tx, &source, &key, seq, size, count))
+        .transpose()?;
+    let table = if seq.is_some() { "history" } else { "objects" };
+    let (full, composite) = transfer(
+        &tx,
+        table,
+        row,
+        (!in_place).then_some(dest),
+        size,
+        sizes.as_deref(),
+    )?;
+    let checked = composite.as_ref().unwrap_or(&full);
+    if checked.etag != tag
+        || crc.is_some_and(|c| c != checked.crc)
+        || sha.is_some_and(|s| s != checked.sha)
+    {
+        return Err(s3_error!(BadDigest));
+    }
+    let Digests {
+        etag,
+        crc: full_crc,
+        sha: full_sha,
+    } = full;
+    if in_place {
+        tx.execute(
+            "DELETE FROM object_parts WHERE bucket=? AND key=?",
+            params![i.bucket, i.key],
+        )
+        .map_err(write_error)?;
+        tx.execute(
+            "DELETE FROM object_checksums WHERE bucket=? AND key=?",
+            params![i.bucket, i.key],
+        )
+        .map_err(write_error)?;
+    }
+    let updated = tx.query_row(
+        "UPDATE objects SET updated=unixepoch(),etag=?,mime=?,metadata=? WHERE rowid=? RETURNING updated",
+        params![etag, mime, metadata, dest], |r| r.get(0)
+    ).map_err(write_error)?;
+    let checksum_crc32 = (algorithm == Some("CRC32")).then_some(full_crc);
+    let checksum_sha256 = (algorithm == Some("SHA256")).then_some(full_sha);
+    if algorithm.is_some() {
+        tx.execute(
+            "INSERT INTO object_checksums VALUES(?,?,?,?)",
+            params![i.bucket, i.key, checksum_crc32, checksum_sha256],
+        )
+        .map_err(write_error)?;
+    }
+    let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
+    tx.commit().map_err(write_error)?;
+    Ok(S3Response::new(CopyObjectOutput {
+        copy_source_version_id: version.map(|v| v.id),
+        version_id: destination_version,
+        copy_object_result: Some(CopyObjectResult {
+            e_tag: Some(ETag::Strong(etag)),
+            last_modified: Some(time(updated)),
+            checksum_crc32,
+            checksum_sha256,
+            checksum_type: algorithm.map(|_| ChecksumType::from_static("FULL_OBJECT")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+}
+
+#[derive(Default)]
+struct Hashes {
+    md5: Md5,
+    crc: crc32fast::Hasher,
+    sha: sha2::Sha256,
+}
+
+struct Digests {
+    etag: String,
+    crc: String,
+    sha: String,
+}
+
+impl Hashes {
+    fn update(&mut self, data: &[u8]) {
+        self.md5.update(data);
+        self.crc.update(data);
+        self.sha.update(data);
+    }
+
+    fn finish(self, suffix: &str) -> Digests {
+        Digests {
+            etag: format!("{:x}{suffix}", self.md5.finalize()),
+            crc: STANDARD.encode(self.crc.finalize().to_be_bytes()) + suffix,
+            sha: STANDARD.encode(self.sha.finalize()) + suffix,
+        }
+    }
+}
+
+// Validate the original multipart digests before publishing a single-part copy.
+fn transfer(
+    db: &Connection,
+    table: &str,
+    row: i64,
+    destination: Option<i64>,
+    size: usize,
+    sizes: Option<&[usize]>,
+) -> S3Result<(Digests, Option<Digests>)> {
+    let input = db
+        .blob_open("main", table, "data", row, true)
+        .map_err(internal)?;
+    let mut output = destination
+        .map(|dest| db.blob_open("main", "objects", "data", dest, false))
+        .transpose()
+        .map_err(write_error)?;
+    let mut whole = Hashes::default();
+    let mut composite = Hashes::default();
+    let mut buffer = vec![0; 256 * 1024];
+    let mut offset = 0;
+    for length in sizes.unwrap_or(&[size]) {
+        let end = offset + length;
+        let mut part = Hashes::default();
+        while offset < end {
+            let len = buffer.len().min(end - offset);
+            let block = &mut buffer[..len];
+            input.read_at_exact(block, offset).map_err(internal)?;
+            whole.update(block);
+            if sizes.is_some() {
+                part.update(block);
+            }
+            if let Some(out) = &mut output {
+                out.write_at(block, offset).map_err(write_error)?;
+            }
+            offset += len;
+            #[cfg(test)]
+            if offset < size {
+                crate::recovery::interrupt("copy-object");
+            }
+        }
+        if sizes.is_some() {
+            composite.md5.update(part.md5.finalize());
+            composite.crc.update(&part.crc.finalize().to_be_bytes());
+            composite.sha.update(part.sha.finalize());
+        }
+    }
+    if let Some(out) = output {
+        out.close().map_err(write_error)?;
+    }
+    Ok((
+        whole.finish(""),
+        sizes.map(|p| composite.finish(&format!("-{}", p.len()))),
+    ))
+}

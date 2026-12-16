@@ -56,6 +56,20 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(obj);
   });
 
+  await t.test("conditional copy preserves an existing destination", async () => {
+    const source = { Bucket, Key: "문서/hello + world" };
+    const dest = { Bucket, Key: "copied" };
+    const put = await s3.putObject({ ...source, Body: "copy me" });
+    const request = { ...dest, CopySource: Bucket + "/" + encodeURIComponent(source.Key),
+      CopySourceIfMatch: put.ETag, IfNoneMatch: "*", ChecksumAlgorithm: "SHA256" };
+    const { CopyObjectResult } = await s3.copyObject(request);
+    assert.equal(CopyObjectResult.ChecksumSHA256, createHash("sha256").update("copy me").digest("base64"));
+    await assert.rejects(s3.copyObject(request), e => e.$metadata.httpStatusCode === 412);
+    assert.equal(await (await s3.getObject(dest)).Body.transformToString(), "copy me");
+    await s3.deleteObject(dest);
+    await s3.deleteObject(source);
+  });
+
   await t.test("conditional GET and HEAD revalidate a cached object", async () => {
     const obj = { Bucket, Key: "cache.bin" };
     const first = await s3.putObject({ ...obj, Body: "original" });

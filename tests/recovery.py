@@ -172,7 +172,39 @@ def check_integrity(folder):
         assert db.execute("SELECT count(*) FROM upload_parts").fetchone() == (0,)
 
 
+def check_copy(folder, fault):
+    source = dict(Bucket=obj["Bucket"], Key="source")
+    with server(folder) as (client, _):
+        client.create_bucket(Bucket=obj["Bucket"])
+        client.put_bucket_versioning(Bucket=obj["Bucket"], VersioningConfiguration={"Status": "Enabled"})
+        client.put_object(**source, Body=blocks[0])
+        previous = client.put_object(**obj, Body=old)
+    request = dict(**obj, CopySource=source, IfMatch=previous["ETag"])
+    with server(folder, fault) as (client, proc):
+        if fault == "full":
+            expect_full(client.copy_object, **request)
+        else:
+            try:
+                client.copy_object(**request)
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError("copy was not interrupted")
+    with server(folder) as (client, _):
+        versions = client.list_object_versions(Bucket=obj["Bucket"], Prefix=obj["Key"])["Versions"]
+        assert [v["VersionId"] for v in versions] == [previous["VersionId"]]
+        assert client.get_object(**obj)["Body"].read() == old
+        client.copy_object(**request)
+        assert client.get_object(**obj)["Body"].read() == blocks[0]
+        assert client.get_object(**obj, VersionId=previous["VersionId"])["Body"].read() == old
+    check_integrity(folder)
+    print(f"CopyObject recovery passed: {fault}")
+
+
 if __name__ == "__main__":
+    for point in ("copy-object", "full"):
+        with tempfile.TemporaryDirectory() as directory:
+            check_copy(directory, point)
     for point in ("mid-copy", "before-commit", "after-commit", "full"):
         with tempfile.TemporaryDirectory() as directory:
             check(directory, point)

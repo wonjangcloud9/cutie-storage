@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) mod capacity;
+mod copy;
 pub(crate) mod download;
 mod multipart;
 mod versions;
@@ -376,6 +377,21 @@ impl S3 for Store {
             }))
         })
         .await
+    }
+    async fn copy_object(
+        &self,
+        r: S3Request<CopyObjectInput>,
+    ) -> S3Result<S3Response<CopyObjectOutput>> {
+        if r.headers.get_all("x-amz-copy-source").iter().count() != 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if r.headers.keys().any(|k| {
+            k.as_str().starts_with("x-amz-object-lock-event-")
+                || k.as_str() == "x-amz-copy-source-range"
+        }) {
+            return Err(s3_error!(NotImplemented));
+        }
+        self.run(move |db| copy::execute(db, r.input)).await
     }
     async fn put_object(
         &self,
