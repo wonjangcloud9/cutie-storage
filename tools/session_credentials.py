@@ -67,6 +67,10 @@ if __name__ == "__main__":
     parser.add_argument("--role-session-name")
     parser.add_argument("--external-id-file", type=Path)
     options = parser.parse_args()
+    # The parent selected this process through its profile. The isolated STS
+    # client has no profiles and must not try to resolve that same name.
+    for variable in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        os.environ.pop(variable, None)
     try:
         if sys.stdout.isatty():
             raise ValueError

@@ -123,6 +123,8 @@ credential_process = /opt/cutie/.venv/bin/python /opt/cutie/tools/session_creden
 aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --ca-bundle /etc/cutie/ca.pem s3api head-object --bucket archive --key receipt
 ```
 
+상위 SDK에서 `AWS_PROFILE` 또는 `AWS_DEFAULT_PROFILE`로 프로필을 선택해도 됩니다. 발급 도구는 자식 프로세스에서만 두 변수를 지워 빈 설정에서 같은 프로필을 다시 찾는 오류를 방지합니다. 프로필을 직접 지정한 경우에도 발급용 비밀 파일, 인증서와 로컬 STS 주소는 도구 인자로 전달하세요. 이전 반입본에서 환경 변수로 프로필을 선택하면 발급이 실패할 수 있으므로 도구도 함께 교체하세요.
+
 프로필에 다른 인증 공급자를 섞지 않는다. 도구는 터미널 출력을 거부하며 표준 출력에 SDK 전용 자격 증명 JSON을 보낸다. 로그로 저장하지 않는다. 도구에 영구 캐시가 없어서 독립 CLI 호출마다 새 세션이 생길 수 있다. 반복 요청에는 같은 SDK 세션을 재사용하고 재시작 후에는 자격 증명 공급자를 새로 만든다. 이 도구를 실행하는 계정도 발급용 비밀을 읽을 수 있다. 장기 키에 접근하면 안 되는 작업에는 별도 신뢰 프로세스에서 발급한 임시 자격 증명만 전달한다.
 
 ## 권한과 보호 정책

@@ -73,8 +73,9 @@ credential_process = {shlex.join(process)}
                AWS_ENDPOINT_URL_STS=endpoint, AWS_ENDPOINT_URL_S3=endpoint, AWS_CA_BUNDLE=str(root/"cert"),
                AWS_MAX_ATTEMPTS="1", HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="127.0.0.1,localhost")
     for profile, method in (("reports", "assume-role"), ("process", "custom-process")):
+        env["AWS_PROFILE"] = profile
         with patch.dict(os.environ, env, clear=True):
-            session = boto3.Session(profile_name=profile)
+            session = boto3.Session()
             assert session.get_credentials().method == method
             assert session.client("s3").get_object(**obj)["Body"].read() == b"held"
             identity = session.client("sts").get_caller_identity()

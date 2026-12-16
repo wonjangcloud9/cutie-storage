@@ -132,9 +132,10 @@ with tempfile.TemporaryDirectory() as folder:
         config = root / "config"
         config.write_text("[profile reports]\nregion = us-east-1\ncredential_process = " + shlex.join(command) + "\n")
         clean = dict(PATH=os.environ["PATH"], HOME=folder, AWS_CONFIG_FILE=str(config),
+                     AWS_DEFAULT_PROFILE="reports",
                      AWS_SHARED_CREDENTIALS_FILE=os.devnull, AWS_EC2_METADATA_DISABLED="true", AWS_PAGER="")
         with patch.dict(os.environ, clean, clear=True):
-            reports = boto3.Session(profile_name="reports")
+            reports = boto3.Session()
             assert reports.get_credentials().method == "custom-process"
             process = reports.client("s3", endpoint_url=endpoint, verify=str(root / "cert"))
             assert process.get_object(**obj)["Body"].read() == b"one"
