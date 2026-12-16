@@ -174,13 +174,17 @@ with tempfile.TemporaryDirectory() as directory:
     (root / "writer").write_text(password)
     agent_key = secrets.token_hex(32)
     (root / "agent").write_text(agent_key)
+    manager_key = secrets.token_hex(32)
+    (root / "manager").write_text(manager_key)
     (root / "profile.json").write_text(json.dumps(dict(certificate=str(root / "cert"),
         private_key=str(root / "private"), db_key_file=str(root / "key"),
         hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1", protected_buckets=["sealed"],
         users=[dict(name="writer", access_key="writer", role="writer", buckets=["finance"],
                     secret_file=str(root / "writer")),
                dict(name="agent", access_key="agent", role="backup", buckets=["finance", "sealed"],
-                    secret_file=str(root / "agent"))])))
+                    secret_file=str(root / "agent")),
+               dict(name="manager", access_key="manager", role="object_manager", buckets=["finance", "sealed"],
+                    secret_file=str(root / "manager"))])))
     with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
         s3.create_bucket(**bucket, ObjectOwnership="BucketOwnerEnforced", ObjectLockEnabledForBucket=True)
         user = boto3.client("s3", endpoint_url=s3.meta.endpoint_url, region_name="us-east-1",
@@ -198,6 +202,17 @@ with tempfile.TemporaryDirectory() as directory:
         reject("AccessDenied", agent.delete_object, **other, BypassGovernanceRetention=True)
         reject("AccessDenied", agent.delete_objects, **bucket, Delete=dict(Objects=[dict(Key="outside")]))
         reject("AccessDenied", user.delete_object, **other)
+        manager = boto3.client("s3", endpoint_url=s3.meta.endpoint_url, region_name="us-east-1",
+                               verify=str(root / "cert"), aws_access_key_id="manager", aws_secret_access_key=manager_key)
+        single = dict(Objects=[dict(Key="outside")])
+        mixed = dict(Objects=[dict(Key="outside"), dict(Key="outside", VersionId=temporary["VersionId"])])
+        reject("AccessDenied", manager.delete_objects, **bucket, Delete=mixed)
+        reject("AccessDenied", manager.delete_objects, **bucket, Delete=single, BypassGovernanceRetention=True)
+        reject("AccessDenied", manager.delete_objects, Bucket="sealed", Delete=single)
+        reject("AccessDenied", manager.delete_objects, Bucket="separate", Delete=single)
+        reject("AccessDenied", manager.delete_object, **other, VersionId=temporary["VersionId"])
+        reject("AccessDenied", manager.delete_bucket_policy, **bucket)
+        assert s3.get_object(**other)["Body"].read() == b"lock"
         assert agent.delete_object(**other)["DeleteMarker"]
         assert s3.get_object(**other, VersionId=temporary["VersionId"])["Body"].read() == b"lock"
         upload = dict(**obj, UploadId=s3.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256",
@@ -226,6 +241,10 @@ with tempfile.TemporaryDirectory() as directory:
         s3.put_bucket_policy(**bucket, Policy=json.dumps(policy))
         reject("AccessDenied", user.put_object, **obj, Body=b"blocked")
         reject("AccessDenied", agent.delete_object, **obj)
+        manager.put_object(**other, Body=b"new")
+        outcome = manager.delete_objects(**bucket, Delete=dict(Objects=[dict(Key=obj["Key"]), dict(Key="outside")]))
+        assert outcome["Deleted"][0]["Key"] == "outside" and outcome["Deleted"][0]["DeleteMarker"]
+        assert outcome["Errors"][0]["Code"] == "AccessDenied" and outcome["Errors"][0]["Key"] == obj["Key"]
         s3.put_bucket_tagging(**bucket, Tagging=tags)
         s3.put_public_access_block(**bucket, PublicAccessBlockConfiguration=public)
         s3.put_bucket_lifecycle_configuration(**bucket, LifecycleConfiguration=config)

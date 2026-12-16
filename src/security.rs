@@ -64,6 +64,8 @@ enum Role {
     Reader,
     Writer,
     Backup,
+    #[serde(rename = "object_manager")]
+    ObjectManager,
 }
 
 #[derive(Clone)]
@@ -338,7 +340,8 @@ impl S3Access for Policy {
             | "GetObject"
             | "GetObjectTagging"
             | "GetObjectAttributes" => Ok(()),
-            "DeleteObject" if matches!(user.role, Role::Backup) => Ok(()),
+            "DeleteObject" if matches!(user.role, Role::Backup | Role::ObjectManager) => Ok(()),
+            "DeleteObjects" if matches!(user.role, Role::ObjectManager) => Ok(()),
             "PutObjectTagging"
             | "DeleteObjectTagging"
             | "PutObject"
@@ -350,7 +353,7 @@ impl S3Access for Policy {
             | "ListParts"
             | "ListMultipartUploads"
             | "AbortMultipartUpload"
-                if matches!(user.role, Role::Writer | Role::Backup) =>
+                if matches!(user.role, Role::Writer | Role::Backup | Role::ObjectManager) =>
             {
                 Ok(())
             }
@@ -378,6 +381,23 @@ impl S3Access for Policy {
         req: &mut S3Request<s3s::dto::PutObjectTaggingInput>,
     ) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
+    }
+    async fn delete_objects(
+        &self,
+        req: &mut S3Request<s3s::dto::DeleteObjectsInput>,
+    ) -> S3Result<()> {
+        if !matches!(req.extensions.get::<Principal>(), Some(Principal::Admin))
+            && (req.input.bypass_governance_retention.is_some()
+                || req
+                    .input
+                    .delete
+                    .objects
+                    .iter()
+                    .any(|object| object.version_id.is_some()))
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
     }
     async fn delete_object(
         &self,

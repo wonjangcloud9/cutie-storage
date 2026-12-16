@@ -53,16 +53,17 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging |
 | writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
 | backup | writer 권한과 지정 버킷의 현재 객체 단건 삭제. 버전 ID 지정, GOVERNANCE 우회와 일괄 삭제는 거부 |
+| object_manager | backup 권한과 현재 객체 일괄 삭제. 버킷 관리, 버전 ID 지정과 GOVERNANCE 우회는 거부 |
 
-**backup은 지정 버킷의 다른 사용자가 작성한 현재 객체도 삭제할 수 있다.** 백업 도구마다 전용 버킷과 별도 키를 사용한다. 버전 관리가 없으면 삭제 시 데이터가 사라진다. 보호 버킷에서는 잠금 파일 삭제도 거부되므로 [restic 시험](adoption.md#restic-백업과-복원)은 별도 버킷을 사용한다. 기존 reader와 writer의 권한은 늘어나지 않도록 삭제 작업을 분리했다.
+**backup과 object_manager는 지정 버킷의 다른 사용자가 작성한 현재 객체도 삭제할 수 있다.** 백업 도구나 분석 작업마다 전용 버킷과 별도 키를 사용한다. 버전 관리가 없으면 삭제 시 데이터가 사라진다. 보호 버킷에서는 잠금 파일 삭제도 거부되므로 [restic 시험](adoption.md#restic-백업과-복원)은 별도 버킷을 사용한다. 기존 reader와 writer의 권한은 늘어나지 않도록 삭제 작업을 분리했다.
 
 [버킷별 거부 정책](bucket-controls.md)은 관리자와 사용자 모두에게 적용한다. 감사 로그는 버킷 설정 본문의 SHA256을 configuration_body_sha256으로 기록한다.
 
-[일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)는 관리자만 호출할 수 있다. 보호 버킷은 요청 전체가 거부된다. 허용 버킷에서도 각 버전의 법적 보존과 보존 기간을 검사한다. GOVERNANCE 우회 요청은 목록의 모든 항목에 적용되므로 별도 승인을 받은 항목끼리만 묶는다.
+[일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)는 관리자와 object_manager가 호출할 수 있다. object_manager 요청에 VersionId가 한 건이라도 있거나 우회 헤더를 지정하면 전체를 거부한다. 보호 버킷은 요청 전체가 거부된다. 허용 버킷에서도 각 버전의 법적 보존과 보존 기간을 검사한다. GOVERNANCE 우회 요청은 목록의 모든 항목에 적용되므로 별도 승인을 받은 항목끼리만 묶는다.
 
 [객체 태그](versions.md#객체-태그)에 VersionId를 명시하려면 관리자 권한이 필요하다. 보호 버킷과 법적 보존 또는 보존 기간이 유효한 버전에서는 관리자도 기존 태그를 변경하거나 제거할 수 없다. 태그는 허용된 버킷의 다른 사용자도 읽을 수 있으므로 비밀이나 개인정보를 넣지 않는다. 감사 요청은 태그 XML과 업로드 태그 헤더에 각각 `tagging_body_sha256`, `tagging_header_sha256`을 기록한다. 추측 가능한 값은 해시로도 식별될 수 있다.
 
-reader와 writer는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer와 backup은 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
+reader와 writer는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer, backup과 object_manager는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
 
 SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
 

@@ -7,8 +7,24 @@
 | 단일 노드 문서·증적 보관 | [버전별 법적 보존과 삭제 제한](versions.md), 암호화 사본 복원, 키 교체, 감사 로그 | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
 | 애플리케이션 첨부파일 | 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, 300 MiB 멀티파트 복원, Chrome CORS, 버전별 객체 태그, [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 태그 기반 정책, 세분화된 버킷 정책, STS, 이벤트와 객체별 암호화 요청 |
 | 백업 대상 | [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 독립된 복제본 |
-| 데이터레이크·AI | 조건부 쓰기와 분할 읽기, 이전 버전 조회 | Spark·Iceberg 연동, 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
+| 데이터레이크·AI | [DuckDB 파티션 조회와 PyIceberg 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 다중 클라이언트 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | 단일 노드의 장애 후 재시작과 롤백 | 서버 간 복제, 장애 전환, 중복 쓰기 차단, 복구 시점과 복구 시간 검증 |
+
+## DuckDB와 PyIceberg
+
+릴리스 바이너리와 별도 Python 3.14 환경을 사용한다. 기본 시험과 botocore 버전이 다르다. 아래 준비 단계는 패키지 저장소 접근이 필요하다. 오프라인에서는 미리 준비한 패키지와 운영체제·아키텍처·DuckDB 버전이 일치하는 서명된 httpfs 확장을 사용한다.
+
+```sh
+python3 -m venv target/analytics
+target/analytics/bin/python -m pip install 'duckdb==2.0.1' 'pyiceberg[sql-sqlite,pyarrow,s3fs]==0.12.0' 'pyarrow==26.0.1' 's3fs==2026.9.0' 'boto3==1.43.117'
+CUTIE_HTTPFS=/path/to/httpfs.duckdb_extension target/analytics/bin/python tests/duckdb_parquet.py
+target/analytics/bin/python tests/iceberg_catalog.py
+```
+
+두 시험 모두 임시 인증서와 SQLCipher를 사용하고 X25519MLKEM768 연결만 허용한다. 관리자 키로 버킷을 미리 만든 뒤 도구에는 별도 사용자 키를 준다.
+
+- [DuckDB](../tests/duckdb_parquet.py)는 writer로 파티션 2개에 각각 50만 행을 멀티파트로 쓴다. 서버를 정지하고 DB 사본에서 다시 기동한다. reader로 목록과 범위 읽기를 거쳐 각 파티션의 행 수, 합계와 모든 해시를 대조한다.
+- [PyIceberg](../tests/iceberg_catalog.py)는 별도 SQLite 카탈로그와 S3의 메타데이터·Parquet 파일을 함께 사용한다. 이전 상태에서 시작한 추가 작업을 재시도하고 불필요한 매니페스트를 일괄 삭제한다. 이를 위해 **전용 버킷에만** [object_manager](security.md#권한과-보호-정책)를 지정한다. 쓰기를 멈춘 시점의 카탈로그와 S3 사본을 함께 복원한 뒤 reader로 세 스냅샷의 10,000행, 10,123행, 10,579행을 대조한다. 커밋 충돌 조정은 카탈로그와 클라이언트가 담당한다. 운영 중인 두 저장소의 동시 백업은 별도로 설계해야 한다.
 
 ## restic 백업과 복원
 
