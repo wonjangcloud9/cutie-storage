@@ -308,10 +308,10 @@ struct Hashes {
     sha: sha2::Sha256,
 }
 
-struct Digests {
-    etag: String,
-    crc: String,
-    sha: String,
+pub(super) struct Digests {
+    pub etag: String,
+    pub crc: String,
+    pub sha: String,
 }
 
 impl Hashes {
@@ -337,7 +337,7 @@ impl Hashes {
 }
 
 // Validate the original multipart digests before publishing a single-part copy.
-fn transfer(
+pub(super) fn transfer(
     db: &Connection,
     table: &str,
     row: i64,

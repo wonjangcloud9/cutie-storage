@@ -12,6 +12,7 @@ use std::{
 };
 
 mod batch;
+pub(crate) mod bodies;
 pub(crate) mod capacity;
 mod copy;
 pub(crate) mod cors;

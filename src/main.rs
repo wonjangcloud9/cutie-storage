@@ -110,12 +110,18 @@ async fn run(
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     if let Some(arg) = args.next() {
-        if arg == "--check-versioning" || arg == "--check-parts" {
+        if arg == "--check-versioning" || arg == "--check-parts" || arg == "--check-bodies" {
             let name = args
                 .next()
                 .ok_or("expected a bucket name")?
                 .into_string()
                 .map_err(|_| "invalid bucket")?;
+            if arg == "--check-bodies" {
+                if args.len() != 0 {
+                    return Err("expected --check-bodies BUCKET".into());
+                }
+                return store::bodies::report(&path, db_key.as_ref(), &name);
+            }
             if arg == "--check-parts" {
                 let fixed_stride = match args.next() {
                     None => false,

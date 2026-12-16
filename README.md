@@ -223,7 +223,7 @@ test -f data/cutie.db && sqlite3 data/cutie.db ".backup '$backup'" &&
   sqlite3 -readonly "$backup" 'PRAGMA integrity_check;'
 ```
 
-결과가 `ok`인지 확인하세요. 복구 시 쓰기를 중지하고 서버를 종료한 다음 새 디렉터리에 백업을 `cutie.db`로 복사하세요. `CUTIE_DATA`를 해당 경로로 바꿔 기동하고 실제 객체의 내용과 메타데이터를 대조하세요. 원본 디렉터리는 검증이 끝날 때까지 보존하세요. Compose에서는 서비스를 정지하고 볼륨 전체를 백업한 뒤 새 볼륨으로 복원하세요.
+결과가 `ok`인지 확인하세요. 복구 시 쓰기를 중지하고 서버를 종료한 다음 새 디렉터리에 백업을 `cutie.db`로 복사하세요. `CUTIE_DATA`를 해당 경로로 바꾸고 기동 전 [`./cutie-storage --check-bodies 버킷명`](docs/security.md#복원-사본의-본문-검사)으로 현재 객체와 버전 이력을 검사하세요. 기동 후 실제 객체의 내용과 메타데이터를 대조하세요. 원본 디렉터리는 검증이 끝날 때까지 보존하세요. Compose에서는 서비스를 정지하고 볼륨 전체를 백업한 뒤 새 볼륨으로 복원하세요.
 
 | 증상 | 확인할 항목 |
 | --- | --- |

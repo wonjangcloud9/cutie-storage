@@ -751,3 +751,11 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 사전 서명 PUT에서 서명에 포함한 태그 헤더만 허용했다. 보호 버킷, 법적 보존 및 GOVERNANCE·COMPLIANCE 기간 중 기존 태그 변경을 거부했다. SQLCipher 사본에서 태그와 법적 보존 차단을 확인했다. 태그 기반 정책, 자동 삭제와 복제는 남아 있다.
 - [SDK 호출 목록](s3.md)에 PutObjectTagging, GetObjectTagging, DeleteObjectTagging을 추가했다. AWS CLI 1.46.3의 단일 복사에서 태그가 유지됐다. 하이브리드 TLS에서 Go 기본 43건과 Java 동기 27건의 감사 이벤트를 확인했다.
 - 분기 평가팀 10곳을 가정한 RICE에서 버전별 태그(3.0)를 완료했다. 다음은 대용량 본문 분리와 복구 시험 R 5 × I 3 × C 60% ÷ E 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, 태그 기반 수명주기 대상 미리보기 3 × 2 × 70% ÷ 2 = 2.1이다. 외부 장비 없이 검증 가능한 본문 분리를 먼저 다룬다. 도달 팀 수와 확신도는 추정치다.
+
+## 2026-12-16 · 보안 38차와 복원 사본의 본문 검사
+
+[AWS 저장 객체의 전체·합성 체크섬 검사](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-at-rest.html), [restic의 저장소 검사와 데이터 읽기](https://restic.readthedocs.io/en/stable/045_working_with_repos.html#checking-integrity-and-consistency), [restic #22105](https://github.com/restic/restic/issues/22105)(2026-10-07)의 병렬 읽기 오탐 보고를 확인했다. 이슈는 미해결 보고다. 이번 구현은 버킷 단위로 한 스냅샷을 순차 검사한다.
+
+- [기동 전 본문 검사](security.md#복원-사본의-본문-검사)는 현재 객체와 삭제 마커 뒤의 과거 버전까지 읽는다. 이전 바이너리 48ce6d6에서 생성한 버킷을 검사하고 새 서버로 열었다. [시험](../tests/check_bodies.py)에서 평문과 SQLCipher 사본의 결과가 일치했고 손상·불일치 사본 7개를 모두 거부했다. 검사 전후 평문 DB 파일의 SHA256은 동일했다.
+- [300 MiB 암호화 복원](../tests/attachment_restore.py)에서 기동 전 확인한 이력은 314572811바이트, 현재 행은 11바이트였다. 복원 후 이전 버전의 SHA256·법적 보존과 헤더를 대조했다. AWS CLI 1.46.3 회귀에서 기본 분할 복사의 헤더 누락은 여전하다. 새 S3 작업이나 저장 형식 변경은 없다. 개별 파트 응답값과 외부 목록 대조, 실제 백업 제품 연동은 남아 있다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 대용량 본문 분리(2.25)의 선행 검사만 완료했다. 다음은 암호화된 외부 본문의 중단·재시작과 원자적 공개 시험 R 5 × I 3 × C 60% ÷ E 4 = 2.25, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, 태그 기반 만료 미리보기 3 × 2 × 70% ÷ 2 = 2.1이다. 실물 장비 없이 가능한 첫 시험을 우선한다. 기존 512 MiB 한계와 단일 노드 구성이 유지된다.

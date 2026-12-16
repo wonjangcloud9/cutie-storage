@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 단일 노드 문서·증적 보관 | [버전별 법적 보존과 삭제 제한](versions.md), 암호화 사본 복원, 키 교체, 감사 로그 | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
 | 애플리케이션 첨부파일 | 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, 300 MiB 멀티파트 복원, Chrome CORS, 버전별 객체 태그 | 다른 브라우저와 프록시, 태그 기반 정책, 세분화된 버킷 정책, STS, 이벤트와 객체별 암호화 요청 |
-| 백업 대상 | 보존 버전, 멀티파트, 실패 후 이전 데이터 유지 | 실제 백업 제품의 전체·증분 백업과 복원, 더 큰 객체, 수명주기와 독립된 복제본 |
+| 백업 대상 | 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 실제 백업 제품의 전체·증분 백업과 복원, 더 큰 객체, 수명주기와 독립된 복제본 |
 | 데이터레이크·AI | 조건부 쓰기와 분할 읽기, 이전 버전 조회 | Spark·Iceberg 연동, 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | 단일 노드의 장애 후 재시작과 롤백 | 서버 간 복제, 장애 전환, 중복 쓰기 차단, 복구 시점과 복구 시간 검증 |
 
@@ -24,7 +24,8 @@
 - [버킷 CORS](security.md#브라우저-첨부파일과-cors) 관리 요청을 Python·JavaScript·Java·Go SDK와 CLI에서 확인했다. [Chrome 시험](../tests/browser_cors.py)은 임시 프로필과 별도 루프백 출처를 사용해 사전 서명 PUT, ETag 노출, GET과 미허용 헤더 차단을 확인한다. Chrome 또는 Chromium 실행 파일 경로를 `CUTIE_TEST_CHROME`으로 지정하고 `.venv/bin/python tests/browser_cors.py`를 실행한다. 이 시험은 로컬 HTTP로 동작한다. 하이브리드 TLS의 관리 요청은 별도 SDK 시험에서 확인했다.
 - [기본 호환성](../tests/attachments.py)에서 V1의 구분자 사용 여부에 따른 Marker 페이지 순회, GetBucketLocation, 표준 헤더와 사용자 메타데이터의 분리, 재기동 후 버전별 조회를 확인한다. 단일 논리 리전은 us-east-1이며 GetBucketLocation은 빈 LocationConstraint를 반환한다. V1의 소유자 정보와 리전별 배치는 지원하지 않는다.
 - [AWS CLI 1.46.3](../tests/cli_attachments.py)에서 sync, 단일 복사, 40 MiB 분할 복사, V1 페이지 순회와 일괄 삭제를 확인했다. 기본 분할 복사 시 Cache-Control과 Content-Disposition이 누락됐다. 두 속성이 필요하면 `--metadata-directive REPLACE`에 `--cache-control`과 `--content-disposition`을 함께 지정하고 유지할 다른 메타데이터도 전달한다. CLI v2의 동일 경로는 미검증이다.
-- [암호화 복원](../tests/attachment_restore.py)은 기본 boto3 전송 설정으로 300 MiB를 올린 뒤 현재 객체를 교체한다. 서버를 종료하고 복사한 DB에서 이전 버전의 SHA256, 법적 보존과 다운로드 헤더를 확인한다. [용량 시험](../tests/multipart_limit.py)은 512 MiB 분할 업로드와 범위 복사, 1바이트 초과 거부를 검사한다. 단일 PUT과 개별 파트는 32 MiB까지다.
+- [본문 검사](../tests/check_bodies.py)는 평문과 암호화 사본의 집계 일치 및 본문 손상, 체크섬 변경, 파트 정보와 현재 행 누락 등 7개 오류를 검사한다. `CUTIE_PRE_BODIES_BIN`에 이전 실행 파일 경로를 지정하면 이전 서버에서 만든 버킷을 검사한 뒤 새 서버로 연다.
+- [암호화 복원](../tests/attachment_restore.py)은 기본 boto3 전송 설정으로 300 MiB를 올린 뒤 현재 객체를 교체한다. 서버를 종료하고 복사한 DB에서 기동 전 본문 검사 후 이전 버전의 SHA256, 법적 보존과 다운로드 헤더를 확인한다. [용량 시험](../tests/multipart_limit.py)은 512 MiB 분할 업로드와 범위 복사, 1바이트 초과 거부를 검사한다. 단일 PUT과 개별 파트는 32 MiB까지다.
 - [연결 시험](../tests/health.py)은 32 MiB 다운로드 16건을 일시 정지하고 기본·별도 포트 상태 확인, HEAD와 PUT, 추가 GET 거부와 슬롯 반환을 확인한다. 호스트 전체의 CPU·메모리·디스크 고갈과 프록시의 연결 제한은 별도 시험이 필요하다.
 
 ## 데이터 형식과 복구

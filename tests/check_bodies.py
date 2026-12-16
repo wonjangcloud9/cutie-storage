@@ -1,0 +1,94 @@
+"""Read-only body verification on isolated restore copies."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+
+from local_store import binary, start, test_certificate
+
+
+def check(folder, bucket, *, profile=None, verified=True):
+    env = dict(os.environ, CUTIE_DATA=str(folder), CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secrets.token_hex(32))
+    env.pop("CUTIE_SECURITY_FILE", None)
+    if profile:
+        env["CUTIE_SECURITY_FILE"] = str(profile)
+    result = subprocess.run([binary, "--check-bodies", bucket], env=env, capture_output=True, timeout=90)
+    assert b"private-name" not in result.stdout + result.stderr
+    assert (result.returncode == 0) == verified, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["verified"] is verified
+    return report
+
+
+def digest(folder):
+    return hashlib.sha256((folder / "cutie.db").read_bytes()).digest()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "source"
+        bucket = dict(Bucket="archive")
+        obj = dict(**bucket, Key="private-name")
+        with start(source, Path(os.getenv("CUTIE_PRE_BODIES_BIN", binary))) as (s3, _, _):
+            s3.create_bucket(**bucket)
+            s3.put_object(**obj, Body=b"")
+        assert check(source, "archive")["live"]["bodies"] == 1
+        with start(source) as (s3, _, _):
+            s3.put_bucket_versioning(**bucket, VersioningConfiguration=dict(Status="Enabled"))
+            upload = s3.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256")
+            session = dict(**obj, UploadId=upload["UploadId"])
+            parts = []
+            size = 5 * 1024 * 1024 + 11
+            for n, block in enumerate([os.urandom(size), b"end"], 1):
+                part = s3.upload_part(**session, Body=block, PartNumber=n, ChecksumAlgorithm="SHA256")
+                parts.append(dict(PartNumber=n, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"]))
+            s3.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
+            s3.delete_object(**obj)
+            s3.put_object(**bucket, Key="live", Body=b"data", ChecksumAlgorithm="CRC32")
+        before = digest(source)
+        good = check(source, "archive")
+        assert good["live"]["verified_bytes"] == 4 and good["history"]["verified_bytes"] == size + 7
+        assert good["history"]["bodies"] == 3 and before == digest(source)
+        test_certificate(root / "cert", root / "private")
+        (root / "key").write_bytes(os.urandom(32))
+        profile = root / "profile.json"
+        profile.write_text(json.dumps(dict(certificate=str(root / "cert"), private_key=str(root / "private"),
+                                           db_key_file=str(root / "key"), hybrid_only=False, users=[], protected_buckets=[])))
+        encrypted = root / "encrypted"
+        env = dict(os.environ, CUTIE_DATA=str(encrypted), CUTIE_ACCESS_KEY="test",
+                   CUTIE_SECRET_KEY=secrets.token_hex(32), CUTIE_SECURITY_FILE=str(profile))
+        subprocess.run([binary, "--encrypt-copy", source / "cutie.db"], env=env, check=True, timeout=30)
+        assert check(encrypted, "archive", profile=profile) == good
+        for i, (sql, field) in enumerate([
+            ("UPDATE history SET data=zeroblob(length(data)) WHERE sha256 IS NOT NULL", "history"),
+            ("UPDATE history SET sha256='bad' WHERE sha256 IS NOT NULL", "history"),
+            ("UPDATE objects SET data=zeroblob(4) WHERE key='live'", "live"),
+            ("UPDATE object_checksums SET crc32='bad'", "live"),
+            ("DELETE FROM history_parts", "missing_layout"),
+            ("DELETE FROM objects WHERE key='live'", "projection_errors"),
+            ("UPDATE objects SET mime='stale'", "projection_errors"),
+        ]):
+            damaged = root / str(i)
+            shutil.copytree(source, damaged)
+            db = sqlite3.connect(damaged / "cutie.db")
+            # Simulate an inconsistent offline restore on a disposable fixture.
+            db.create_function("cutie_history_writer", 0, lambda: 1)
+            with db:
+                assert db.execute(sql).rowcount
+            db.close()
+            before = digest(damaged)
+            report = check(damaged, "archive", verified=False)
+            assert before == digest(damaged)
+            if field == "projection_errors":
+                assert report[field] == 1
+            elif field == "missing_layout":
+                assert report["history"][field] == 1
+            else:
+                assert report[field]["mismatched"] == 1
+        print("Body verification passed encrypted copy and rejected seven inconsistent restore fixtures")
