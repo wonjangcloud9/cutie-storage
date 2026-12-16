@@ -130,8 +130,13 @@ with tempfile.TemporaryDirectory() as directory:
         batch = s3.delete_objects(**bucket, Delete=dict(Objects=[dict(Key=item["Key"]) for item in [obj, other]]))
         assert batch["Errors"][0]["Code"] == "AccessDenied" and batch["Deleted"][0]["Key"] == other["Key"]
         assert s3.get_object(**obj)["Body"].read() == b"old"
+        current_etag = s3.head_object(**obj)["ETag"]
         read_rule = dict(statement, Action=["s3:GetObject", "s3:GetObjectVersion"])
         s3.put_bucket_policy(**bucket, Policy=json.dumps(dict(policy, Statement=read_rule)))
+        for etag in (current_etag, '"wrong"'):
+            reject("AccessDenied",s3.delete_object,**obj,IfMatch=etag)
+            refusal = s3.delete_objects(**bucket,Delete={"Objects":[{"Key":obj["Key"],"ETag":etag}]})
+            assert refusal["Errors"][0]["Code"]=="AccessDenied" and not refusal.get("Deleted")
         destination = dict(**other, UploadId=s3.create_multipart_upload(**other)["UploadId"])
         for source in [obj, dict(**obj, VersionId="null")]:
             reject("AccessDenied", s3.get_object, **source)

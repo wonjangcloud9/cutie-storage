@@ -340,6 +340,9 @@ with tempfile.TemporaryDirectory() as folder:
         client.put_object(**obj, Body=b"before")
         a = run(root/"a",dr,*snap)
         parent = [root/"a"/"cutie.db", a["snapshot_sha256"]]
+        notification = dict(Id="dr",QueueArn="arn:cutie:sqs:local:000000000000:delivery",
+                            Events=["s3:ObjectCreated:Put"])
+        client.put_bucket_notification_configuration(**bucket,NotificationConfiguration={"QueueConfigurations":[notification]})
         client.put_object(**obj, Body=b"second")
         client.put_object(**bucket, Key="discard", Body=b"discard")
         client.put_bucket_logging(**bucket, BucketLoggingStatus={
@@ -373,5 +376,9 @@ with tempfile.TemporaryDirectory() as folder:
             root/"b", security=dr.parent, snapshot=sha, error_log=log) as (client,_):
         assert client.get_bucket_logging(**bucket)["LoggingEnabled"]["TargetBucket"]=="delivery"
         assert client.get_object(**obj)["Body"].read() == b"second"
-        assert not client.list_objects_v2(Bucket="delivery").get("Contents")
+        assert client.get_bucket_notification_configuration(**bucket)["QueueConfigurations"] == [notification]
+        items = client.list_objects_v2(Bucket="delivery")["Contents"]
+        assert len(items) == 3 and all(e["Key"].startswith("events/") for e in items)
+        notice = json.loads(client.get_object(Bucket="delivery",Key=items[1]["Key"])["Body"].read())
+        assert notice["Records"][0]["s3"]["object"]["key"] == obj["Key"]
     print("Incremental owner, schema boundary, idle, logging, sequence gap and stopped comparison passed")

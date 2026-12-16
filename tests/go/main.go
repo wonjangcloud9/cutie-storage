@@ -218,6 +218,16 @@ func main() {
 		time.Sleep(40 * time.Millisecond)
 	}
 	must(client.PutBucketLogging(ctx, &s3.PutBucketLoggingInput{Bucket: bucket, BucketLoggingStatus: &types.BucketLoggingStatus{}}))
+	queue := "arn:cutie:sqs:local:000000000000:" + *logs
+	notify := &types.NotificationConfiguration{QueueConfigurations: []types.QueueConfiguration{{Id: aws.String("go"), QueueArn: &queue, Events: []types.Event{"s3:ObjectCreated:Put"}}}}
+	must(client.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{Bucket: bucket, NotificationConfiguration: notify}))
+	notificationConfig := must(client.GetBucketNotificationConfiguration(ctx, &s3.GetBucketNotificationConfigurationInput{Bucket: bucket}))
+	require(aws.ToString(notificationConfig.QueueConfigurations[0].QueueArn) == queue, "local queue")
+	must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String("notice"), Body: bytes.NewReader([]byte("created"))}))
+	entries := must(client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: logs, Prefix: aws.String("events/")}))
+	require(len(entries.Contents) == 2, "queue delivery")
+	must(client.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{Bucket: bucket, NotificationConfiguration: &types.NotificationConfiguration{}}))
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String("notice")}))
 	checkCors(ctx, client, bucket)
 	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))

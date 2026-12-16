@@ -306,6 +306,7 @@ pub(super) async fn upload_part_copy(
                 &key,
                 version_id.as_deref(),
                 download::Conditions {
+                    event_only: false,
                     if_match: i.copy_source_if_match,
                     if_none_match: i.copy_source_if_none_match,
                     if_modified_since: i.copy_source_if_modified_since,
@@ -728,6 +729,13 @@ pub(super) async fn complete_multipart_upload(
             )
             .map_err(internal)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
+            notifications::emit(
+                &tx,
+                &i.bucket,
+                &i.key,
+                version_id.as_deref(),
+                "ObjectCreated:CompleteMultipartUpload",
+            )?;
             let recorded = Instant::now();
             tx.execute("DELETE FROM uploads WHERE id=?", [i.upload_id])
                 .map_err(write_error)?;

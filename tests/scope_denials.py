@@ -44,7 +44,7 @@ def check(names):
             admin.put_object_annotation(**obj, AnnotationName="review", AnnotationPayload=b"kept")
             session = dict(**obj, UploadId=admin.create_multipart_upload(**obj)["UploadId"])
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
-            values = dict(**session, PartNumber=1, CopySource=permitted, BucketLoggingStatus={},
+            values = dict(**session, PartNumber=1, CopySource=permitted, BucketLoggingStatus={}, NotificationConfiguration={},
                 Delete={"Objects":[{"Key":"report"}]}, ObjectAttributes=["ObjectSize"],
                 AnnotationName="review", AnnotationPayload=b"changed",
                 CORSConfiguration={"CORSRules":[dict(AllowedOrigins=["https://files.example.org"], AllowedMethods=["GET"])]},
@@ -111,7 +111,7 @@ def check(names):
         manager = hashlib.sha256(b"manager").hexdigest()
         denied = Counter(e["request"]["operation"] for e in records if e.get("status") == 403
                          and (e.get("request") or {}).get("access_key_sha256") == manager)
-        aliases = {"GetBucketLifecycle", "GetBucketNotification", "PutBucketLifecycle"}
+        aliases = {"GetBucketLifecycle", "GetBucketNotification", "PutBucketNotification", "PutBucketLifecycle"}
         expected = Counter(name+"Configuration" if name in aliases else name for name in names)
         assert denied == expected, (expected-denied, denied-expected)
         assert set(negative) == set(names)

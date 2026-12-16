@@ -106,6 +106,8 @@ with tempfile.TemporaryDirectory() as folder:
         writer = boto3.client("s3",endpoint_url=s3.meta.endpoint_url,region_name="us-east-1",verify=str(root/"cert"),
                               aws_access_key_id="scoped-writer",aws_secret_access_key=password)
         writer.put_object(**obj,Body=b"secret-report")
+        reject("InvalidBucketState",s3.put_object_lock_configuration,**target,
+               ObjectLockConfiguration=dict(ObjectLockEnabled="Enabled"))
         reject("AccessDenied",writer.put_bucket_logging,**source,BucketLoggingStatus={})
         reject("AccessDenied",writer.list_objects_v2,**target)
         lines = b"".join(records(s3,2))

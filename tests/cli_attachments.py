@@ -32,6 +32,15 @@ with tempfile.TemporaryDirectory() as folder:
         (source / "large.bin").write_bytes(os.urandom(40 * 1024 * 1024))
         cli("s3", "mb", "s3://archive")
         cli("s3", "mb", "s3://archive-logs")
+        notify = dict(QueueConfigurations=[dict(Id="cli",QueueArn="arn:cutie:sqs:local:000000000000:archive-logs",
+                                               Events=["s3:ObjectCreated:*"])])
+        cli("s3api","put-bucket-notification-configuration","--bucket","archive","--notification-configuration",json.dumps(notify))
+        assert json.loads(cli("s3api","get-bucket-notification-configuration","--bucket","archive")) == notify
+        cli("s3api","put-object","--bucket","archive","--key","notice","--body",str(source/"note.txt"))
+        entries = json.loads(cli("s3api","list-objects-v2","--bucket","archive-logs","--prefix","events/"))
+        assert len(entries["Contents"]) == 2
+        cli("s3api","put-bucket-notification-configuration","--bucket","archive","--notification-configuration","{}")
+        cli("s3api","delete-object","--bucket","archive","--key","notice")
         logging = dict(LoggingEnabled=dict(TargetBucket="archive-logs", TargetPrefix="s3/"))
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", json.dumps(logging))
         assert json.loads(cli("s3api", "get-bucket-logging", "--bucket", "archive")) == logging

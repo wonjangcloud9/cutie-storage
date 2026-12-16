@@ -14,7 +14,8 @@ from botocore import xform_name
 model = botocore.session.get_session().get_service_model("s3")
 scripts = ("tests/smoke.py", "tests/versions.py", "tests/copy_object.py", "tests/part_copy.py",
            "tests/delete_objects.py", "tests/attachments.py", "tests/cors.py", "tests/tags.py",
-           "tests/bucket_controls.py", "tests/annotations.py", "tests/access_logging.py")
+           "tests/bucket_controls.py", "tests/annotations.py", "tests/access_logging.py",
+           "tests/notifications.py")
 tree = ast.parse("\n".join(Path(p).read_text() for p in scripts))
 calls = {node.func.attr for node in ast.walk(tree)
          if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)

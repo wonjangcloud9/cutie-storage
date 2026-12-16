@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 const CHUNK: usize = 256 * 1024;
 
 pub(super) struct Conditions {
+    pub event_only: bool,
     pub part_number: Option<i32>,
     pub version_id: Option<String>,
     pub if_match: Option<ETagCondition>,
@@ -296,6 +297,9 @@ impl Store {
     ) -> S3Result<GetObjectOutput> {
         self.snapshot(move |db| {
             bucket(&db, &b)?;
+            if conditions.event_only {
+                notifications::require_message(&db, &b, &k)?;
+            }
             policy::read(&db, &b, &k, conditions.version_id.as_deref())?;
             let version = versions::resolve(&db, &b, &k, conditions.version_id.as_deref())?;
             let lock = version.as_ref().and_then(|v| v.lock.as_ref());

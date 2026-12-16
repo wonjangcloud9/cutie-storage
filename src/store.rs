@@ -24,6 +24,7 @@ pub(crate) mod cors;
 pub(crate) mod download;
 mod lifecycle;
 mod multipart;
+mod notifications;
 mod policy;
 mod tags;
 mod versions;
@@ -91,6 +92,7 @@ impl Store {
         db.execute_batch(cors::SCHEMA)?;
         db.execute_batch(controls::SCHEMA)?;
         db.execute_batch(access_log::SCHEMA)?;
+        db.execute_batch(notifications::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         db.execute_batch(tags::SCHEMA)?;
@@ -572,7 +574,29 @@ impl S3 for Store {
         &self,
         r: S3Request<GetBucketNotificationConfigurationInput>,
     ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
-        self.existing(r.input.bucket).await?;
+        self.snapshot(move |db| notifications::get(&db, &r.input.bucket))
+            .await
+            .map(S3Response::new)
+    }
+    async fn put_bucket_notification_configuration(
+        &self,
+        r: S3Request<PutBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
+        // The current notification operation does not require Content-MD5.
+        // Accept unsigned bodies only on a TLS admin connection with header auth.
+        let tls_admin = matches!(
+            r.extensions.get::<crate::security::Principal>(),
+            Some(crate::security::Principal::Admin)
+        ) && r.headers.contains_key("authorization");
+        verify_configuration(&r, Some(tls_admin))?;
+        notifications::validate_xml(
+            &r.extensions
+                .get::<XmlBody>()
+                .ok_or_else(|| s3_error!(InvalidRequest))?
+                .0,
+        )?;
+        self.run(move |db| notifications::configure(db, r.input))
+            .await?;
         Ok(S3Response::new(Default::default()))
     }
     async fn get_bucket_abac(
@@ -679,7 +703,7 @@ impl S3 for Store {
                 .execute(
                     "DELETE
  FROM buckets
- WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
+ WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
  FROM objects
  WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM history WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [&b],
@@ -894,6 +918,13 @@ impl S3 for Store {
             )?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
+            notifications::emit(
+                &tx,
+                &i.bucket,
+                &i.key,
+                version_id.as_deref(),
+                "ObjectCreated:Put",
+            )?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
                 version_id,
@@ -910,7 +941,11 @@ impl S3 for Store {
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
         let i = r.input;
-        Ok(S3Response::new(
+        let event_only = r
+            .extensions
+            .get::<crate::security::EventConsumer>()
+            .is_some();
+        let mut response = S3Response::new(
             self.read(
                 i.bucket,
                 i.key,
@@ -918,6 +953,7 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    event_only,
                     part_number: i.part_number,
                     version_id: i.version_id,
                     if_match: i.if_match,
@@ -927,7 +963,14 @@ impl S3 for Store {
                 },
             )
             .await?,
-        ))
+        );
+        if event_only {
+            response.headers.insert(
+                "x-cutie-event-receipt",
+                hyper::header::HeaderValue::from_static("1"),
+            );
+        }
+        Ok(response)
     }
     async fn head_object(
         &self,
@@ -942,6 +985,10 @@ impl S3 for Store {
                 i.range,
                 i.checksum_mode.is_some(),
                 download::Conditions {
+                    event_only: r
+                        .extensions
+                        .get::<crate::security::EventConsumer>()
+                        .is_some(),
                     part_number: i.part_number,
                     version_id: i.version_id,
                     if_match: i.if_match,
@@ -997,7 +1044,11 @@ impl S3 for Store {
         {
             return Err(s3_error!(NotImplemented));
         }
-        self.run(move |db| versions::delete(db, r.input))
+        let event_only = r
+            .extensions
+            .get::<crate::security::EventConsumer>()
+            .is_some();
+        self.run(move |db| versions::delete(db, r.input, event_only))
             .await
             .map(S3Response::new)
     }
@@ -1010,15 +1061,18 @@ impl S3 for Store {
             return Err(s3_error!(NotImplemented));
         }
         let (page, next_marker) = self
-            .list_page(ListObjectsV2Input {
-                bucket: i.bucket,
-                prefix: i.prefix,
-                max_keys: i.max_keys,
-                delimiter: i.delimiter,
-                encoding_type: i.encoding_type,
-                start_after: i.marker,
-                ..Default::default()
-            })
+            .list_page(
+                ListObjectsV2Input {
+                    bucket: i.bucket,
+                    prefix: i.prefix,
+                    max_keys: i.max_keys,
+                    delimiter: i.delimiter,
+                    encoding_type: i.encoding_type,
+                    start_after: i.marker,
+                    ..Default::default()
+                },
+                false,
+            )
             .await?;
         Ok(S3Response::new(ListObjectsOutput {
             name: page.name,
@@ -1039,7 +1093,14 @@ impl S3 for Store {
         &self,
         r: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        let (page, _) = self.list_page(r.input).await?;
+        let (page, _) = self
+            .list_page(
+                r.input,
+                r.extensions
+                    .get::<crate::security::EventConsumer>()
+                    .is_some(),
+            )
+            .await?;
         Ok(S3Response::new(page))
     }
 }
@@ -1048,6 +1109,7 @@ impl Store {
     async fn list_page(
         &self,
         i: ListObjectsV2Input,
+        event_only: bool,
     ) -> S3Result<(ListObjectsV2Output, Option<String>)> {
         let max = i.max_keys.unwrap_or(1000).min(1000);
         if max < 0 {
@@ -1072,14 +1134,16 @@ impl Store {
                     v.to_owned()
                 }
             };
-            let mut stmt = db
-                .prepare(
-                    "SELECT key,updated,etag,length(data)
- FROM objects
- WHERE bucket=? AND key>=? AND key>?
- ORDER BY key",
-                )
-                .map_err(internal)?;
+            let sql = if event_only {
+                if !db.table_exists(None, "notification_messages").map_err(internal)? {
+                    return Err(s3_error!(AccessDenied));
+                }
+                "SELECT key,updated,etag,length(data) FROM notification_messages JOIN objects USING(bucket,key)
+                 WHERE bucket=? AND key>=? AND key>? ORDER BY key"
+            } else {
+                "SELECT key,updated,etag,length(data) FROM objects WHERE bucket=? AND key>=? AND key>? ORDER BY key"
+            };
+            let mut stmt = db.prepare(sql).map_err(internal)?;
             let mut rows = stmt.query(params![i.bucket, p, after]).map_err(internal)?;
             let mut contents = vec![];
             let mut prefixes = vec![];
@@ -1176,6 +1240,13 @@ fn decode_metadata(value: &str) -> S3Result<StoredMetadata> {
 pub(crate) struct XmlBody(pub hyper::body::Bytes);
 
 fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
+    verify_configuration(req, None)
+}
+
+fn verify_configuration<T>(
+    req: &S3Request<T>,
+    notification_tls: Option<bool>,
+) -> S3Result<&'static str> {
     let body = &req
         .extensions
         .get::<XmlBody>()
@@ -1197,6 +1268,19 @@ fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
         return Err(s3_error!(NotImplemented));
     }
     use s3s::crypto::{Checksum, Crc32, Crc32c, Crc64Nvme, Md5, Sha256};
+    if let Some(tls) = notification_tls {
+        if headers.get_all("x-amz-content-sha256").iter().count() != 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+        let hash = &headers["x-amz-content-sha256"];
+        if hash == "UNSIGNED-PAYLOAD" {
+            if !tls {
+                return Err(s3_error!(InvalidRequest));
+            }
+        } else if hash.as_bytes() != format!("{:x}", sha2::Sha256::digest(body)).as_bytes() {
+            return Err(s3_error!(BadDigest));
+        }
+    }
     // MD5 can accompany an SDK checksum. Validate both if supplied.
     let md5 = headers.get("content-md5");
     if let Some(value) = md5
@@ -1209,13 +1293,13 @@ fn verify_xml<T>(req: &S3Request<T>) -> S3Result<&'static str> {
         name.as_str().starts_with("x-amz-checksum-") && name.as_str() != "x-amz-checksum-algorithm"
     });
     let Some((name, value)) = checksums.next() else {
-        if md5.is_none()
+        if (md5.is_none() && notification_tls.is_none())
             || headers.contains_key("x-amz-sdk-checksum-algorithm")
             || headers.contains_key("x-amz-checksum-algorithm")
         {
             return Err(s3_error!(InvalidRequest));
         }
-        return Ok("MD5");
+        return Ok(if md5.is_some() { "MD5" } else { "SigV4" });
     };
     if checksums.next().is_some() {
         return Err(s3_error!(InvalidRequest));

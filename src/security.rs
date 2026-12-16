@@ -69,6 +69,8 @@ enum Role {
     Backup,
     #[serde(rename = "object_manager")]
     ObjectManager,
+    #[serde(rename = "event_consumer")]
+    EventConsumer,
 }
 
 #[derive(Clone)]
@@ -76,6 +78,9 @@ pub enum Principal {
     Admin,
     User(String),
 }
+
+#[derive(Clone)]
+pub struct EventConsumer;
 
 pub struct Policy {
     archive: Option<String>,
@@ -388,6 +393,18 @@ impl S3Access for Policy {
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
             return Err(s3_error!(AccessDenied));
         };
+        if matches!(user.role, Role::EventConsumer) {
+            if !matches!(
+                op,
+                "GetObject" | "HeadObject" | "ListObjectsV2" | "DeleteObject"
+            ) {
+                return Err(s3_error!(AccessDenied));
+            }
+            cx.extensions_mut().insert(EventConsumer);
+            cx.extensions_mut()
+                .insert(Principal::User(user.name.clone()));
+            return Ok(());
+        }
         match op {
             "HeadBucket"
             | "GetBucketLocation"
@@ -465,6 +482,14 @@ impl S3Access for Policy {
         &self,
         req: &mut S3Request<s3s::dto::DeleteObjectInput>,
     ) -> S3Result<()> {
+        if req.extensions.get::<EventConsumer>().is_some()
+            && !matches!(
+                req.input.if_match,
+                Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_)))
+            )
+        {
+            return Err(s3_error!(AccessDenied));
+        }
         if !matches!(req.extensions.get::<Principal>(), Some(Principal::Admin))
             && (req.input.version_id.is_some() || req.input.bypass_governance_retention.is_some())
         {

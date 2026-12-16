@@ -261,6 +261,7 @@ dependencies = [
  "libc",
  "md-5 0.10.6",
  "percent-encoding",
+ "quick-xml",
  "rusqlite",
  "s3s",
  "serde",

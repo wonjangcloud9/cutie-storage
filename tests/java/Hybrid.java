@@ -75,6 +75,15 @@ class Hybrid {
                 Thread.sleep(40);
             }
             s3.putBucketLogging(b -> b.bucket(bucket).bucketLoggingStatus(l -> {}));
+            var queue = "arn:cutie:sqs:local:000000000000:" + logs;
+            var notify = QueueConfiguration.builder().id("java").queueArn(queue)
+                    .eventsWithStrings("s3:ObjectCreated:Put").build();
+            s3.putBucketNotificationConfiguration(b -> b.bucket(bucket).notificationConfiguration(c -> c.queueConfigurations(notify)));
+            require(notify.equals(s3.getBucketNotificationConfiguration(b -> b.bucket(bucket)).queueConfigurations().get(0)), "queue");
+            s3.putObject(b -> b.bucket(bucket).key("notice"), RequestBody.fromString("created"));
+            require(s3.listObjectsV2(b -> b.bucket(logs).prefix("events/")).keyCount() == 2, "queue delivery");
+            s3.putBucketNotificationConfiguration(b -> b.bucket(bucket).notificationConfiguration(c -> {}));
+            s3.deleteObject(b -> b.bucket(bucket).key("notice"));
             var rule = CORSRule.builder().allowedOrigins("https://files.example.org").allowedMethods("GET", "PUT")
                     .allowedHeaders("content-type", "x-amz-*").exposeHeaders("ETag").maxAgeSeconds(60).build();
             s3.putBucketCors(b -> b.bucket(bucket).corsConfiguration(c -> c.corsRules(rule)));

@@ -178,6 +178,7 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
         0
     };
     let verified = annotations::valid(db, name)?
+        && notifications::valid(db, name)?
         && projection_errors == 0
         && pending.mismatched == 0
         && (versioned || history.bodies == 0)

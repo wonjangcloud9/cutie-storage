@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import time
@@ -185,9 +186,26 @@ def run(image, standby=False):
                           verified_bytes=len(payload), pending_uploads=0):
             raise RuntimeError("Restored body verification failed")
         print("Offline comparison and full volume body scan passed")
-        verify(start(restored))
+        restored_server = start(restored)
+        verify(restored_server)
         print(f"Restore + health + read: {time.monotonic()-t:.2f}s")
         print(f"Restart and restore passed: SHA256 {digest}")
+        request(restored_server, creds, "PUT", "/offline-delivery")
+        config = (b"<NotificationConfiguration><QueueConfiguration><Id>linux</Id>"
+                  b"<Queue>arn:cutie:sqs:local:000000000000:offline-delivery</Queue>"
+                  b"<Event>s3:ObjectCreated:Put</Event></QueueConfiguration></NotificationConfiguration>")
+        request(restored_server, creds, "PUT", "/offline-check?notification", config)
+        request(restored_server, creds, "PUT", "/offline-check/message", b"offline")
+        docker("kill", restored_server)
+        reboot = start(restored)
+        listing = request(reboot, creds, "GET", "/offline-delivery?list-type=2")
+        names = re.findall(rb"<Key>(events/[0-9A-F]{16}-[0-9a-f]{32}\.json)</Key>", listing)
+        if len(names) != 2:
+            raise RuntimeError("Test and creation messages did not survive restart")
+        event = json.loads(request(reboot, creds, "GET", "/offline-delivery/" + names[1].decode()))
+        if event["Records"][0]["s3"]["object"]["key"] != "message":
+            raise RuntimeError("Offline event body mismatch")
+        print("Offline queue test and creation messages survived restart")
         if standby:
             encrypted_drill(image_id, source, volume(), volume(), flags, env, cleanup, len(payload))
 

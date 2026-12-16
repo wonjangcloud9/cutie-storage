@@ -327,8 +327,15 @@ pub fn resolve(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<
     Ok(Some(v))
 }
 
-pub fn delete(db: &mut Connection, i: DeleteObjectInput) -> S3Result<DeleteObjectOutput> {
+pub fn delete(
+    db: &mut Connection,
+    i: DeleteObjectInput,
+    event_only: bool,
+) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
+    if event_only {
+        notifications::require_message(&tx, &i.bucket, &i.key)?;
+    }
     bucket(&tx, &i.bucket)?;
     let out = delete_one(&tx, i)?;
     tx.commit().map_err(write_error)?;
@@ -350,6 +357,11 @@ pub(super) fn delete_one(
             "s3:DeleteObject"
         },
     )?;
+    // A specific ETag condition needs read access as well as delete access.
+    // Check policy before comparing, including for each batch entry.
+    if matches!(i.if_match, Some(ETagCondition::ETag(_))) {
+        policy::read(tx, b, k, None)?;
+    }
     // A missing current object (including a delete marker) fails a delete
     // precondition without creating another marker.
     check_write(tx, b, k, i.if_match, None).map_err(|err| {
@@ -360,15 +372,18 @@ pub(super) fn delete_one(
         }
     })?;
     let mut out = DeleteObjectOutput::default();
+    let mut removed = false;
     if !enabled(tx, b)? {
         if i.version_id.as_deref().is_some_and(|v| v != "null") {
             return Err(s3_error!(NoSuchVersion));
         }
-        tx.execute(
-            "DELETE FROM objects WHERE bucket=? AND key=?",
-            params![b, k],
-        )
-        .map_err(write_error)?;
+        removed = tx
+            .execute(
+                "DELETE FROM objects WHERE bucket=? AND key=?",
+                params![b, k],
+            )
+            .map_err(write_error)?
+            > 0;
         out.version_id = i.version_id;
     } else if let Some(id) = i.version_id {
         let sql = "SELECT hold,mode,until_ms,etag IS NULL,
@@ -382,6 +397,7 @@ pub(super) fn delete_one(
             .map_err(internal)?;
         out.version_id = Some(id.clone());
         if let Some((lock, marker, latest)) = found {
+            removed = true;
             if lock.hold
                 || (lock.until.is_some_and(|t| t > now())
                     && !(lock.mode.as_deref() == Some("GOVERNANCE")
@@ -428,6 +444,16 @@ pub(super) fn delete_one(
             params![b, k],
         )
         .map_err(write_error)?;
+        notifications::emit(
+            tx,
+            b,
+            k,
+            out.version_id.as_deref(),
+            "ObjectRemoved:DeleteMarkerCreated",
+        )?;
+    }
+    if removed {
+        notifications::emit(tx, b, k, out.version_id.as_deref(), "ObjectRemoved:Delete")?;
     }
     Ok(out)
 }
@@ -606,6 +632,18 @@ pub fn configure(
     let tx = begin(db)?;
     bucket(&tx, &i.bucket)?;
     if !enabled(&tx, &i.bucket)? {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    // Delivery buckets must remain writable without default retention.
+    let destination: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1)
+         OR EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1)",
+            [&i.bucket],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
+    if destination {
         return Err(s3_error!(InvalidBucketState));
     }
     enable(&tx, &i.bucket, true)?;

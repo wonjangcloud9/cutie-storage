@@ -64,6 +64,22 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.equal((await s3.getBucketLogging({ Bucket })).LoggingEnabled, undefined);
   });
 
+  await t.test("local queue events", async () => {
+    const QueueArn = "arn:cutie:sqs:local:000000000000:node-logs";
+    const rule = { Id: "node", QueueArn, Events: ["s3:ObjectCreated:Put"] };
+    await s3.putBucketNotificationConfiguration({ Bucket, NotificationConfiguration: { QueueConfigurations: [rule] } });
+    assert.deepEqual((await s3.getBucketNotificationConfiguration({ Bucket })).QueueConfigurations, [rule]);
+    const obj = { Bucket, Key: "notice" };
+    await s3.putObject({ ...obj, Body: "created" });
+    const target = { Bucket: "node-logs", Prefix: "events/" };
+    const entries = await s3.listObjectsV2(target);
+    assert.equal(entries.KeyCount, 2);
+    const event = await s3.getObject({ Bucket: target.Bucket, Key: entries.Contents[1].Key });
+    assert.equal(JSON.parse(await event.Body.transformToString()).Records[0].s3.object.key, obj.Key);
+    await s3.putBucketNotificationConfiguration({ Bucket, NotificationConfiguration: {} });
+    await s3.deleteObject(obj);
+  });
+
   await t.test("private bucket configuration and object attributes", async () => {
     const Tagging = { TagSet: [{ Key: "team", Value: "storage" }] };
     await s3.putBucketTagging({ Bucket, Tagging });

@@ -127,6 +127,9 @@ def exercise(root, kms, hybrid):
     shutil.copytree(copy, live)
     with (root / "audit").open("ab") as log, server(live, security=root, error_log=log) as (client, _):
         snap = [release, "--snapshot", live / "cutie.db", original_profile]
+        client.create_bucket(Bucket="delivery")
+        queue = dict(Id="rotate",QueueArn="arn:cutie:sqs:local:000000000000:delivery",Events=["s3:ObjectCreated:*"])
+        client.put_bucket_notification_configuration(Bucket=obj["Bucket"],NotificationConfiguration={"QueueConfigurations":[queue]})
         initial = root / "generation-1"
         first_report = subprocess.check_output(snap, env=dict(verify_env, CUTIE_DATA=str(initial)), timeout=45)
         previous = json.loads(first_report.splitlines()[-1])["snapshot_sha256"]
@@ -142,6 +145,10 @@ def exercise(root, kms, hybrid):
         assert client.get_object(**held)["Body"].read() == payload
         assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
         assert client.list_parts(**session)["Parts"][0]["ChecksumSHA256"] == part["ChecksumSHA256"]
+        entries = client.list_objects_v2(Bucket="delivery")["Contents"]
+        assert len(entries) == 3
+        notice = json.loads(client.get_object(Bucket="delivery",Key=entries[2]["Key"])["Body"].read())
+        assert notice["Records"][0]["s3"]["object"]["key"] == obj["Key"]
     scan = subprocess.run([release, "--check-all"], env=verify_env, capture_output=True, timeout=15)
     assert scan.returncode == 0
     assert json.loads(scan.stdout) == dict(verified=True, buckets=1, failed_buckets=0,

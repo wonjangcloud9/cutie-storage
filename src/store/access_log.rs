@@ -71,7 +71,7 @@ pub(crate) fn capture(cx: &mut S3AccessContext<'_>) {
     }
 }
 
-fn target_valid(db: &Connection, target: &str) -> S3Result<bool> {
+pub(super) fn target_valid(db: &Connection, target: &str) -> S3Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM buckets b
         LEFT JOIN versioning v ON v.bucket=b.name WHERE b.name=? AND coalesce(v.locked,0)=0)",

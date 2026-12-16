@@ -427,6 +427,7 @@ async fn run(
                                     "policy",
                                     "lifecycle",
                                     "logging",
+                                    "notification",
                                 ]
                                 .iter()
                                 .any(|q| has_query(q))

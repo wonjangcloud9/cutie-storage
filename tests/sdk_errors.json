@@ -85,6 +85,9 @@
   "PutBucketLogging": [
     "400"
   ],
+  "PutBucketNotificationConfiguration": [
+    "400"
+  ],
   "PutBucketPolicy": [
     "400"
   ],
@@ -100,6 +103,9 @@
     "400",
     "412",
     "415"
+  ],
+  "PutObjectLockConfiguration": [
+    "409"
   ],
   "PutObjectTagging": [
     "400"

@@ -22,10 +22,10 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 
 - 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 조건, 개별 Principal, Allow, 알 수 없는 작업은 거부한다. 목록과 태그 조회 권한은 별도로 유지된다.
 - s3:GetObject와 s3:GetObjectVersion은 각각 현재 객체와 명시한 버전의 GET, HEAD, 속성 조회, 복사 원본 읽기를 제한한다. 두 경로 모두 막으려면 두 작업을 지정한다.
-- s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
+- s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
 - PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다. PutBucketAcl과 PutObjectAcl은 미지원이다.
 - 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
-- 알림·로깅·전송 가속·ABAC·요청자 지불 조회는 비활성 또는 기본 상태를 알려 준다. 이 기능들을 켜거나 외부로 이벤트를 전송할 수 없다.
+- 전송 가속·ABAC·요청자 지불은 기본 상태 조회만 가능하다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
 ## 미완료 업로드 정리
 
@@ -78,3 +78,37 @@ s3.head_bucket(**source)
 - `s3.put_bucket_logging(**source, BucketLoggingStatus={})`로 중지한다. 설정이 남은 대상 버킷은 비어 있어도 삭제할 수 없다. 설정을 바꾸면 이전 설정으로 대기 중인 요청을 새 대상에 보내지 않는다. 원본 버킷을 삭제하면 연결 설정도 삭제된다.
 
 기동 시 bucket_logs 테이블이 추가된다. 이전 바이너리는 로그를 전달하지 않는다. 업그레이드 후 첫 백업은 [전체 세대](standby.md)로 다시 만들고 로그 설정과 실제 쓰기를 대조한다.
+
+## 객체 알림
+
+관리자 키로 기존 원본 버킷과 수신 전용 버킷을 연결한다. `arn:cutie:sqs:local:000000000000:delivery`는 이 설치의 `delivery` 버킷을 가리킨다. 별도 서버나 네트워크 호출 없이 S3 API로 알림을 읽는다. AWS SQS API, AWS ARN, SNS, Lambda와 EventBridge 연동은 지원하지 않는다.
+
+```python
+rule = {
+    "Id": "reports",
+    "QueueArn": "arn:cutie:sqs:local:000000000000:delivery",
+    "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"],
+    "Filter": {"Key": {"FilterRules": [
+        {"Name": "prefix", "Value": "incoming%2F"},
+        {"Name": "suffix", "Value": ".pdf"},
+    ]}},
+}
+s3.put_bucket_notification_configuration(
+    Bucket="reports", NotificationConfiguration={"QueueConfigurations": [rule]})
+assert s3.get_bucket_notification_configuration(Bucket="reports")["QueueConfigurations"] == [rule]
+```
+
+- 버킷당 큐 한 개다. 설정은 전체 교체하며 먼저 대상에 `s3:TestEvent`를 기록한다. 같은 버킷, 연결된 큐의 재전송, 미존재 버킷, Object Lock 대상과 대상 검증 생략은 거부한다. 실패하면 기존 설정이 유지된다. 빈 `NotificationConfiguration={}`으로 중지해도 발행된 알림은 남는다.
+- 직접 PUT, 복사, 멀티파트 완료, 삭제, 삭제 마커 생성을 지원한다. 개별 이벤트 이름도 지정할 수 있다. 필터는 접두어와 접미어를 각각 하나까지 허용한다. 공백은 `+`, 특수 문자는 퍼센트 인코딩한다. JSON의 `Records[0].s3.object.key`는 Python의 `urllib.parse.unquote_plus`로 복원한다. 요청자 신원과 네트워크 정보는 포함하지 않는다.
+- 객체와 알림을 한 트랜잭션에서 커밋한다. **대상 쓰기가 차단되면 해당 원본 변경도 실패한다.** 일괄 삭제 중 전달 실패는 배치 전체를 되돌린다. 대기열의 객체 수, 디스크 여유 공간과 수신 지연을 감시한다. 설정을 해제한 동안에는 새 알림이 생성되지 않는다. 읽기 전용 사본에서는 확인 삭제가 불가능하다.
+
+### 알림 수신
+
+전용 [event_consumer 역할](security.md#알림-접근과-복구)에 대상 버킷만 허용한다. POSIX 서버에 botocore를 준비하고, 별도 비밀 저장소에서 `CUTIE_EVENT_ACCESS_KEY`와 `CUTIE_EVENT_SECRET_KEY`를 설정한다. 인증서에 127.0.0.1이 포함돼야 한다. 파일에는 객체 키가 평문으로 들어가므로 접근을 제한한 암호화 볼륨을 사용한다.
+
+```sh
+mkdir -m 700 inbox
+python3 tools/receive_events.py delivery inbox --ca ca.pem --limit 100
+```
+
+도구는 기본적으로 첫 페이지를 저장하고 큐에 남긴다. 검증 후 같은 명령에 `--ack`을 추가하면 각 파일의 SHA256, 파일 내용과 디스크 동기화를 확인한 뒤 해당 ETag의 메시지만 삭제한다. 기존 파일의 내용이 다르거나 심볼릭 링크면 덮어쓰지 않고 중단한다. 중단 전 처리한 항목은 이미 삭제됐을 수 있다. `more`가 참이면 다음 페이지를 받기 위해 확인 모드로 다시 실행한다. 한 디렉터리에 한 수신 프로세스를 사용하고, 파일 이름으로 중복 처리를 막는다. 버전 관리 대상은 삭제 마커와 과거 버전이 남으므로 별도 보존 계획이 필요하다. 이 도구는 로컬 저장까지 확인하며 이후 업무 처리의 성공을 보장하지 않는다.

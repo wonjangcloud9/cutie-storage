@@ -20,6 +20,7 @@ on:
       - 'tools/pending_uploads.py'
       - 'tools/standby.py'
       - 'tools/verified_download.py'
+      - 'tools/receive_events.py'
       - 'tests/offline.py'
       - 'tests/import_image.py'
       - '.github/workflows/offline.yml'
@@ -62,6 +63,8 @@ jobs:
           .venv/bin/python tools/pending_uploads.py --help
           grep -q "  tools/verified_download.py$" SHA256SUMS
           .venv/bin/python tools/verified_download.py --help
+          grep -q "  tools/receive_events.py$" SHA256SUMS
+          .venv/bin/python tools/receive_events.py --help
           grep -q "  tools/standby.py$" SHA256SUMS
           .venv/bin/python tools/standby.py --help
           .venv/bin/python tools/kms_key.py --help

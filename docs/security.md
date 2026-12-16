@@ -50,6 +50,7 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
+| event_consumer | 지정 버킷에서 서버가 발행한 현재 알림만 ListObjectsV2, GET, HEAD로 조회하고 정확한 ETag를 지정해 단건 삭제. [수신 도구](bucket-controls.md#객체-알림) 사용 시 별도 키를 발급한다. |
 | reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging, GetObjectAnnotation, ListObjectAnnotations |
 | writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging과 PutObjectAnnotation·DeleteObjectAnnotation, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
 | backup | writer 권한과 지정 버킷의 현재 객체 단건 삭제. 버전 ID 지정, GOVERNANCE 우회와 일괄 삭제는 거부 |
@@ -102,6 +103,14 @@ s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
 설정 XML은 최대 64 KiB, 규칙은 1~100개다. GET, HEAD, PUT, POST, DELETE를 지원한다. 출처는 HTTP·HTTPS의 정확한 출처, `https://*.example.org` 형태의 하위 도메인 또는 `*`를 지원한다. 전체 와일드카드에는 자격 증명 허용 헤더를 붙이지 않는다. 불투명 출처 `null`과 임의 위치의 출처 와일드카드는 지원하지 않는다. AllowedHeaders는 대소문자를 구분하지 않고 항목당 별표 하나를 허용한다. 사전 요청의 헤더 이름은 최대 128개다. ExposeHeaders에는 구체적인 헤더 이름을 쓴다.
 
 설정은 버킷과 같은 DB에 저장한다. 버킷을 삭제하고 같은 이름으로 다시 만들어도 이전 규칙은 남지 않는다. 보안 프로필에서 PutBucketCors의 XML은 감사 이벤트에 SHA256으로만 기록한다. 콘솔과 상태 확인 포트에는 버킷 규칙을 적용하지 않는다. 프록시에서는 Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Vary를 보존하고 별도의 일괄 허용 헤더를 추가하지 않는다.
+
+## 알림 접근과 복구
+
+알림 본문은 원본 키 이름, 버전 ID와 크기를 포함할 수 있다. URL 인코딩은 기밀성을 제공하지 않는다. 대상 버킷의 일반 reader와 writer도 본문을 읽을 수 있으므로 업무별로 전용 버킷과 event_consumer 키를 사용한다. 버킷 단위로 수신 범위가 결정된다. 수신자가 다른 원본의 알림을 볼 수 없도록 대상을 분리한다. 보안 프로필에서 설정 요청의 XML은 감사 로그의 `configuration_body_sha256`으로 확인한다.
+
+서버가 생성한 알림과 현재 객체의 연결은 같은 DB에 저장한다. 같은 이름의 일반 객체로 교체하면 수신 권한이 사라진다. 수신자가 버전 ID로 접근하거나 일괄 삭제, 보존 우회, ETag 생략 또는 와일드카드로 삭제하는 요청은 거부한다. 보호 버킷에서는 확인 삭제도 거부한다. 기존 접근 로그나 알림의 목적지에 Object Lock을 켜려면 먼저 전송 설정을 해제해야 한다.
+
+새 버전은 기동할 때 알림 경로, 현재 메시지 연결, 순번을 위한 테이블을 추가한다. 업그레이드 전에 정지 백업을 보관하고 변경 후 첫 복제는 전체 스냅샷을 사용한다. 구형 서버는 알림을 생성하지 않으며 새 역할을 읽지 못한다. 구형 바이너리로 되돌릴 때는 이전 설정과 백업을 함께 복원한다. `--check-all`로 복구 사본의 경로, 순번, 연결된 객체 형식과 SHA256을 점검한다. 이미 삭제됐거나 유실된 알림의 전체 목록은 복원할 수 없다. 과거 세대로 전환하면 처리했던 메시지가 다시 보일 수 있어 수신 기록을 별도 보존한다.
 
 ## 암호화와 감사
 

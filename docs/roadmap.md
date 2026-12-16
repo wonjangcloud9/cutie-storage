@@ -864,3 +864,16 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 ## 2026-12-17 · 52차 Python 병렬 TLS
 
 [CPython #141012](https://github.com/python/cpython/issues/141012)와 [병렬 시험 결과](security.md#python-병렬-tls-연결)를 대조했다. RICE 가정은 Python 도입 후보 10팀 중 5팀, 영향 2, 확신 0.8, 노력 0.5인주로 16점이다. 실측은 공유 클라이언트의 간헐적 연결 실패와 독립 세션의 성공에 한정한다. 감사 수집기 동시성 시험에도 독립 세션을 적용했다. 공유 모드 재검증과 다른 TLS 구현 교차 시험을 남기고 SDK 작업 수는 그대로 유지한다.
+
+## 2026-12-17 · 53차 객체 생성과 삭제 알림
+
+- [AWS 알림 구성 교체](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketNotificationConfiguration.html), [이벤트 본문](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html), [키 필터](https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-how-to-filtering.html)를 확인했다. [Terraform AWS #25616](https://github.com/hashicorp/terraform-provider-aws/issues/25616)은 대상 검증 오류 사례다. [Ceph RGW 영속 알림](https://docs.ceph.com/en/latest/radosgw/notifications/)의 대기열 포화 시 동작도 검토했다.
+- [구현 범위](bucket-controls.md#객체-알림)는 별도 버킷에 실제 JSON을 쓰는 로컬 큐다. 설정과 테스트 메시지, 원본 변경과 해당 이벤트를 각각 같은 트랜잭션에 기록한다. 실패한 교체, 필터 오타, 대상 정책 거부에 따른 일괄 삭제 롤백, 법적 보존, 재시작, 복원과 전송 중지를 [확인했다](../tests/notifications.py). 설정 1개, 대상 1개만 지원한다. AWS 대상과 동일한 ARN이나 전체 레코드 필드, 외부 전송과 여러 소비자 간 배타 처리는 미지원이다.
+- [작업별 목록](s3.md)의 Python 69/119개는 2xx, 범위 밖 인증 키 403과 감사 기록, 관리자 오류를 확인했다. 실제 서버 작업은 65종이고 추가 4xx 고정은 36개다. 구형과 현행 PUT이 같은 서버 경로를 사용한다. 기존 GET 두 경로도 활성 설정을 읽었다. 나머지 50개의 성공 검증이 남았다. JavaScript 62개, Java·Go 각 39개는 직접 호출 수다. 세 SDK와 AWS CLI 1.46.3에서 설정·조회·발행·해제를 확인했다. CLI 기본 분할 복사의 헤더 누락은 남아 있다.
+- 별도 macOS ARM64 부하 시험에서 하이브리드 TLS 세션 8개로 4 KiB 객체를 1,024회 덮어쓴 직후 프로세스를 강제 종료했다. 재기동 후 두 페이지에 걸쳐 시험 메시지 포함 1,025개의 연속 순번과 전체 본문 검사를 확인했다. 한 호스트에서 실행한 결과로 처리량 보장이나 장애 전환 근거로 사용하지 않는다.
+
+## 2026-12-17 · 54차 수신 권한과 복구
+
+- [AWS 조건부 삭제](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)에 따라 특정 ETag로 삭제할 때 단건·일괄 모두 현재 객체 읽기 거부 정책을 먼저 적용한다. 알림 수신자는 서버가 발행한 현재 객체만 볼 수 있고 ETag 일치 시에만 한 건씩 확인 삭제한다. 같은 이름으로 재작성한 일반 객체, 과거 버전, 와일드카드, 일괄 삭제를 거부한다. 활성 전송 대상의 Object Lock 전환도 차단한다.
+- [오프라인 수신 도구](../tools/receive_events.py)의 저장·재실행, 심볼릭 링크와 파일 충돌 시 원격 보존, SHA256 검사와 확인 삭제를 시험했다. Linux ARM64 네트워크 격리 환경에서 재기동 후 메시지 두 건을 읽었다. [이전 커밋](https://github.com/wonjangcloud9/cutie-storage/commit/614b9019d9346d2e6a523db2901ca9fc8a7a626d)의 암호화 저장소와 보존 버전, 진행 중인 업로드를 복구했다. 새 스키마에서는 증분 사본과 읽기 전용 대기 서버에서 알림을 읽고 순번·경로·연결·체크섬 이상 사본 네 종류를 거부했다. [로컬 KMS 시험](../tests/kms_recovery.py)은 이전 키를 끈 뒤 메시지와 법적 보존, 미완료 파트를 확인했다. 실물 장비 및 원격 장애 전환은 미검증이다.
+- RICE는 도입 후보 10팀 기준으로 도달 팀 수 × 영향 × 확신 ÷ 인주를 가정했다. 조건부 삭제 권한은 8 × 3 × 0.9 ÷ 1 = 21.6, 로컬 알림은 6 × 2 × 0.8 ÷ 2 = 4.8, 전용 수신과 복구는 5 × 2 × 0.8 ÷ 2 = 4다. 다음은 키 분리와 이전 키 복구 9 × 3 × 0.6 ÷ 6 = 2.7, 독립 노드 쓰기 차단 6 × 3 × 0.6 ÷ 5 = 2.16, 외부 전송 4 × 1 × 0.6 ÷ 3 = 0.8 순으로 본다. 현장 수요와 개발 기간의 실측치는 없다.

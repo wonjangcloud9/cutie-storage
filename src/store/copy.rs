@@ -183,6 +183,7 @@ pub(super) fn execute(
         &key,
         version_id.as_deref(),
         download::Conditions {
+            event_only: false,
             if_match: i.copy_source_if_match,
             if_none_match: i.copy_source_if_none_match,
             if_modified_since: i.copy_source_if_modified_since,
@@ -304,6 +305,13 @@ pub(super) fn execute(
         &i.key,
         destination_version.as_deref(),
         &tags,
+    )?;
+    notifications::emit(
+        &tx,
+        &i.bucket,
+        &i.key,
+        destination_version.as_deref(),
+        "ObjectCreated:Copy",
     )?;
     tx.commit().map_err(write_error)?;
     Ok(S3Response::new(CopyObjectOutput {
