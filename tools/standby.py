@@ -111,6 +111,7 @@ def check_chain(root, key, stream, *, scrub=False, staging=False):
     previous = ZERO
     seen = {}
     count = 0
+    total = 0
     for path in sorted(root.iterdir()):
         if staging and path.name == ".rotating":
             continue
@@ -130,9 +131,10 @@ def check_chain(root, key, stream, *, scrub=False, staging=False):
         if scrub:
             with private_file(path / "cutie.db") as db:
                 require(hashlib.file_digest(db, "sha256").digest() == current, "damaged archive")
+        total += size
         seen[current] = generation
         previous = current
-    return count, previous, seen
+    return count, previous, seen, total
 
 
 def sync_dir(path):
@@ -165,12 +167,35 @@ def fresh_path(path, root):
     return dest
 
 
+def available_bytes(directory):
+    space = os.statvfs(directory)
+    require(space.f_frsize > 0 and space.f_bavail >= 0, "cannot measure destination space")
+    return space.f_frsize * space.f_bavail
+
+
+def estimate(free, size, count, reserve_mib):
+    # Each generation is materialized in full, even on a delta transfer.
+    # Keep 4 MiB for the staging directory and 64 KiB per generation for
+    # the manifest and filesystem metadata. Reflinks cannot be assumed.
+    required = size + (4 + reserve_mib) * BLOCK + count * DELTA_BLOCK
+    return dict(payload_bytes=size, estimated_required_bytes=required,
+                sufficient=free >= required, shortfall_bytes=max(0, required - free))
+
+
+def check_space(directory, size, count, reserve_mib):
+    if reserve_mib is None:
+        return
+    result = estimate(available_bytes(directory), size, count, reserve_mib)
+    require(result["sufficient"], f"insufficient destination space, short by {result['shortfall_bytes']} bytes")
+
+
 def rotate_transport(args, root, key, stream, chain):
     # A planned MAC key change only. Keep the source intact, including every
     # older generation. No SQLCipher keys or S3 credentials are needed here.
     new = transfer_key(args.new_key_file)
     require(not hmac.compare_digest(new, key), "expected a different transfer key")
     dest = fresh_path(args.dest, root)
+    check_space(dest.parent, chain[3], chain[0], args.reserve_mib)
     dest.mkdir(mode=0o700)
     sync_dir(dest.parent)
     with private_file(dest / ".lock", append=True, create=True):
@@ -213,6 +238,7 @@ def restore_verified(args, root, number, selected, lock):
     require(0 < args.timeout <= 86400, "invalid restore timeout")
     dest = fresh_path(args.dest, root)
     source = root / f"{number:016d}" / "cutie.db"
+    check_space(dest.parent, source.stat().st_size, 1, args.reserve_mib)
     env = dict(os.environ, CUTIE_DATA=str(dest))
     env.pop("CUTIE_ACCESS_KEY", None)
     env.pop("CUTIE_SECRET_KEY", None)
@@ -231,11 +257,19 @@ def verify(args, key, stream):
     root = archive_root(args.root)
     with private_file(root / ".lock") as lock:
         chain = check_chain(root, key, stream, scrub=True)
-        count, latest, generations = chain
+        count, latest, generations, total = chain
         require(count > 0 and count == args.generation and latest == digest(args.sha256),
                 "archive differs from external checkpoint")
         report = dict(verified_generations=count, snapshot_sha256=latest.hex())
-        if args.mode in ("restore", "restore-point"):
+        if args.mode == "plan":
+            dest = fresh_path(args.dest, root)
+            free = available_bytes(dest.parent)
+            reserve = args.reserve_mib or 0
+            size = (root / f"{count:016d}" / "cutie.db").stat().st_size
+            report.update(available_bytes=free, reserve_bytes=reserve * BLOCK,
+                          restore=estimate(free, size, 1, reserve),
+                          rotate_transport=estimate(free, total, count, reserve))
+        elif args.mode in ("restore", "restore-point"):
             # Keep the shared archive lock through publication. Receivers use
             # the same lock exclusively when installing a new generation.
             number, selected = count, latest
@@ -265,9 +299,10 @@ def receive(args, key, stream):
     generation, size, previous, expected, magic = parse(record, key, stream)
     require(4096 <= size <= args.max_bytes, "snapshot size outside local limit")
     with private_file(root / ".lock", append=True, create=True):
-        count, parent, seen = check_chain(root, key, stream)
+        count, parent, seen, _ = check_chain(root, key, stream)
         require(generation == count + 1 and previous == parent, "out of sequence or wrong parent")
         require(expected not in seen, "repeated snapshot")
+        check_space(root, size, 1, args.reserve_mib)
         final = root / f"{generation:016d}"
         with tempfile.TemporaryDirectory(prefix=".incoming-", dir=root) as staging:
             folder = Path(staging)
@@ -324,15 +359,21 @@ def main():
     rotation = modes.add_parser("rotate-transport", help="copy the entire verified chain with a new transfer MAC key")
     rotation.add_argument("--new-key-file", type=Path, required=True)
     rotation.add_argument("--dest", type=Path, required=True)
-    for command in (modes.add_parser("verify"), restore, point, rotation):
+    plan = modes.add_parser("plan", help="verify the archive and estimate restore and rotation space without writing")
+    plan.add_argument("--dest", type=Path, required=True)
+    for command in (receiver, restore, point, rotation, plan):
+        command.add_argument("--reserve-mib", type=int, help="check destination bytes plus this much free space")
+    for command in (modes.add_parser("verify"), restore, point, rotation, plan):
         command.add_argument("--root", type=Path, required=True)
         command.add_argument("--generation", type=int, required=True)
         command.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if getattr(args, "reserve_mib", None) is not None:
+        require(0 <= args.reserve_mib < 2**44, "invalid destination reserve")
     key = transfer_key(args.key_file)
     require(args.stream, "invalid stream")
     stream = hashlib.sha256(args.stream.encode()).digest()
-    {"send": send, "receive": receive, "verify": verify, "restore": verify, "restore-point": verify, "rotate-transport": verify}[args.mode](args, key, stream)
+    {"send": send, "receive": receive, "verify": verify, "plan": verify, "restore": verify, "restore-point": verify, "rotate-transport": verify}[args.mode](args, key, stream)
 
 
 if __name__ == "__main__":

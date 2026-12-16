@@ -70,11 +70,14 @@ def transfer(root, standby, file, second, digest, following):
     def send(path, n, checksum, *extras):
         return subprocess.check_output([*tool, "send", path, "--generation", str(n),
                                         "--sha256", checksum, *extras], timeout=30)
-    def receive(packet, *, fail=False, config=standby, stream="site-one", limit=128*1024**2):
+    high = str(2**44-1)
+    def receive(packet, *, reserve=None, fail=False, config=standby, stream="site-one", limit=128*1024**2):
         process = subprocess.run([*tool[:-1], stream, "receive", "--root", archive, "--binary", binary,
-                                  "--max-bytes", str(limit)], input=packet, capture_output=True,
+                                  "--max-bytes", str(limit), *([] if reserve is None else ["--reserve-mib", reserve])], input=packet, capture_output=True,
                                  env=dict(os.environ, CUTIE_SECURITY_FILE=str(config)), timeout=90)
         assert (process.returncode == 0) != fail, (process.stdout, process.stderr)
+        if reserve == high:
+            assert not process.stdout and b"insufficient destination space" in process.stderr
         if not fail:
             return json.loads(process.stdout)
     a = send(file, 1, digest)
@@ -86,6 +89,8 @@ def transfer(root, standby, file, second, digest, following):
         receive(packet, fail=True)
     receive(a, fail=True, stream="another")
     receive(a, fail=True, limit=1024)
+    receive(a, fail=True, reserve=high)
+    receive(a, fail=True, reserve="-1")
     receive(a, fail=True, config=profile(root / "unrelated"))
     assert not list(archive.glob("[0-9]*")) and not list(archive.glob(".incoming-*"))
     assert receive(a)["snapshot_sha256"] == digest
@@ -109,20 +114,26 @@ def transfer(root, standby, file, second, digest, following):
         receive(b, fail=True)
         db.seek(0)
         db.write(byte)
-    assert receive(b)["generation"] == 2
+    receive(b, fail=True, reserve=high)
+    assert set(os.listdir(archive)) == {".lock", "0000000000000001"}
+    assert receive(b, reserve="1")["generation"] == 2
     assert hashlib.sha256((archive / "0000000000000002" / "cutie.db").read_bytes()).hexdigest() == following
     assert not list(archive.glob(".incoming-*"))
     verify = [*tool, "verify", "--root", archive, "--generation", "2", "--sha256", following]
     assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
 
-    def restore(dest, *, number=2, expected=following, config=standby, fail=True, command=tool, vault=archive, point=None):
+    def restore(dest, *, reserve=None, number=2, expected=following, config=standby, fail=True, command=tool, vault=archive, point=None):
         cmd = [*command, "restore", "--root", vault, "--generation", str(number), "--sha256", expected,
                "--dest", dest, "--binary", binary]
+        if reserve is not None:
+            cmd.extend(["--reserve-mib",reserve])
         if point is not None:
             cmd[len(command)] = "restore-point"
             cmd.extend(["--point-generation", str(point[0]), "--point-sha256", point[1]])
         settings = dict(os.environ, CUTIE_SECURITY_FILE=str(config))
         result = subprocess.run(cmd, env=settings, capture_output=True, timeout=60)
+        if reserve == high:
+            assert b"insufficient destination space" in result.stderr
         if fail:
             assert result.returncode and not result.stdout, result.stdout
         else:
@@ -133,6 +144,9 @@ def transfer(root, standby, file, second, digest, following):
             assert json.loads(result.stdout) == receipt
 
     historical = root / "historical"
+    restore(historical, reserve=high)
+    restore(historical, point=(1, digest), reserve=high)
+    assert not historical.exists()
     for bad in [(1, following), (0, digest), (2, following), (3, digest), (1, "invalid")]:
         restore(historical, point=bad)
         assert not historical.exists()
@@ -194,6 +208,21 @@ def transfer(root, standby, file, second, digest, following):
         result = subprocess.run(cmd, capture_output=True, timeout=30)
         assert result.returncode and not result.stdout
 
+    plan = [*tool, "plan", "--root", archive, *pin, "--dest", rotated]
+    for reserve, sufficient in (("1", True), (high, False)):
+        estimate = json.loads(subprocess.check_output([*plan, "--reserve-mib", reserve], timeout=30))
+        assert estimate["verified_generations"] == 2 and estimate["snapshot_sha256"] == following
+        assert estimate["restore"]["payload_bytes"] == second.stat().st_size
+        assert estimate["rotate_transport"]["payload_bytes"] == second.stat().st_size + file.stat().st_size
+        assert estimate["reserve_bytes"] == int(reserve)*1024**2
+        for task in ("restore", "rotate_transport"):
+            usage = estimate[task]
+            assert usage["sufficient"] == sufficient
+            assert usage["shortfall_bytes"] == max(0,usage["estimated_required_bytes"]-estimate["available_bytes"])
+    assert not rotated.exists()
+    rejected([*plan, "--sha256", "0"*64])
+    rejected([*plan, "--reserve-mib", str(2**44)])
+    rejected([*rotate, replacement, "--reserve-mib", high])
     rejected([*rotate, key])
     assert not rotated.exists()
     # Fail the writing subprocess only. Never fill a shared filesystem.
@@ -204,7 +233,7 @@ def transfer(root, standby, file, second, digest, following):
     assert (interrupted / ".rotating").exists()
     rejected([*new_tool, "verify", "--root", interrupted, *pin])
     assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
-    report = json.loads(subprocess.check_output([*rotate, replacement], timeout=60))
+    report = json.loads(subprocess.check_output([*rotate, replacement, "--reserve-mib", "1"], timeout=60))
     assert report == dict(verified_generations=2, rotated_generations=2, snapshot_sha256=following)
     rejected([*rotate, replacement])
     rejected([*tool, "verify", "--root", rotated, *pin])
@@ -218,7 +247,7 @@ def transfer(root, standby, file, second, digest, following):
     restore(recovered, command=new_tool, vault=rotated)
     assert not recovered.exists()
     marker.unlink()
-    restore(historical, command=new_tool, vault=rotated, point=(1, digest), fail=False)
+    restore(historical, command=new_tool, vault=rotated, point=(1, digest), fail=False, reserve="1")
     restore(historical, command=new_tool, vault=rotated, point=(1, digest))
     assert hashlib.sha256((historical / "cutie.db").read_bytes()).hexdigest() == digest
     print("Pinned historical restore after key rotation, wrong point, missing tip and later sidecar checks passed")
@@ -227,6 +256,7 @@ def transfer(root, standby, file, second, digest, following):
     assert json.loads(subprocess.check_output(verify, timeout=30))["snapshot_sha256"] == following
     print("Transfer key rotation, interrupted copy, separate generations and old key rejection passed")
     assert hashlib.sha256((recovered / "cutie.db").read_bytes()).hexdigest() == following
+    print("Archive planning, low-space receive, pinned restore and rotation refusal and retry passed")
     print("Locked latest restore rejected stale tips, sidecars, corruption, wrong key and overwrite")
     print("Two signed generations, replay, framing, chain, digest, rollback and key checks passed")
     return first / "cutie.db", archive / "0000000000000002" / "cutie.db"
