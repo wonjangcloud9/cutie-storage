@@ -93,3 +93,20 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 ```
 
 금지된 작업은 [역할별 기준](tests/scope_denials.py)과 [확인 결과](docs/security.md#버킷이-지정된-사용자의-역할-검사)를 대조하세요. 허용 기능을 변경할 때는 해당 리소스의 소유권, 버전과 정책 조건에 따른 성공 및 거부 사례도 개별 시험에 추가하세요.
+
+### 임시 자격 증명 확장 검사
+
+`CUTIE_SESSION_MATRIX=1`은 기존 장기 키 검사 후 임시 키로 같은 권한 검사를 반복합니다. 네 SDK 모두 발급 지문과 실제 요청의 키 지문을 대조합니다. 아래 명령은 하이브리드 TLS가 가능한 도구 체인에서 실행합니다.
+
+```sh
+(
+  set -e
+  export CUTIE_SESSION_MATRIX=1 CUTIE_ROLE_MATRIX=1 CUTIE_REQUIRE_HYBRID_PYTHON=1
+  ./tools/check.sh
+  .venv/bin/python tests/go_hybrid.py
+  .venv/bin/python tests/java_hybrid.py
+  .venv/bin/python tests/session_limits.py
+)
+```
+
+마지막 명령은 임시 서버에 4,096개 세션을 생성합니다. 백업·분석 프로그램은 [도입 시험](docs/adoption.md#백업과-분석-클라이언트의-임시-키)에서 별도로 실행합니다. 확장 검사는 기본 CI에 포함되지 않습니다.

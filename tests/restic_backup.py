@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from queue_replay import replay, subscribe
+import workload_sessions
 from local_store import test_certificate
 from recovery import server
 
@@ -23,15 +24,14 @@ with tempfile.TemporaryDirectory() as folder:
     test_certificate(root / "cert", root / "private")
     (root / "key").write_bytes(os.urandom(32))
     secret = secrets.token_hex(32)
-    (root / "backup").write_text(secret)
+    (root / "agent").write_text(secret)
     hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
     (root / "profile.json").write_text(json.dumps(dict(certificate=str(root / "cert"),
         private_key=str(root / "private"), db_key_file=str(root / "key"),
-        hybrid_only=hybrid, protected_buckets=[], users=[
-            dict(name="agent", access_key="agent", role="backup", buckets=["archive"],
-                 secret_file=str(root / "backup"))])))
-    env = dict(PATH=os.environ["PATH"], HOME=str(root), AWS_ACCESS_KEY_ID="agent",
-               AWS_SECRET_ACCESS_KEY=secret, AWS_DEFAULT_REGION="us-east-1",
+        hybrid_only=hybrid or workload_sessions.enabled, protected_buckets=[], users=[
+            dict(name="agent", access_key="agent", role="backup", session_tokens=workload_sessions.enabled, buckets=["archive"],
+                 secret_file=str(root / "agent"))])))
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), AWS_DEFAULT_REGION="us-east-1",
                AWS_EC2_METADATA_DISABLED="true", RESTIC_PASSWORD=secrets.token_hex(32))
     source = root / "source"
     source.mkdir()
@@ -48,6 +48,7 @@ with tempfile.TemporaryDirectory() as folder:
                                        cwd=source, env=env, timeout=100, text=True)
 
     with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
+        workload_sessions.configure(root, s3, env, "AWS_")
         s3.create_bucket(Bucket="archive")
         subscribe(s3, "archive")
         restic("init")
@@ -67,6 +68,7 @@ with tempfile.TemporaryDirectory() as folder:
     shutil.rmtree(source)
     source.mkdir()
     with (root / "audit").open("ab") as log, server(root / "restored", security=root, error_log=log) as (s3, _):
+        workload_sessions.configure(root, s3, env, "AWS_")
         restic("check", "--read-data")
         for tag, expected in [("initial", first), ("changed", second)]:
             restic("restore", "latest", "--tag", tag, "--target", root / tag)
@@ -81,4 +83,5 @@ with tempfile.TemporaryDirectory() as folder:
         assert digest(root / "pruned") == second
         notices = replay(s3, "archive")
         assert notices["ObjectRemoved:Delete"] > 0
+    workload_sessions.verify(root, "agent")
     print("restic full and incremental snapshots, encrypted restart, complete check and both restores and prune passed")

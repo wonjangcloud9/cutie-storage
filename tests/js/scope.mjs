@@ -2,12 +2,12 @@
 import { readFileSync } from "node:fs";
 import { S3 } from "@aws-sdk/client-s3";
 
-const { manager, admin, cases } = JSON.parse(readFileSync(0, "utf8"));
-const client = (accessKeyId, secretAccessKey) => new S3({
+const { access, manager, token, admin, cases } = JSON.parse(readFileSync(0, "utf8"));
+const client = (accessKeyId, secretAccessKey, sessionToken) => new S3({
   endpoint: process.argv[2], region: "us-east-1", forcePathStyle: true, maxAttempts: 1,
-  credentials: { accessKeyId, secretAccessKey }
+  credentials: { accessKeyId, secretAccessKey, sessionToken }
 });
-const scoped = client("manager", manager);
+const scoped = client(access, manager, token || undefined);
 const owner = client("test", admin);
 try {
   for (const { name, params, status } of cases) {

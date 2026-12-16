@@ -9,17 +9,21 @@ import pyarrow as pa
 from pyiceberg.catalog.sql import SqlCatalog
 
 from queue_replay import replay, subscribe
+import workload_sessions
 from analytics_store import audit, fixture, running
 
 
 def catalog(root, url, role, filename):
+    access, key, token = workload_sessions.credentials(root, url, role)
     options = {
         "s3.endpoint": url,
         "s3.region": "us-east-1",
-        "s3.access-key-id": role,
-        "s3.secret-access-key": (root / role).read_text(),
+        "s3.access-key-id": access,
+        "s3.secret-access-key": key,
         "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
     }
+    if token:
+        options["s3.session-token"] = token
     return SqlCatalog("lake", uri="sqlite:///" + str(root / filename),
                       warehouse="s3://reports/warehouse", **options)
 
@@ -119,6 +123,7 @@ def check(concurrent):
             client.close()
             notices = replay(s3, "reports")
             assert notices["ObjectRemoved:Delete"] > 0
+        workload_sessions.verify(root, "reader", "object_manager")
         events = audit(root)
         assert events and all(e["tls_group"] == "X25519MLKEM768" and e["status"] != 403 for e in events)
         deletes = [e for e in events if e["request"]["operation"] == "DeleteObjects"]

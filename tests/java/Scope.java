@@ -3,6 +3,7 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.HashMap;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.SdkField;
 import software.amazon.awssdk.core.SdkPojo;
@@ -69,15 +70,18 @@ class Scope {
         }
     }
 
-    static S3Client client(String endpoint, String id, String secret) {
+    static S3Client client(String endpoint, String id, String secret, String token) {
+        var credentials = token.isEmpty() ? AwsBasicCredentials.create(id, secret)
+                : AwsSessionCredentials.create(id, secret, token);
         return S3Client.builder().endpointOverride(URI.create(endpoint)).forcePathStyle(true).region(Region.US_EAST_1)
-                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(id, secret))).build();
+                .credentialsProvider(StaticCredentialsProvider.create(credentials)).build();
     }
 
     public static void main(String[] args) throws Exception {
         var input = JsonNodeParser.create().parse(System.in);
-        try (var manager = client(args[0], "manager", input.field("manager").orElseThrow().asString());
-             var admin = client(args[0], "test", input.field("admin").orElseThrow().asString())) {
+        try (var manager = client(args[0], input.field("access").orElseThrow().asString(),
+                input.field("manager").orElseThrow().asString(), input.field("token").orElseThrow().asString());
+             var admin = client(args[0], "test", input.field("admin").orElseThrow().asString(), "")) {
             for (var test : input.field("cases").orElseThrow().asArray()) {
                 probe("403".equals(test.field("status").orElseThrow().asNumber()) ? manager : admin, test);
             }

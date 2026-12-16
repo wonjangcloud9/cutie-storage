@@ -21,8 +21,8 @@ import (
 // A client-side serialization failure must not count as an HTTP denial.
 func checkScope(ctx context.Context, transport http.RoundTripper, input string) {
 	var suite struct {
-		Admin, Manager string
-		Cases          []struct {
+		Admin, Access, Manager, Token string
+		Cases                         []struct {
 			Name   string
 			Params map[string]any
 			Status int
@@ -31,17 +31,17 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 	if err := json.Unmarshal([]byte(input), &suite); err != nil {
 		panic(err)
 	}
-	makeClient := func(id, password string) *s3.Client {
+	makeClient := func(id, password, token string) *s3.Client {
 		return s3.NewFromConfig(aws.Config{Region: "us-east-1", HTTPClient: &http.Client{Transport: transport},
 			Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
-				return aws.Credentials{AccessKeyID: id, SecretAccessKey: password}, nil
+				return aws.Credentials{AccessKeyID: id, SecretAccessKey: password, SessionToken: token}, nil
 			})}, func(o *s3.Options) {
 			o.UsePathStyle = true
 			o.BaseEndpoint = aws.String(os.Args[1])
 			o.RetryMaxAttempts = 1
 		})
 	}
-	owner, scoped := makeClient("test", suite.Admin), makeClient("manager", suite.Manager)
+	owner, scoped := makeClient("test", suite.Admin, ""), makeClient(suite.Access, suite.Manager, suite.Token)
 	for _, test := range suite.Cases {
 		sdk := owner
 		if test.Status == 403 {

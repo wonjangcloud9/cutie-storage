@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+import workload_sessions
 from local_store import test_certificate
 from recovery import secret, server
 
@@ -42,9 +43,14 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     test_certificate(root / "cert", root / "private")
     (root / "key").write_bytes(os.urandom(32))
+    users = []
+    if workload_sessions.enabled:
+        (root / "agent").write_text(os.urandom(32).hex())
+        users.append(dict(name="agent", access_key="agent", secret_file=str(root / "agent"),
+                          role="backup", buckets=["archive"], session_tokens=True))
     (root / "profile.json").write_text(json.dumps(dict(
         certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"),
-        hybrid_only=True, users=[], protected_buckets=[])))
+        hybrid_only=True, users=users, protected_buckets=[])))
     src = root / "source"
     src.mkdir()
     (src / "note 한글+.txt").touch()
@@ -59,8 +65,13 @@ with tempfile.TemporaryDirectory() as folder:
     with (root / "audit").open("wb") as log:
         os.environ["CUTIE_PUT_MIB"] = "200"
         with server(root / "db", security=root, error_log=log) as (client, _):
+            if workload_sessions.enabled:
+                workload_sessions.configure(root, client, env, "RCLONE_CONFIG_CUTIE_")
             env["RCLONE_CONFIG_CUTIE_ENDPOINT"] = client.meta.endpoint_url
-            run("mkdir", remote)
+            if workload_sessions.enabled:
+                client.create_bucket(Bucket="archive")
+            else:
+                run("mkdir", remote)
             run("copy", src, remote)
             run("check", src, remote, "--download")
             run("copyto", remote + "/parts.bin", remote + "/copy.bin")
@@ -73,10 +84,14 @@ with tempfile.TemporaryDirectory() as folder:
             run("sync", src, remote)
         del os.environ["CUTIE_PUT_MIB"]
         with server(root / "db", security=root, error_log=log) as (client, _):
+            if workload_sessions.enabled:
+                workload_sessions.configure(root, client, env, "RCLONE_CONFIG_CUTIE_")
             env["RCLONE_CONFIG_CUTIE_ENDPOINT"] = client.meta.endpoint_url
             run("copy", remote, root / "restore")
             assert {p.name: digest(p) for p in (root / "restore").iterdir()} == expected
-            run("purge", remote)
+            # A scoped backup identity may delete objects but cannot remove its bucket.
+            run("delete" if workload_sessions.enabled else "purge", remote)
+    workload_sessions.verify(root, "agent")
     rows = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
     assert rows and all(row["tls_group"] == "X25519MLKEM768" for row in rows)
     ok = [row["request"]["operation"] for row in rows if row["status"] == 200]

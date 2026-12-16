@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import tempfile
 
+import workload_sessions
 from local_store import test_certificate
 from recovery import server
 
@@ -19,7 +20,7 @@ def fixture(role):
         users = []
         for name in ("reader", role):
             (root / name).write_text(secrets.token_hex(32))
-            users.append(dict(name=name, role=name, access_key=name,
+            users.append(dict(name=name, role=name, access_key=name, session_tokens=workload_sessions.enabled,
                               secret_file=str(root / name), buckets=["reports"]))
         (root / "profile.json").write_text(json.dumps(dict(
             certificate=str(root / "cert"), private_key=str(root / "private"),

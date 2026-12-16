@@ -215,7 +215,7 @@ url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
 | 2026-12-17 검증 | 확인한 동작 | 남은 범위 |
 | --- | --- | --- |
 | boto3 1.45.0 | 발급과 신원 조회, 업로드, 다운로드, 서명 URL, 복사 원본 제한, 타인 파트 격리, 키 교체 중 완료, 만료·재시작·상한, credential_process | 장시간 자동 갱신과 외부 프록시 |
-| JavaScript 3.1190.0, Go STS 1.57.1, Java 2.61.1 | 각 SDK로 발급과 신원 조회 후 쓰기, 읽기, 서명 URL의 본문, 미할당 버킷 403, 하이브리드 TLS 및 감사 지문 연결 | 각 SDK의 교체·상한과 전 역할 조합 |
+| JavaScript 3.1190.0, Go STS 1.57.1, Java 2.61.1 | 각 SDK로 발급과 신원 조회 후 쓰기, 읽기, 서명 URL의 본문, 미할당 버킷 403, 하이브리드 TLS 및 감사 지문 연결 | 각 SDK의 교체·상한과 모든 허용 정책 조합 |
 | AWS CLI 2.44.1 | macOS에서 별도 프로필의 credential_process로 HEAD, 네트워크를 격리한 Linux ARM64에서 CLI 자체로 발급·신원 확인·본문 검증·삭제 거부와 감사 대조 | 고객 운영 계정과 실제 배포 환경 |
 
 [Python 회귀](../tests/session_tokens.py)는 `CUTIE_SESSION_CLI=1`로 CLI 검사를 추가한다. [다른 SDK의 감사 확인](../tests/session_sdk.py)은 JS, Go, Java 검증 과정에서 실행한다. 독립 Linux 인수 시험은 미리 반입한 이미지로 다음과 같이 실행한다.
@@ -223,3 +223,17 @@ url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
 ```sh
 .venv/bin/python tests/offline_cli.py "$NEW_IMAGE" public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --session
 ```
+
+## 백업과 분석 클라이언트의 임시 키
+
+상단의 각 설치 절차에서 준비한 실행 파일과 라이브러리를 사용한다. 기존 시험 명령 앞에 `CUTIE_WORKLOAD_SESSIONS=1`을 추가하면 [테스트 도우미](../tests/workload_sessions.py)가 로컬 STS에서 발급하고 새 서버 연결 시 다시 발급한다. 서버 재시작 후 만료된 키를 클라이언트가 자동으로 갱신하는 기능은 검증하지 않았다.
+
+| 2026-12-17 macOS ARM64 | 세션 | 클라이언트 요청 | 복구 후 대조 |
+| --- | ---: | ---: | --- |
+| restic 0.20.0 | 2 | 188 | 전체 및 증분 백업, 두 스냅샷 복원, 정리 후 전체 읽기와 재복원 |
+| rclone 1.76.1 | 2 | 31 | 40 MiB 전송, 서버 복사, 재기동 후 SHA256 대조와 객체 삭제 |
+| rclone 1.76.1 | 2 | 74 | 201 MiB 멀티파트, 서버 복사, 재기동 후 SHA256 대조와 객체 삭제 |
+| DuckDB 2.0.1 | 2 | 74 | 두 파티션 멀티파트 쓰기와 100만 행 범위 조회 및 값 검증 |
+| PyIceberg 0.12.0 | 4 | 89 | 두 프로세스 동시 커밋과 재시도, 세 시점 복구 및 최종 10,579행 대조 |
+
+요청 수는 이 실행에서 발급 요청과 관리자 준비 작업을 제외한 역할별 감사 건수다. 재시도와 클라이언트 버전에 따라 달라질 수 있다. 각 발급 지문으로 성공 요청이 있었고 모든 해당 역할의 S3 요청이 발급 지문과 일치했다. rclone 임시 키 시험에서는 관리자가 버킷을 준비하며 backup 역할로 객체를 정리한다. 버킷 자체의 생성·삭제는 기존 관리자 시험에서 확인한다. 클라이언트의 인증 설정과 만료 전 재발급은 배포자가 관리한다.

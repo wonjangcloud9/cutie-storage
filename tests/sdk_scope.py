@@ -17,7 +17,7 @@ def verify_scope(language, successes, command):
     assert names and len(set(names)) == len(names)
     assert set(names) <= successes, (language, "missing successes", sorted(set(names) - successes))
 
-    def run(endpoint, cert, password, cases):
+    def run(endpoint, cert, access, password, token, cases):
         requests = []
         for name, limited, missing, expected in cases:
             for params, status, code in ((limited, 403, "AccessDenied"), (missing, *expected)):
@@ -26,7 +26,7 @@ def verify_scope(language, successes, command):
                     params["CopySource"] = "allowed/source"
                 requests.append(dict(name=name, params=params, status=status, code=code))
         args, env = command(endpoint, cert)
-        payload = dict(manager=password, admin=secret, cases=requests)
+        payload = dict(access=access, manager=password, token=token, admin=secret, cases=requests)
         result = subprocess.run(args, env=env, text=True, stdout=subprocess.PIPE, check=True, timeout=100,
                                 input=json.dumps(payload, default=lambda data: data.decode("ascii")))
         lines = result.stdout.splitlines()
