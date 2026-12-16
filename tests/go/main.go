@@ -281,6 +281,10 @@ func main() {
 	secret := string(must(io.ReadAll(os.Stdin)))
 	virtual := len(os.Args) == 4 && os.Args[3] == "virtual"
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+	if len(os.Args) == 4 && os.Args[3] == "scope" {
+		checkScope(ctx, transport, secret)
+		return
+	}
 	var resolved atomic.Bool
 	if virtual {
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {

@@ -1,0 +1,86 @@
+import java.lang.reflect.InvocationTargetException;
+import java.net.URI;
+import java.time.Instant;
+import java.util.HashMap;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.SdkField;
+import software.amazon.awssdk.core.SdkPojo;
+import software.amazon.awssdk.core.protocol.MarshallingType;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.core.traits.ListTrait;
+import software.amazon.awssdk.protocols.jsoncore.JsonNode;
+import software.amazon.awssdk.protocols.jsoncore.JsonNodeParser;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.utils.builder.SdkBuilder;
+
+class Scope {
+    // Populate generated builders from the shared botocore fixture. Fail on unknown fields.
+    static Object build(SdkPojo builder, JsonNode node) {
+        var remaining = new HashMap<>(node.asObject());
+        remaining.remove("Body");
+        remaining.remove("AnnotationPayload");
+        for (var field : builder.sdkFields()) {
+            var key = switch (field.memberName()) {
+                case "DestinationBucket" -> "Bucket";
+                case "DestinationKey" -> "Key";
+                default -> field.memberName();
+            };
+            var value = remaining.remove(key);
+            if (value != null) field.set(builder, convert(field, value));
+        }
+        if (!remaining.isEmpty()) throw new AssertionError(builder.getClass().getSimpleName()+remaining.keySet());
+        return ((SdkBuilder<?, ?>) builder).build();
+    }
+
+    static Object convert(SdkField<?> field, JsonNode node) {
+        var type = field.marshallingType();
+        if (type == MarshallingType.SDK_POJO) return build(field.constructor().get(), node);
+        if (type == MarshallingType.LIST) {
+            var member = field.getRequiredTrait(ListTrait.class).memberFieldInfo();
+            return node.asArray().stream().map(item -> convert(member, item)).toList();
+        }
+        if (type == MarshallingType.BOOLEAN) return node.asBoolean();
+        if (type == MarshallingType.INTEGER) return Integer.valueOf(node.asNumber());
+        if (type == MarshallingType.INSTANT) return Instant.parse(node.asString());
+        return node.asString();
+    }
+
+    static void probe(S3Client client, JsonNode test) throws Exception {
+        var name = test.field("name").orElseThrow().asString();
+        var method = Character.toLowerCase(name.charAt(0)) + name.substring(1);
+        var params = test.field("params").orElseThrow();
+        var model = Class.forName("software.amazon.awssdk.services.s3.model." + name + "Request");
+        var request = build((SdkPojo) model.getMethod("builder").invoke(null), params);
+        var body = params.field("Body").or(() -> params.field("AnnotationPayload"));
+        try {
+            if (body.isPresent()) {
+                S3Client.class.getMethod(method, model, RequestBody.class)
+                        .invoke(client, request, RequestBody.fromString(body.get().asString()));
+            } else {
+                S3Client.class.getMethod(method, model).invoke(client, request);
+            }
+            throw new AssertionError("unexpected success for " + name);
+        } catch (InvocationTargetException e) {
+            if (!(e.getCause() instanceof S3Exception error)) throw e;
+            System.out.println(name + " " + error.statusCode() + " " + error.awsErrorDetails().errorCode());
+        }
+    }
+
+    static S3Client client(String endpoint, String id, String secret) {
+        return S3Client.builder().endpointOverride(URI.create(endpoint)).forcePathStyle(true).region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(id, secret))).build();
+    }
+
+    public static void main(String[] args) throws Exception {
+        var input = JsonNodeParser.create().parse(System.in);
+        try (var manager = client(args[0], "manager", input.field("manager").orElseThrow().asString());
+             var admin = client(args[0], "test", input.field("admin").orElseThrow().asString())) {
+            for (var test : input.field("cases").orElseThrow().asArray()) {
+                probe("403".equals(test.field("status").orElseThrow().asNumber()) ? manager : admin, test);
+            }
+        }
+    }
+}

@@ -66,17 +66,20 @@ java_covered = [name for name in model.operation_names if name[0].lower()+name[1
 go = "\n".join(p.read_text() for p in Path("tests/go").glob("*.go"))
 go_calls = set(re.findall(r"\bclient\.([A-Z][a-zA-Z0-9]+)\(", go))
 go_covered = [name for name in model.operation_names if name in go_calls]
+if sys.argv[1:2] == ["--operations"]:
+    print(json.dumps({"JavaScript": js_covered, "Java": java_covered, "Go": go_covered}[sys.argv[2]]))
+    sys.exit(0)
 expected = json.loads(baseline.read_text())
 print("# S3 작업별 검증 목록\n")
 print(f"botocore {botocore.__version__}의 S3 작업 {len(model.operation_names)}개 중 "
       f"Python에서 {len(covered)}개, JavaScript에서 {len(js_covered)}개, Java에서 {len(java_covered)}개, Go에서 {len(go_covered)}개를 직접 호출합니다.\n")
-print("CI는 Python 직접 호출마다 오류 항목 없는 2xx, 허용 범위 밖의 유효한 키로 403과 감사 기록, 관리자 요청의 별도 오류를 확인합니다. "
+print("CI는 네 SDK에서 표시한 각 작업의 성공 응답(2xx, 일괄 삭제의 부분 실패 제외), 허용 범위 밖의 유효한 키로 403과 감사 기록, 관리자 요청의 별도 오류를 확인합니다. "
       "기본 오류는 버킷·업로드 부재(404), CreateBucket 중복(409), ListBuckets 토큰 오류(400)입니다. "
-      "이전 수명주기와 알림 API 세 개는 서버에서 신형 작업과 같은 경로를 사용합니다. "
+      "이전 수명주기와 알림 API 네 개는 서버에서 신형 작업과 같은 경로를 사용합니다. "
       "비활성 설정 조회도 포함하므로 성공 응답만으로 기능 완성을 판단할 수 없습니다.\n")
 print(f"추가 4xx 열은 [개별 시험](../tests/sdk_errors.json)에서 별도로 관측한 403 이외의 상태를 {len(expected)}개 작업에 대해 고정합니다. "
-      "기본 오류와 같은 상태가 나올 수 있습니다. 다른 SDK 열은 직접 호출만 집계합니다. 빈칸은 해당 시험에서 미검증입니다.\n")
-print("갱신 명령은 `python3 tools/s3_inventory.py > docs/s3.md`입니다. [기여 방법](../CONTRIBUTING.md)과 [권한·오류 시험](../tests/scope_denials.py)을 참고하세요.\n")
+      "기본 오류와 같은 상태가 나올 수 있습니다. 추가 4xx는 Python 시험 결과입니다. 빈칸은 해당 시험에서 미검증입니다.\n")
+print("갱신 명령은 `python3 tools/s3_inventory.py > docs/s3.md`입니다. [기여 방법](../CONTRIBUTING.md)과 [공통 권한·오류 시험](../tests/scope_denials.py) 및 [SDK별 검증](../tests/sdk_scope.py)을 참고하세요.\n")
 print("| 작업 | Python | 추가 4xx | JavaScript | Java | Go |\n| --- | --- | --- | --- | --- | --- |")
 for name in sorted(model.operation_names):
     marks = ["✓" if name in group else "" for group in (covered, js_covered, java_covered, go_covered)]

@@ -1,4 +1,4 @@
-"""Check every directly covered boto3 operation against a valid but out-of-scope key."""
+"""Exercise each covered SDK operation with two real signing identities on an isolated endpoint."""
 from collections import Counter
 import hashlib
 import json
@@ -17,7 +17,7 @@ from local_store import test_certificate
 from recovery import server
 
 
-def check(names):
+def check(names, runner=None):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         test_certificate(root / "cert", root / "private")
@@ -69,19 +69,11 @@ def check(names):
                 PutObjectLockConfiguration=dict(ObjectLockConfiguration={"ObjectLockEnabled":"Enabled"}),
                 PutObjectRetention=dict(Retention=dict(Mode="GOVERNANCE", RetainUntilDate="2100-01-01T00:00:00Z")))
             negative = {}
+            cases = []
             for name in names:
                 model = client.meta.service_model.operation_model(name)
                 params = {field:values[field] for field in model.input_shape.required_members}
                 params.update(options.get(name, {}))
-                try:
-                    getattr(client, xform_name(name))(**params)
-                except ClientError as exc:
-                    status = exc.response["ResponseMetadata"]["HTTPStatusCode"]
-                    code = exc.response["Error"]["Code"]
-                    assert status == 403 and code in ({"403","AccessDenied"} if name.startswith("Head")
-                                                       else {"AccessDenied"}), (name, status, code)
-                else:
-                    raise AssertionError(f"out-of-scope access allowed for {name}")
                 missing = dict(params, Bucket="unassigned")
                 if name == "CreateBucket":
                     missing = bucket
@@ -97,28 +89,47 @@ def check(names):
                     expected = (404, "NoSuchBucket")
                     if name == "PutBucketPolicy":
                         missing["Policy"] = missing["Policy"].replace("restricted", "unassigned")
-                try:
-                    getattr(admin, xform_name(name))(**missing)
-                except ClientError as exc:
-                    status = exc.response["ResponseMetadata"]["HTTPStatusCode"]
-                    code = exc.response["Error"]["Code"]
-                    assert (status, code) == expected, (name, status, code)
+                cases.append((name, params, missing, expected))
+            if runner:
+                negative = runner(admin.meta.endpoint_url, root / "cert", password, cases)
+            else:
+                for name, params, missing, expected in cases:
+                    for sdk, request, error in ((client, params, (403, "AccessDenied")), (admin, missing, expected)):
+                        try:
+                            getattr(sdk, xform_name(name))(**request)
+                        except ClientError as exc:
+                            status = exc.response["ResponseMetadata"]["HTTPStatusCode"]
+                            code = exc.response["Error"]["Code"]
+                            if name.startswith("Head") and status == 403 and code == "403":
+                                code = "AccessDenied"
+                            assert (status, code) == error, (name, status, code)
+                        else:
+                            raise AssertionError(f"expected {error} for {name}")
                     negative[name] = str(status)
-                else:
-                    raise AssertionError(f"expected {expected} for {name}")
             assert admin.get_object(**obj)["Body"].read() == b"original"
             assert admin.get_object_annotation(**obj, AnnotationName="review")["AnnotationPayload"].read() == b"kept"
             assert len(admin.list_object_versions(**bucket)["Versions"]) == 1
             assert admin.list_parts(**session)["Parts"][0]["ETag"] == part["ETag"]
             assert {item["Name"] for item in admin.list_buckets()["Buckets"]} == {"allowed", "restricted"}
         records = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
-        manager = hashlib.sha256(b"manager").hexdigest()
-        denied = Counter(e["request"]["operation"] for e in records if e.get("status") == 403
-                         and (e.get("request") or {}).get("access_key_sha256") == manager)
         aliases = {"GetBucketLifecycle", "GetBucketNotification", "PutBucketNotification", "PutBucketLifecycle"}
-        expected = Counter(name+"Configuration" if name in aliases else name for name in names)
-        assert denied == expected, (expected-denied, denied-expected)
-        assert set(negative) == set(names)
+
+        def canonical(name):
+            return name + "Configuration" if name in aliases else name
+
+        def failures(access_key):
+            digest = hashlib.sha256(access_key).hexdigest()
+            return Counter((e["request"]["operation"], e["status"]) for e in records
+                           if e["status"] >= 400 and (e.get("request") or {}).get("access_key_sha256") == digest)
+
+        denied = Counter((canonical(name), 403) for name in names)
+        admin_errors = Counter((canonical(name), error[0]) for name, _, _, error in cases)
+        for identity, wanted in ((b"manager", denied), (b"test", admin_errors)):
+            observed = failures(identity)
+            assert observed == wanted, (wanted - observed, observed - wanted)
+        assert negative == {name: str(error[0]) for name, _, _, error in cases}
+        if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
+            assert records and all(e["tls_group"] == "X25519MLKEM768" for e in records)
         print(f"Verified client errors and signed scope denials for {len(names)} SDK operations via {len(denied)} server operations")
 
 

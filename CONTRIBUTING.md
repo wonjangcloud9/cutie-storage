@@ -15,6 +15,14 @@ npm --prefix tests/js ci --ignore-scripts
 
 스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
 
+## SDK별 응답과 권한 대조
+
+[작업 목록](docs/s3.md)에 표시된 작업마다 성공 사례, 범위 밖 사용자 요청, 별도 관리자 오류를 확인합니다. Python은 `.venv/bin/python tools/s3_inventory.py --verify`, JavaScript는 `.venv/bin/python tests/sdk_scope.py`로 각각 실행합니다. Go와 Java는 아래 하이브리드 검사에 포함됩니다. CI에서는 `CUTIE_REQUIRE_HYBRID_PYTHON=1`로 시험 서버를 준비하는 Python도 하이브리드 TLS를 사용합니다.
+
+- Python은 SDK 응답 훅, JavaScript는 응답 미들웨어, Go와 Java는 SDK 시험 중의 서버 감사 기록으로 성공을 관측합니다. 일괄 삭제가 200이어도 오류 항목이 있으면 성공 사례로 세지 않습니다.
+- [공통 입력](tests/scope_denials.py)에서 임시 자격증명과 대상 버킷·업로드를 생성합니다. [SDK 실행기](tests/sdk_scope.py)는 자격증명을 표준 입력으로만 넘깁니다. 각 SDK에서 서명한 요청의 HTTP 상태와 오류 코드를 검사하고 HEAD는 상태를 대조합니다. 클라이언트에서 직렬화가 실패하거나 서버의 키별 오류 기록이 누락되면 시험이 실패합니다.
+- 작업을 추가할 때 필수 인자와 잘못된 요청의 기대 결과도 확인하세요. 새 스트리밍 필드나 자료형은 각 언어의 시험용 변환 코드에 추가합니다. 응답 상태 외에 본문과 변경된 상태도 해당 작업의 개별 시험에서 대조하세요.
+
 ## Go SDK 하이브리드 TLS 검사
 
 릴리스 빌드와 Python 환경을 준비한 뒤 Go 1.26에서 실행합니다. 첫 의존성 다운로드에는 인터넷이나 로컬 모듈 프록시가 필요합니다. Go 모듈은 테스트 전용입니다.
@@ -56,7 +64,7 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 
 1. [작업 목록](docs/s3.md)에서 작업과 SDK를 고르세요. AWS API 문서에서 해당 요청의 헤더, 응답과 오류 코드를 확인하세요.
 2. Python은 `tests/smoke.py`, JavaScript는 `tests/js/sdk.test.mjs`에 작은 가상 데이터로 실패하는 예를 추가하세요. 예를 들어 체크섬 오류는 반환 코드와 기존 객체 보존을 함께 검사합니다.
-3. 수정 전 실패와 수정 후 성공을 확인하세요. Python 작업을 추가하면 [권한 시험](tests/scope_denials.py)에서 허용되지 않은 키와 별도 오류 사례도 검증하세요. 개별 오류 상태를 추가할 때는 릴리스 빌드 후 `.venv/bin/python tools/s3_inventory.py --record-errors`로 [상태 목록](tests/sdk_errors.json)을 만들고 기존 검사 누락이 없는지 diff를 확인하세요. CI는 `--verify`로 저장된 상태의 재현을 확인합니다. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
+3. 수정 전 실패와 수정 후 성공을 확인하세요. SDK 작업을 추가하면 [권한 시험](tests/scope_denials.py)에서 허용되지 않은 키와 별도 오류 사례도 검증하세요. 개별 오류 상태를 추가할 때는 릴리스 빌드 후 `.venv/bin/python tools/s3_inventory.py --record-errors`로 [상태 목록](tests/sdk_errors.json)을 만들고 기존 검사 누락이 없는지 diff를 확인하세요. CI는 `--verify`로 저장된 상태의 재현을 확인합니다. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
 4. 데이터 형식을 바꾸면 기존 DB를 읽는 방법과 복구 방법을 기록하세요. 컨테이너 관련 변경은 [폐쇄망 리허설](docs/offline.md) 결과도 첨부하세요.
 5. PR에 원인, 수정 범위, 실행한 테스트와 미검증 환경을 적어 주세요. 라이브러리 변경 시 잠금 파일과 `python3 tools/notices.py` 결과를 검토하세요. 로그에서 인증 정보와 고객 식별 정보를 제거하세요.
 

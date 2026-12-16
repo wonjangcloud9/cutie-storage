@@ -33,7 +33,6 @@ cargo build --locked --release
 .venv/bin/python tests/writer_guard.py
 .venv/bin/python tests/external_bodies.py
 .venv/bin/python tests/health.py
-.venv/bin/python tests/virtual_host.py
 .venv/bin/python tests/part_recovery.py
 .venv/bin/python tests/version_capacity.py
 .venv/bin/python tests/multipart_capacity.py
@@ -49,7 +48,7 @@ cargo build --locked --release
 .venv/bin/python tests/checkpoint_recovery.py
 .venv/bin/python tests/cleanup.py
 .venv/bin/python tests/recovery.py
-npm --prefix tests/js test
+.venv/bin/python tests/sdk_scope.py
 
 inventory=$(mktemp)
 trap 'rm -f "$inventory"' EXIT

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { Agent } from "node:https";
+import { observe } from "./observe.mjs";
 import { S3 } from "@aws-sdk/client-s3";
 
 const { endpoint, credentials, part, admin } = JSON.parse(readFileSync(0, "utf8"));
@@ -17,6 +18,7 @@ const agent = new Agent({
 });
 const s3 = new S3({ endpoint, credentials, region: "us-east-1", maxAttempts: 1,
   requestHandler: { httpsAgent: agent } });
+observe(s3);
 try {
   const response = await s3.getPart({ ...part, Range: "bytes=0-1" });
   assert.equal(await response.Body.transformToString(), "ne");
@@ -37,6 +39,7 @@ try {
 async function inventory() {
   const s3 = new S3({ endpoint, credentials: admin, region: "us-east-1", maxAttempts: 1,
     requestHandler: { httpsAgent: agent } });
+  observe(s3);
   const Bucket = part.Bucket;
   const dest = "reports";
   const Id = "js";

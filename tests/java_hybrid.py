@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server, virtual_server
 from recovery import secret, server
@@ -73,6 +74,7 @@ def check_writer(root, events):
             assert digest.hexdigest() == wanted
 
 
+successes = set()
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     cp = classpath(root / "classpath")
@@ -87,7 +89,7 @@ with tempfile.TemporaryDirectory() as directory:
         ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),
     ]:
-        with hybrid_server("Java " + name, **options) as (endpoint, cert):
+        with hybrid_server("Java " + name, successes=successes, **options) as (endpoint, cert):
             trust = root / (name + ".p12")
             subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
                             "-storepass", "changeit"], check=True, timeout=15)
@@ -96,7 +98,7 @@ with tempfile.TemporaryDirectory() as directory:
                             f"tests/java/{name}.java", endpoint, cert.parent / "digests"],
                            input=credential + "\n", env=env, text=True, check=True, timeout=90)
 
-    with virtual_server("Java") as (endpoint, cert):
+    with virtual_server("Java", successes) as (endpoint, cert):
         trust = root / "virtual.p12"
         hosts = root / "hosts"
         # No entry for the path-style host. Java must resolve the bucket subdomain.
@@ -108,3 +110,13 @@ with tempfile.TemporaryDirectory() as directory:
                         "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
                         "tests/java/Hybrid.java", endpoint, cert.parent / "digests", "virtual"],
                        input=secret + "\n", env=env, text=True, check=True, timeout=90)
+
+    def scope_command(endpoint, cert):
+        trust = root / "scope.p12"
+        subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
+                        "-storepass", "changeit"], check=True, timeout=15)
+        return ["java", "-Djavax.net.ssl.trustStore=" + str(trust),
+                "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
+                "tests/java/Scope.java", endpoint], dict(env, AWS_MAX_ATTEMPTS="1")
+
+    verify_scope("Java", successes, scope_command)

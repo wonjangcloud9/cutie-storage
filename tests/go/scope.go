@@ -1,0 +1,71 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"reflect"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+// Resolve each generated method from the same operation names as the Python matrix.
+// A client-side serialization failure must not count as an HTTP denial.
+func checkScope(ctx context.Context, transport http.RoundTripper, input string) {
+	var suite struct {
+		Admin, Manager string
+		Cases          []struct {
+			Name   string
+			Params map[string]any
+			Status int
+		}
+	}
+	if err := json.Unmarshal([]byte(input), &suite); err != nil {
+		panic(err)
+	}
+	makeClient := func(id, password string) *s3.Client {
+		return s3.NewFromConfig(aws.Config{Region: "us-east-1", HTTPClient: &http.Client{Transport: transport},
+			Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+				return aws.Credentials{AccessKeyID: id, SecretAccessKey: password}, nil
+			})}, func(o *s3.Options) {
+			o.UsePathStyle = true
+			o.BaseEndpoint = aws.String(os.Args[1])
+			o.RetryMaxAttempts = 1
+		})
+	}
+	owner, scoped := makeClient("test", suite.Admin), makeClient("manager", suite.Manager)
+	for _, test := range suite.Cases {
+		sdk := owner
+		if test.Status == 403 {
+			sdk = scoped
+		}
+		method := reflect.ValueOf(sdk).MethodByName(test.Name)
+		request := reflect.New(method.Type().In(1).Elem())
+		// Streaming fields are io.Reader values, not JSON strings.
+		for _, name := range []string{"Body", "AnnotationPayload"} {
+			if value, ok := test.Params[name]; ok {
+				delete(test.Params, name)
+				request.Elem().FieldByName(name).Set(reflect.ValueOf(strings.NewReader(value.(string))))
+			}
+		}
+		decoder := json.NewDecoder(bytes.NewReader(must(json.Marshal(test.Params))))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(request.Interface()); err != nil {
+			panic(fmt.Errorf("%s: %w", test.Name, err))
+		}
+		result := method.Call([]reflect.Value{reflect.ValueOf(ctx), request})
+		err, _ := result[1].Interface().(error)
+		var response *smithyhttp.ResponseError
+		var api smithy.APIError
+		require(errors.As(err, &response) && errors.As(err, &api), test.Name+" missing service error")
+		fmt.Println(test.Name, response.HTTPStatusCode(), api.ErrorCode())
+	}
+}

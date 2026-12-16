@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { Upload } from "@aws-sdk/lib-storage";
+import { observe } from "./observe.mjs";
 import { S3 } from "@aws-sdk/client-s3";
 
 const binary = process.env.CUTIE_BIN ?? fileURLToPath(new URL("../../target/release/cutie-storage", import.meta.url));
@@ -34,6 +35,7 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   assert.ok(address);
   const s3 = new S3({ endpoint: "http://" + address, region: "us-east-1", forcePathStyle: true,
     credentials, maxAttempts: 1 });
+  observe(s3);
   t.after(() => s3.destroy());
   const Bucket = "sdk-tests";
   await s3.createBucket({ Bucket });

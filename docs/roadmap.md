@@ -973,3 +973,11 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 
 - [AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html), [보존 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectRetention.html), [미완료 업로드 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html)을 확인했다. [Go와 Java 보존 시험](security.md#sdk-간-보존-검증), V1과 버전 목록, 수명주기 설정과 삭제 후 오류를 추가했다. Go는 업로드 취소 전후 목록과 ID를 대조한다. JavaScript는 ABAC 비활성, 소유자 지불, 가속 미설정과 없는 버킷·범위 밖 오류를 검사한다.
 - [직접 호출](s3.md)은 Python 78, JavaScript·Java·Go 각각 74다. 기준은 119개다. Python의 구형 수명주기·알림 네 호출은 기존 경로와 겹친다. 다른 SDK의 전 작업별 권한과 오류, 실행 효과는 추가 검증이 필요하다. RICE 가정은 7 × 3 × 0.9 ÷ 2 = 9.45다. 다음은 보존된 외부 본문 회수, 복구 세대 검증과 다중 호스트 쓰기 차단이다.
+
+## 2026-12-17 · 76차 네 SDK의 성공·권한·오류 대조
+
+- [AWS 일괄 삭제의 혼합 응답](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)과 [HEAD 오류의 한계](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)를 확인했다. 성공·오류 요청을 분리하고, 성공 목록에서 일부 항목만 삭제한 응답을 제외한다. HEAD는 HTTP 상태를 비교한다.
+- c882b2d의 개별 SDK 시험에서 공통 74개 작업의 성공을 관찰했다. 당시 계측한 JavaScript 기본·가상 호스트 시험과 Go·Java 하이브리드 시험에서 403과 별도 4xx까지 같은 작업에 모두 나타난 사례는 언어별 한 작업이었다. 이 표본에는 다른 권한 전용 시험이 포함되지 않는다.
+- [확장 검사](../CONTRIBUTING.md#sdk별-응답과-권한-대조)는 네 SDK의 공통 74개 작업에 각각 범위 밖 키와 관리자 요청을 보낸다. Python은 구형 호출 네 개도 검사한다. 총 300개 SDK·작업 조합에 대해 오류 요청 600건의 HTTP 상태와 키별 감사 기록을 대조하고 기존 본문·주석·버전·미완료 파트를 확인한다. 직접 호출 분모는 119개로 유지한다. 전체 필드와 모든 권한 조합의 호환성은 미검증이다.
+- 분기 10팀을 가정한 RICE는 공통 권한 회귀 9 × 3 × 0.9 ÷ 2 = 12.15다. 고객 도달과 노력은 추정이며 새 서버 API를 추가하지 않았다. 다음은 암호화 사본의 보존과 복구 세대 대조, 이중 쓰기 방지다.
+- [같은 호스트의 쓰기 전환](standby.md#전환-중-모니터링-자격증명) 중 3개 프로필의 지표 토큰을 분리했다. 승인 이전 16회 중 한 건이 성공했다. 스냅샷과 복귀 서버의 외부 토큰 거부, 보존 버전과 미완료 업로드 복구를 확인했다. 전환 시 권한 회귀 시험의 RICE 가정은 6 × 3 × 0.9 ÷ 1.5 = 10.8이다.

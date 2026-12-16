@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server, virtual_server
 from local_store import binary, start
@@ -56,18 +57,19 @@ def encrypted_copy(root, original, mode):
     assert strict.returncode and not json.loads(strict.stdout)["ready"]
 
 
+successes = set()
 with tempfile.TemporaryDirectory() as directory:
     executable = Path(directory) / "go-sdk"
     env = dict(os.environ, GOWORK="off", GOTOOLCHAIN="local")
     subprocess.run(["go", "build", "-mod=readonly", "-o", executable, "."],
                    cwd="tests/go", env=env, check=True, timeout=240)
     with hybrid_server("Go", expected_errors=[404, 403, 403, 403, 404, 404, 400, 412, 403], partial_reads=6,
-                       prepare=prepare_batch,
+                       prepare=prepare_batch, successes=successes,
                        verify=lambda root, events: verify_batch(root, events, "CRC64NVME")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 
-    with virtual_server("Go") as (endpoint, cert):
+    with virtual_server("Go", successes) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert, "virtual"],
                        env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
@@ -85,3 +87,6 @@ with tempfile.TemporaryDirectory() as directory:
             subprocess.run([executable, endpoint, cert, original.hexdigest(), mode],
                            env={"HOME": directory, "TMPDIR": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                            input=secret, text=True, check=True, timeout=90)
+
+    verify_scope("Go", successes, lambda endpoint, cert: (
+        [executable, endpoint, cert, "scope"], {"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"}))

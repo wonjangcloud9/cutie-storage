@@ -13,7 +13,7 @@ from recovery import server
 
 
 @contextmanager
-def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None, domain=None):
+def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None, domain=None, successes=None):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cert = root / "cert"
@@ -54,13 +54,16 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
         )
         if verify is not None:
             verify(root, events)
+        if successes is not None:
+            successes.update(e["request"]["operation"] for e in events
+                             if 200 <= e["status"] < 300 and not (e.get("result") or {}).get("delete_errors"))
         print(runtime, "hybrid SDK passed", len(events), "audit events")
 
 
 @contextmanager
-def virtual_server(runtime):
+def virtual_server(runtime, successes=None):
     with hybrid_server(
-        runtime + " virtual", expected_errors=[403, 404, 404, 404, 404], partial_reads=0, domain="s3.cutie.test"
+        runtime + " virtual", expected_errors=[403, 404, 404, 404, 404], partial_reads=0, domain="s3.cutie.test", successes=successes
     ) as (endpoint, cert):
         yield endpoint, cert
         rows = [
