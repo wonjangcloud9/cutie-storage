@@ -1,0 +1,29 @@
+import { STS } from "@aws-sdk/client-sts";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { GetObjectCommand, S3 } from "@aws-sdk/client-s3";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+
+const config = { endpoint: process.argv[2], region: "us-east-1", maxAttempts: 1 };
+const parent = new STS({ ...config, credentials: { accessKeyId: "issuer", secretAccessKey: readFileSync(0, "utf8") } });
+const { Credentials } = await parent.getSessionToken({ DurationSeconds: 900 });
+assert.ok(Credentials.Expiration > new Date());
+const credentials = {
+  accessKeyId: Credentials.AccessKeyId,
+  secretAccessKey: Credentials.SecretAccessKey,
+  sessionToken: Credentials.SessionToken,
+};
+const session = new STS({ ...config, credentials });
+assert.equal((await session.getCallerIdentity({})).Account, "123456789012");
+const s3 = new S3({ ...config, credentials, forcePathStyle: true });
+const obj = { Bucket: "archive", Key: "issued" };
+await s3.putObject({ ...obj, Body: "temporary" });
+assert.equal(await (await s3.getObject(obj)).Body.transformToString(), "temporary");
+const url = await getSignedUrl(s3, new GetObjectCommand(obj), { expiresIn: 60 });
+const response = await fetch(url, { redirect: "error" });
+assert.equal(response.status, 200);
+assert.equal(await response.text(), "temporary");
+await assert.rejects(s3.getObject({ ...obj, Bucket: "outside" }), { name: "AccessDenied" });
+s3.destroy();
+session.destroy();
+parent.destroy();

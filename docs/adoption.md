@@ -5,7 +5,7 @@
 | 사용 환경 | 확인한 동작 | 도입 전에 남은 검증과 개발 |
 | --- | --- | --- |
 | 단일 노드 문서·증적 보관 | [버킷 내부 역할별 거부](security.md#버킷이-지정된-사용자의-역할-검사), [보존 설정 체크섬과 접근 통제](security.md#보존-설정-변경), [버전별 법적 보존과 삭제 제한](versions.md), [암호화 사본과 보존 상태 대조](security.md#원본과-복원-사본-대조), 키 교체, [보존 정보 손상 16종 거부](security.md#보존-정보-검사), [감사 저널 순환](security.md#크기-기준-감사-저널-순환) | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
-| 애플리케이션 첨부파일 | [SDK 4종의 하위 도메인 요청](security.md#버킷-하위-도메인), [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, [768 MiB 멀티파트 복원](#멀티파트-용량-설정), [Prometheus 수집과 요청 지표](bucket-controls.md#요청-지표), [진행 중·완료 파트 읽기](versions.md#getpart), [전체·합성 체크섬](#체크섬-형식과-업그레이드), Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [필수 태그와 키 제한](bucket-controls.md#요청-태그로-쓰기-제한), [태그 조건부 읽기](bucket-controls.md#객체-태그로-읽기-제한), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 사용자별 버킷 정책과 나머지 IAM 조건, STS, 외부 메시지 서비스와 객체별 암호화 요청 |
+| 애플리케이션 첨부파일 | [로컬 STS 임시 키](#임시-키로-첨부파일-전송), [SDK 4종의 하위 도메인 요청](security.md#버킷-하위-도메인), [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, [768 MiB 멀티파트 복원](#멀티파트-용량-설정), [Prometheus 수집과 요청 지표](bucket-controls.md#요청-지표), [진행 중·완료 파트 읽기](versions.md#getpart), [전체·합성 체크섬](#체크섬-형식과-업그레이드), Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [필수 태그와 키 제한](bucket-controls.md#요청-태그로-쓰기-제한), [태그 조건부 읽기](bucket-controls.md#객체-태그로-읽기-제한), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 사용자별 버킷 정책과 나머지 IAM 조건, AssumeRole과 MFA, 외부 메시지 서비스와 객체별 암호화 요청 |
 | 백업 대상 | [이전 세대 격리 복원](standby.md#이전-세대-격리-복원), [전송 키 교체와 최신 세대 복원](standby.md#전송-인증-키의-계획-교체), [rclone 기본 전송과 재기동 복원](#단일-put-용량과-rclone-복구), [키 3개로 순차 복원](../tests/part_recovery.py), [알림 대기열 증분 복원](../tests/snapshot.py), [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 원격 매체 복구 |
 | 데이터레이크·AI | [이전 버전·삭제 마커 CSV 인벤토리](bucket-controls.md#객체-인벤토리), [DuckDB 파티션 조회와 두 PyIceberg 프로세스의 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 별도 호스트의 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | [단일 Unix 호스트에서 서로 다른 DB 간 쓰기 권한 이전](standby.md#단일-호스트의-쓰기-권한-이전), [전체·증분 전송과 읽기 전용 S3 복구](standby.md) | 실제 별도 호스트 간 전송, 외부 쓰기 차단, 자동 장애 전환, 현장 복구 시점과 복구 시간 측정 |
@@ -207,3 +207,19 @@ url = s3.generate_presigned_url("get_object", Params=params, ExpiresIn=300)
 ```
 
 이 옵션은 본문을 변환하지 않는다. 실제 데이터와 일치하는 Content-Encoding을 지정한다. 부분 GET의 206에도 지정한 값이 반영되므로 범위 다운로드를 사용하는 클라이언트는 별도로 검증한다.
+
+## 임시 키로 첨부파일 전송
+
+[프로필 설정](security.md#로컬-sts-임시-키) 후 같은 HTTPS 엔드포인트에서 발급한다. STS 두 작업은 S3 119개 작업과 별도이며 S3 Express의 CreateSession과 다르다.
+
+| 2026-12-17 검증 | 확인한 동작 | 남은 범위 |
+| --- | --- | --- |
+| boto3 1.45.0 | 발급과 신원 조회, 업로드, 다운로드, 서명 URL, 복사 원본 제한, 타인 파트 격리, 키 교체 중 완료, 만료·재시작·상한, credential_process | 장시간 자동 갱신과 외부 프록시 |
+| JavaScript 3.1190.0, Go STS 1.57.1, Java 2.61.1 | 각 SDK로 발급과 신원 조회 후 쓰기, 읽기, 서명 URL의 본문, 미할당 버킷 403, 하이브리드 TLS 및 감사 지문 연결 | 각 SDK의 교체·상한과 전 역할 조합 |
+| AWS CLI 2.44.1 | macOS에서 별도 프로필의 credential_process로 HEAD, 네트워크를 격리한 Linux ARM64에서 CLI 자체로 발급·신원 확인·본문 검증·삭제 거부와 감사 대조 | 고객 운영 계정과 실제 배포 환경 |
+
+[Python 회귀](../tests/session_tokens.py)는 `CUTIE_SESSION_CLI=1`로 CLI 검사를 추가한다. [다른 SDK의 감사 확인](../tests/session_sdk.py)은 JS, Go, Java 검증 과정에서 실행한다. 독립 Linux 인수 시험은 미리 반입한 이미지로 다음과 같이 실행한다.
+
+```sh
+.venv/bin/python tests/offline_cli.py "$NEW_IMAGE" public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --session
+```

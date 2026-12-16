@@ -1084,3 +1084,18 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - [Iceberg의 동시 쓰기](https://iceberg.apache.org/docs/latest/reliability/)와 [PyIceberg #1084](https://github.com/apache/iceberg-python/issues/1084)의 경쟁 사례를 확인했다. [동시 추가 시험](adoption.md#duckdb와-pyiceberg)은 기존 테이블의 같은 스냅샷을 두 프로세스에서 읽고 시작한다. 세 차례 모두 커밋 재시도 후 복원한 스냅샷 세 개를 확인했다. 마지막에는 중복·유실 없이 10,579행이었다. 빈 테이블의 최초 브랜치 생성과 분산 카탈로그는 별도 시험이 필요하다.
 - [두 세대 중 첫 시점 복원](adoption.md#호스트에서-linux로-이전-세대-복구)은 macOS에서 전체·증분 전송과 해시 확인 후 Linux의 격리 볼륨에서 새 자격증명으로 수행했다. CLI 2.44.1에서 보존 객체 삭제와 필수 태그 없는 교체는 403, 이전 업로드 재개와 본문 조회는 200이었다. 서버 감사 이벤트 37건에 일반 동기화 회귀도 포함된다. 별도 물리 호스트 전송은 남아 있다.
 - RICE 가정은 동시 커밋 검증 5 × 2 × 0.8 ÷ 1 = 8, OS 간 복구 7 × 3 × 0.85 ÷ 1.5 = 11.9다. 실제 고객 수와 운영 장애율은 미측정이다. 기존 S3 작업을 조합한 시험이므로 직접 호출 작업 수를 늘리지 않았다.
+
+## 2026-12-17 · 95~97차 단기 자격 증명과 오프라인 반입
+
+[GetSessionToken](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetSessionToken.html), [GetCallerIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html), [임시 키 사용](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_use-resources.html)을 확인했다. 장기 키를 각 작업에 배포하는 부담을 줄이면서 기존 버킷·복사 원본·멀티파트 소유권 검사를 그대로 적용하는 일을 먼저 선택했다. [AWS CLI #10004](https://github.com/aws/aws-cli/issues/10004)는 한 프로필에 여러 공급자를 섞었을 때의 사례다. [CLI 외부 프로세스 규약](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sourcing-external.html)에 따라 전용 프로필로 시험했고 호출 간 캐시를 가정하지 않았다.
+
+| 우선순위 가정 | 도달 | 영향 | 확신 | 노력 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 발급·만료·감사와 버킷 격리 | 8 | 3 | 0.85 | 2 | 10.2 |
+| 오프라인 반입과 CLI 프로필 | 6 | 2 | 0.8 | 1 | 9.6 |
+| 네 SDK의 서명 URL과 신원 대조 | 7 | 2 | 0.9 | 1.5 | 8.4 |
+| 객체 단위 암호화와 이전 사본 복구 | 8 | 3 | 0.75 | 5 | 3.6 |
+
+실측은 [SDK별 결과](adoption.md#임시-키로-첨부파일-전송)와 [발급 제한 시험](../tests/session_tokens.py)에 기록했다. 활성 64개 뒤 같은 발급 키의 다음 요청은 503이었고 기존 키는 계속 동작했다. 4096개 전체 한도 부하는 미검증이다. Linux ARM64에서 외부 네트워크 없이 CLI 2.44.1로 직접 발급하고 읽기 전용 키의 삭제를 거부했다. 감사 35건의 하이브리드 그룹과 발급 지문을 확인했다. 반입본에서 이전 세대 복원에 필요한 두 Python 모듈도 함께 배포한다. 로컬 KMS와 SoftHSM의 재래핑 및 이전 세대 복원은 통과했고 실물 장비는 미검증이다.
+
+STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Python 79개, JS·Go·Java 각 75개다. 다섯 시나리오 모두 미검증 항목이 남았다. 다음 우선순위는 객체 단위 암호화의 키 교체·복구, 역할 위임, 별도 호스트 간 복구와 장애 전환이다. 고객 수와 운영 장애율은 미측정이다.

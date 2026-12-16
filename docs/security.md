@@ -45,6 +45,32 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 - 요청의 x-amz-expected-bucket-owner 헤더가 설정과 일치하면 기존 권한 검사를 계속한다. 불일치하거나 서버의 ID가 미설정이면 관리자도 403을 받는다. 개발용 HTTP에서는 ID를 설정할 수 없다.
 - 헤더가 없는 요청에는 기존 정책을 적용한다. 소유자 검사는 선택 사항이며 사용자 인증과 역할 제한은 계속 필요하다. 예시 ID를 운영 환경에서 그대로 사용하지 않는다.
 
+## 로컬 STS 임시 키
+
+HTTPS 프로필에서 필요한 사용자 항목에만 `"session_tokens": true`를 추가하고 재기동한다. 기본은 꺼짐이다. 관리자, 개발용 HTTP, 읽기 전용 복구 인스턴스에는 발급하지 않는다. 최초 발급에는 해당 사용자의 장기 키가 필요하다. 발급한 키의 역할과 버킷 범위는 발급에 쓴 키와 동일하다. 같은 이름으로 교체한 키가 기존 멀티파트 업로드를 이어받을 수 있으므로 서로 다른 주체에 같은 이름을 쓰지 않는다.
+
+- S3와 같은 HTTPS 주소의 루트에서 STS용 SigV4로 서명한 AWS Query POST만 받는다. 버전은 `2011-06-15`이고 폼 본문은 4096바이트까지다. `GetSessionToken`의 기본값은 12시간, 요청 범위는 900~129600초다. 발급 키의 만료 시각을 넘길 수 없다. 임시 키를 사용한 재발급은 거부한다.
+- `GetCallerIdentity`에는 위 12자리 소유자 ID가 필요하다. UserId는 프로필 이름, ARN은 같은 이름으로 만든 로컬 사용자 표기다. 이름은 영숫자와 `_+=,.@-`로 64자까지다. AWS 계정과 연결되지 않는다. MFA, 역할 위임, SSO, 웹 자격 증명, 전체 AWS Query 오류 형식은 미지원이다.
+- 발급 키별 64개, 프로세스 전체 4096개까지 활성화한다. 한도 초과 시 503을 반환한다. 만료된 항목은 다음 발급 또는 해당 키 조회 때 제거한다. 재시작하면 모든 세션과 그 세션으로 만든 서명 URL이 무효가 된다. 긴급 회수 시 발급 키를 프로필에서 없애고 재기동한다. 장기 키 교체만으로 이미 배포한 서명 URL이 유지된다고 가정하지 않는다.
+- 감사 응답의 `result.issued_access_key_sha256`과 이후 요청의 `request.access_key_sha256`을 연결한다. `result.expires_at_unix`는 초 단위다. 프록시에도 서명 URL의 쿼리, 토큰 헤더, STS 응답 본문을 기록하지 않는다.
+- 업그레이드 시 기존 장기 키에 남아 있는 `AWS_SESSION_TOKEN`을 제거한다. 정적 키에 토큰을 섞거나 S3 요청을 STS 서비스명으로 서명하면 거부한다. 데이터 형식은 바뀌지 않는다. 이전 바이너리로 돌아갈 때는 새 프로필 필드를 제거한다.
+
+### AWS CLI 프로필
+
+Unix 호스트의 전용 계정에서 [반입 절차](offline.md)로 botocore를 설치한다. 다음은 예시 프로필의 reader에 발급 권한을 준 경우다. 클라이언트에 해당 사용자의 비밀 파일과 CA 인증서를 준비한다. 서버 개인 키나 DB 키는 복사하지 않는다. 비밀 파일은 실행 계정 소유의 일반 파일로 두고 권한을 0600으로 제한한다. 설정과 실행 파일도 다른 사용자가 변경하지 못하게 한다.
+
+```ini
+[profile archive-reader]
+region = us-east-1
+credential_process = /opt/cutie/.venv/bin/python /opt/cutie/tools/session_credentials.py --endpoint https://storage.example.org:9000 --ca-file /etc/cutie/ca.pem --access-key backup-reader --secret-file /etc/cutie/reader.secret --duration 3600
+```
+
+```sh
+aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --ca-bundle /etc/cutie/ca.pem s3api head-object --bucket archive --key receipt
+```
+
+프로필에 다른 인증 공급자를 섞지 않는다. 도구는 터미널 출력을 거부하며 표준 출력에 SDK 전용 자격 증명 JSON을 보낸다. 로그로 저장하지 않는다. 도구에 영구 캐시가 없어서 독립 CLI 호출마다 새 세션이 생길 수 있다. 반복 요청에는 같은 SDK 세션을 재사용하고 재시작 후에는 자격 증명 공급자를 새로 만든다. 이 도구를 실행하는 계정도 발급용 비밀을 읽을 수 있다. 장기 키에 접근하면 안 되는 작업에는 별도 신뢰 프로세스에서 발급한 임시 자격 증명만 전달한다.
+
 ## 권한과 보호 정책
 
 | 주체 | 허용 범위 |

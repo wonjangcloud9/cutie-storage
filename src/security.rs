@@ -1,4 +1,5 @@
 mod expiry;
+pub(crate) mod sts;
 pub use expiry::MetricsTokens;
 mod compare;
 mod incremental;
@@ -67,6 +68,8 @@ struct User {
     name: String,
     access_key: String,
     secret_file: PathBuf,
+    #[serde(default)]
+    session_tokens: bool,
     #[serde(default, deserialize_with = "expiry::configured")]
     expires_at_unix: Option<expiry::Deadline>,
     buckets: HashSet<String>,
@@ -100,6 +103,7 @@ pub struct Policy {
     admin: String,
     bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
+    sessions: sts::Sessions,
     protected: HashSet<String>,
 }
 
@@ -256,6 +260,7 @@ impl Profile {
             users.insert(user.access_key.clone(), user);
         }
         Ok(Policy {
+            sessions: sts::Sessions::default(),
             archive,
             admin,
             bucket_owner_id: self.bucket_owner_id,
@@ -344,6 +349,7 @@ impl S3Access for DevelopmentAccess {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
         crate::store::access_log::capture(cx);
+        sts::permanent_only(cx.headers(), cx.uri())?;
         check_storage_headers(cx.headers(), cx.s3_op().name())?;
         check_owner(cx.headers(), None)
     }
@@ -357,7 +363,7 @@ impl S3Access for Policy {
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-        let user = self.users.get(&creds.access_key);
+        let user = self.resolve(&creds.access_key, cx.headers(), cx.uri())?;
         let admin = creds.access_key == self.admin;
         let actor = if admin {
             Some("admin")
@@ -416,6 +422,10 @@ impl S3Access for Policy {
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         if let Some(user) = user {
             user.check_deadline()?;
+            // A temporary key may expire while waiting for the audit sink.
+            if creds.access_key != user.access_key {
+                self.resolve(&creds.access_key, cx.headers(), cx.uri())?;
+            }
         }
         if self.archive.is_some()
             && !matches!(*cx.method(), hyper::Method::GET | hyper::Method::HEAD)
@@ -603,7 +613,11 @@ impl Policy {
                     && req
                         .credentials
                         .as_ref()
-                        .and_then(|c| self.users.get(&c.access_key))
+                        .and_then(|c| {
+                            self.resolve(&c.access_key, &req.headers, &req.uri)
+                                .ok()
+                                .flatten()
+                        })
                         .is_some_and(|u| u.buckets.contains(bucket.as_ref())) =>
             {
                 Ok(())
@@ -839,12 +853,13 @@ pub(crate) async fn authorize_route(
         access_log::capture_operation(probe, bucket, part.map(|p| p.0), operation, access);
     }
     let Some(policy) = policy else {
+        sts::permanent_only(&request.headers, &request.uri)?;
         check_storage_headers(&request.headers, operation)?;
         check_owner(&request.headers, None)?;
         return Ok(PartAccess::Admin);
     };
     let admin = *access == policy.admin;
-    let user = policy.users.get(access);
+    let user = policy.resolve(access, &request.headers, &request.uri)?;
     let actor = if admin {
         Some("admin")
     } else {
@@ -865,6 +880,9 @@ pub(crate) async fn authorize_route(
         .map_err(|_| s3_error!(ServiceUnavailable))?;
     if let Some(user) = user {
         user.check_deadline()?;
+        if access != &user.access_key {
+            policy.resolve(access, &request.headers, &request.uri)?;
+        }
     }
     check_owner(&request.headers, policy.bucket_owner_id.as_deref())?;
     check_storage_headers(&request.headers, operation)?;

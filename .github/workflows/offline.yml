@@ -18,6 +18,10 @@ on:
       - 'tools/offline_bundle.sh'
       - 'tools/import_image.sh'
       - 'tools/pending_uploads.py'
+      - 'tools/session_credentials.py'
+      - 'tests/provider_archive.py'
+      - 'tests/recovery.py'
+      - 'tests/offline_cli.py'
       - 'tools/standby.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
@@ -38,7 +42,7 @@ jobs:
       - name: Build the committed snapshot and prepare offline dependencies
         run: |
           python3 tests/import_image.py
-          python3 -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheels" botocore==1.45.0
+          python3 -m pip download --only-binary=:all: -d "$RUNNER_TEMP/wheels" botocore==1.45.0 boto3==1.45.0
           CUTIE_BASE_REGISTRY=public.ecr.aws/docker ./tools/offline_bundle.sh
       - name: Remove the test tag and unpack in a fresh directory
         run: |
@@ -59,7 +63,7 @@ jobs:
           image=$(docker compose config --images)
           test "$image" = "cutie-storage:0.1.0-$GITHUB_SHA"
           python3 -m venv .venv
-          .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
+          .venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0 boto3==1.45.0
           .venv/bin/python tools/pending_uploads.py --help
           grep -q "  tools/verified_download.py$" SHA256SUMS
           .venv/bin/python tools/verified_download.py --help
@@ -67,6 +71,9 @@ jobs:
           .venv/bin/python tools/receive_events.py --help
           grep -q "  tools/standby.py$" SHA256SUMS
           .venv/bin/python tools/standby.py --help
+          grep -q "  tools/session_credentials.py$" SHA256SUMS
+          .venv/bin/python tools/session_credentials.py --help
+          PYTHONPATH=tests .venv/bin/python -c 'import provider_archive, recovery'
           .venv/bin/python tools/kms_key.py --help
           .venv/bin/python tools/audit_log.py --help
           CUTIE_CONFIG_DIR="$PWD" docker compose -f compose.yaml -f compose.secure.yaml config --quiet

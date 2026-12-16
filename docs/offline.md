@@ -16,10 +16,10 @@
 
 반입 패키지의 [알림 수신 도구](bucket-controls.md#객체-알림), [검증 다운로드 도구](versions.md#검증-다운로드)와 `tools/pending_uploads.py`도 SHA256SUMS에 포함된다. 서버 기동 후 [미완료 업로드 점검](../README.md#미완료-업로드-점검) 절차에 따라 같은 가상 환경에서 실행할 수 있다.
 
-검증 스크립트의 호스트 의존성은 Python 3.10 이상과 botocore 1.45.0이다. 고객사에 없다면 인터넷이 되는 동일 환경에서 다음과 같이 별도 준비한다. 서비스 자체는 Python을 사용하지 않는다.
+검증 스크립트의 호스트 의존성은 Python 3.10 이상과 botocore 1.45.0이다. 호스트의 이전 세대를 복원하는 시험에는 boto3 1.45.0과 같은 리비전의 호스트 실행 파일도 필요하다. `CUTIE_BIN`에 그 절대 경로를 지정한다. [임시 키 발급 도구](security.md#로컬-sts-임시-키)와 복원 모듈은 패키지 체크섬에 포함된다. 고객사에 없다면 인터넷이 되는 동일 환경에서 다음과 같이 별도 준비한다. 서비스 자체는 Python을 사용하지 않는다.
 
 ```sh
-python3 -m pip download --only-binary=:all: -d wheels botocore==1.45.0
+python3 -m pip download --only-binary=:all: -d wheels botocore==1.45.0 boto3==1.45.0
 ```
 
 ## 현장 인수
@@ -31,7 +31,7 @@ sha256sum -c SHA256SUMS
 ./import_image.sh
 # 별도로 전달한 wheels 폴더가 상위 경로에 있는 경우
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0
+.venv/bin/python -m pip install --no-index --find-links ../wheels botocore==1.45.0 boto3==1.45.0
 .venv/bin/python tests/offline.py "cutie-storage:0.1.0-$(cat REVISION)"
 ```
 

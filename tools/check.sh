@@ -24,6 +24,8 @@ cargo build --locked --release
 .venv/bin/python tests/audit_segments.py
 .venv/bin/python tests/metrics_security.py
 .venv/bin/python tests/credential_expiry.py
+.venv/bin/python tests/session_tokens.py
+.venv/bin/python tests/session_sdk.py
 .venv/bin/python tests/audit_backlog.py
 .venv/bin/python tools/s3_inventory.py --verify
 .venv/bin/python tests/part_reads.py

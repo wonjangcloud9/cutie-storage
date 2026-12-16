@@ -136,6 +136,12 @@ impl Context {
         }
     }
 
+    pub fn issued_session(&self, fingerprint: String, expires_at: i64) {
+        self.result.replace(Some(json!({
+            "issued_access_key_sha256":fingerprint, "expires_at_unix":expires_at
+        })));
+    }
+
     pub fn metrics(&self, actor: &str) {
         self.result
             .replace(Some(json!({"operation":"ScrapeMetrics","actor":actor})));

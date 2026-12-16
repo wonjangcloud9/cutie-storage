@@ -16,7 +16,7 @@ where
 
 #[derive(Clone)]
 pub(super) struct Deadline {
-    unix: u64,
+    pub(super) unix: u64,
     latest: Instant,
     expired: Arc<AtomicBool>,
 }
@@ -25,19 +25,23 @@ impl<'de> Deserialize<'de> for Deadline {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let unix = u64::deserialize(d)?;
+        Self::at(unix).map_err(D::Error::custom)
+    }
+}
+
+impl Deadline {
+    pub(super) fn at(unix: u64) -> Result<Self, &'static str> {
         if !(1..=253_402_300_799).contains(&unix) {
-            return Err(D::Error::custom(
-                "expected positive Unix seconds through year 9999",
-            ));
+            return Err("expected positive Unix seconds through year 9999");
         }
         let start = Instant::now();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(D::Error::custom)?;
+            .map_err(|_| "invalid clock")?;
         let remaining = Duration::from_secs(unix).saturating_sub(now);
         let latest = start
             .checked_add(remaining)
-            .ok_or_else(|| D::Error::custom("unsupported expiration"))?;
+            .ok_or("unsupported expiration")?;
         Ok(Self {
             unix,
             latest,
@@ -58,7 +62,7 @@ impl Deadline {
         !self.expired.load(Ordering::Acquire)
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.active_at(SystemTime::now(), Instant::now())
     }
 }

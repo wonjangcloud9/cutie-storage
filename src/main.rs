@@ -337,6 +337,7 @@ async fn run(
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
     config.enable_sig_v2 = false;
+    config.sig_v4_allowed_services = vec!["s3".into()];
     config.unsigned_amz_header_allowlist.clear();
     builder.set_config(Arc::new(s3s::config::StaticConfigProvider::new(Arc::new(
         config,
@@ -344,6 +345,7 @@ async fn run(
     if let Some(d) = &domain {
         builder.set_host(d.clone());
     }
+    let (keys, sts) = security::sts::build(keys, policy.as_ref());
     builder.set_auth(keys);
     builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
     if let Some(policy) = policy {
@@ -406,7 +408,7 @@ async fn run(
                 Ok::<_, Box<dyn std::error::Error>>((permit, socket))
             } => accepted?,
         };
-        let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
+        let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let log_queue = log_queue.clone();
         let tls = tls.clone();
@@ -458,7 +460,7 @@ async fn run(
                     hyper::Method::PUT | hyper::Method::POST => writes.clone(),
                     _ => control.clone(),
                 };
-                let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
+                let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
                 let audit = audit.clone();
                 let metrics_token = metrics_token.clone();
                 async move {
@@ -574,6 +576,15 @@ async fn run(
                                 return Ok(response);
                             };
                             req.extensions_mut().insert(store::XmlBody(bytes));
+                        }
+                        if !virtual_bucket
+                            && req.method() == "POST"
+                            && req.uri().path() == "/"
+                            && let Some(sts) = sts
+                        {
+                            req.body_mut()
+                                .set_limit(Some(security::sts::MAX_BODY as u64));
+                            return sts.call(req).await;
                         }
                         let probe = db.probe();
                         if let Some(tracker) = &probe {

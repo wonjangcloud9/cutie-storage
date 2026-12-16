@@ -316,6 +316,10 @@ func main() {
 		config.WithCredentialsProvider(aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: secret}, nil
 		}))))
+	if len(os.Args) == 4 && os.Args[3] == "session" {
+		sessionTest(ctx, cfg, os.Args[1], secret)
+		return
+	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(os.Args[1])
 		o.UsePathStyle = !virtual

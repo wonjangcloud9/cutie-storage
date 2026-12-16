@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+from session_sdk import session_server
 from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
 from hybrid_server import hybrid_server, virtual_server
@@ -82,6 +83,13 @@ with tempfile.TemporaryDirectory() as directory:
                AWS_SHARED_CREDENTIALS_FILE=os.devnull)
     for name in ("AWS_REQUEST_CHECKSUM_CALCULATION", "AWS_RESPONSE_CHECKSUM_VALIDATION", "AWS_PROFILE"):
         env.pop(name, None)
+    with session_server("Java") as (endpoint, cert, password):
+        trust = root / "session.p12"
+        subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
+                        "-storepass", "changeit"], check=True, timeout=15)
+        subprocess.run(["java", "-Djavax.net.ssl.trustStore=" + str(trust),
+                        "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
+                        "tests/java/Session.java", endpoint], input=password, env=env, text=True, check=True, timeout=90)
     writer_secret = secrets.token_hex(32)
     for name, credential, options in [
         ("Hybrid", secret, dict(expected_errors=[404, 403, 403, 403, 404, 404, 400, 403, 403, 403], partial_reads=2, prepare=prepare_batch,

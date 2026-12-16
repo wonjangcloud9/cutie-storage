@@ -19,6 +19,7 @@ parser.add_argument("server")
 parser.add_argument("cli")
 parser.add_argument("--classic", action="store_true")
 capacity = parser.add_mutually_exclusive_group()
+capacity.add_argument("--session", action="store_true", help="issue and use local STS reader credentials")
 capacity.add_argument("--disk-full", action="store_true", help="exercise rollback on an isolated 384 MiB tmpfs")
 capacity.add_argument("--large-put", action="store_true", help="exercise a 256 MiB retained PUT and copy")
 capacity.add_argument("--copy-part", action="store_true", help="exercise a 101 MiB policy-controlled part copy")
@@ -252,6 +253,12 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     )
     db_key = secrets.token_bytes(32)
     extra = []
+    if options.session:
+        issuer_secret = secrets.token_hex(32)
+        extra.append(("reader", issuer_secret.encode()))
+        profile["bucket_owner_id"] = "123456789012"
+        profile["users"] = [dict(name="reader", access_key="reader", secret_file="/data/reader",
+                                 role="reader", buckets=["archive"], session_tokens=True)]
     if options.restore_point:
         point = host_snapshot(root, db_key)
         extra.append(("cutie.db", (root / "isolated" / "cutie.db").read_bytes()))
@@ -321,7 +328,11 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         "[default]\ns3 =\n    preferred_transfer_client = classic\n" if options.classic else ""
     )
 
-    def aws(*args):
+    def aws(*args, credentials=None):
+        client_env = dict(env)
+        client_env.pop("AWS_SESSION_TOKEN", None)
+        if credentials:
+            client_env.update(credentials)
         return docker(
             "run",
             "--rm",
@@ -337,6 +348,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "AWS_ACCESS_KEY_ID",
             "-e",
             "AWS_SECRET_ACCESS_KEY",
+            *(["-e", "AWS_SESSION_TOKEN"] if "AWS_SESSION_TOKEN" in client_env else []),
             "-e",
             "AWS_CA_BUNDLE=/client/ca",
             "-e",
@@ -352,7 +364,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "--endpoint-url",
             "https://127.0.0.1:9000",
             *args,
-            env=env,
+            env=client_env,
         )
 
     if options.upgrade_from:
@@ -409,6 +421,22 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         aws("s3", "sync", "/client/input", "s3://archive/")
         aws("s3", "cp", "s3://archive/large", "s3://archive/copy")
         aws("s3", "sync", "s3://archive/", "/client/output")
+        if options.session:
+            parent = dict(AWS_ACCESS_KEY_ID="reader", AWS_SECRET_ACCESS_KEY=issuer_secret)
+            issued = json.loads(aws("sts", "get-session-token", "--duration-seconds", "900",
+                                    credentials=parent))["Credentials"]
+            temporary = dict(AWS_ACCESS_KEY_ID=issued["AccessKeyId"],
+                             AWS_SECRET_ACCESS_KEY=issued["SecretAccessKey"],
+                             AWS_SESSION_TOKEN=issued["SessionToken"])
+
+            def reader(*args):
+                return aws(*args, credentials=temporary)
+
+            assert json.loads(reader("sts", "get-caller-identity"))["UserId"] == "reader"
+            item = ["--bucket", "archive", "--key", "small"]
+            reader("s3api", "get-object", *item, "/client/temporary")
+            assert (shared / "temporary").read_bytes() == b"123456789"
+            require_denial(reader, ["s3api", "delete-object", *item])
         for key in ("small", "large", "copy"):
             assert (shared / "output" / key).read_bytes() == (
                 source / ("large" if key == "copy" else key)
@@ -472,6 +500,14 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
         assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures
         print("Encrypted upgrade preserved the previous tag policy, held object and pending upload")
+    if options.session:
+        assert all(value not in line for line in lines for value in [issuer_secret, *temporary.values()])
+        session_events = [e for e in events if e["request"]["actor"] == "reader"]
+        assert [(e["request"]["operation"], e["status"]) for e in session_events] == [
+            ("GetSessionToken", 200), ("GetCallerIdentity", 200), ("GetObject", 200), ("DeleteObject", 403)]
+        fingerprint = session_events[0]["result"]["issued_access_key_sha256"]
+        assert all(e["request"]["access_key_sha256"] == fingerprint for e in session_events[1:])
+        print("Offline STS session, reader access, denied deletion and audit correlation passed")
     reads = [e["status"] for e in events if e["request"]["operation"] == "GetPart"]
     expected = [200, 206]
     if options.copy_part:
