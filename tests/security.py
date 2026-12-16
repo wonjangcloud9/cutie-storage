@@ -117,6 +117,11 @@ with tempfile.TemporaryDirectory() as folder:
         assert not owner.list_multipart_uploads(Bucket="restricted").get("Uploads")
         denied(reader.list_buckets)
         denied(writer.list_objects_v2, Bucket="restricted")
+        denied(reader.list_objects, Bucket="restricted")
+        denied(writer.get_bucket_location, Bucket="restricted")
+        denied(reader.get_bucket_location, Bucket="archive", **wrong)
+        assert reader.get_bucket_location(Bucket="archive", **correct).get("LocationConstraint") is None
+        assert not reader.list_objects(Bucket="archive", **correct)["IsTruncated"]
         denied(reader.put_object, **obj, Body=payload, IfNoneMatch="*")
         writer.put_object(**obj, Body=payload, IfNoneMatch="*")
         owner.put_bucket_versioning(Bucket="archive", VersioningConfiguration={"Status": "Enabled"})

@@ -329,12 +329,23 @@ impl S3 for Store {
         })
         .await
     }
+    async fn get_bucket_location(
+        &self,
+        r: S3Request<GetBucketLocationInput>,
+    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
+        self.run(move |db| bucket(db, &r.input.bucket)).await?;
+        // A single logical us-east-1 region uses an empty LocationConstraint.
+        Ok(S3Response::new(Default::default()))
+    }
     async fn head_bucket(
         &self,
         r: S3Request<HeadBucketInput>,
     ) -> S3Result<S3Response<HeadBucketOutput>> {
         self.run(move |db| bucket(db, &r.input.bucket)).await?;
-        Ok(S3Response::new(Default::default()))
+        Ok(S3Response::new(HeadBucketOutput {
+            bucket_region: Some("us-east-1".into()),
+            ..Default::default()
+        }))
     }
     async fn delete_bucket(
         &self,
@@ -421,7 +432,7 @@ impl S3 for Store {
                     i.key,
                     etag,
                     i.content_type,
-                    serde_json::to_string(&i.metadata).map_err(internal)?,
+                    encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?,
                     data
                 ],
             )
@@ -509,6 +520,8 @@ impl S3 for Store {
             checksum_crc32: o.checksum_crc32,
             checksum_sha256: o.checksum_sha256,
             content_type: o.content_type,
+            cache_control: o.cache_control,
+            content_disposition: o.content_disposition,
             metadata: o.metadata,
             e_tag: o.e_tag,
             last_modified: o.last_modified,
@@ -544,11 +557,54 @@ impl S3 for Store {
             .await
             .map(S3Response::new)
     }
+    async fn list_objects(
+        &self,
+        r: S3Request<ListObjectsInput>,
+    ) -> S3Result<S3Response<ListObjectsOutput>> {
+        let i = r.input;
+        if i.optional_object_attributes.is_some() || i.request_payer.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        let (page, next_marker) = self
+            .list_page(ListObjectsV2Input {
+                bucket: i.bucket,
+                prefix: i.prefix,
+                max_keys: i.max_keys,
+                delimiter: i.delimiter,
+                encoding_type: i.encoding_type,
+                start_after: i.marker,
+                ..Default::default()
+            })
+            .await?;
+        Ok(S3Response::new(ListObjectsOutput {
+            name: page.name,
+            prefix: page.prefix,
+            marker: page.start_after,
+            next_marker,
+            delimiter: page.delimiter,
+            max_keys: page.max_keys,
+            encoding_type: page.encoding_type,
+            is_truncated: page.is_truncated,
+            contents: page.contents,
+            common_prefixes: page.common_prefixes,
+            ..Default::default()
+        }))
+    }
+
     async fn list_objects_v2(
         &self,
         r: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        let i = r.input;
+        let (page, _) = self.list_page(r.input).await?;
+        Ok(S3Response::new(page))
+    }
+}
+
+impl Store {
+    async fn list_page(
+        &self,
+        i: ListObjectsV2Input,
+    ) -> S3Result<(ListObjectsV2Output, Option<String>)> {
         let max = i.max_keys.unwrap_or(1000).min(1000);
         if max < 0 {
             return Err(s3_error!(InvalidArgument));
@@ -562,8 +618,8 @@ impl S3 for Store {
             .map_err(|_| s3_error!(InvalidArgument))?,
             None => i.start_after.clone().unwrap_or_default(),
         };
-        self.run(move |db| {
-            bucket(db, &i.bucket)?;
+        self.snapshot(move |db| {
+            bucket(&db, &i.bucket)?;
             let p = i.prefix.as_deref().unwrap_or("");
             let encode = |v: &str| {
                 if i.encoding_type.is_some() {
@@ -600,7 +656,7 @@ impl S3 for Store {
                     continue;
                 }
                 if contents.len() + prefixes.len() == max as usize {
-                    next = Some(URL_SAFE_NO_PAD.encode(last));
+                    next = Some(URL_SAFE_NO_PAD.encode(&last));
                     break;
                 }
                 last = entry.to_owned();
@@ -618,23 +674,57 @@ impl S3 for Store {
                     })
                 }
             }
-            Ok(S3Response::new(ListObjectsV2Output {
-                name: Some(i.bucket),
-                prefix: Some(encode(p)),
-                delimiter: i.delimiter.as_deref().map(encode),
-                start_after: i.start_after.as_deref().map(encode),
-                encoding_type: i.encoding_type,
-                max_keys: Some(max),
-                key_count: Some((contents.len() + prefixes.len()) as i32),
-                is_truncated: Some(next.is_some()),
-                next_continuation_token: next,
-                continuation_token: i.continuation_token,
-                contents: Some(contents),
-                common_prefixes: Some(prefixes),
-                ..Default::default()
-            }))
+            // V1 uses the last grouped prefix or key, V2 uses an opaque token.
+            let marker = (next.is_some() && i.delimiter.is_some()).then(|| encode(&last));
+            Ok((
+                ListObjectsV2Output {
+                    name: Some(i.bucket),
+                    prefix: Some(encode(p)),
+                    delimiter: i.delimiter.as_deref().map(encode),
+                    start_after: i.start_after.as_deref().map(encode),
+                    encoding_type: i.encoding_type,
+                    max_keys: Some(max),
+                    key_count: Some((contents.len() + prefixes.len()) as i32),
+                    is_truncated: Some(next.is_some()),
+                    next_continuation_token: next,
+                    continuation_token: i.continuation_token,
+                    contents: Some(contents),
+                    common_prefixes: Some(prefixes),
+                    ..Default::default()
+                },
+                marker,
+            ))
         })
         .await
+    }
+}
+
+// Existing stores use a JSON map or null. Arrays cannot collide with user keys.
+// Keep the original format when no standard response headers were supplied.
+fn encode_metadata(
+    user: &Option<Metadata>,
+    cache: &Option<String>,
+    disposition: &Option<String>,
+) -> S3Result<String> {
+    if cache.is_none() && disposition.is_none() {
+        serde_json::to_string(user).map_err(internal)
+    } else {
+        serde_json::to_string(&(user, cache, disposition)).map_err(internal)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct StoredMetadata(Option<Metadata>, Option<String>, Option<String>);
+
+fn decode_metadata(value: &str) -> S3Result<StoredMetadata> {
+    if value.starts_with('[') {
+        serde_json::from_str(value).map_err(internal)
+    } else {
+        Ok(StoredMetadata(
+            serde_json::from_str(value).map_err(internal)?,
+            None,
+            None,
+        ))
     }
 }
 
@@ -661,6 +751,40 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
             return Err(s3_error!(InvalidRequest));
         }
     }
+    // UploadPart shares this path. Verify the declared algorithm against
+    // the actual header or trailer before accepting any object bytes.
+    for name in [
+        "x-amz-trailer",
+        "content-md5",
+        "x-amz-sdk-checksum-algorithm",
+        "x-amz-checksum-crc32",
+        "x-amz-checksum-sha256",
+    ] {
+        if r.headers.get_all(name).iter().count() > 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+    }
+    let algorithm = match (
+        i.checksum_crc32.is_some(),
+        i.checksum_sha256.is_some(),
+        trailer,
+    ) {
+        (true, true, _) => return Err(s3_error!(InvalidRequest)),
+        (true, _, _) | (_, _, Some("x-amz-checksum-crc32")) => Some("CRC32"),
+        (_, true, _) | (_, _, Some("x-amz-checksum-sha256")) => Some("SHA256"),
+        _ => None,
+    };
+    if let Some(declared) = r.headers.get("x-amz-sdk-checksum-algorithm") {
+        if !matches!(declared.as_bytes(), b"CRC32" | b"SHA256") {
+            return Err(s3_error!(NotImplemented));
+        }
+        if algorithm.is_none() {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if algorithm.map(str::as_bytes) != Some(declared.as_bytes()) {
+            return Err(s3_error!(BadDigest));
+        }
+    }
     if i.content_length.unwrap_or(0) > LIMIT as i64 {
         return Err(s3_error!(EntityTooLarge));
     }
@@ -675,8 +799,6 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
         || i.acl.is_some()
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
-        || i.content_disposition.is_some()
-        || i.cache_control.is_some()
         || i.write_offset_bytes.is_some()
         || r.headers.keys().any(|k| {
             let h = k.as_str();
@@ -709,6 +831,9 @@ async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput,
             .trailing_headers
             .and_then(|handle| handle.take())
             .ok_or_else(|| s3_error!(BadDigest))?;
+        if headers.get_all(name).iter().count() != 1 {
+            return Err(s3_error!(BadDigest));
+        }
         let value = headers
             .get(name)
             .and_then(|v| v.to_str().ok())

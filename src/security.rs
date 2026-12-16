@@ -299,9 +299,13 @@ impl S3Access for Policy {
             return Err(s3_error!(AccessDenied));
         };
         match op {
-            "HeadBucket" | "GetBucketVersioning" | "ListObjectsV2" | "HeadObject" | "GetObject" => {
-                Ok(())
-            }
+            "HeadBucket"
+            | "GetBucketLocation"
+            | "GetBucketVersioning"
+            | "ListObjects"
+            | "ListObjectsV2"
+            | "HeadObject"
+            | "GetObject" => Ok(()),
             "PutObject"
             | "CopyObject"
             | "CreateMultipartUpload"

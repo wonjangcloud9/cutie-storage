@@ -50,12 +50,14 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
-| reader | 지정 버킷의 HeadBucket, GetBucketVersioning, ListObjectsV2, 현재 객체의 HeadObject와 GetObject |
+| reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject와 GetObject |
 | writer | reader 권한과 PutObject, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
 
 [일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)는 관리자만 호출할 수 있다. 보호 버킷은 요청 전체가 거부된다. 허용 버킷에서도 각 버전의 법적 보존과 보존 기간을 검사한다. GOVERNANCE 우회 요청은 목록의 모든 항목에 적용되므로 별도 승인을 받은 항목끼리만 묶는다.
 
 일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
+
+SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
 
 CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽고 대상 버킷에 쓸 수 있어야 한다. 같은 사용자명으로 등록한 다른 키의 권한을 합치지 않는다. UploadPartCopy는 대상의 UploadId와 버킷, 키, 업로드 소유권까지 확인한다. 다른 writer의 작업은 NoSuchUpload로 응답한다. 원본 VersionId 지정과 명시적인 보존 헤더는 관리자 전용이다. ExpectedSourceBucketOwner와 ExpectedBucketOwner를 보내면 각각 설정된 소유자 ID와 비교한다. [복사한 버전의 보존 정책](versions.md#서버에서-객체-복사)은 대상에서 정한다.
 

@@ -1,7 +1,7 @@
 use super::*;
 use rusqlite::TransactionBehavior;
 
-const MAX_OBJECT: i64 = 256 * 1024 * 1024;
+const MAX_OBJECT: i64 = 512 * 1024 * 1024;
 const MIN_PART: i64 = 5 * 1024 * 1024;
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS upload_sequence(
@@ -62,8 +62,6 @@ pub(super) async fn create_multipart_upload(
         || i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
         || i.content_encoding.is_some()
-        || i.cache_control.is_some()
-        || i.content_disposition.is_some()
         || i.tagging.is_some()
         || i.storage_class
             .as_ref()
@@ -103,7 +101,7 @@ pub(super) async fn create_multipart_upload(
                         i.bucket,
                         i.key,
                         i.content_type,
-                        serde_json::to_string(&i.metadata).map_err(internal)?,
+                        encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?,
                         i.checksum_algorithm.as_ref().map(|a| a.as_str())
                     ],
                     |r| r.get(0),

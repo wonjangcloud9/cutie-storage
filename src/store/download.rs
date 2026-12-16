@@ -362,6 +362,8 @@ impl Store {
                 && part.is_none()
                 && tag.value().contains('-')
                 && (crc32.is_some() || sha256.is_some());
+            let StoredMetadata(metadata, cache_control, content_disposition) =
+                decode_metadata(&metadata)?;
             Ok(GetObjectOutput {
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
                 object_lock_legal_hold_status: lock.map(versions::Lock::legal),
@@ -378,7 +380,9 @@ impl Store {
                 last_modified: Some(modified),
                 e_tag: Some(tag),
                 content_type: mime,
-                metadata: serde_json::from_str(&metadata).map_err(internal)?,
+                metadata,
+                cache_control,
+                content_disposition,
                 ..Default::default()
             })
         })

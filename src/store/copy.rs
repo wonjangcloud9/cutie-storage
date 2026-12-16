@@ -127,8 +127,6 @@ pub(super) fn execute(
     if i.acl.is_some()
         || i.annotation_directive.is_some()
         || i.bucket_key_enabled.is_some()
-        || i.cache_control.is_some()
-        || i.content_disposition.is_some()
         || i.content_encoding.is_some()
         || i.content_language.is_some()
         || i.expires.is_some()
@@ -191,7 +189,7 @@ pub(super) fn execute(
     }
     if replace {
         mime = i.content_type;
-        metadata = serde_json::to_string(&i.metadata).map_err(internal)?;
+        metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
     }
     let algorithm = i
         .checksum_algorithm

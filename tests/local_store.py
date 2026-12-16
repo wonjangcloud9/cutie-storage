@@ -20,12 +20,12 @@ def new_client(endpoint, secret):
 
 
 @contextmanager
-def start(folder, executable=binary, *, secret=None):
+def start(folder, executable=binary, *, secret=None, error_log=None):
     secret = secret or secrets.token_hex(32)
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
-    proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE)
+    proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE, stderr=error_log)
     try:
         address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]
         client = new_client("http://" + address, secret)

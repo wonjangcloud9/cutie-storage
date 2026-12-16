@@ -13,7 +13,55 @@ use s3s::{Body, auth::SimpleAuth, service::S3ServiceBuilder};
 use std::{env, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
 
-const CONNECTIONS: u32 = 8;
+const CONNECTIONS: u32 = 64;
+
+// Optional liveness listener remains independent of S3 sockets, TLS handshakes
+// and storage locks. It never dispatches credentials or object requests.
+async fn health_listener() -> std::io::Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(bind) = env::var_os("CUTIE_HEALTH_BIND") else {
+        return Ok(None);
+    };
+    let addr: std::net::SocketAddr = bind
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|a: &std::net::SocketAddr| a.ip().is_loopback())
+        .ok_or_else(|| {
+            std::io::Error::other("CUTIE_HEALTH_BIND requires a loopback IP and port")
+        })?;
+    let listener = TcpListener::bind(addr).await?;
+    eprintln!("Health HTTP {}", listener.local_addr()?);
+    Ok(Some(tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(8));
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let mut response = Response::new(Body::empty());
+                    if req.method() == "GET" && req.uri().path() == "/_health" {
+                        *response.body_mut() = Body::from("ok".to_string());
+                    } else {
+                        *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                    }
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                let mut http = http1::Builder::new();
+                http.keep_alive(false);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    http.serve_connection(TokioIo::new(socket), svc),
+                )
+                .await;
+            });
+        }
+    })))
+}
 
 async fn shutdown() -> std::io::Result<()> {
     #[cfg(unix)]
@@ -114,6 +162,13 @@ async fn run(
     let policy = profile.map(|p| p.policy(key, &mut keys)).transpose()?;
     let db = store::Store::open(path, db_key)?;
     let mut builder = S3ServiceBuilder::new(db.clone());
+    // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
+    let mut config = s3s::config::S3Config::default();
+    config.enable_sig_v2 = false;
+    config.unsigned_amz_header_allowlist.clear();
+    builder.set_config(Arc::new(s3s::config::StaticConfigProvider::new(Arc::new(
+        config,
+    ))));
     builder.set_auth(keys);
     if let Some(policy) = policy {
         builder.set_access(policy);
@@ -124,12 +179,16 @@ async fn run(
     let listener =
         TcpListener::bind(env::var("CUTIE_BIND").unwrap_or_else(|_| "127.0.0.1:9000".into()))
             .await?;
+    let health_task = health_listener().await?;
     println!(
         "Cutie Storage • {} {} • console /_cutie/",
         if tls.is_some() { "HTTPS" } else { "HTTP" },
         listener.local_addr()?
     );
     let slots = Arc::new(Semaphore::new(CONNECTIONS as usize));
+    let reads = Arc::new(Semaphore::new(16));
+    let writes = Arc::new(Semaphore::new(12));
+    let control = Arc::new(Semaphore::new(8));
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -146,6 +205,7 @@ async fn run(
             } => accepted?,
         };
         let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
+        let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let tls = tls.clone();
         let audit = audit.clone();
         tokio::spawn(async move {
@@ -167,13 +227,38 @@ async fn run(
             } else {
                 (Box::new(socket), None)
             };
+            // Keep the class permit until Hyper finishes sending the body.
+            let active = Arc::new(std::sync::OnceLock::new());
+            let held = active.clone();
             let svc = service_fn(move |req: Request<Incoming>| {
+                let held = held.clone();
+                let pool = match *req.method() {
+                    hyper::Method::GET => reads.clone(),
+                    hyper::Method::PUT | hyper::Method::POST => writes.clone(),
+                    _ => control.clone(),
+                };
                 let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
                 let audit = audit.clone();
                 async move {
                     let console = req.method() == "GET" && req.uri().path() == "/_cutie/";
                     let health = req.method() == "GET" && req.uri().path() == "/_health";
                     let serve = async move {
+                        if !health {
+                            let Ok(permit) = pool.try_acquire_owned() else {
+                                let mut result = Response::new(Body::from("<Error><Code>SlowDown</Code><Message>Retry later</Message></Error>".to_string()));
+                                *result.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                                result.headers_mut().insert(
+                                    "retry-after",
+                                    hyper::header::HeaderValue::from_static("1"),
+                                );
+                                result.headers_mut().insert(
+                                    "content-type",
+                                    hyper::header::HeaderValue::from_static("application/xml"),
+                                );
+                                return Ok(result);
+                            };
+                            let _ = held.set(permit);
+                        }
                         if console {
                             return Ok(console::render(req, db, &auth).await);
                         }
@@ -241,7 +326,9 @@ async fn run(
                 }
             });
             let mut http = http1::Builder::new();
-            http.keep_alive(false);
+            http.keep_alive(false)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(10));
             let _ = tokio::time::timeout(
                 Duration::from_secs(120),
                 http.serve_connection(TokioIo::new(socket), svc),
@@ -250,6 +337,9 @@ async fn run(
         });
     }
     drop(listener);
+    if let Some(task) = health_task {
+        task.abort();
+    }
     // Each connection owns one permit until its response completes.
     let _drained = tokio::time::timeout(Duration::from_secs(8), slots.acquire_many(CONNECTIONS))
         .await

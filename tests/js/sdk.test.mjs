@@ -103,6 +103,26 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await assert.rejects(s3.headObject({ Bucket, Key }), e => e.$metadata.httpStatusCode === 404);
   });
 
+  await t.test("attachment headers, region and V1 prefix marker", async () => {
+    const source = { Bucket, Key: "docs/folder/file" };
+    const dest = { Bucket, Key: "docs/readme" };
+    const CacheControl = "private, max-age=60";
+    const ContentDisposition = 'attachment; filename="file.txt"';
+    const location = await s3.getBucketLocation({ Bucket });
+    assert.ok(!location.LocationConstraint);
+    await s3.putObject({ ...source, Body: "data", CacheControl, ContentDisposition });
+    await s3.copyObject({ ...dest, CopySource: Bucket + "/" + source.Key });
+    const page = await s3.listObjects({ Bucket, Prefix: "docs/", Delimiter: "/", MaxKeys: 1 });
+    assert.equal(page.NextMarker, "docs/folder/");
+    const next = await s3.listObjects({ Bucket, Prefix: "docs/", Delimiter: "/", Marker: page.NextMarker });
+    assert.equal(next.Contents[0].Key, dest.Key);
+    const head = await s3.headObject(dest);
+    assert.equal(head.CacheControl, CacheControl);
+    assert.equal(head.ContentDisposition, ContentDisposition);
+    await s3.deleteObject(source);
+    await s3.deleteObject(dest);
+  });
+
   await t.test("conditional GET and HEAD revalidate a cached object", async () => {
     const obj = { Bucket, Key: "cache.bin" };
     const first = await s3.putObject({ ...obj, Body: "original" });

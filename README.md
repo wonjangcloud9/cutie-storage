@@ -6,8 +6,8 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
-단일 PUT은 최대 32 MiB, 멀티파트 업로드는 최대 256 MiB이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
-운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
+단일 PUT은 최대 32 MiB, 멀티파트 업로드는 최대 512 MiB이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
+[시나리오별 도입 점검표](docs/adoption.md)에서 검증된 범위와 남은 제약을 확인할 수 있습니다. 운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
 
@@ -88,13 +88,13 @@ curl -fsS http://127.0.0.1:9000/_health
 
 | 구분 | 지원 범위 |
 | --- | --- |
-| 버킷 | CreateBucket, HeadBucket, ListBuckets, DeleteBucket |
+| 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
 | 보존 | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold |
 | 객체 | PutObject, GetObject, HeadObject, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
-| 목록 | ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
-| 속성 | Content-Type, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
+| 목록 | ListObjects(V1)와 marker, ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
+| 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
 
 GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면 내용이 그대로일 때 304를 받습니다. boto3와 JavaScript SDK에서는 예외의 HTTP 상태를 확인해 캐시를 재사용하세요. 분할 다운로드 중에는 각 Range 요청에 같은 `If-Match`를 지정하세요. 412가 오면 기존 조각을 버리고 새 ETag로 다시 시작하세요.
@@ -105,7 +105,7 @@ PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최�
 
 관리자는 DeleteObject의 `IfMatch` 또는 DeleteObjects의 항목별 `ETag`로 삭제 조건을 지정할 수 있습니다. [일괄 삭제](docs/versions.md#조건부-삭제와-일괄-삭제)는 한 번에 최대 1,000건까지 처리하며 HTTP 200에서도 `Errors`를 확인해야 합니다. [Go와 Java SDK 검증 결과](docs/security.md#go와-java의-일괄-삭제)에서 기본 체크섬과 보존 대상 처리 방식을 확인하세요.
 
-CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 파트당 최대 32 MiB, 합계 최대 256 MiB입니다.
+CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 파트당 최대 32 MiB, 합계 최대 512 MiB입니다.
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 
@@ -156,7 +156,7 @@ console.log((await upload.done()).ETag);
 기본 설정에서는 SDK가 실패한 멀티파트 업로드를 중단하려고 시도합니다. 수동 복구를 위해 `leavePartsOnError: true`를 선택하면 실패 시 `upload.uploadId`를 기록하세요. 412가 발생하면 다른 쓰기가 있었는지 확인하고 덮어쓰기가 허용될 때만 기존 파트로 완료를 재시도하세요. 사용하지 않을 파트는 직접 정리해야 합니다.
 
 - 이 버전에서 완료한 멀티파트 객체는 GetObject와 HeadObject의 `PartNumber`로 파트별 본문과 크기, 전체 파트 수를 조회할 수 있습니다. 이전 버전에서 완료해 경계 정보가 없는 객체는 파트 조회 시 501을 반환합니다. 전체 GET과 Range는 계속 사용할 수 있습니다. 전환 전에 [`--check-parts`로 이전 버전까지 점검](docs/versions.md#업그레이드-전-파트-점검)하세요. 구형 Go 전송 관리자에서 파트 크기가 다르면 다운로드 성공 후에도 파일이 손상될 수 있어 `--require-fixed-stride` 옵션을 권장합니다.
-- 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 256 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
+- 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 512 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
 - 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. CRC32 또는 SHA256 합성 체크섬을 지정하면 1부터 연속 번호를 사용하세요. 전체 파일 해시와 합성 체크섬은 계산 방식이 다릅니다. FULL_OBJECT는 지원하지 않습니다.
 - 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 커밋 전 실패하면 이전 객체와 파트가 유지됩니다. 완료 응답이 유실된 경우 아래 절차로 확인하세요.
 - 미완료 업로드는 자동 만료되지 않습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.
@@ -201,7 +201,9 @@ set +a
 
 - 기본 바인딩은 루프백입니다. 기본 모드는 HTTP 평문이므로 외부에 직접 공개하지 마세요. 원격 사용 시 보안 프로필을 적용하세요. TLS 프록시를 사용한다면 Host, 경로와 쿼리를 유지하세요. 콘솔은 관리망에서만 허용하세요. 서명 URL을 로그에 남기지 마세요.
 - 키는 `CUTIE_ACCESS_KEY`(영문·숫자·하이픈·밑줄 3자 이상), `CUTIE_SECRET_KEY`(공백 없는 인쇄 가능 ASCII 24자 이상)입니다. 교체 후 재시작하면 기존 키로 서명한 URL도 무효가 됩니다. 데이터 디렉터리와 백업에 OS 접근 제한과 디스크 암호화를 적용하세요.
-- 전체 GET과 단일 Range는 256 KiB씩 읽습니다. 응답마다 별도 읽기 트랜잭션을 사용해 전송 중 같은 키를 덮어써도 시작 시점의 내용을 유지합니다. 최대 동시 연결 8개, 연결당 120초, 연결당 요청 1회입니다. 쓰기는 직렬화되고 멀티파트 조립은 한 파트씩 처리됩니다.
+- 전체 GET과 단일 Range는 256 KiB씩 읽습니다. 응답마다 별도 읽기 트랜잭션을 사용해 전송 중 같은 키를 덮어써도 시작 시점의 내용을 유지합니다. S3 포트의 동시 연결은 최대 64개입니다. 연결당 요청 1회, TLS 협상과 요청 헤더는 각각 10초, TLS 협상 후 전체 HTTP 처리는 최대 120초입니다. 쓰기는 직렬화되고 멀티파트 조립은 한 파트씩 처리됩니다.
+- GET 16개, PUT·POST 합계 12개, HEAD·DELETE 등 나머지 합계 8개까지 동시 처리합니다. 각 한도를 넘으면 503 SlowDown을 반환합니다. SDK에서 지수 백오프로 재시도하고 업로드가 많으면 메모리와 WAL 공간을 확인하세요.
+- `GET /_health`는 위 요청 한도를 공유하지 않습니다. S3 연결 자체가 포화된 경우를 대비해 `CUTIE_HEALTH_BIND=127.0.0.1:9001`을 지정하면 별도 루프백 HTTP 포트에서도 `/_health`를 제공합니다. 프로세스 응답 확인용이며 데이터베이스 쓰기 가능 여부는 별도로 확인하세요.
 - 병렬 다운로드는 여러 요청에 걸쳐 진행됩니다. 각 요청에 같은 VersionId를 지정하거나 첫 응답의 ETag를 이후 요청의 If-Match로 보내세요. 412가 발생하면 부분 파일을 폐기하세요. [검증 다운로드 도구](docs/versions.md#검증-다운로드)로 미리 보관한 SHA256과 일치하는 파일만 새 경로에 저장할 수 있습니다.
 - 쓰기 요청이 HTTP 500 `InternalError`로 실패하면 서버 로그를 확인하세요. `SQLITE_FULL`이 기록됐다면 쓰기를 일시 중단하고 데이터 볼륨의 여유 공간, 할당량과 DB 크기 제한을 점검하세요. 용량을 확보한 뒤 기존 객체의 ETag와 `ListParts` 결과를 대조하고 실패한 파트부터 다시 전송하세요. 완료 응답이 유실된 경우에는 먼저 최종 객체를 확인하세요.
 - 첫 기동 시 SQLite를 WAL 모드로 전환하며 synchronous=FULL을 사용합니다. 업그레이드 전에 백업하고 로컬 디스크에만 배치하세요. 긴 읽기와 연속 쓰기가 겹치면 체크포인트가 지연되어 WAL 파일이 커질 수 있습니다. 콘솔의 WAL file은 `cutie.db-wal`의 현재 파일 길이입니다. 실제 디스크 여유 공간도 함께 확인하세요. `-wal`과 `-shm` 파일을 임의로 삭제하지 마세요.
