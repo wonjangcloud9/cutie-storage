@@ -26,13 +26,15 @@ def reject(code, call, **params):
         call(**params)
     except ClientError as exc:
         assert exc.response["Error"]["Code"] == code, exc
+        if code == "PreconditionFailed" and "IfNoneMatch" in params:
+            assert exc.response["Error"]["Condition"] == "If-None-Match"
     else:
         raise AssertionError(f"missing {code}")
 
 
-def stalled(client, length):
+def stalled(client, length, part=None):
     # 100 Continue is emitted when the handler actually polls the upload.
-    url = urlsplit(client.generate_presigned_url("put_object", Params=obj))
+    url = urlsplit(client.generate_presigned_url("upload_part" if part else "put_object", Params=part or obj))
     raw = socket.create_connection((url.hostname, url.port), timeout=5)
     conn = context.wrap_socket(raw, server_hostname=url.hostname)
     conn.sendall((f"PUT {url.path}?{url.query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
@@ -60,6 +62,10 @@ with tempfile.TemporaryDirectory() as directory:
     for bad in ("", "31", "257", "256MB"):
         result = subprocess.run([binary], env=dict(env, CUTIE_PUT_MIB=bad), capture_output=True, timeout=5)
         assert result.returncode and b"CUTIE_PUT_MIB" in result.stderr
+
+    for bad in ("", "31", "65", "64MB"):
+        result = subprocess.run([binary], env=dict(env, CUTIE_PART_MIB=bad), capture_output=True, timeout=5)
+        assert result.returncode and b"CUTIE_PART_MIB" in result.stderr
 
     os.environ["CUTIE_PUT_MIB"] = "33"
     data = os.urandom(33 * MIB)
@@ -126,5 +132,32 @@ with tempfile.TemporaryDirectory() as directory:
             assert len(s3.list_object_versions(**bucket, Prefix=obj["Key"])["Versions"]) == 2
             for version in (result, prior):
                 reject("AccessDenied", s3.delete_object, **obj, VersionId=version["VersionId"])
+        os.environ.update(CUTIE_PART_MIB="33", CUTIE_PUT_MIB="33")
+        with server(folder, security=root, error_log=log) as (s3, _):
+            session = dict(**obj, UploadId=s3.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256")["UploadId"])
+            part = dict(**session, PartNumber=1)
+            with stalled(s3, len(data), part) as first:
+                assert status(first) == 100
+                with stalled(s3, len(data)) as second:
+                    assert status(second) == 503
+            assert not s3.list_parts(**session).get("Parts")
+        del os.environ["CUTIE_PUT_MIB"]
+        with server(folder, security=root, error_log=log) as (s3, _):
+            reject("EntityTooLarge", s3.put_object, **params)
+            copied = s3.upload_part_copy(**part, CopySource=source, CopySourceIfMatch=src["ETag"])
+            assert copied["CopyPartResult"]["ChecksumSHA256"] == checksum
+            reject("EntityTooLarge", s3.upload_part, **part, Body=data + b"x", ChecksumAlgorithm="SHA256")
+        with server(folder, "large-part", security=root, error_log=log) as (s3, proc):
+            try:
+                s3.upload_part(**part, Body=bytes(len(data)), ChecksumAlgorithm="SHA256")
+            except ConnectionClosedError:
+                assert proc.wait(timeout=5) == 86
+            else:
+                raise AssertionError("large part replacement was not interrupted")
+        del os.environ["CUTIE_PART_MIB"]
+        with server(folder, security=root, error_log=log) as (s3, _):
+            reject("EntityTooLarge", s3.upload_part_copy, **part, CopySource=source)
+            assert s3.get_part(**part)["Body"].read() == data
+            s3.abort_multipart_upload(**session)
     assert json.loads(subprocess.check_output([binary, "--check-all"], env=env))["verified"]
     print("Large PUT admission, part limit, checksum, preconditions, crash rollback and retained restart passed")

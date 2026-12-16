@@ -288,6 +288,17 @@ async fn run(
                 * 1024
         }
     };
+    let part_limit = match env::var_os("CUTIE_PART_MIB") {
+        None => store::LIMIT,
+        Some(raw) => {
+            raw.to_str()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| (32..=store::MAX_PART / (1024 * 1024)).contains(n))
+                .ok_or("CUTIE_PART_MIB must be an integer from 32 to 64")?
+                * 1024
+                * 1024
+        }
+    };
     let multipart_mib = match env::var_os("CUTIE_MULTIPART_MIB") {
         None => store::DEFAULT_MULTIPART_MIB,
         Some(raw) => raw
@@ -306,6 +317,7 @@ async fn run(
     } else {
         store::Store::open(path, db_key)?
     };
+    db.part_limit = part_limit;
     db.put_limit = put_limit;
     db.multipart_limit = multipart_mib * 1024 * 1024;
     db.inventory_target = target.map(Into::into);
@@ -484,7 +496,7 @@ async fn run(
                         }
                         let mut req = req.map(Body::from);
                         // The decoder consumes framing and the checksum trailer from
-                        // this stream. checked_body still caps decoded objects and parts.
+                        // this stream. bounded_body still caps decoded objects and parts.
                         let overhead = if req.method() == "PUT"
                             && req.headers().contains_key("x-amz-trailer")
                             && req
@@ -496,11 +508,9 @@ async fn run(
                         } else {
                             0
                         };
-                        // Only an authenticated PutObject may use the extra decoded
-                        // capacity. UploadPart and configuration handlers retain their
-                        // own lower bounds even with an oversized transport body.
+                        // Each handler independently caps the decoded payload.
                         let wire_limit = if req.method() == "PUT" {
-                            put_limit
+                            put_limit.max(part_limit)
                         } else {
                             store::LIMIT
                         };
@@ -556,6 +566,23 @@ async fn run(
                             req.extensions_mut().insert(tracker.clone());
                         }
                         let mut response = s3.call(req).await?;
+                        if response
+                            .headers_mut()
+                            .remove(store::CREATE_CONFLICT)
+                            .is_some()
+                            && response.status() == hyper::StatusCode::PRECONDITION_FAILED
+                        {
+                            // s3fs uses Condition to distinguish FileExistsError from invalid input.
+                            response.headers_mut().remove(hyper::header::CONTENT_LENGTH);
+                            *response.body_mut() = Body::from(
+                                concat!(
+                                    "<Error><Code>PreconditionFailed</Code>",
+                                    "<Message>The destination already exists.</Message>",
+                                    "<Condition>If-None-Match</Condition></Error>"
+                                )
+                                .to_owned(),
+                            );
+                        }
                         if let Some(tracker) = probe {
                             tracker.submit(&log_queue, response.status().as_u16());
                         }

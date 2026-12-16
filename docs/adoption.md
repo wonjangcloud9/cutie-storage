@@ -30,11 +30,14 @@ python3 -m venv target/analytics
 target/analytics/bin/python -m pip install 'duckdb==2.0.1' 'pyiceberg[sql-sqlite,pyarrow,s3fs]==0.12.0' 'pyarrow==26.0.1' 's3fs==2026.9.0' 'boto3==1.43.117'
 CUTIE_HTTPFS=/path/to/httpfs.duckdb_extension target/analytics/bin/python tests/duckdb_parquet.py
 target/analytics/bin/python tests/iceberg_catalog.py
+target/analytics/bin/python tests/analytics_s3fs.py
 ```
 
 두 시험 모두 임시 인증서와 SQLCipher를 사용하고 X25519MLKEM768 연결만 허용한다. 관리자 키로 버킷을 미리 만든 뒤 도구에는 별도 사용자 키를 준다.
 
 - [DuckDB](../tests/duckdb_parquet.py)는 writer로 파티션 2개에 각각 50만 행을 멀티파트로 쓴다. 서버를 정지하고 DB 사본에서 다시 기동한다. reader로 목록과 범위 읽기를 거쳐 각 파티션의 행 수, 합계와 모든 해시를 대조한다.
+- [s3fs](../tests/analytics_s3fs.py) 2026.9.0의 기본 블록은 50 MiB다. 서버에서 `CUTIE_PUT_MIB=100`과 `CUTIE_PART_MIB=64`를 함께 설정했다. 파일 스트림에 1 MiB씩 쓸 때 49 MiB는 단일 PUT, 101 MiB는 3개 파트로 전송됐다. `put_file`에서는 99 MiB가 단일 PUT, 101 MiB가 3개 파트였다. 대형 파트가 겹치면 503 SlowDown이 발생할 수 있다. 이 시험에서 기본 재시도로 완료했다. 재시도를 끈 클라이언트와 임의 크기의 쓰기는 미검증이다.
+- 같은 키에 `mode="create"`로 다시 쓰면 단일 PUT과 멀티파트 완료 모두 412에 대응하는 FileExistsError가 발생했다. s3fs가 실패한 업로드를 중단해 미완료 세션은 남지 않았다. 암호화 DB를 정지 복사하고 기본 한도로 재기동한 뒤 reader로 네 본문의 SHA256과 복사본의 50 MiB 경계 범위를 대조했다.
 - [PyIceberg](../tests/iceberg_catalog.py)는 별도 SQLite 카탈로그와 S3의 메타데이터·Parquet 파일을 함께 사용한다. 이전 상태에서 시작한 추가 작업을 재시도하고 불필요한 매니페스트를 일괄 삭제한다. 이를 위해 **전용 버킷에만** [object_manager](security.md#권한과-보호-정책)를 지정한다. 쓰기를 멈춘 시점의 카탈로그와 S3 사본을 함께 복원한 뒤 reader로 세 스냅샷의 10,000행, 10,123행, 10,579행을 대조한다. 커밋 충돌 조정은 카탈로그와 클라이언트가 담당한다. 운영 중인 두 저장소의 동시 백업은 별도로 설계해야 한다.
 
 ## restic 백업과 복원
@@ -93,7 +96,10 @@ CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/part_recovery.py --extended
 
 ## 멀티파트 용량 설정
 
-서버를 시작할 때 `CUTIE_MULTIPART_MIB`에 32~768 사이의 정수 MiB를 지정한다. 생략하면 512다. 범위를 벗어난 값은 기동 시 거부한다. 개별 파트 한도는 32 MiB로 고정된다. 단일 PUT 한도는 별도로 적용한다. SDK에서 32 MiB 이하의 파트 크기를 사용해야 한다.
+서버를 시작할 때 `CUTIE_MULTIPART_MIB`에 32~768 사이의 정수 MiB를 지정한다. 생략하면 512다. 범위를 벗어난 값은 기동 시 거부한다. 개별 파트 한도는 `CUTIE_PART_MIB`로 지정한다. 기본값은 32이고 정수 32~64를 허용한다. 단일 PUT 한도는 별도로 적용한다.
+
+- 파트 한도를 낮춘 뒤에도 기존 파트 조회와 완료가 가능하다. 합계 제한은 계속 적용된다. [64 MiB 복구 시험](../tests/part_recovery.py)은 `--wide`로 실행한다. `CUTIE_PRE_WIDE_BIN`에 신뢰하는 이전 실행 파일의 경로를 지정하면 그 버전에서 시작한 세션의 첫 파트를 교체한다. b60cff7에서 시작한 세션으로 검증했다. 기본값으로 복귀한 뒤 키 교체, 독립 키 스냅샷 복원, 보존 버전과 미완료 파트 조회, 재개와 삭제 차단을 검사한다.
+- DB 형식은 같다. 이전 빌드 b60cff7의 GetPart는 32 MiB 초과 파트를 읽을 수 없다. 확장 전 백업을 검증하고, 확장 후에는 보존 버전과 진행 중인 세션까지 읽을 수 있는 빌드로 복구한다.
 
 - 새 파트와 복사한 파트는 같은 업로드에서 교체되는 번호를 뺀 합계로 검사한다. 완료 시 선택한 파트 합계도 검사한다. 상한을 낮춰도 이미 저장한 객체와 보존 버전은 읽을 수 있다. 진행 중인 업로드가 상한을 넘으면 원래 설정으로 재기동해 완료하거나 해당 업로드를 중단한다. 이전 릴리스는 확대된 설정을 인식하지 못한다. 되돌리기 전에 512 MiB 초과 업로드를 정리하고 정지한 DB와 키 사본을 확보한다.
 - [용량 시험](../tests/multipart_limit.py)은 기본값과 확장값에서 분할 업로드, 범위 복사, 한 바이트 초과 거부, 두 객체의 전체 SHA256을 검사한다. [재시작 시험](../tests/multipart_capacity.py)은 48fba49로 시작한 업로드에 더 작은 한도를 적용한 뒤 보존 버전 복사 도중 프로세스를 종료한다. 이전 법적 보존과 파트가 복구되고 재시도 후 빈 객체로 교체해도 보존 버전과 개별 파트를 읽을 수 있었다.

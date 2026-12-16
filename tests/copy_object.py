@@ -16,11 +16,13 @@ from local_store import start, test_certificate
 from recovery import server
 
 
-def reject(status, method, **args):
+def reject(status, method, *, collision=False, **args):
     try:
         method(**args)
     except ClientError as exc:
         assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == status, exc
+        if status == 412:
+            assert (exc.response["Error"].get("Condition") == "If-None-Match") == collision
     else:
         raise AssertionError("unexpected success")
 
@@ -51,10 +53,13 @@ with tempfile.TemporaryDirectory() as folder:
                 return True
             except ClientError as exc:
                 assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+                assert exc.response["Error"]["Condition"] == "If-None-Match"
+                assert "x-cutie-internal-create-conflict" not in exc.response["ResponseMetadata"]["HTTPHeaders"]
                 return False
 
         with ThreadPoolExecutor(4) as pool:
             assert sum(pool.map(create, range(4))) == 1
+        reject(412, s3.copy_object, **dst, CopySource=src, CopySourceIfMatch='"stale"', IfNoneMatch="*")
         obj = s3.get_object(**dst, ChecksumMode="ENABLED")
         assert obj["Metadata"] == {"rev": "first"} and obj["ContentType"] == "text/plain"
         assert obj["Body"].read() == data and obj["ChecksumCRC32"] == put["ChecksumCRC32"]
@@ -115,7 +120,7 @@ with tempfile.TemporaryDirectory() as folder:
         result = writer.copy_object(**args, ExpectedSourceBucketOwner=owner, ExpectedBucketOwner=owner)
         assert result["CopySourceVersionId"] == current and result["CopyObjectResult"]["ChecksumSHA256"] == digest
         copied = dict(**dst, VersionId=result["VersionId"])
-        reject(412, writer.copy_object, **args)
+        reject(412, writer.copy_object, collision=True, **args)
         marker = s3.delete_object(**src)["VersionId"]
         reject(404, s3.copy_object, Bucket="target", Key="deleted", CopySource=src, IfNoneMatch="*")
         restored = s3.copy_object(**src, CopySource=old)

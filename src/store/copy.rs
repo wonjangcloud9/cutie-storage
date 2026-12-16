@@ -70,7 +70,7 @@ impl Source {
         key: &str,
         span: std::ops::Range<usize>,
     ) -> S3Result<Vec<u8>> {
-        if span.len() > LIMIT {
+        if span.len() > MAX_PART {
             return Err(s3_error!(EntityTooLarge));
         }
         let table = if self.version.is_some() {

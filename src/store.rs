@@ -37,6 +37,7 @@ mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
+pub const MAX_PART: usize = 64 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 // One large allocation at a time, including any queued blocking transaction.
 // A client disconnect must not free this slot while its detached write runs.
@@ -45,6 +46,7 @@ static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) part_limit: usize,
     pub(crate) put_limit: usize,
     pub(crate) multipart_limit: i64,
     pub(crate) inventory_target: Option<Arc<str>>,
@@ -129,6 +131,7 @@ impl Store {
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
             inventory_target: None,
+            part_limit: LIMIT,
             put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
             metrics: metrics::Index::load(&db)?,
@@ -154,6 +157,7 @@ impl Store {
         }
         Ok(Self {
             inventory_target: None,
+            part_limit: LIMIT,
             put_limit: LIMIT,
             multipart_limit: DEFAULT_MULTIPART_MIB * 1024 * 1024,
             metrics: metrics::Index::load(&db)?,
@@ -978,22 +982,7 @@ impl S3 for Store {
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
-        let length = r.input.content_length.unwrap_or_default();
-        if length > self.put_limit as i64 {
-            return Err(s3_error!(EntityTooLarge));
-        }
-        let large = if length > LIMIT as i64 {
-            Some(LARGE_PUT.try_acquire().map_err(|_| s3_error!(SlowDown))?)
-        } else {
-            None
-        };
-        // Unknown sizes cannot silently upgrade to a larger allocation.
-        let limit = if large.is_some() {
-            length as usize
-        } else {
-            LIMIT
-        };
-        let (mut i, data, etag) = bounded_body(r, limit).await?;
+        let (mut i, data, etag, large) = admitted_body(r, self.put_limit).await?;
         self.run(move |db| {
             let _admission = large;
             // A server-generated digest protects subsequent reads and copies. It
@@ -1026,19 +1015,7 @@ impl S3 for Store {
                     ],
                 )
                 .map_err(write_error)?;
-                let mut output = tx
-                    .blob_open("main", "objects", "data", tx.last_insert_rowid(), false)
-                    .map_err(write_error)?;
-                for (index, chunk) in data.chunks(download::CHUNK).enumerate() {
-                    output
-                        .write_at(chunk, index * download::CHUNK)
-                        .map_err(write_error)?;
-                    #[cfg(test)]
-                    if index == 0 {
-                        crate::recovery::interrupt("large-put");
-                    }
-                }
-                output.close().map_err(write_error)?;
+                fill_large_blob(&tx, "objects", &data)?;
             } else {
                 tx.execute(
                     "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
@@ -1525,8 +1502,52 @@ const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~')
     .remove(b'.');
-async fn checked_body(r: S3Request<PutObjectInput>) -> S3Result<(PutObjectInput, Vec<u8>, String)> {
-    bounded_body(r, LIMIT).await
+// Called immediately after inserting a zeroblob, inside the same transaction.
+fn fill_large_blob(tx: &Connection, table: &str, data: &[u8]) -> S3Result<()> {
+    let mut output = tx
+        .blob_open("main", table, "data", tx.last_insert_rowid(), false)
+        .map_err(write_error)?;
+    for (index, chunk) in data.chunks(download::CHUNK).enumerate() {
+        output
+            .write_at(chunk, index * download::CHUNK)
+            .map_err(write_error)?;
+        #[cfg(test)]
+        if index == 0 {
+            crate::recovery::interrupt(if table == "objects" {
+                "large-put"
+            } else {
+                "large-part"
+            });
+        }
+    }
+    output.close().map_err(write_error)?;
+    Ok(())
+}
+
+type LargePermit = Option<tokio::sync::SemaphorePermit<'static>>;
+
+fn admit_write(size: usize, cap: usize) -> S3Result<LargePermit> {
+    if size > cap {
+        return Err(s3_error!(EntityTooLarge));
+    }
+    if size > LIMIT {
+        return Ok(Some(
+            LARGE_PUT.try_acquire().map_err(|_| s3_error!(SlowDown))?,
+        ));
+    }
+    Ok(None)
+}
+
+async fn admitted_body(
+    r: S3Request<PutObjectInput>,
+    cap: usize,
+) -> S3Result<(PutObjectInput, Vec<u8>, String, LargePermit)> {
+    let size = usize::try_from(r.input.content_length.unwrap_or_default())
+        .map_err(|_| s3_error!(InvalidArgument))?;
+    let permit = admit_write(size, cap)?;
+    // An unknown length cannot opt in to a larger allocation.
+    let (i, data, etag) = bounded_body(r, size.max(LIMIT)).await?;
+    Ok((i, data, etag, permit))
 }
 
 async fn bounded_body(
@@ -1727,6 +1748,10 @@ async fn bounded_body(
         verify()
     }
 }
+// s3s cannot serialize extra XML fields on S3Error. Mark only a failed
+// destination create so a copy-source failure is never reported as a collision.
+pub(crate) const CREATE_CONFLICT: &str = "x-cutie-internal-create-conflict";
+
 fn check_write(
     tx: &Connection,
     bucket: &str,
@@ -1749,7 +1774,14 @@ fn check_write(
             .optional()
             .map_err(internal)?;
         if if_none_match.is_some() && current.is_some() {
-            return Err(s3_error!(PreconditionFailed));
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(
+                CREATE_CONFLICT,
+                hyper::header::HeaderValue::from_static("1"),
+            );
+            let mut err = s3_error!(PreconditionFailed);
+            err.set_headers(headers);
+            return Err(err);
         }
         if let Some(condition) = if_match {
             let tag = current.ok_or_else(|| s3_error!(NoSuchKey))?;

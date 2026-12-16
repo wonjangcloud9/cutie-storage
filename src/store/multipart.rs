@@ -174,9 +174,10 @@ pub(super) async fn upload_part(
         input.checksum_algorithm = p.checksum_algorithm;
         input
     });
-    let (i, data, etag) = checked_body(req).await?;
+    let (i, data, etag, permit) = admitted_body(req, store.part_limit).await?;
     store
         .run(move |db| {
+            let _admission = permit;
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
@@ -236,6 +237,15 @@ fn save_part(
         .map_err(internal)?;
     if held + data.len() as i64 > limit {
         return Err(s3_error!(EntityTooLarge));
+    }
+    if data.len() > LIMIT {
+        let updated = tx.query_row(
+            "INSERT OR REPLACE INTO upload_parts VALUES(?,?,unixepoch(),?,?,?,zeroblob(?)) RETURNING updated",
+            params![id, number, etag, crc, sha, data.len() as i64],
+            |r| r.get(0),
+        ).map_err(write_error)?;
+        fill_large_blob(tx, "upload_parts", data)?;
+        return Ok(updated);
     }
     let updated = tx
         .query_row(
@@ -308,6 +318,7 @@ pub(super) async fn upload_part_copy(
     else {
         return Err(s3_error!(NotImplemented));
     };
+    let part_limit = store.part_limit;
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
@@ -331,6 +342,7 @@ pub(super) async fn upload_part_copy(
                 },
             )?;
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
+            let _admission = admit_write(range.len(), part_limit)?;
             let data = source.read_part(&tx, &bucket, &key, range)?;
             let tag = format!("{:x}", Md5::digest(&data));
             let crc = algorithm.and_then(crc::Stream::new).map(|mut hash| {

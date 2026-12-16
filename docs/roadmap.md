@@ -1005,3 +1005,16 @@ RICE는 평가 팀 10곳을 가정해 도달 × 영향 × 확신 ÷ 노력으로
 - HEAD에서 요청별로 Content-Disposition, Content-Type, Content-Encoding, Content-Language, Cache-Control, Expires를 반영한다. [버전별 회귀](../tests/attachments.py)는 원래 헤더·메타데이터와 ETag 유지, 서명 URL의 쿼리 변경 거부, 개행 문자를 포함한 값의 400을 검사한다. JavaScript·Java·Go에서도 헤더 지정을 확인했다. Range GET 206에서도 지정한 값이 적용되는 차이는 남아 있다.
 - RICE 가정은 8 × 2 × 0.9 ÷ 1.5 = 9.6이다. 기존 HeadObject의 동작 범위를 확장했다. 검증 목록의 전체 작업 수는 그대로다.
 - c4084d9가 만든 임시 저장소를 현재 빌드에서 열어 첨부파일, 서명 응답, 증분 보관소와 보존 버전 복구를 확인했다. DB 스키마 변경은 없다. AWS CLI 2.44.1 classic, rclone 1.76.1, restic 0.20.0과 DuckDB·Iceberg 복구 시험도 통과했다.
+
+## 2026-12-17 · 81차 기본 블록 크기와 대형 파트 복구
+
+- [AWS 멀티파트 한도](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html), [s3fs 전송 경계 논의](https://github.com/fsspec/s3fs/issues/292), [구현](https://github.com/fsspec/s3fs/blob/main/s3fs/core.py)을 확인했다. AWS의 파트당 최대 5 GiB와 차이가 있다.
+- 실측에서 b60cff7에 s3fs 2026.9.0 기본 블록으로 51 MiB를 스트리밍하면 EntityTooLarge가 발생했다. 16 MiB 블록으로는 51·101 MiB가 성공했다. [서버 설정과 검증 절차](adoption.md#duckdb와-pyiceberg)로 클라이언트의 기본 블록을 유지할 수 있다.
+- [대형 쓰기 회귀](../tests/large_put.py)에서 33 MiB 파트 전송 중 다른 대형 PUT을 503으로 거부했다. 33 MiB 복사 파트를 교체하다 첫 256 KiB 기록 후 프로세스를 종료하고 재기동해 이전 바이트를 대조했다. 64 MiB 경계에서 별도 키로 복원한 보존 버전과 진행 중인 파트도 확인했다.
+- RICE 가정은 도달 7 × 영향 3 × 확신 0.8 ÷ 노력 3 = 5.6이다. 기존 데이터 보호와 복구를 전제로 대규모 형식 변경보다 기본 SDK 전송의 실패를 먼저 줄인다.
+
+## 2026-12-17 · 82차 조건부 생성 오류와 클라이언트 재시도
+
+- [AWS 조건부 쓰기](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)와 [s3fs 오류 변환](https://github.com/fsspec/s3fs/blob/main/s3fs/errors.py)을 확인했다. 기존 412는 s3fs에서 잘못된 인자를 뜻하는 errno 22가 됐다. 대상의 조건부 생성 충돌에서만 XML에 Condition을 추가했다. 복사 원본 조건 실패와 구분한다.
+- [통합 시험](../tests/analytics_s3fs.py)에서 대형 파트 503 세 건이 기본 재시도로 복구됐다. 횟수는 스케줄에 따라 달라진다. 성공한 파트 아홉 건, 완료 두 건, 중복 생성 412 두 건, 미완료 세션 중단 한 건과 복구 후 바이트를 확인했다. [복사 경쟁](../tests/copy_object.py)과 [완료 경쟁](../tests/multipart_race.py)도 조건을 대조한다.
+- RICE 가정은 도달 6 × 영향 2 × 확신 0.9 ÷ 노력 1 = 10.8이다. 두 차수는 기존 작업의 데이터·오류 검증을 확장했다. 119개 작업 중 직접 호출 수는 그대로다.

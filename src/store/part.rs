@@ -235,7 +235,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
 
 fn read(db: Connection, i: Input) -> S3Result<S3Response<Body>> {
     let (p, version) = find(&db, &i)?;
-    if p.size > LIMIT {
+    if p.size > MAX_PART {
         return Err(s3_error!(InternalError));
     }
     let blob = db

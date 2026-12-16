@@ -50,6 +50,7 @@ def compete(clients, ids, generation, condition):
             except ClientError as exc:
                 assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 412, exc
                 assert exc.response["Error"]["Code"] == "PreconditionFailed", exc
+                assert (exc.response["Error"].get("Condition") == "If-None-Match") == ("IfNoneMatch" in condition)
                 remaining = client.list_parts(**target)["Parts"]
                 assert [{k: p[k] for k in record} for p in remaining] == [record]
                 return None

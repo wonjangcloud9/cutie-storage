@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 from local_store import binary, test_certificate
@@ -17,8 +18,10 @@ from recovery import server
 
 hybrid = os.environ.get("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
 extended = "--extended" in sys.argv
-count = 17 if extended else 3
-size = 32 if extended or "--large" in sys.argv else 5
+wide = "--wide" in sys.argv
+assert not (wide and extended)
+count = 17 if extended else (1 if wide else 3)
+size = 64 if wide else (32 if extended or "--large" in sys.argv else 5)
 
 
 def profile(dir):
@@ -86,15 +89,28 @@ with tempfile.TemporaryDirectory() as folder:
 
     data = [os.urandom(size * 1024**2) for _ in range(count)]
     with (root / "audit").open("wb") as audit:
+        if wide:
+            os.environ["CUTIE_PART_MIB"] = "64"
         if extended:
             os.environ["CUTIE_MULTIPART_MIB"] = "768"
+        previous = os.environ.get("CUTIE_PRE_WIDE_BIN") if wide else None
+        if previous:
+            with patch("recovery.release", Path(previous).resolve(strict=True)), server(
+                src, security=old, error_log=audit
+            ) as (s3, _):
+                s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
+                up = start(s3)
+                write(s3, up, 1, b"old")
         with server(src, security=old, error_log=audit, read_timeout=60) as (s3, _):
-            s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
-            up = start(s3)
+            if not previous:
+                s3.create_bucket(**bucket, ObjectLockEnabledForBucket=True)
+                up = start(s3)
             v = complete(s3, up, [write(s3, up, i, d) for i, d in enumerate(data, 1)])
             s3.delete_object(**obj)
             pending = start(s3)
             part = write(s3, pending, 1, data[0])
+        if wide:
+            del os.environ["CUTIE_PART_MIB"]
         if extended:
             del os.environ["CUTIE_MULTIPART_MIB"]
         offline(dst, new, "--encrypt-copy", src / "cutie.db", old / "profile.json")
