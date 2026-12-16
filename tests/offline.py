@@ -195,9 +195,12 @@ def run(image, standby=False):
                   b"<Queue>arn:cutie:sqs:local:000000000000:offline-delivery</Queue>"
                   b"<Event>s3:ObjectCreated:Put</Event></QueueConfiguration></NotificationConfiguration>")
         request(restored_server, creds, "PUT", "/offline-check?notification", config)
-        request(restored_server, creds, "PUT", "/offline-check/message", b"offline")
+        request(restored_server, creds, "PUT", "/offline-check/message", b"123456789",
+                {"x-amz-checksum-crc64nvme": "rosUhgp5mIg="})
         docker("kill", restored_server)
         reboot = start(restored)
+        head = request(reboot, creds, "HEAD", "/offline-check/message", headers={"x-amz-checksum-mode": "ENABLED"})
+        assert head[b"x-amz-checksum-crc64nvme"] == b"rosUhgp5mIg="
         listing = request(reboot, creds, "GET", "/offline-delivery?list-type=2")
         names = re.findall(rb"<Key>(events/[0-9A-F]{16}-[0-9a-f]{32}\.json)</Key>", listing)
         if len(names) != 2:

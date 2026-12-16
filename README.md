@@ -97,7 +97,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 객체 | PutObject, GetObject, HeadObject, GetObjectAttributes, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjects(V1)와 marker, ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
-| 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·SHA256 헤더 검증 |
+| 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·CRC32C·CRC64NVME·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
 
 GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면 내용이 그대로일 때 304를 받습니다. boto3와 JavaScript SDK에서는 예외의 HTTP 상태를 확인해 캐시를 재사용하세요. 분할 다운로드 중에는 각 Range 요청에 같은 `If-Match`를 지정하세요. 412가 오면 기존 조각을 버리고 새 ETag로 다시 시작하세요.
@@ -124,7 +124,7 @@ AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파�
 
 AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확인했습니다. 하이브리드 TLS 전용 서버에 연결한 `S3AsyncClient`에서 `multipartEnabled(true)`를 켜면 길이를 모르는 입력도 분할 전송할 수 있습니다. [검증 범위와 실행 환경](docs/security.md#java-sdk-검증-범위)을 참고하세요.
 
-길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32와 SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
+길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32, CRC32C, CRC64NVME, SHA256 트레일러를 검증합니다. 새 업로드의 검증된 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
 
 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, 객체별 SSE 요청, 전체 IAM 정책 문법, S3 실시간 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 같은 키로 쓰면 기존 내용과 메타데이터가 한 번에 교체됩니다. 삭제한 객체는 백업에서만 복구할 수 있습니다.
@@ -168,7 +168,7 @@ console.log((await upload.done()).ETag);
 
 - 이 버전에서 완료한 멀티파트 객체는 GetObject와 HeadObject의 `PartNumber`로 파트별 본문과 크기, 전체 파트 수를 조회할 수 있습니다. 이전 버전에서 완료해 경계 정보가 없는 객체는 파트 조회 시 501을 반환합니다. 전체 GET과 Range는 계속 사용할 수 있습니다. 전환 전에 [`--check-parts`로 이전 버전까지 점검](docs/versions.md#업그레이드-전-파트-점검)하세요. 구형 Go 전송 관리자에서 파트 크기가 다르면 다운로드 성공 후에도 파일이 손상될 수 있어 `--require-fixed-stride` 옵션을 권장합니다.
 - 파트 번호는 1~10,000입니다. 파트당 최대 32 MiB, 한 업로드의 보관 파트 합계는 최대 512 MiB입니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
-- 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. CRC32 또는 SHA256 합성 체크섬을 지정하면 1부터 연속 번호를 사용하세요. 전체 파일 해시와 합성 체크섬은 계산 방식이 다릅니다. FULL_OBJECT는 지원하지 않습니다.
+- 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. 체크섬 알고리즘을 지정하면 1부터 연속 번호를 사용하세요. CRC64NVME는 FULL_OBJECT, SHA256은 COMPOSITE를 지원합니다. CRC32와 CRC32C는 두 방식을 지원하며 기본값은 COMPOSITE입니다. [업그레이드와 복구 절차](docs/adoption.md#체크섬-형식과-업그레이드)를 확인하세요.
 - 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 커밋 전 실패하면 이전 객체와 파트가 유지됩니다. 완료 응답이 유실된 경우 아래 절차로 확인하세요.
 - 미완료 업로드는 자동 만료되지 않습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.
 - 조립 시 파트와 완성 객체, SQLite 쓰기 로그(WAL)을 위한 여유 공간을 확보하세요. 콘솔에서 완성된 객체와 미완료 파트의 용량은 별도로 집계합니다. 용량 경계 검사는 임시 공간 1 GiB 이상을 확보하고 릴리스 빌드 후 `.venv/bin/python tests/multipart_limit.py`로 실행합니다.

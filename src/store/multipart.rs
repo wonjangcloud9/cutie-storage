@@ -1,3 +1,4 @@
+use super::crc::Mode;
 use super::*;
 use rusqlite::TransactionBehavior;
 
@@ -35,7 +36,7 @@ fn session(
     b: &str,
     k: &str,
     owner: Option<&str>,
-) -> S3Result<Option<String>> {
+) -> S3Result<Option<Mode>> {
     db.query_row(
         "SELECT algorithm FROM uploads WHERE id=? AND bucket=? AND key=?
          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))",
@@ -52,15 +53,11 @@ pub(super) async fn create_multipart_upload(
 ) -> S3Result<CreateMultipartUploadOutput> {
     let owner = principal(store, &r)?;
     let i = r.input;
-    if i.checksum_algorithm
+    let mode = Mode::select(i.checksum_algorithm.as_ref(), i.checksum_type.as_ref())?;
+    let kind = mode.map(Mode::kind);
+    if i.acl
         .as_ref()
-        .is_some_and(|a| !matches!(a.as_str(), "CRC32" | "SHA256"))
-        || i.checksum_type
-            .as_ref()
-            .is_some_and(|t| t.as_str() != "COMPOSITE")
-        || i.acl
-            .as_ref()
-            .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
+        .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || i.server_side_encryption.is_some()
         || i.sse_customer_algorithm.is_some()
         || i.content_encoding.is_some()
@@ -104,7 +101,7 @@ pub(super) async fn create_multipart_upload(
                         i.key,
                         i.content_type,
                         encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?,
-                        i.checksum_algorithm.as_ref().map(|a| a.as_str())
+                        mode
                     ],
                     |r| r.get(0),
                 )
@@ -137,6 +134,7 @@ pub(super) async fn create_multipart_upload(
                 key: Some(i.key),
                 upload_id: Some(id),
                 checksum_algorithm: i.checksum_algorithm,
+                checksum_type: kind,
                 ..Default::default()
             })
         })
@@ -167,6 +165,8 @@ pub(super) async fn upload_part(
         input.content_length = p.content_length;
         input.content_md5 = p.content_md5;
         input.checksum_crc32 = p.checksum_crc32;
+        input.checksum_crc64nvme = p.checksum_crc64nvme;
+        input.checksum_crc32c = p.checksum_crc32c;
         input.checksum_sha256 = p.checksum_sha256;
         input.checksum_algorithm = p.checksum_algorithm;
         input
@@ -177,27 +177,28 @@ pub(super) async fn upload_part(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let algorithm = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
+            let mode = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
+            let algorithm = mode.map(Mode::algorithm);
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
-            if (i.checksum_crc32.is_some() && i.checksum_sha256.is_some())
-                || (algorithm.as_deref() == Some("CRC32") && i.checksum_crc32.is_none())
-                || (algorithm.as_deref() == Some("SHA256") && i.checksum_sha256.is_none())
-            {
+            let crc = Crc::from_wire(
+                i.checksum_crc32.as_deref(),
+                i.checksum_crc32c.as_deref(),
+                i.checksum_crc64nvme.as_deref(),
+            )?;
+            let supplied = crc
+                .as_ref()
+                .map(Crc::algorithm)
+                .or(i.checksum_sha256.as_ref().map(|_| "SHA256"));
+            if algorithm.is_some() && algorithm != supplied {
                 return Err(s3_error!(InvalidRequest));
             }
-            save_part(
-                &tx,
-                &id,
-                number,
-                &etag,
-                &i.checksum_crc32,
-                &i.checksum_sha256,
-                &data,
-            )?;
+            save_part(&tx, &id, number, &etag, &crc, &i.checksum_sha256, &data)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
+                checksum_crc64nvme: i.checksum_crc64nvme,
+                checksum_crc32c: i.checksum_crc32c,
                 checksum_sha256: i.checksum_sha256,
                 ..Default::default()
             })
@@ -210,7 +211,7 @@ fn save_part(
     id: &str,
     number: i32,
     etag: &str,
-    crc: &Option<String>,
+    crc: &Option<Crc>,
     sha: &Option<String>,
     data: &[u8],
 ) -> S3Result<i64> {
@@ -298,7 +299,8 @@ pub(super) async fn upload_part_copy(
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
-            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let algorithm = mode.map(Mode::algorithm);
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             let source = copy::resolve(
                 &tx,
@@ -318,28 +320,33 @@ pub(super) async fn upload_part_copy(
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
             let data = source.read_part(&tx, &bucket, &key, range)?;
             let tag = format!("{:x}", Md5::digest(&data));
-            let checksum_crc32 = (algorithm.as_deref() == Some("CRC32"))
-                .then(|| STANDARD.encode(crc32fast::hash(&data).to_be_bytes()));
-            let checksum_sha256 = (algorithm.as_deref() == Some("SHA256"))
-                .then(|| STANDARD.encode(sha2::Sha256::digest(&data)));
+            let crc = algorithm.and_then(crc::Stream::new).map(|mut hash| {
+                hash.update(&data);
+                hash.finish()
+            });
+            let checksum_sha256 =
+                (algorithm == Some("SHA256")).then(|| STANDARD.encode(sha2::Sha256::digest(&data)));
             let updated = save_part(
                 &tx,
                 &i.upload_id,
                 i.part_number,
                 &tag,
-                &checksum_crc32,
+                &crc,
                 &checksum_sha256,
                 &data,
             )?;
             #[cfg(test)]
             crate::recovery::interrupt("part-copy");
             tx.commit().map_err(write_error)?;
+            let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
             Ok(UploadPartCopyOutput {
                 copy_source_version_id: source.version.map(|v| v.id),
                 copy_part_result: Some(CopyPartResult {
                     e_tag: Some(ETag::Strong(tag)),
                     last_modified: Some(time(updated)),
                     checksum_crc32,
+                    checksum_crc32c,
+                    checksum_crc64nvme,
                     checksum_sha256,
                     ..Default::default()
                 }),
@@ -389,7 +396,8 @@ pub(super) async fn list_parts(
     }
     store
         .run(move |db| {
-            let algorithm = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let mode = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let algorithm = mode.map(Mode::algorithm);
             let mut query = db
                 .prepare(
                     "SELECT number,updated,etag,length(data),crc32,sha256 FROM upload_parts
@@ -398,12 +406,16 @@ pub(super) async fn list_parts(
                 .map_err(internal)?;
             let mut parts = query
                 .query_map(params![i.upload_id, marker, max + 1], |r| {
+                    let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) =
+                        Crc::fields(r.get(4)?);
                     Ok(Part {
                         part_number: Some(r.get(0)?),
                         last_modified: Some(time(r.get(1)?)),
                         e_tag: Some(ETag::Strong(r.get(2)?)),
                         size: Some(r.get(3)?),
-                        checksum_crc32: r.get(4)?,
+                        checksum_crc32,
+                        checksum_crc32c,
+                        checksum_crc64nvme,
                         checksum_sha256: r.get(5)?,
                         ..Default::default()
                     })
@@ -422,7 +434,8 @@ pub(super) async fn list_parts(
                 max_parts: Some(max),
                 is_truncated: Some(more),
                 parts: Some(parts),
-                checksum_algorithm: algorithm.map(Into::into),
+                checksum_type: mode.map(Mode::kind),
+                checksum_algorithm: algorithm.map(ChecksumAlgorithm::from_static),
                 ..Default::default()
             })
         })
@@ -470,14 +483,13 @@ pub(super) async fn list_multipart_uploads(
                 if !key.starts_with(prefix) {
                     break;
                 }
+                let mode:Option<Mode>=row.get(3).map_err(internal)?;
                 items.push(MultipartUpload {
                     key: Some(key),
                     upload_id: Some(row.get(1).map_err(internal)?),
                     initiated: Some(time(row.get(2).map_err(internal)?)),
-                    checksum_algorithm: row
-                        .get::<_, Option<String>>(3)
-                        .map_err(internal)?
-                        .map(Into::into),
+                    checksum_type:mode.map(Mode::kind),
+                    checksum_algorithm:mode.map(|m|ChecksumAlgorithm::from_static(m.algorithm())),
                     ..Default::default()
                 });
             }
@@ -520,15 +532,21 @@ pub(super) async fn complete_multipart_upload(
 ) -> S3Result<CompleteMultipartUploadOutput> {
     let owner = principal(store, &r)?;
     let i = r.input;
+    if r.headers.keys().any(|h| {
+        h.as_str().starts_with("x-amz-checksum-") && r.headers.get_all(h).iter().count() > 1
+    }) {
+        return Err(s3_error!(InvalidRequest));
+    }
     if i.sse_customer_algorithm.is_some()
-        || i.checksum_type
-            .as_ref()
-            .is_some_and(|t| t.as_str() != "COMPOSITE")
         || r.headers.keys().any(|h| {
             h.as_str().starts_with("x-amz-checksum-")
                 && !matches!(
                     h.as_str(),
-                    "x-amz-checksum-crc32" | "x-amz-checksum-sha256" | "x-amz-checksum-type"
+                    "x-amz-checksum-crc32"
+                        | "x-amz-checksum-crc32c"
+                        | "x-amz-checksum-crc64nvme"
+                        | "x-amz-checksum-sha256"
+                        | "x-amz-checksum-type"
                 )
         })
     {
@@ -549,9 +567,17 @@ pub(super) async fn complete_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let algorithm = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let algorithm = mode.map(Mode::algorithm);
             policy::check(&tx, &i.bucket, &i.key, "s3:PutObject")?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+            let kind = mode.map(Mode::kind);
+            if i.checksum_type
+                .as_ref()
+                .is_some_and(|t| Some(t) != kind.as_ref())
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
             let mut total = 0i64;
             let mut previous = 0;
             let count = parts.len();
@@ -572,7 +598,7 @@ pub(super) async fn complete_multipart_upload(
                             Ok((
                                 r.get::<_, String>(0)?,
                                 r.get::<_, i64>(1)?,
-                                r.get::<_, Option<String>>(2)?,
+                                r.get::<_, Option<Crc>>(2)?,
                                 r.get::<_, Option<String>>(3)?,
                                 r.get::<_, i64>(4)?,
                             ))
@@ -583,14 +609,21 @@ pub(super) async fn complete_multipart_upload(
                     .ok_or_else(|| s3_error!(InvalidPart))?;
                 tags.update(part_digest(&tag)?);
                 if p.e_tag.as_ref() != Some(&ETag::Strong(tag))
-                    || (p.checksum_crc32.is_some() && p.checksum_crc32 != crc)
+                    || (p.checksum_crc32.is_some()
+                        || p.checksum_crc32c.is_some()
+                        || p.checksum_crc64nvme.is_some())
+                        && Crc::from_wire(
+                            p.checksum_crc32.as_deref(),
+                            p.checksum_crc32c.as_deref(),
+                            p.checksum_crc64nvme.as_deref(),
+                        )
+                        .map_err(|_| s3_error!(InvalidPart))?
+                            != crc
                     || (p.checksum_sha256.is_some() && p.checksum_sha256 != sha)
                 {
                     return Err(s3_error!(InvalidPart));
                 }
-                if p.checksum_crc32c.is_some()
-                    || p.checksum_crc64nvme.is_some()
-                    || p.checksum_sha1.is_some()
+                if p.checksum_sha1.is_some()
                     || p.checksum_md5.is_some()
                     || p.checksum_sha512.is_some()
                     || p.checksum_xxhash128.is_some()
@@ -624,6 +657,9 @@ pub(super) async fn complete_multipart_upload(
             let allocated = Instant::now();
             let rowid = tx.last_insert_rowid();
             let mut checksums = Vec::new();
+            let mut whole = mode
+                .filter(|m| m.full())
+                .and_then(|m| crc::Stream::new(m.algorithm()));
             {
                 let mut blob = tx
                     .blob_open("main", "objects", "data", rowid, false)
@@ -637,7 +673,7 @@ pub(super) async fn complete_multipart_upload(
                         .blob_open("main", "upload_parts", "data", *part_row, true)
                         .map_err(internal)?;
                     let mut md5 = Md5::new();
-                    let mut crc_hash = crc32fast::Hasher::new();
+                    let mut crc_hash = crc.as_ref().and_then(|c| crc::Stream::new(c.algorithm()));
                     let mut sha_hash = sha2::Sha256::new();
                     let mut pos = 0;
                     while pos < *size as usize {
@@ -645,8 +681,11 @@ pub(super) async fn complete_multipart_upload(
                         let chunk = &mut buf[..n];
                         input.read_at_exact(chunk, pos).map_err(internal)?;
                         md5.update(&*chunk);
-                        if crc.is_some() {
-                            crc_hash.update(chunk);
+                        if let Some(hash) = &mut crc_hash {
+                            hash.update(chunk);
+                        }
+                        if let Some(hash) = &mut whole {
+                            hash.update(chunk);
                         }
                         if sha.is_some() {
                             sha_hash.update(&*chunk);
@@ -656,21 +695,33 @@ pub(super) async fn complete_multipart_upload(
                         offset += n;
                     }
                     let md5 = md5.finalize();
-                    let crc_bytes = crc_hash.finalize().to_be_bytes();
                     let sha_bytes = sha_hash.finalize();
                     if part.e_tag != Some(ETag::Strong(format!("{md5:x}")))
-                        || crc
-                            .as_ref()
-                            .is_some_and(|v| *v != STANDARD.encode(crc_bytes))
+                        || crc_hash.map(crc::Stream::finish).as_ref() != crc.as_ref()
                         || sha
                             .as_ref()
-                            .is_some_and(|v| *v != STANDARD.encode(sha_bytes))
+                            .is_some_and(|s| *s != STANDARD.encode(sha_bytes))
                     {
                         return Err(s3_error!(BadDigest));
                     }
-                    match algorithm.as_deref() {
-                        Some("CRC32") if crc.is_some() => checksums.extend(crc_bytes),
-                        Some("SHA256") if sha.is_some() => checksums.extend(sha_bytes),
+                    match mode {
+                        Some(Mode::Sha256) if sha.is_some() && crc.is_none() => {
+                            checksums.extend(sha_bytes)
+                        }
+                        Some(m)
+                            if sha.is_none()
+                                && crc.as_ref().map(Crc::algorithm) == Some(m.algorithm()) =>
+                        {
+                            if !m.full() {
+                                let value = match crc {
+                                    Some(Crc::Crc32(s) | Crc::Castagnoli(s)) => s,
+                                    _ => return Err(s3_error!(BadDigest)),
+                                };
+                                checksums.extend(
+                                    STANDARD.decode(value).map_err(|_| s3_error!(BadDigest))?,
+                                );
+                            }
+                        }
                         None => {}
                         _ => return Err(s3_error!(BadDigest)),
                     }
@@ -681,19 +732,31 @@ pub(super) async fn complete_multipart_upload(
                 }
                 blob.close().map_err(write_error)?;
             }
-            let crc = (algorithm.as_deref() == Some("CRC32")).then(|| {
-                format!(
+            let crc = match mode {
+                Some(Mode::Crc32) => Some(Crc::Crc32(format!(
                     "{}-{count}",
                     STANDARD.encode(crc32fast::hash(&checksums).to_be_bytes())
-                )
-            });
-            let sha = (algorithm.as_deref() == Some("SHA256")).then(|| {
+                ))),
+                Some(Mode::Castagnoli) => Some(Crc::Castagnoli(format!(
+                    "{}-{count}",
+                    crc::castagnoli(&checksums)
+                ))),
+                _ => whole.map(crc::Stream::finish),
+            };
+            let sha = (mode == Some(Mode::Sha256)).then(|| {
                 format!(
                     "{}-{count}",
                     STANDARD.encode(sha2::Sha256::digest(&checksums))
                 )
             });
-            if (i.checksum_crc32.is_some() && i.checksum_crc32 != crc)
+            if ((i.checksum_crc32.is_some()
+                || i.checksum_crc32c.is_some()
+                || i.checksum_crc64nvme.is_some())
+                && Crc::from_wire(
+                    i.checksum_crc32.as_deref(),
+                    i.checksum_crc32c.as_deref(),
+                    i.checksum_crc64nvme.as_deref(),
+                )? != crc)
                 || (i.checksum_sha256.is_some() && i.checksum_sha256 != sha)
             {
                 return Err(s3_error!(BadDigest));
@@ -715,6 +778,7 @@ pub(super) async fn complete_multipart_upload(
                 )
                 .map_err(write_error)?;
             }
+            let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
             let indexed = Instant::now();
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
@@ -763,9 +827,11 @@ pub(super) async fn complete_multipart_upload(
                     bucket: Some(i.bucket),
                     key: Some(i.key),
                     e_tag: Some(ETag::Strong(tag)),
-                    checksum_crc32: crc,
+                    checksum_crc32,
+                    checksum_crc32c,
+                    checksum_crc64nvme,
                     checksum_sha256: sha,
-                    checksum_type: algorithm.map(|_| ChecksumType::from_static("COMPOSITE")),
+                    checksum_type: kind,
                     ..Default::default()
                 },
                 phases,

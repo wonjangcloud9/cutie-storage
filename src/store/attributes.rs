@@ -51,7 +51,7 @@ pub(super) fn read(
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<Crc>>(3)?,
                 row.get::<_, Option<String>>(4)?,
             ))
         })
@@ -66,14 +66,19 @@ pub(super) fn read(
         ..Default::default()
     };
     if wants("Checksum") && (crc.is_some() || sha.is_some()) {
+        let composite = crc.as_ref().is_some_and(Crc::composite)
+            || sha.as_ref().is_some_and(|s| s.contains('-'));
+        let (crc, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
         out.checksum = Some(Checksum {
             checksum_crc32: crc,
             checksum_sha256: sha,
-            checksum_type: Some(ChecksumType::from_static(if etag.contains('-') {
+            checksum_type: Some(ChecksumType::from_static(if composite {
                 "COMPOSITE"
             } else {
                 "FULL_OBJECT"
             })),
+            checksum_crc32c,
+            checksum_crc64nvme,
             ..Default::default()
         });
     }
@@ -89,10 +94,14 @@ pub(super) fn read(
         let mut stmt = db.prepare(sql).map_err(internal)?;
         let mut parts = stmt
             .query_map(params![b, k, seq, marker, max + 1], |row| {
+                let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) =
+                    Crc::fields(row.get(2)?);
                 Ok(ObjectPart {
                     part_number: Some(row.get(0)?),
                     size: Some(row.get(1)?),
-                    checksum_crc32: row.get(2)?,
+                    checksum_crc32,
+                    checksum_crc32c,
+                    checksum_crc64nvme,
                     checksum_sha256: row.get(3)?,
                     ..Default::default()
                 })

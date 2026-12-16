@@ -70,9 +70,9 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 
 reader와 writer는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer, backup과 object_manager는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
 
-SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
+SigV4 인증에서 서명하지 않은 `x-amz-copy-source`를 거부한다. 일반 PUT과 멀티파트 PUT의 사전 서명 URL을 대상으로 [회귀 시험](../tests/attachments.py)을 실행한다. 서명되지 않은 확장 헤더의 예외 목록을 비워 두고 SigV2를 끈다. PutObject와 UploadPart의 SDK 체크섬 선언이 CRC32·CRC32C·CRC64NVME·SHA256 헤더 또는 트레일러와 불일치하면 BadDigest로 거부한다.
 
-CompleteMultipartUpload는 파트별 ETag만 전달한 경우에도 저장된 CRC32·SHA256을 다시 계산해 비교한다. 파트를 256 KiB 단위로 읽어 조립하며, 세션에서 요구한 체크섬이 없거나 저장값과 실제 본문이 다르면 BadDigest로 거부한다. 완료 요청에 적은 값이 저장값과 다르면 먼저 InvalidPart로 거부할 수 있다. [손상 시험](../tests/part_integrity.py)에서 이전 버전과 업로드 세션이 유지됐다. 오류가 반복되면 원본과 저장 매체를 확인하고 해당 파트를 원본에서 다시 업로드한다. 새 ETag와 체크섬으로 완료 요청을 갱신한다. 이미 완료된 객체는 별도 검사한다.
+CompleteMultipartUpload는 파트별 ETag만 전달한 경우에도 저장된 CRC32·CRC32C·CRC64NVME·SHA256을 다시 계산해 비교한다. 파트를 256 KiB 단위로 읽어 조립하며, 세션에서 요구한 체크섬이 없거나 저장값과 실제 본문이 다르면 BadDigest로 거부한다. 완료 요청에 적은 값이 저장값과 다르면 먼저 InvalidPart로 거부할 수 있다. [손상 시험](../tests/part_integrity.py)에서 이전 버전과 업로드 세션이 유지됐다. 오류가 반복되면 원본과 저장 매체를 확인하고 해당 파트를 원본에서 다시 업로드한다. 새 ETag와 체크섬으로 완료 요청을 갱신한다. 이미 완료된 객체는 별도 검사한다.
 
 CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽고 대상 버킷에 쓸 수 있어야 한다. 같은 사용자명으로 등록한 다른 키의 권한을 합치지 않는다. UploadPartCopy는 대상의 UploadId와 버킷, 키, 업로드 소유권까지 확인한다. 다른 writer의 작업은 NoSuchUpload로 응답한다. 원본 VersionId 지정과 명시적인 보존 헤더는 관리자 전용이다. ExpectedSourceBucketOwner와 ExpectedBucketOwner를 보내면 각각 설정된 소유자 ID와 비교한다. [복사한 버전의 보존 정책](versions.md#서버에서-객체-복사)은 대상에서 정한다.
 
@@ -271,9 +271,9 @@ CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
 첫 명령은 하나의 스냅샷에서 SQLite 무결성과 외래 키를 확인하고 모든 버킷을 검사한다. `buckets`와 `pending_uploads`를 백업 시 기록한 수와 비교한다. 빈 DB도 무결성 검사를 통과할 수 있다. `verified_bytes`는 현재 본문, 보관 본문과 미완료 파트에서 대조에 성공한 바이트 합계다. `failed_buckets`가 0보다 크면 종료 코드가 0이 아니다. DB를 읽지 못하면 집계 없이 중단될 수 있다. 두 번째 명령으로 버킷 하나의 상세 집계를 확인한다.
 
 - 종료 코드 0과 JSON의 `verified: true`를 함께 확인한다. 키 이름은 출력하지 않는다. `live`는 현재 객체, `history`는 최신 버전을 포함한 모든 보관 본문을 집계한다. 삭제 마커는 제외한다. 두 집계에 최신 본문이 중복될 수 있다. 각각의 `bodies`와 `verified_bytes`를 백업 당시의 별도 기록과 비교한다. 빈 버킷도 검사를 통과할 수 있다.
-- DB를 읽기 전용으로 열고 하나의 스냅샷에서 256 KiB씩 읽어 이 서버의 ETag와 저장된 CRC32·SHA256을 다시 계산한다. 멀티파트는 저장한 경계에 따라 개별 파트의 CRC32·SHA256을 대조한 뒤 파트 해시를 합성한다. 합성 체크섬에 필요한 파트 체크섬이 빠져도 실패한다. 전체 스캔 동안 쓰기가 계속되면 WAL이 늘어날 수 있다.
+- DB를 읽기 전용으로 열고 하나의 스냅샷에서 256 KiB씩 읽어 이 서버의 ETag와 저장된 CRC32·CRC32C·CRC64NVME·SHA256을 다시 계산한다. 멀티파트는 저장한 경계에 따라 개별 파트의 CRC32·CRC32C·CRC64NVME·SHA256을 대조한 뒤 COMPOSITE는 파트 해시를 합성하고 FULL_OBJECT는 전체 본문에서 계산한다. 합성 체크섬에 필요한 파트 체크섬이 빠져도 실패한다. 전체 스캔 동안 쓰기가 계속되면 WAL이 늘어날 수 있다.
 - `mismatched`는 본문과 저장값의 불일치, `missing_layout`은 파트 경계 누락이다. 후자는 이전 형식에서도 발생한다. `projection_errors`는 버전 관리 버킷의 최신 이력과 현재 행 사이의 누락, 길이, ETag, 체크섬 또는 메타데이터 불일치 건수다. 읽기 실패나 잘못된 경계는 JSON 없이 종료될 수 있다. 실패하면 전환을 보류하고 원본과 다른 백업을 보존한다. 이 명령은 복구나 삭제를 수행하지 않는다.
-- `pending.uploads`는 해당 버킷의 미완료 세션 수, `pending.parts`는 저장된 파트 수다. 파트가 없는 세션도 유효하다. `pending.verified_bytes`는 ETag와 저장된 체크섬이 일치한 파트의 바이트 합계다. CRC32 또는 SHA256을 요구한 세션에서 해당 값이 누락되거나 저장값이 다르면 `pending.mismatched`가 증가하고 검사에 실패한다. 복원 전후의 ListMultipartUploads·ListParts 결과를 별도 기록과 비교한다. 아직 업로드하지 않은 파트와 사라진 파트는 저장된 정보만으로 구분할 수 없다.
+- `pending.uploads`는 해당 버킷의 미완료 세션 수, `pending.parts`는 저장된 파트 수다. 파트가 없는 세션도 유효하다. `pending.verified_bytes`는 ETag와 저장된 체크섬이 일치한 파트의 바이트 합계다. CRC32, CRC32C, CRC64NVME 또는 SHA256을 요구한 세션에서 해당 값이 누락되거나 저장값이 다르면 `pending.mismatched`가 증가하고 검사에 실패한다. 복원 전후의 ListMultipartUploads·ListParts 결과를 별도 기록과 비교한다. 아직 업로드하지 않은 파트와 사라진 파트는 저장된 정보만으로 구분할 수 없다.
 - 이 검사는 DB 내부의 일관성을 확인한다. 본문과 검증값이 함께 교체되거나 객체와 이력이 함께 사라지면 탐지하지 못할 수 있다. 미완료 업로드의 소유권, 태그, 법적 보존과 권한은 별도 확인한다. 독립된 백업 목록 및 SHA256과 대조하고 복원 사본에서 S3 조회와 보존 동작을 확인한다.
 
 ## 원본과 복원 사본 대조

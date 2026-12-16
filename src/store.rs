@@ -20,6 +20,8 @@ pub(crate) mod capacity;
 mod checkpoint;
 mod controls;
 mod copy;
+mod crc;
+use crc::Crc;
 pub(crate) mod cors;
 pub(crate) mod download;
 mod lifecycle;
@@ -904,10 +906,15 @@ impl S3 for Store {
             )
             .map_err(write_error)?;
             // REPLACE cascades deletion of the previous object's checksum row.
-            if i.checksum_crc32.is_some() || i.checksum_sha256.is_some() {
+            let crc = Crc::from_wire(
+                i.checksum_crc32.as_deref(),
+                i.checksum_crc32c.as_deref(),
+                i.checksum_crc64nvme.as_deref(),
+            )?;
+            if crc.is_some() || i.checksum_sha256.is_some() {
                 tx.execute(
                     "INSERT INTO object_checksums(bucket,key,crc32,sha256) VALUES(?,?,?,?)",
-                    params![i.bucket, i.key, i.checksum_crc32, i.checksum_sha256],
+                    params![i.bucket, i.key, crc, i.checksum_sha256],
                 )
                 .map_err(write_error)?;
             }
@@ -929,6 +936,11 @@ impl S3 for Store {
             Ok(S3Response::new(PutObjectOutput {
                 version_id,
                 e_tag: Some(ETag::Strong(etag)),
+                checksum_type: crc
+                    .as_ref()
+                    .map(|_| ChecksumType::from_static("FULL_OBJECT")),
+                checksum_crc64nvme: i.checksum_crc64nvme,
+                checksum_crc32c: i.checksum_crc32c,
                 checksum_crc32: i.checksum_crc32,
                 checksum_sha256: i.checksum_sha256,
                 ..Default::default()
@@ -1008,7 +1020,9 @@ impl S3 for Store {
             content_range: o.content_range,
             parts_count: o.parts_count,
             checksum_type: o.checksum_type,
+            checksum_crc64nvme: o.checksum_crc64nvme,
             checksum_crc32: o.checksum_crc32,
+            checksum_crc32c: o.checksum_crc32c,
             checksum_sha256: o.checksum_sha256,
             content_type: o.content_type,
             cache_control: o.cache_control,
@@ -1351,10 +1365,20 @@ async fn bounded_body(
         .transpose()
         .map_err(|_| s3_error!(InvalidRequest))?;
     if let Some(name) = trailer {
-        if !matches!(name, "x-amz-checksum-crc32" | "x-amz-checksum-sha256") {
+        if !matches!(
+            name,
+            "x-amz-checksum-crc32"
+                | "x-amz-checksum-crc32c"
+                | "x-amz-checksum-crc64nvme"
+                | "x-amz-checksum-sha256"
+        ) {
             return Err(s3_error!(NotImplemented));
         }
-        if r.trailing_headers.is_none() || i.checksum_crc32.is_some() || i.checksum_sha256.is_some()
+        if r.trailing_headers.is_none()
+            || i.checksum_crc64nvme.is_some()
+            || i.checksum_crc32c.is_some()
+            || i.checksum_crc32.is_some()
+            || i.checksum_sha256.is_some()
         {
             return Err(s3_error!(InvalidRequest));
         }
@@ -1366,24 +1390,43 @@ async fn bounded_body(
         "content-md5",
         "x-amz-sdk-checksum-algorithm",
         "x-amz-checksum-crc32",
+        "x-amz-checksum-crc64nvme",
+        "x-amz-checksum-crc32c",
         "x-amz-checksum-sha256",
     ] {
         if r.headers.get_all(name).iter().count() > 1 {
             return Err(s3_error!(InvalidRequest));
         }
     }
-    let algorithm = match (
-        i.checksum_crc32.is_some(),
-        i.checksum_sha256.is_some(),
-        trailer,
-    ) {
-        (true, true, _) => return Err(s3_error!(InvalidRequest)),
-        (true, _, _) | (_, _, Some("x-amz-checksum-crc32")) => Some("CRC32"),
-        (_, true, _) | (_, _, Some("x-amz-checksum-sha256")) => Some("SHA256"),
-        _ => None,
-    };
+    let mut algorithms = [
+        (
+            i.checksum_crc32c.is_some() || trailer == Some("x-amz-checksum-crc32c"),
+            "CRC32C",
+        ),
+        (
+            i.checksum_crc32.is_some() || trailer == Some("x-amz-checksum-crc32"),
+            "CRC32",
+        ),
+        (
+            i.checksum_crc64nvme.is_some() || trailer == Some("x-amz-checksum-crc64nvme"),
+            "CRC64NVME",
+        ),
+        (
+            i.checksum_sha256.is_some() || trailer == Some("x-amz-checksum-sha256"),
+            "SHA256",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(present, name)| present.then_some(name));
+    let algorithm = algorithms.next();
+    if algorithms.next().is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
     if let Some(declared) = r.headers.get("x-amz-sdk-checksum-algorithm") {
-        if !matches!(declared.as_bytes(), b"CRC32" | b"SHA256") {
+        if !matches!(
+            declared.as_bytes(),
+            b"CRC32" | b"CRC32C" | b"CRC64NVME" | b"SHA256"
+        ) {
             return Err(s3_error!(NotImplemented));
         }
         if algorithm.is_none() {
@@ -1413,7 +1456,13 @@ async fn bounded_body(
             let h = k.as_str();
             h.starts_with("x-amz-grant-")
                 || (h.starts_with("x-amz-checksum-")
-                    && !matches!(h, "x-amz-checksum-crc32" | "x-amz-checksum-sha256"))
+                    && !matches!(
+                        h,
+                        "x-amz-checksum-crc32"
+                            | "x-amz-checksum-crc32c"
+                            | "x-amz-checksum-crc64nvme"
+                            | "x-amz-checksum-sha256"
+                    ))
         })
     {
         return Err(s3_error!(NotImplemented));
@@ -1450,6 +1499,10 @@ async fn bounded_body(
             .to_owned();
         if name == "x-amz-checksum-crc32" {
             i.checksum_crc32 = Some(value);
+        } else if name == "x-amz-checksum-crc32c" {
+            i.checksum_crc32c = Some(value);
+        } else if name == "x-amz-checksum-crc64nvme" {
+            i.checksum_crc64nvme = Some(value);
         } else {
             i.checksum_sha256 = Some(value);
         }
@@ -1459,6 +1512,12 @@ async fn bounded_body(
     if i.content_md5
         .as_ref()
         .is_some_and(|v| v != &STANDARD.encode(md5))
+        || i.checksum_crc32c
+            .as_ref()
+            .is_some_and(|v| *v != crc::castagnoli(&data))
+        || i.checksum_crc64nvme
+            .as_ref()
+            .is_some_and(|v| *v != crc::nvme(&data))
         || i.checksum_crc32
             .as_ref()
             .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))

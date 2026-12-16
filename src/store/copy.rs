@@ -1,6 +1,7 @@
 //! Server-side copies. Resolve both keys under the same write lock so neither
 //! the source snapshot nor the destination precondition can change mid-copy.
 use super::*;
+use s3s::crypto::{Checksum as _, Crc32c, Crc64Nvme};
 
 pub(super) struct Source {
     row: i64,
@@ -9,7 +10,7 @@ pub(super) struct Source {
     mime: Option<String>,
     metadata: String,
     pub size: usize,
-    crc: Option<String>,
+    crc: Option<Crc>,
     sha: Option<String>,
 }
 
@@ -41,7 +42,7 @@ pub(super) fn resolve(
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<Crc>>(6)?,
                 r.get::<_, Option<String>>(7)?,
             ))
         })
@@ -87,7 +88,7 @@ impl Source {
         }
         if span.len() == self.size {
             let mut hashes = Hashes::default();
-            let full = if let Some((_, count)) = self.tag.split_once('-') {
+            let checked = if let Some((_, count)) = self.tag.split_once('-') {
                 let seq = self.version.as_ref().map(|v| v.seq);
                 let sizes = download::copy_parts(db, bucket, key, seq, self.size, count)?;
                 let mut offset = 0;
@@ -98,7 +99,7 @@ impl Source {
                     hashes.include_part(
                         part,
                         &expected,
-                        (self.crc.is_some(), self.sha.is_some()),
+                        (self.crc.as_ref().map(Crc::algorithm), self.sha.is_some()),
                     )?;
                     offset += len;
                 }
@@ -107,9 +108,20 @@ impl Source {
                 hashes.update(&data);
                 hashes.finish("")
             };
-            if self.tag != full.etag
-                || self.crc.as_ref().is_some_and(|c| c != &full.crc)
-                || self.sha.as_ref().is_some_and(|s| s != &full.sha)
+            let invalid_crc = match &self.crc {
+                Some(c) if !c.composite() && self.tag.contains('-') => {
+                    // Part digests cannot verify a full-object checksum.
+                    let mut hash =
+                        crc::Stream::new(c.algorithm()).ok_or_else(|| s3_error!(BadDigest))?;
+                    hash.update(&data);
+                    &hash.finish() != c
+                }
+                Some(c) => !c.matches(&checked.crc, &checked.castagnoli, checked.nvme),
+                None => false,
+            };
+            if self.tag != checked.etag
+                || invalid_crc
+                || self.sha.as_ref().is_some_and(|s| s != &checked.sha)
             {
                 return Err(s3_error!(BadDigest));
             }
@@ -215,13 +227,14 @@ pub(super) fn execute(
         .or_else(|| {
             if sha.is_some() {
                 Some("SHA256")
-            } else if crc.is_some() {
-                Some("CRC32")
             } else {
-                None
+                crc.as_ref().map(Crc::algorithm)
             }
         });
-    if !matches!(algorithm, None | Some("CRC32" | "SHA256")) {
+    if !matches!(
+        algorithm,
+        None | Some("CRC32" | "CRC32C" | "CRC64NVME" | "SHA256")
+    ) {
         return Err(s3_error!(NotImplemented));
     }
     let lock = versions::Lock::headers(
@@ -253,11 +266,11 @@ pub(super) fn execute(
         (!in_place).then_some(dest),
         size,
         sizes.as_deref(),
-        (crc.is_some(), sha.is_some()),
+        (crc.as_ref().map(Crc::algorithm), sha.is_some()),
     )?;
     let checked = composite.as_ref().unwrap_or(&full);
     if checked.etag != tag
-        || crc.is_some_and(|c| c != checked.crc)
+        || crc.is_some_and(|c| !c.verified(&full, checked))
         || sha.is_some_and(|s| s != checked.sha)
     {
         return Err(s3_error!(BadDigest));
@@ -265,6 +278,8 @@ pub(super) fn execute(
     let Digests {
         etag,
         crc: full_crc,
+        castagnoli,
+        nvme,
         sha: full_sha,
     } = full;
     if in_place {
@@ -283,15 +298,21 @@ pub(super) fn execute(
         "UPDATE objects SET updated=unixepoch(),etag=?,mime=?,metadata=? WHERE rowid=? RETURNING updated",
         params![etag, mime, metadata, dest], |r| r.get(0)
     ).map_err(write_error)?;
-    let checksum_crc32 = (algorithm == Some("CRC32")).then_some(full_crc);
+    let crc = match algorithm {
+        Some("CRC32") => Some(Crc::Crc32(full_crc)),
+        Some("CRC32C") => Some(Crc::Castagnoli(castagnoli)),
+        Some("CRC64NVME") => Some(Crc::Nvme(nvme)),
+        _ => None,
+    };
     let checksum_sha256 = (algorithm == Some("SHA256")).then_some(full_sha);
     if algorithm.is_some() {
         tx.execute(
             "INSERT INTO object_checksums VALUES(?,?,?,?)",
-            params![i.bucket, i.key, checksum_crc32, checksum_sha256],
+            params![i.bucket, i.key, crc, checksum_sha256],
         )
         .map_err(write_error)?;
     }
+    let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
     annotations::copy(
         &tx,
@@ -321,6 +342,8 @@ pub(super) fn execute(
             e_tag: Some(ETag::Strong(etag)),
             last_modified: Some(time(updated)),
             checksum_crc32,
+            checksum_crc32c,
+            checksum_crc64nvme,
             checksum_sha256,
             checksum_type: algorithm.map(|_| ChecksumType::from_static("FULL_OBJECT")),
             ..Default::default()
@@ -333,19 +356,32 @@ pub(super) fn execute(
 struct Hashes {
     md5: Md5,
     crc: crc32fast::Hasher,
+    castagnoli: Crc32c,
+    nvme: Crc64Nvme,
     sha: sha2::Sha256,
 }
 
 pub(super) struct Digests {
     pub etag: String,
     pub crc: String,
+    pub castagnoli: String,
+    pub nvme: [u8; 8],
     pub sha: String,
+}
+
+impl Crc {
+    pub(super) fn verified(&self, whole: &Digests, parts: &Digests) -> bool {
+        let chosen = if self.composite() { parts } else { whole };
+        self.matches(&chosen.crc, &chosen.castagnoli, chosen.nvme)
+    }
 }
 
 impl Hashes {
     fn update(&mut self, data: &[u8]) {
         self.md5.update(data);
         self.crc.update(data);
+        self.castagnoli.update(data);
+        self.nvme.update(data);
         self.sha.update(data);
     }
 
@@ -353,16 +389,20 @@ impl Hashes {
         &mut self,
         part: Self,
         expected: &download::StoredPart,
-        required: (bool, bool),
+        required: (Option<&str>, bool),
     ) -> S3Result<()> {
         let crc = part.crc.finalize().to_be_bytes();
+        let castagnoli = part.castagnoli.finalize();
         let sha = part.sha.finalize();
-        if (required.0 && expected.crc.is_none())
+        if (required.0.is_some() && expected.crc.as_ref().map(Crc::algorithm) != required.0)
             || (required.1 && expected.sha.is_none())
-            || expected
-                .crc
-                .as_ref()
-                .is_some_and(|v| *v != STANDARD.encode(crc))
+            || expected.crc.as_ref().is_some_and(|v| {
+                !v.matches(
+                    &STANDARD.encode(crc),
+                    &STANDARD.encode(castagnoli),
+                    part.nvme.finalize(),
+                )
+            })
             || expected
                 .sha
                 .as_ref()
@@ -372,6 +412,7 @@ impl Hashes {
         }
         self.md5.update(part.md5.finalize());
         self.crc.update(&crc);
+        self.castagnoli.update(&castagnoli);
         self.sha.update(sha);
         Ok(())
     }
@@ -380,6 +421,8 @@ impl Hashes {
         Digests {
             etag: format!("{:x}{suffix}", self.md5.finalize()),
             crc: STANDARD.encode(self.crc.finalize().to_be_bytes()) + suffix,
+            nvme: self.nvme.finalize(),
+            castagnoli: STANDARD.encode(self.castagnoli.finalize()) + suffix,
             sha: STANDARD.encode(self.sha.finalize()) + suffix,
         }
     }
@@ -393,7 +436,7 @@ pub(super) fn transfer(
     destination: Option<i64>,
     size: usize,
     sizes: Option<&[download::StoredPart]>,
-    required: (bool, bool),
+    required: (Option<&str>, bool),
 ) -> S3Result<(Digests, Option<Digests>)> {
     let input = db
         .blob_open("main", table, "data", row, true)

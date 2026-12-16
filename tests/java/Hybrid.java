@@ -17,6 +17,26 @@ class Hybrid {
         if (!value) throw new AssertionError(what);
     }
 
+    static void checkCopies(S3Client s3, String bucket, String key) {
+        var dest = "checksum-copy";
+        var copy = s3.copyObject(b -> b.sourceBucket(bucket).sourceKey(key)
+                .destinationBucket(bucket).destinationKey(dest).checksumAlgorithm("CRC32C"));
+        require("4waSgw==".equals(copy.copyObjectResult().checksumCRC32C()), "copy checksum conversion");
+        var upload = s3.createMultipartUpload(b -> b.bucket(bucket).key(dest)
+                .checksumAlgorithm("CRC64NVME").checksumType("FULL_OBJECT"));
+        var part = s3.uploadPartCopy(b -> b.sourceBucket(bucket).sourceKey(key)
+                .destinationBucket(bucket).destinationKey(dest).uploadId(upload.uploadId()).partNumber(1));
+        require("rosUhgp5mIg=".equals(part.copyPartResult().checksumCRC64NVME()), "copied part");
+        var page = s3.listParts(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
+        require(page.parts().size() == 1 && "rosUhgp5mIg=".equals(page.parts().getFirst().checksumCRC64NVME()),
+                "list checksums");
+        s3.abortMultipartUpload(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
+        var kept = s3.getObjectAsBytes(b -> b.bucket(bucket).key(dest).checksumMode("ENABLED"));
+        require("123456789".equals(kept.asUtf8String()) && "4waSgw==".equals(kept.response().checksumCRC32C()),
+                "aborted copy preserved object");
+        s3.deleteObject(b -> b.bucket(bucket).key(dest));
+    }
+
     static void checkBatch(S3Client s3) {
         var bucket = "batch-hybrid";
         var key = "결산 + <&>";
@@ -90,6 +110,13 @@ class Hybrid {
             var rules = s3.getBucketCors(b -> b.bucket(bucket)).corsRules();
             require(rules.size() == 1 && rule.equals(rules.get(0)), "CORS round trip");
             s3.deleteBucketCors(b -> b.bucket(bucket));
+            var nvme = s3.putObject(b -> b.bucket(bucket).key(key).checksumCRC64NVME("rosUhgp5mIg="),
+                    RequestBody.fromString("123456789"));
+            require("rosUhgp5mIg=".equals(nvme.checksumCRC64NVME()), "NVME PUT");
+            var checked = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode("ENABLED"));
+            require("123456789".equals(checked.asUtf8String()) &&
+                    nvme.checksumCRC64NVME().equals(checked.response().checksumCRC64NVME()), "NVME GET");
+            checkCopies(s3, bucket, key);
             var put = s3.putObject(b -> b.bucket(bucket).key(key).acl("bucket-owner-full-control"), RequestBody.fromBytes(data));
             require(put.checksumCRC32() != null, "missing default CRC32");
             var bucketTag = Tag.builder().key("team").value("storage").build();

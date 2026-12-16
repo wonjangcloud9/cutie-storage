@@ -155,6 +155,11 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await t.test("buffer upload, failed checksum overwrite, full and partial reads", async () => {
     const obj = { Bucket, Key: "검증/hello + world.txt" };
     const Body = Buffer.from("123456789");
+    const nvme = await s3.putObject({ ...obj, Body, ChecksumCRC64NVME: "rosUhgp5mIg=" });
+    assert.equal(nvme.ChecksumCRC64NVME, "rosUhgp5mIg=");
+    const verified = await s3.getObject({ ...obj, ChecksumMode: "ENABLED" });
+    assert.equal(await verified.Body.transformToString(), "123456789");
+    assert.equal(verified.ChecksumCRC64NVME, nvme.ChecksumCRC64NVME);
     const put = await s3.putObject({ ...obj, Body });
     assert.equal(put.ChecksumCRC32, "y/Q5Jg==");
     await assert.rejects(s3.putObject({ ...obj, Body: Buffer.from("bad"), ChecksumCRC32: "AAAAAA==" }),
@@ -259,6 +264,13 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
 
   await t.test("stream upload with decoded length and trailing checksum", async () => {
     const obj = { Bucket, Key: "stream.bin" };
+    for (const [ChecksumAlgorithm, value] of [["CRC32C", "4waSgw=="], ["CRC64NVME", "rosUhgp5mIg="]]) {
+      const result = await s3.putObject({ ...obj, Body: Readable.from([Buffer.from("123456789")]),
+        ContentLength: 9, ChecksumAlgorithm });
+      assert.equal(result["Checksum" + ChecksumAlgorithm], value);
+      const stored = await s3.headObject({ ...obj, ChecksumMode: "ENABLED" });
+      assert.equal(stored["Checksum" + ChecksumAlgorithm], value);
+    }
     const data = randomBytes(128 * 1024);
     const put = await s3.putObject({ ...obj, Body: Readable.from([data]), ContentLength: data.length });
     assert.ok(put.ChecksumCRC32);

@@ -53,7 +53,7 @@ attrs = s3.get_object_attributes(
 )
 ```
 
-reader와 writer는 현재 객체를 조회할 수 있다. 특정 VersionId는 관리자만 지정한다. 저장된 CRC32 또는 SHA256을 돌려주며 본문 무결성을 새로 검사하지 않는다. ObjectParts가 잘렸으면 NextPartNumberMarker를 다음 요청의 PartNumberMarker로 사용한다. 파트 경계가 없는 구형 멀티파트 객체에 ObjectParts를 요청하면 501을 반환한다.
+reader와 writer는 현재 객체를 조회할 수 있다. 특정 VersionId는 관리자만 지정한다. 저장된 CRC32, CRC32C, CRC64NVME 또는 SHA256을 돌려주며 본문 무결성을 새로 검사하지 않는다. ObjectParts가 잘렸으면 NextPartNumberMarker를 다음 요청의 PartNumberMarker로 사용한다. 파트 경계가 없는 구형 멀티파트 객체에 ObjectParts를 요청하면 501을 반환한다.
 
 ## 버킷 목록
 

@@ -884,3 +884,15 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - CLI 2.44.1의 기본 CRC64NVME 업로드 실패를 확인했다. [호환 설정](adoption.md#aws-cli-v2-전환-시-확인할-설정)에서는 하이브리드 TLS 감사 이벤트 76건과 40 MiB 복사의 두 헤더를 확인했다. 1.46.3은 여전히 명시적 헤더 지정이 필요했다. SDK 작업 수는 그대로 유지한다.
 - [복원된 알림 재생](adoption.md#복원-후-알림-대조)이 세 애플리케이션의 최종 목록과 일치했다. 별도 시험에서 Moto 5.2.7의 KMS 중단 시 기동 거부, SoftHSM 2.7.0 키 재포장과 보존 버전 복원, Linux ARM64 반입 패키지 체크섬과 격리 재기동도 확인했다. 실물 HSM과 고객 계정은 미검증이다.
 - 분기 후보 10팀 중 8팀이 최신 CLI를 쓴다는 가정에서 기본 CRC64NVME 업로드의 RICE는 8 × 3 × 0.85 ÷ 4 = 5.1이다. 직접 쓰기와 멀티파트의 전체 본문 검증, 복사, 버전별 조회, 복원 검사를 함께 우선한다. 도달과 노력은 추정치이며 현장 사용률은 미상이다.
+
+## 2026-12-17 · 56차 전체 객체와 파트 체크섬
+
+- [AWS 무결성 지침](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html), [완료 요청](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html), [CLI 공개 이슈 #9214](https://github.com/aws/aws-cli/issues/9214), [AWS CRT Python 구현](https://github.com/awslabs/aws-crt-python/blob/main/awscrt/checksums.py)을 확인했다. SDK가 보내는 기본 체크섬이 달라지면 기존 전송이 중단될 수 있다. 55차에서 RICE 5.1로 추정한 CRC64NVME를 우선하고 같은 검증 경로에 CRC32C와 CRC32 FULL_OBJECT를 포함했다.
+- [임시 DB 전환과 손상 검사](adoption.md#체크섬-형식과-업그레이드)에서 f55bdb7의 법적 보존과 진행 중이던 업로드를 유지했다. 잘못된 트레일러, 파트 및 전체 체크섬을 거부하고 기존 객체를 보전했다. CRC64NVME는 전체 본문을, CRC32·CRC32C는 전체와 합성 두 방식을 검증했다. 보존 버전과 세션을 키 교체 후 다시 읽었다.
+- AWS CLI 2.44.1의 기본 체크섬으로 루프백 HTTP와 하이브리드 전용 TLS의 classic 전송이 통과했다. 후자는 감사 이벤트 77건을 확인했다. 자동 전송의 TLS 협상 실패는 별도 테스트 CA가 발급한 서버 인증서로 IP와 localhost 양쪽에서 재현했다. [프로필 설정과 한계](adoption.md#aws-cli-v2-전환-시-확인할-설정)를 기록했다.
+
+## 2026-12-17 · 57차 SDK 복사와 복구 인수 시험
+
+- 같은 임시 객체로 Java와 Go에서 CRC64NVME 업로드, CRC32C 변환 복사, 파트 복사·목록·취소와 기존 본문 유지를 확인했다. JavaScript는 두 CRC의 스트리밍 전송, Python은 주석의 체크섬과 복사 후 재기동을 검증했다. [119개 작업 중 직접 호출](s3.md)은 Python 69, JavaScript 62, Java 42, Go 42다. Python의 69개에 대해 성공 응답과 권한 거부 및 기본 오류를 확인했고 이 중 36개는 추가 오류 상태도 고정했다. 전체 호환율로 환산하지 않는다.
+- Linux ARM64의 네트워크 격리 환경에서 재기동 후 체크섬을 읽고 암호화된 대기 사본을 복구했다. 로컬 restic 전체·증분 복원, DuckDB 100만 행 대조, PyIceberg 세 스냅샷 복구를 다시 실행했다. [다섯 도입 환경](adoption.md)의 별도 호스트 장애 전환, 실제 장비, 대규모 장기 부하와 외부 클라이언트 검증은 남아 있다.
+- 다음 RICE는 가상 10팀 기준으로 자동 전송 TLS 진단 5 × 3 × 0.6 ÷ 2 = 4.5, 대용량 암호화 본문의 복구 검증 7 × 3 × 0.8 ÷ 5 = 3.36, 외부 쓰기 차단을 포함한 장애 전환 훈련 6 × 3 × 0.7 ÷ 5 = 2.52로 추정한다. 고객 사용 빈도와 소요 인일은 미측정이다. 보존 및 권한 회귀는 점수와 관계없이 먼저 해결한다.

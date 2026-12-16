@@ -13,6 +13,7 @@ from recovery import secret, server
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--hybrid", action="store_true", help="Use a temporary CA, encrypted DB and hybrid-only TLS")
+parser.add_argument("--classic", action="store_true", help="Use classic transfers with the CLI default checksums")
 parser.add_argument("--classic-crc32", action="store_true", help="Select classic transfers and explicitly request CRC32")
 options = parser.parse_args()
 
@@ -27,7 +28,7 @@ with tempfile.TemporaryDirectory() as folder:
     if not executable:
         raise RuntimeError("Install AWS CLI on PATH to run this optional check")
     subprocess.run([executable, "--version"], env=env, check=True)
-    if options.classic_crc32:
+    if options.classic or options.classic_crc32:
         config = root / "config"
         config.write_text("[default]\ns3 =\n    preferred_transfer_client = classic\n")
         env["AWS_CONFIG_FILE"] = str(config)
@@ -97,7 +98,10 @@ with tempfile.TemporaryDirectory() as folder:
         preserved = (initial.get("CacheControl") == "private" and
                      initial.get("ContentDisposition") == 'attachment; filename="document"')
         print("Multipart cp preserved both headers without replacement:", preserved)
-        if options.classic_crc32:
+        if options.classic:
+            digest = s3.head_object(Bucket="archive", Key="docs/large.bin", ChecksumMode="ENABLED")
+            assert digest.get("ChecksumCRC64NVME") and digest["ChecksumType"] == "FULL_OBJECT", digest
+        if options.classic or options.classic_crc32:
             assert preserved
         cli("s3", "cp", "s3://archive/docs/large.bin", "s3://archive/big-copy",
             "--metadata-directive", "REPLACE", "--cache-control", "private",

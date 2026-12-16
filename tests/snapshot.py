@@ -343,7 +343,7 @@ with tempfile.TemporaryDirectory() as folder:
         notification = dict(Id="dr",QueueArn="arn:cutie:sqs:local:000000000000:delivery",
                             Events=["s3:ObjectCreated:Put"])
         client.put_bucket_notification_configuration(**bucket,NotificationConfiguration={"QueueConfigurations":[notification]})
-        client.put_object(**obj, Body=b"second")
+        client.put_object(**obj, Body=b"123456789", ChecksumCRC64NVME="rosUhgp5mIg=")
         client.put_object(**bucket, Key="discard", Body=b"discard")
         client.put_bucket_logging(**bucket, BucketLoggingStatus={
             "LoggingEnabled":dict(TargetBucket="delivery", TargetPrefix="log/")})
@@ -375,7 +375,8 @@ with tempfile.TemporaryDirectory() as folder:
     with (root/"audit-ro").open("wb") as log, recovery.server(
             root/"b", security=dr.parent, snapshot=sha, error_log=log) as (client,_):
         assert client.get_bucket_logging(**bucket)["LoggingEnabled"]["TargetBucket"]=="delivery"
-        assert client.get_object(**obj)["Body"].read() == b"second"
+        assert client.get_object(**obj)["Body"].read() == b"123456789"
+        assert client.head_object(**obj, ChecksumMode="ENABLED")["ChecksumCRC64NVME"] == "rosUhgp5mIg="
         assert client.get_bucket_notification_configuration(**bucket)["QueueConfigurations"] == [notification]
         items = client.list_objects_v2(Bucket="delivery")["Contents"]
         assert len(items) == 3 and all(e["Key"].startswith("events/") for e in items)

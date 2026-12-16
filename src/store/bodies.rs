@@ -35,7 +35,7 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
         let key: String = row.get(1)?;
         let size = usize::try_from(row.get::<_, i64>(2)?)?;
         let etag: String = row.get(3)?;
-        let crc: Option<String> = row.get(4)?;
+        let crc: Option<Crc> = row.get(4)?;
         let sha: Option<String> = row.get(5)?;
         let sizes = if let Some((_, count)) = etag.split_once('-') {
             if !has_parts {
@@ -60,7 +60,7 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
             None,
             size,
             sizes.as_deref(),
-            (crc.is_some(), sha.is_some()),
+            (crc.as_ref().map(Crc::algorithm), sha.is_some()),
         ) {
             Err(e) if e.code().as_str() == "BadDigest" => {
                 stats.mismatched += 1;
@@ -68,9 +68,9 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
             }
             other => other?,
         };
-        let checked = composite.unwrap_or(full);
+        let checked = composite.as_ref().unwrap_or(&full);
         if etag != checked.etag
-            || crc.is_some_and(|c| c != checked.crc)
+            || crc.is_some_and(|c| !c.verified(&full, checked))
             || sha.is_some_and(|s| s != checked.sha)
         {
             stats.mismatched += 1;
@@ -110,9 +110,10 @@ fn staged(db: &Connection, name: &str) -> Result<Staged, Box<dyn std::error::Err
         stats.parts += 1;
         let size = usize::try_from(row.get::<_, i64>(1)?)?;
         let etag: String = row.get(2)?;
-        let crc: Option<String> = row.get(3)?;
+        let crc: Option<Crc> = row.get(3)?;
         let sha: Option<String> = row.get(4)?;
-        let algorithm: Option<String> = row.get(5)?;
+        let mode: Option<crc::Mode> = row.get(5)?;
+        let algorithm = mode.map(crc::Mode::algorithm);
         let (actual, _) = copy::transfer(
             db,
             "upload_parts",
@@ -120,17 +121,17 @@ fn staged(db: &Connection, name: &str) -> Result<Staged, Box<dyn std::error::Err
             None,
             size,
             None,
-            (false, false),
+            (None, false),
         )?;
-        let required = match algorithm.as_deref() {
+        let required = match algorithm {
             None => true,
-            Some("CRC32") => crc.is_some(),
+            Some("CRC32" | "CRC32C" | "CRC64NVME") => crc.as_ref().map(Crc::algorithm) == algorithm,
             Some("SHA256") => sha.is_some(),
             _ => false,
         };
         if !required
             || etag != actual.etag
-            || crc.is_some_and(|v| v != actual.crc)
+            || crc.is_some_and(|v| !v.verified(&actual, &actual))
             || sha.is_some_and(|v| v != actual.sha)
         {
             stats.mismatched += 1;

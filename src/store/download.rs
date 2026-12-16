@@ -65,7 +65,7 @@ impl Conditions {
 struct Part {
     span: std::ops::Range<u64>,
     count: i32,
-    crc32: Option<String>,
+    crc32: Option<Crc>,
     sha256: Option<String>,
 }
 
@@ -87,7 +87,7 @@ enum Lookup<'a> {
 
 pub(super) struct StoredPart {
     pub size: usize,
-    pub crc: Option<String>,
+    pub crc: Option<Crc>,
     pub sha: Option<String>,
 }
 
@@ -322,7 +322,7 @@ impl Store {
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, i64>(5)?,
-                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<Crc>>(6)?,
                         r.get::<_, Option<String>>(7)?,
                     ))
                 })
@@ -374,10 +374,19 @@ impl Store {
             } else {
                 None
             };
-            let composite = include_checksum
-                && part.is_none()
-                && tag.value().contains('-')
-                && (crc32.is_some() || sha256.is_some());
+            let checksum_type =
+                if include_checksum && part.is_none() && (crc32.is_some() || sha256.is_some()) {
+                    let composite = crc32.as_ref().is_some_and(Crc::composite)
+                        || sha256.as_ref().is_some_and(|s| s.contains('-'));
+                    Some(ChecksumType::from_static(if composite {
+                        "COMPOSITE"
+                    } else {
+                        "FULL_OBJECT"
+                    }))
+                } else {
+                    None
+                };
+            let (crc32, crc32c, crc64nvme) = Crc::fields(crc32);
             let StoredMetadata(metadata, cache_control, content_disposition) =
                 decode_metadata(&metadata)?;
             Ok(GetObjectOutput {
@@ -387,7 +396,9 @@ impl Store {
                 object_lock_mode: lock.and_then(|l| l.mode.clone()).map(Into::into),
                 object_lock_retain_until_date: lock.and_then(versions::Lock::date),
                 body: payload,
-                checksum_type: composite.then(|| ChecksumType::from_static("COMPOSITE")),
+                checksum_type,
+                checksum_crc32c: crc32c.filter(|_| include_checksum),
+                checksum_crc64nvme: crc64nvme.filter(|_| include_checksum),
                 content_length: Some((span.end - span.start) as i64),
                 content_range,
                 parts_count,

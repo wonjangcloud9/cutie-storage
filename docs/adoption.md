@@ -5,7 +5,7 @@
 | 사용 환경 | 확인한 동작 | 도입 전에 남은 검증과 개발 |
 | --- | --- | --- |
 | 단일 노드 문서·증적 보관 | [버전별 법적 보존과 삭제 제한](versions.md), [암호화 사본과 보존 상태 대조](security.md#원본과-복원-사본-대조), 키 교체, 감사 로그 | 실물 KMS·HSM, 장기 보존 용량, 복구 시간, 별도 매체 백업과 현장 인수 |
-| 애플리케이션 첨부파일 | [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, 300 MiB 멀티파트 복원, Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 태그 기반 정책, 세분화된 버킷 정책, STS, 외부 메시지 서비스와 객체별 암호화 요청 |
+| 애플리케이션 첨부파일 | [생성·삭제 알림과 수신 확인](bucket-controls.md#객체-알림), [버킷 접근 로그 전달](bucket-controls.md#버킷-접근-로그), 서명 URL, 범위 읽기, 목록 V1·V2, 복사, 일괄 삭제, 표준 응답 헤더, 300 MiB 멀티파트 복원, [전체·합성 체크섬](#체크섬-형식과-업그레이드), Chrome CORS, 소유자 전용 ACL을 지정한 전송, 버전별 객체 태그와 [주석](versions.md#객체-주석), [버킷 관리와 객체 속성](bucket-controls.md) | 다른 브라우저와 프록시, 태그 기반 정책, 세분화된 버킷 정책, STS, 외부 메시지 서비스와 객체별 암호화 요청 |
 | 백업 대상 | [알림 대기열 증분 복원](../tests/snapshot.py), [restic 백업과 복원](#restic-백업과-복원), 보존 버전, 멀티파트, 실패 후 이전 데이터 유지, [복원 사본 본문 검사](security.md#복원-사본의-본문-검사) | 다른 백업 제품, 장기 보존과 대규모 복원, 더 큰 객체, 객체 만료와 원격 매체 복구 |
 | 데이터레이크·AI | [DuckDB 파티션 조회와 PyIceberg 커밋 재시도](#duckdb와-pyiceberg), 조건부 쓰기와 분할 읽기 | Spark, 분산 카탈로그, 다중 클라이언트 동시 커밋, 대규모 목록, 처리량 및 장애 복구 부하 시험 |
 | 다중 노드 고가용성 | 동일 디렉터리 중복 기동 방지(Unix), [전체·증분 전송과 읽기 전용 S3 복구](standby.md) | 실제 별도 호스트 간 전송, 외부 쓰기 차단, 자동 장애 전환, 현장 복구 시점과 복구 시간 측정 |
@@ -58,8 +58,8 @@ restic, DuckDB, PyIceberg 시험은 비어 있는 버전 관리 미사용 버킷
 ```sh
 # AWS CLI 1.46.3 기본 전송
 .venv/bin/python tests/cli_attachments.py
-# AWS CLI 2.44.1 호환 설정과 하이브리드 전용 TLS
-.venv/bin/python tests/cli_attachments.py --hybrid --classic-crc32
+# AWS CLI 2.44.1 기본 체크섬과 하이브리드 전용 TLS
+.venv/bin/python tests/cli_attachments.py --hybrid --classic
 .venv/bin/python tests/attachment_restore.py
 .venv/bin/python tests/multipart_limit.py
 ```
@@ -96,11 +96,13 @@ CORS 도입 이전 DB를 열면 정책 테이블을 추가한다. 기존 버킷�
 
 ## AWS CLI v2 전환 시 확인할 설정
 
-2026-12-17 macOS ARM64에서 AWS CLI 2.44.1의 기본 `s3api put-object`가 CRC64NVME를 전송해 HTTP와 HTTPS 모두 NotImplemented로 실패했다. CRC32를 명시하고 전송 클라이언트를 자동으로 선택하면 하이브리드 전용 TLS에서 `s3 sync` 협상이 실패했다. 이 조합의 기본 전환은 미지원이다.
+2026-12-17 macOS ARM64의 AWS CLI 2.44.1로 시험했다. 기본 체크섬을 그대로 사용한 루프백 HTTP에서 업로드, 다운로드, 단일 및 분할 복사, 목록, 태그, 알림, 접근 로그와 일괄 삭제가 통과했다. 40 MiB 분할 복사에서 Cache-Control과 Content-Disposition이 유지됐다.
 
-임시 프로필에서 다음 두 설정을 함께 적용하자 인증서 검증을 유지한 채 업로드, 다운로드, 단일 및 분할 복사, 목록 조회, 알림, 접근 로그와 일괄 삭제가 통과했다. 40 MiB 분할 복사에서 명시적으로 교체하지 않아도 Cache-Control과 Content-Disposition이 유지됐다.
+하이브리드 전용 TLS에서는 자동 전송 클라이언트가 `s3 sync`에서 협상에 실패했다. AWS CLI 프로필의 `s3` 아래에 `preferred_transfer_client = classic`만 설정하자 같은 시험이 통과했다. 인증서 검증을 유지했고 업로드한 40 MiB 객체에서 CRC64NVME와 FULL_OBJECT를 확인했다. [시험 스크립트](../tests/cli_attachments.py)는 임시 프로필을 사용한다. Linux와 Windows의 같은 CLI 조합 및 자동 선택 시 협상 실패 원인은 미검증이다.
 
-1. AWS CLI 프로필의 `s3` 항목 아래에 `preferred_transfer_client = classic`을 설정한다.
-2. `aws s3api put-object`, 업로드용 `aws s3 sync`와 복사용 `aws s3 cp`에 `--checksum-algorithm CRC32`를 지정한다.
+## 체크섬 형식과 업그레이드
 
-[시험 스크립트](../tests/cli_attachments.py)는 임시 디렉터리에 설정 파일을 생성한다. 기존 프로필을 수정하지 않는다. Linux 및 Windows의 같은 CLI 조합과 자동 선택 클라이언트의 TLS 실패 원인은 미검증이다.
+- [전체 CRC64 시험](../tests/crc64.py)은 독립적으로 계산한 기준값을 단일 업로드, 두 파트 조립, 과거 버전, 복사, 키 교체, 복원 뒤 미완료 세션 재개와 대조한다. [CRC32·CRC32C 시험](../tests/crc_modes.py)은 전체 바이트와 파트별 원시 체크섬을 이어 붙인 입력을 구분하고, 완료 실패 후 이전 객체 유지 및 주석 복사를 검사한다. CRC는 우발적 손상을 검사한다. 신뢰할 수 있는 원본 SHA256과 별도 백업을 보관한다.
+- 전환 전에 쓰기를 중단하고 종료한 DB와 보안 설정 및 키를 별도로 백업한다. 복제본에서 새 바이너리로 `--check-all`을 실행하고 기존 보존 버전과 미완료 세션을 대조한다. `CUTIE_PRE_CRC64_BIN=/path/to/old .venv/bin/python tests/crc64.py`로 임시 DB를 사용한 전환 시험을 재현할 수 있다. f55bdb7의 CRC32 보존 버전과 SHA256 미완료 세션을 확인했다.
+- 기존 CRC32는 TEXT로 유지한다. 같은 열에서 CRC64NVME는 8바이트 BLOB, CRC32C는 알고리즘 접두사를 붙인 BLOB으로 구분한다. CRC32·CRC32C의 FULL_OBJECT 세션은 알고리즘 문자열에 형식을 함께 저장한다. **새 체크섬이나 세션이 있는 DB에 구버전 바이너리를 사용하지 않는다.** 롤백은 전환 전 사본으로 수행하고 전환 이후 쓰기는 별도 보전 및 재처리한다.
+- Java와 Go의 하이브리드 TLS 시험은 CRC64NVME 객체의 PUT·GET, CRC32C 변환 복사, UploadPartCopy, ListParts, AbortMultipartUpload 후 이전 객체의 본문과 체크섬 유지를 확인했다. JavaScript에서 길이를 아는 스트림의 두 CRC 트레일러를 확인했다. 각 SDK의 [직접 호출 수](s3.md)와 전체 조합의 검증 범위는 다르다.

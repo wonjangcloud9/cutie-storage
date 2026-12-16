@@ -101,14 +101,16 @@ def conditional_reads(obj, payload):
                     assert result["Body"].read() == payload
 
 
-def corrupt_trailer(path):
-    # Sign a request with a syntactically valid but incorrect CRC32 trailer.
+def corrupt_trailer(path, algorithm):
+    # Sign a request with a syntactically valid but incorrect CRC trailer.
     method = "PUT"
-    body = b"3\r\nbad\r\n0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+    name = "x-amz-checksum-" + algorithm
+    digest = "AAAAAAAAAAA=" if algorithm == "crc64nvme" else "AAAAAA=="
+    body = f"3\r\nbad\r\n0\r\n{name}:{digest}\r\n\r\n".encode()
     req = AWSRequest(method=method, url=url + path, data=body, headers={
         "Content-Encoding": "aws-chunked",
         "X-Amz-Decoded-Content-Length": "3",
-        "X-Amz-Trailer": "x-amz-checksum-crc32",
+        "X-Amz-Trailer": name,
         "X-Amz-Content-SHA256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
     })
     SigV4Auth(Credentials("test", secret), "s3", "us-east-1").add_auth(req)
@@ -243,8 +245,9 @@ with tempfile.TemporaryDirectory() as directory:
         result = s3.get_object(**race)
         assert result["Body"].read() == bytes([int(result["Metadata"]["id"])])*65536
         original = s3.head_object(**race)["ETag"]
-        corrupt_trailer("/test-docs/race")
-        assert s3.head_object(**race)["ETag"] == original
+        for algorithm in ("crc32", "crc32c", "crc64nvme"):
+            corrupt_trailer("/test-docs/race", algorithm)
+            assert s3.head_object(**race)["ETag"] == original
         limit = 32 * 1024 * 1024
         s3.put_object(**race, Body=bytes(limit))
         expect("EntityTooLarge", s3.put_object, **race, Body=bytes(limit+1))

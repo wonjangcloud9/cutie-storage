@@ -236,6 +236,8 @@ pub(super) fn copy(
 fn digest(algorithm: &str, bytes: &[u8]) -> S3Result<String> {
     match algorithm {
         "CRC32" => Ok(STANDARD.encode(crc32fast::hash(bytes).to_be_bytes())),
+        "CRC32C" => Ok(crc::castagnoli(bytes)),
+        "CRC64NVME" => Ok(crc::nvme(bytes)),
         "SHA256" => Ok(STANDARD.encode(Sha256::digest(bytes))),
         _ => Err(s3_error!(NotImplemented)),
     }
@@ -268,6 +270,8 @@ pub(super) async fn put(
     let req = r.map_input(|i| {
         input.body = i.annotation_payload;
         input.checksum_crc32 = i.checksum_crc32;
+        input.checksum_crc32c = i.checksum_crc32c;
+        input.checksum_crc64nvme = i.checksum_crc64nvme;
         input.checksum_sha256 = i.checksum_sha256;
         input.content_md5 = i.content_md5;
         input
@@ -285,6 +289,10 @@ pub(super) async fn put(
     let bytes = payload.as_bytes();
     let algorithm = if i.checksum_sha256.is_some() {
         "SHA256"
+    } else if i.checksum_crc32c.is_some() {
+        "CRC32C"
+    } else if i.checksum_crc64nvme.is_some() {
+        "CRC64NVME"
     } else {
         "CRC32"
     };
@@ -331,6 +339,8 @@ pub(super) async fn put(
                 object_version_id: p.response_id(),
                 e_tag: Some(ETag::Strong(tag)),
                 checksum_crc32: (algorithm == "CRC32").then(|| checksum.clone()),
+                checksum_crc32c: (algorithm == "CRC32C").then(|| checksum.clone()),
+                checksum_crc64nvme: (algorithm == "CRC64NVME").then(|| checksum.clone()),
                 checksum_sha256: (algorithm == "SHA256").then_some(checksum),
                 checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
                 ..Default::default()
@@ -380,6 +390,8 @@ pub(super) async fn get(
                 e_tag: Some(ETag::Strong(tag)),
                 object_version_id: p.response_id(),
                 checksum_crc32: (enabled && alg == "CRC32").then(|| checksum.clone()),
+                checksum_crc32c: (enabled && alg == "CRC32C").then(|| checksum.clone()),
+                checksum_crc64nvme: (enabled && alg == "CRC64NVME").then(|| checksum.clone()),
                 checksum_sha256: (enabled && alg == "SHA256").then_some(checksum),
                 checksum_type: enabled.then(|| ChecksumType::from_static("FULL_OBJECT")),
                 ..Default::default()

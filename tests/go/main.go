@@ -15,6 +15,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"time"
@@ -176,6 +177,23 @@ func checkCors(ctx context.Context, client *s3.Client, bucket *string) {
 	must(client.DeleteBucketCors(ctx, &s3.DeleteBucketCorsInput{Bucket: bucket}))
 }
 
+func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *string) {
+	dest := aws.String("checksum-copy")
+	source := aws.String(*bucket + "/" + url.PathEscape(*key))
+	copied := must(client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: bucket, Key: dest, CopySource: source, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c}))
+	require(aws.ToString(copied.CopyObjectResult.ChecksumCRC32C) == "4waSgw==", "copy checksum conversion")
+	stage := must(client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: dest, ChecksumAlgorithm: types.ChecksumAlgorithmCrc64nvme, ChecksumType: types.ChecksumTypeFullObject}))
+	part := must(client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId, PartNumber: aws.Int32(1), CopySource: source}))
+	require(aws.ToString(part.CopyPartResult.ChecksumCRC64NVME) == "rosUhgp5mIg=", "copied part")
+	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
+	require(len(listed.Parts) == 1 && aws.ToString(listed.Parts[0].ChecksumCRC64NVME) == "rosUhgp5mIg=", "list checksums")
+	must(client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
+	kept := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: dest, ChecksumMode: types.ChecksumModeEnabled}))
+	defer kept.Body.Close()
+	require(string(must(io.ReadAll(kept.Body))) == "123456789" && aws.ToString(kept.ChecksumCRC32C) == "4waSgw==", "aborted copy preserved object")
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: dest}))
+}
+
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
@@ -229,6 +247,13 @@ func main() {
 	must(client.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{Bucket: bucket, NotificationConfiguration: &types.NotificationConfiguration{}}))
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String("notice")}))
 	checkCors(ctx, client, bucket)
+	nvme := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader([]byte("123456789")), ChecksumCRC64NVME: aws.String("rosUhgp5mIg=")}))
+	require(aws.ToString(nvme.ChecksumCRC64NVME) == "rosUhgp5mIg=", "NVME PUT")
+	checked := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key, ChecksumMode: types.ChecksumModeEnabled}))
+	nvmeData := must(io.ReadAll(checked.Body))
+	checked.Body.Close()
+	require(string(nvmeData) == "123456789" && aws.ToString(checked.ChecksumCRC64NVME) == "rosUhgp5mIg=", "NVME GET")
+	verifyChecksumCopies(ctx, client, bucket, key)
 	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
 	checkControls(ctx, client, bucket, key, len(data))
