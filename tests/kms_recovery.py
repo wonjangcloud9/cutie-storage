@@ -1,0 +1,156 @@
+"""Exercise the real KMS CLI and provider pipe with a loopback protocol fixture."""
+from base64 import b64encode
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from unittest.mock import patch
+
+from botocore.exceptions import ClientError
+from local_store import test_certificate
+from recovery import release, secret, server
+
+region = "us-east-1"
+prefix = f"arn:aws:kms:{region}:111122223333:key/"
+old = prefix + "mrk-" + "1" * 32
+new = prefix + "mrk-" + "2" * 32
+binding = {"cutie-store": "site-a"}
+helper = [sys.executable, str(Path("tools/kms_key.py").resolve()), region]
+raw = secrets.token_bytes(32)
+wrapped = {key: b64encode(secrets.token_bytes(80)).decode() for key in (old, new)}
+
+
+class KMS(BaseHTTPRequestHandler):
+    # Opaque test handles only. No AWS authorization or KMS cryptography is simulated.
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        op = self.headers["X-Amz-Target"].split(".")[-1]
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        key = request.get("KeyId")
+        status, response = 400, {"__type": "InvalidCiphertextException"}
+        if op == "GenerateDataKeyWithoutPlaintext" and request == dict(
+                KeyId=old, KeySpec="AES_256", EncryptionContext=binding):
+            status, response = 200, dict(KeyId=old, CiphertextBlob=wrapped[old])
+        elif op == "ReEncrypt" and request == dict(
+                SourceKeyId=old, DestinationKeyId=new, CiphertextBlob=wrapped[old],
+                SourceEncryptionContext=binding, DestinationEncryptionContext=binding):
+            status, response = 200, dict(SourceKeyId=old, KeyId=new, CiphertextBlob=wrapped[new])
+        elif op == "Decrypt" and key in wrapped and request == dict(
+                KeyId=key, CiphertextBlob=wrapped[key], EncryptionContext=binding):
+            if key in self.server.enabled:
+                status, response = 200, dict(KeyId=key, Plaintext=b64encode(raw).decode())
+            else:
+                response = {"__type": "DisabledException"}
+        body = json.dumps(response).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/x-amz-json-1.1")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def local_kms(root):
+    with HTTPServer(("127.0.0.1", 0), KMS) as kms:
+        kms.enabled = {old}
+        worker = threading.Thread(target=kms.serve_forever, daemon=True)
+        worker.start()
+        try:
+            env = dict(HOME=str(root), PATH=os.defpath, AWS_ACCESS_KEY_ID="fixture",
+                       AWS_SECRET_ACCESS_KEY=secrets.token_hex(32), AWS_EC2_METADATA_DISABLED="true",
+                       AWS_CONFIG_FILE=os.devnull, AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+                       AWS_ENDPOINT_URL_KMS=f"http://127.0.0.1:{kms.server_port}")
+            with patch.dict(os.environ, env, clear=True):
+                yield kms
+        finally:
+            kms.shutdown()
+            worker.join()
+
+
+def manage(*args):
+    result = subprocess.run([*helper, *args], capture_output=True, timeout=15)
+    assert result.returncode == 0 and not result.stdout and not result.stderr
+
+
+def exercise(root, kms, hybrid):
+    cert = root / "cert"
+    test_certificate(cert, root / "private")
+    first, second = root / "v1", root / "v2"
+    profile = root / "profile.json"
+
+    def configure(key, path, context="site-a"):
+        profile.write_text(json.dumps(dict(
+            certificate=str(cert), private_key=str(root / "private"), hybrid_only=hybrid,
+            users=[], protected_buckets=[], db_key_command=[*helper, key, str(path), context])))
+
+    manage(old, first, "site-a", "--generate")
+    configure(old, first)
+    source, copy = root / "source", root / "copy"
+    obj = dict(Bucket="archive", Key="held")
+    payload = secrets.token_bytes(65537)
+    with (root / "audit").open("wb") as log, server(source, security=root, error_log=log) as (client, _):
+        client.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
+        version = client.put_object(**obj, Body=payload)["VersionId"]
+        held = dict(**obj, VersionId=version)
+        client.put_object_legal_hold(**held, LegalHold={"Status": "ON"})
+        client.put_object(**obj, Body=b"latest")
+        upload = client.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256")
+        session = dict(**obj, UploadId=upload["UploadId"])
+        part = client.upload_part(**session, PartNumber=1, Body=payload, ChecksumAlgorithm="SHA256")
+
+    shutil.copytree(source, copy)
+    original = hashlib.sha256((source / "cutie.db").read_bytes()).digest()
+    manage(old, first, "site-a", "--rewrap", new, second, "--require-key-change")
+    assert b64encode(first.read_bytes()).decode() == wrapped[old]
+    assert b64encode(second.read_bytes()).decode() == wrapped[new]
+    kms.enabled = {new}
+    for key, path, context in [(old, first, "site-a"), (new, second, "wrong"), (new, first, "site-a")]:
+        configure(key, path, context)
+        env = dict(os.environ, CUTIE_DATA=str(copy), CUTIE_SECURITY_FILE=str(profile),
+                   CUTIE_BIND="127.0.0.1:0", CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
+        failed = subprocess.run([release], env=env, capture_output=True, timeout=15)
+        assert failed.returncode and not failed.stdout and b"provider failed" in failed.stderr
+        assert raw not in failed.stderr and hashlib.sha256((copy / "cutie.db").read_bytes()).digest() == original
+
+    for store, key, path in [(copy, new, second), (source, old, first)]:
+        kms.enabled = {key}
+        configure(key, path)
+        with (root / "audit").open("ab") as log, server(store, security=root, error_log=log) as (client, _):
+            assert client.get_object(**obj)["Body"].read() == b"latest"
+            assert client.get_object(**held)["Body"].read() == payload
+            assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
+            try:
+                client.delete_object(**held, BypassGovernanceRetention=True)
+            except ClientError as exc:
+                assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            else:
+                raise AssertionError("restored legal hold lost")
+            assert client.list_parts(**session)["Parts"][0]["ChecksumSHA256"] == part["ChecksumSHA256"]
+            if store == copy:
+                manifest = dict(Parts=[dict(PartNumber=1, ETag=part["ETag"],
+                                           ChecksumSHA256=part["ChecksumSHA256"])])
+                client.complete_multipart_upload(**session, MultipartUpload=manifest)
+                assert client.get_object(**obj)["Body"].read() == payload
+                assert client.get_object(**held)["Body"].read() == payload
+    audit = (root / "audit").read_bytes()
+    assert raw not in audit and b64encode(raw) not in audit
+    events = [json.loads(line) for line in audit.splitlines() if line.startswith(b"{")]
+    assert [event["status"] for event in events if event["status"] >= 400] == [403, 403]
+    if hybrid:
+        assert all(event["tls_group"] == "X25519MLKEM768" for event in events)
+
+
+hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
+with tempfile.TemporaryDirectory() as folder, local_kms(Path(folder)) as fixture:
+    exercise(Path(folder), fixture, hybrid)
+print("Loopback KMS rewrap, restore, legal hold, pending upload and rollback passed")

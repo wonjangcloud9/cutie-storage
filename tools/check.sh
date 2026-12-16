@@ -15,6 +15,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 .venv/bin/python tests/security.py
+.venv/bin/python tests/kms_recovery.py
 .venv/bin/python tests/audit_concurrency.py
 .venv/bin/python tests/audit_rotation.py
 .venv/bin/python tests/audit_backlog.py

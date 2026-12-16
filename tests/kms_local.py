@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as directory, make_server(
     for n in range(2):
         cmd = [*tool, keys[n], wrapped[n], "fixture"]
         action = [*cmd, "--generate"] if not n else [
-            *tool, keys[0], wrapped[0], "fixture", "--rewrap", keys[1], wrapped[1]]
+            *tool, keys[0], wrapped[0], "fixture", "--rewrap", keys[1], wrapped[1], "--require-key-change"]
         result = subprocess.run(action, env=env, check=True, stdout=subprocess.PIPE, timeout=15)
         assert result.stdout == b""
         profile = dict(certificate=str(root / "cert"), private_key=str(root / "private"),

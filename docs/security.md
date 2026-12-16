@@ -208,13 +208,23 @@ python tools/kms_key.py ap-northeast-2 alias/cutie /secure/db.v1 site-a --genera
 
 # 기존 DB 키를 새 KMS 키로 다시 보호
 python tools/kms_key.py ap-northeast-2 alias/cutie /secure/db.v1 site-a \
-  --rewrap alias/cutie-next /secure/db.v2
+  --rewrap alias/cutie-next /secure/db.v2 --require-key-change
 ```
 
 - 발급에는 [kms:GenerateDataKeyWithoutPlaintext](https://docs.aws.amazon.com/kms/latest/APIReference/API_GenerateDataKeyWithoutPlaintext.html), 교체에는 [기존 키의 kms:ReEncryptFrom과 새 키의 kms:ReEncryptTo](https://docs.aws.amazon.com/kms/latest/APIReference/API_ReEncrypt.html)가 필요하다. 서버 기동 역할에는 해당 DB 키를 복호화할 권한만 부여한다.
+- `--require-key-change`는 재포장 응답의 SourceKeyId와 KeyId에서 키 ARN을 확인한다. 어느 한쪽이라도 누락되거나 지원하는 형식이 아니면 새 파일을 만들지 않는다. 두 별칭이 같은 키를 가리키거나 [다중 리전 복제 키](https://docs.aws.amazon.com/kms/latest/developerguide/multi-region-keys-overview.html)처럼 리전만 바뀌고 키 ID가 같아도 거부한다. 기존 명령과의 호환을 위해 이 옵션을 생략하면 같은 키로 재포장할 수 있다.
+- 발급·재포장·복호화에 키 ARN을 직접 지정하면 해당 응답 ARN이 정확히 일치해야 한다. 별칭은 나중에 대상을 바꿀 수 있다. 교체 기록에 양쪽 키 ARN, 컨텍스트와 암호문 파일의 SHA256을 남긴다. 키 ID 비교만으로 키 재료의 독립성이나 복구 가능성을 판단할 수 없다.
 - 두 관리 명령은 암호문만 받아 새 파일에 저장한다. 기존 파일은 덮어쓰지 않는다. 서버의 db_key_command에는 관리 옵션을 넣지 않는다. 기동 시 서버가 평문 DB 키를 메모리에서 사용한다.
 - 교체 후에는 db_key_command의 키 식별자와 암호문 경로를 함께 바꾼 별도 프로필로 백업 복원과 읽기를 검증한다. 컨텍스트는 유지한다. 실패하면 이전 프로필과 파일로 복구한다. 이전 백업 복원에 필요한 키와 암호문을 보관한다.
 - DB 키 자체가 노출됐다면 새 키를 발급하고 위의 --encrypt-copy로 DB를 다시 암호화한다. --rewrap은 같은 DB 키를 계속 사용한다.
+
+### 재포장 후 복원 인수
+
+1. 정상 종료한 백업을 별도 디렉터리에 복원한다. 새 키에만 복호화 권한이 있는 시험 역할과 새 프로필로 사본을 시작한다. 실제 운영 키를 비활성화하지 않는다.
+2. 현재 본문과 보존 중인 과거 버전의 내용, 법적 보존 상태, 미완료 업로드의 파트와 체크섬을 대조한다. 삭제 거부나 업로드 완료는 전용 시험 객체로만 검증한다.
+3. 이전 키와 암호문을 사용하는 기존 프로필로 독립된 백업에서도 복원을 확인한다. 실패하면 전환을 보류하고 두 프로필과 원본 백업을 보존한다. 이전 키를 폐기하기 전에 해당 키가 필요한 모든 백업의 보존 기한과 복원 의존성을 확인한다.
+
+[기본 회귀 시험](../tests/kms_recovery.py)은 로컬 KMS 응답을 모의하고 실제 서버의 키 전달, SQLCipher 사본과 S3 읽기를 검증한다. 실제 KMS 권한, 네트워크 장애와 물리 HSM 복구는 현장 인수 범위다.
 
 ## 감사 기록 보관과 검증
 

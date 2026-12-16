@@ -659,3 +659,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [Go 시험](../tests/go/overwrite.go)에서 8 MiB + 4 KiB 객체의 두 번째 GET 직전에 동일 크기의 다른 본문으로 교체했다. 기본 파트와 Range 모두 버전 미지정 시 412, 버전 고정 시 원본 일치였다. 매번 최신 본문도 대조했다. Go 1.26.12와 전송 관리자 v0.6.8로 감사 이벤트 50건 모두 X25519MLKEM768을 확인했다. 로컬 Go 경쟁 상태 검사도 통과했다. 조건을 누락하는 임의의 클라이언트에는 이 결과를 적용할 수 없다.
 - [검증 다운로드](versions.md#검증-다운로드)를 반입 패키지에 추가했다. SQLCipher와 하이브리드 전용 HTTPS에서 HEAD 직후 교체 시 412, reader의 과거 버전 접근 시 403, SHA256 불일치 시 파일 미생성, 관리자 원본 복구, 기존 파일 보존, reader의 빈 현재 객체 복구를 확인했다. Go 직접 호출 목록에 PutBucketVersioning을 추가했다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 병렬 읽기 중 버전 혼합 검증(3.9)을 완료했다. 다음은 외부 키 재포장 후 암호화 사본과 과거 버전의 통합 복원 시험 R 3 × I 3 × C 70% ÷ E 2 = 3.15, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 팀 수와 확신도는 추정치다. 키 공급자 모의 시험과 실물 장비 인수는 별도로 추적한다.
+
+## 2026-12-16 · 보안 28차 검증
+
+[AWS ReEncrypt 응답](https://docs.aws.amazon.com/kms/latest/APIReference/API_ReEncrypt.html), [다중 리전 키의 공통 ID](https://docs.aws.amazon.com/kms/latest/developerguide/multi-region-keys-overview.html), [S3 버전별 법적 보존](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)을 확인했다. [Vault 공개 이슈 #6046](https://github.com/hashicorp/vault/issues/6046)(2019-01-15)은 원래 KMS 키에 접근할 수 없게 된 뒤 스냅샷으로 기동하지 못한 사례다.
+
+- [키 교체 도구](security.md#aws-kms-키-발급과-교체)에 선택적 `--require-key-change` 검사를 추가했다. KMS 응답에서 같은 키 ID, 관련 리전 복제 키, 누락되거나 잘못된 ARN을 받으면 새 파일을 만들지 않았다. 명시한 키 ARN과 복호화 응답이 다르면 키 전달을 거부했다.
+- [기본 시험](../tests/kms_recovery.py)은 기존 선택 시험에 독립된 SQLCipher 백업과 이전 프로필로의 복귀를 추가했다. 루프백 모의 서비스에서 이전 키 차단, 틀린 컨텍스트, 다른 키에 속한 암호문으로 각각 기동을 거부했고 사본 DB의 SHA256은 유지됐다. 새 키만 허용한 사본에서 현재 및 과거 버전을 읽고 법적 보존 삭제 거부와 미완료 업로드 재개를 확인했다. 원본에서는 이전 프로필로 복귀해 미완료 파트가 그대로 남았음을 확인했다.
+- 로컬 Moto 5.2.7로 새 옵션과 서비스 중단 시 기동 거부를 재검증했다. 별도 SoftHSM 2.7.0 시험에서 재기동과 변조 거부를 확인했다. 실제 AWS 권한과 물리 장비는 미검증이다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 외부 키 재포장 복원(3.15)을 완료했다. 다음은 PKCS#11 키 교체와 이전 백업 복원 R 3 × I 3 × C 65% ÷ E 2 = 2.925, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java 비동기 전송 2 × 2 × 60% ÷ 2 = 1.2다. 팀 수와 확신도는 시장 실측값이 아니다.

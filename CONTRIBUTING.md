@@ -67,4 +67,5 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 ## 보존과 외부 키 검증
 
 - `./tools/check.sh`는 [버전과 삭제 복구](tests/versions.py), TLS 전용 SDK 연결, 감사 기록 검증을 포함한다. 하이브리드 TLS를 지원하지 않는 런타임은 별도로 표시한다. 이전 바이너리와 대조하려면 `CUTIE_PREVIOUS_BIN=/path/to/b09a5fe .venv/bin/python tests/versions.py`를 실행한다. 이 테스트는 이전 바이너리의 객체 쓰기 거부도 확인한다.
+- 기본 검사 [KMS 복원](tests/kms_recovery.py)은 합성 자격 증명과 루프백 응답으로 키 변경 후 SQLCipher 사본의 복원과 이전 프로필 복귀를 시험한다. 모의 서비스는 암호문 대신 임시 핸들을 사용하며 AWS 권한이나 암호 연산은 구현하지 않는다.
 - 선택 검사 [KMS 모의 서버](tests/kms_local.py)는 별도 Python 환경에 `moto[kms]==5.2.7`, `boto3==1.45.0`, flask, flask-cors를 설치하고 `python tests/kms_local.py`로 실행한다. 루프백 HTTP에서만 모의 KMS를 띄운다. 운영 자격 증명은 사용하지 않는다.

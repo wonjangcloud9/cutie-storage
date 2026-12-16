@@ -412,6 +412,33 @@ with tempfile.TemporaryDirectory() as folder:
         except ClientError as error:
             assert error.response["Error"]["Code"] == "InvalidCiphertextException"
         assert not failed.exists()
+        arn = "arn:aws:kms:us-east-1:111122223333:key/mrk-" + "a" * 32
+        replica = arn.replace("us-east-1", "us-west-2")
+        other = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+        for identities in ({}, {"SourceKeyId": arn, "KeyId": arn},
+                           {"SourceKeyId": arn, "KeyId": replica},
+                           {"SourceKeyId": arn, "KeyId": "alias/new"}):
+            stub.add_response("re_encrypt", dict(identities, CiphertextBlob=b"refused"), params)
+            try:
+                helper["protect"](kms, "alias/cutie", wrapped, "test", ("alias/new", failed),
+                                  require_key_change=True)
+            except ValueError:
+                assert not failed.exists()
+            else:
+                raise AssertionError("accepted unverified key change")
+        stub.add_response("re_encrypt", dict(SourceKeyId=arn, KeyId=other, CiphertextBlob=b"confirmed"), params)
+        confirmed = root / "kms-confirmed"
+        helper["protect"](kms, "alias/cutie", wrapped, "test", ("alias/new", confirmed),
+                          require_key_change=True)
+        assert confirmed.read_bytes() == b"confirmed"
+        stub.add_response("decrypt", {"Plaintext": key, "KeyId": other},
+                          {"KeyId": arn, "CiphertextBlob": b"wrapped", "EncryptionContext": binding})
+        try:
+            unwrap(kms, arn, b"wrapped", "test")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted unexpected KMS key ARN")
         stub.assert_no_pending_responses()
     print("KMS generate, rewrap, refusal and decrypt contracts passed with a stub")
     if os.name == "posix":
