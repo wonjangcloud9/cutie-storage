@@ -193,9 +193,25 @@ except Exception:
 - 전체 원본을 한 파트로 복사할 때는 CopyObject와 같이 저장된 해시를 검사한다. 일부 범위만 읽을 때는 선택한 데이터로 새 파트의 ETag와 요청한 체크섬을 계산한다. 원본 전체의 무결성이 중요하면 복사 후 신뢰하는 SHA256과 대조한다.
 - 메타데이터는 업로드를 시작할 때 지정한다. 대상의 보존 정책과 최초 생성 조건은 완료할 때 적용된다.
 
+## 조건부 삭제와 일괄 삭제
+
+관리자는 같은 버킷의 1~1,000개 항목을 DeleteObjects로 처리할 수 있다. **버전 관리가 꺼진 버킷에서 삭제하면 본문을 복구할 수 없다.** 버전 관리가 켜져 있어도 데이터의 VersionId를 지정하면 해당 버전이 영구 삭제된다. 아래 예제는 검토한 키와 ETag 목록을 사용한다.
+
+```python
+items = [{"Key": key, "ETag": etag} for key, etag in reviewed]
+result = s3.delete_objects(Bucket=bucket_name, Delete={"Objects": items})
+failures = result.get("Errors", [])
+if failures:
+    raise RuntimeError(f"{len(failures)} deletions failed. Review Errors before retrying.")
+```
+
+- 단일 DeleteObject에서는 `IfMatch`, 일괄 삭제에서는 항목별 `ETag`로 현재 본문의 ETag를 지정한다. `*`는 현재 객체가 존재하는지 확인한다. 삭제 마커가 최신이거나 조건이 맞지 않으면 단일 요청은 412, 일괄 요청은 해당 항목에 PreconditionFailed를 반환한다. 같은 본문으로 교체된 버전은 ETag가 같을 수 있다.
+- HTTP 200에서도 `Errors`를 확인한다. Quiet을 켜면 성공 항목이 생략된다. 같은 키를 반복하면 입력 순서대로 처리한다. 저장 오류가 발생하면 전체 트랜잭션을 되돌린다. 응답이 유실되면 버전과 마커를 먼저 대조한다. 조건 없는 요청을 반복하면 마커가 추가될 수 있다.
+- XML 본문은 최대 8 MiB다. Content-MD5 또는 SDK가 전송한 CRC32·SHA256 헤더를 검증한다. 체크섬 누락이나 불일치, 1,000건 초과, Size나 LastModifiedTime 조건, VersionId와 ETag 동시 지정은 작업 시작 전에 요청 전체를 거부한다. MFA Delete와 트레일러 방식의 일괄 삭제는 지원하지 않는다.
+
 ## 삭제 복구
 
-버전 ID 없는 삭제는 삭제 마커를 남긴다. 기존 버전과 보존 상태가 유지되며 일반 GET은 404를 반환한다. 삭제 마커 자체를 버전으로 지정한 GET은 405다. 과거 버전이나 마커가 남은 버킷의 삭제는 거부한다.
+버전 관리가 켜진 버킷에서 버전 ID 없는 삭제는 삭제 마커를 남긴다. 기존 버전과 보존 상태가 유지되며 일반 GET은 404를 반환한다. 삭제 마커 자체를 버전으로 지정한 GET은 405다. 과거 버전이나 마커가 남은 버킷의 삭제는 거부한다.
 
 ```python
 key = "reports/daily.csv"
@@ -217,4 +233,4 @@ for page in s3.get_paginator("list_object_versions").paginate(**bucket, Prefix=k
 - PutObjectLegalHold의 ON은 기간과 독립적으로 삭제를 차단한다. 관리자가 OFF로 해제해도 남은 기간은 유지된다. 버전 ID를 명시해 대상이 바뀌지 않게 한다.
 - 멀티파트는 시작할 때 지정한 개별 잠금을 완료 시 적용한다. 지정한 시각이 지나면 완료를 거부한다. 개별 기간을 생략하면 완료 시점의 버킷 기본값을 적용한다.
 - 이 기능은 S3 요청 경로에서 동작한다. 호스트 관리자, 시스템 시계 변경, DB 파일 삭제 및 과거 백업으로의 교체는 별도 통제가 필요하다. 규제 인증을 받지 않았다. 다른 관리 계정과 매체에 복구 가능한 오프라인 사본을 보관한다.
-- 버전 관리 중지, MFA Delete, 자동 만료, 여러 객체 일괄 삭제는 지원하지 않는다. 대규모 기존 버킷의 전환 시간과 장기 보존 용량은 현장에서 측정한다.
+- 버전 관리 중지, MFA Delete, 자동 만료는 지원하지 않는다. 대규모 기존 버킷의 전환 시간과 장기 보존 용량은 현장에서 측정한다.

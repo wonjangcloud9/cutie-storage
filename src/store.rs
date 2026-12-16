@@ -11,6 +11,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub(crate) mod batch;
 pub(crate) mod capacity;
 mod copy;
 pub(crate) mod download;
@@ -515,11 +516,28 @@ impl S3 for Store {
             ..Default::default()
         }))
     }
+    async fn delete_objects(
+        &self,
+        req: S3Request<DeleteObjectsInput>,
+    ) -> S3Result<S3Response<DeleteObjectsOutput>> {
+        batch::execute(self, req).await.map(S3Response::new)
+    }
     async fn delete_object(
         &self,
         r: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
-        if r.input.mfa.is_some() || r.headers.keys().any(|k| k.as_str().contains("if-match")) {
+        if r.input.mfa.is_some()
+            || r.input.if_match_size.is_some()
+            || r.input.if_match_last_modified_time.is_some()
+            || (r.input.version_id.is_some() && r.input.if_match.is_some())
+            || r.headers.contains_key("if-none-match")
+            || r.headers.contains_key("if-modified-since")
+            || r.headers.contains_key("if-unmodified-since")
+            || r.headers.get_all("if-match").iter().count() > 1
+            || r.headers
+                .keys()
+                .any(|k| k.as_str().contains("if-match") && k != "if-match")
+        {
             return Err(s3_error!(NotImplemented));
         }
         self.run(move |db| versions::delete(db, r.input))

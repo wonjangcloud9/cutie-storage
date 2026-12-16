@@ -196,6 +196,22 @@ async fn run(
                         };
                         req.body_mut()
                             .set_limit(Some((store::LIMIT + overhead) as u64));
+                        // Preserve exact XML bytes for validation after authentication.
+                        // s3s consumes the body when decoding DeleteObjectsInput.
+                        if req.method() == "POST"
+                            && req.uri().query().is_some_and(|q| {
+                                q.split('&')
+                                    .any(|arg| arg.split('=').next() == Some("delete"))
+                            })
+                        {
+                            let Ok(bytes) = req.body_mut().store_all_limited(8 * 1024 * 1024).await
+                            else {
+                                let mut response = Response::new(Body::empty());
+                                *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
+                                return Ok(response);
+                            };
+                            req.extensions_mut().insert(store::batch::DeleteBody(bytes));
+                        }
                         let mut response = s3.call(req).await?;
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(

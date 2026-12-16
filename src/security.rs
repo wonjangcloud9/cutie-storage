@@ -231,6 +231,10 @@ impl S3Access for DevelopmentAccess {
 #[async_trait::async_trait]
 impl S3Access for Policy {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        let delete_body = cx
+            .extensions_mut()
+            .get::<crate::store::batch::DeleteBody>()
+            .cloned();
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
@@ -254,6 +258,11 @@ impl S3Access for Policy {
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
                 });
+                if op == "DeleteObjects"
+                    && let Some(body) = delete_body
+                {
+                    request["delete_body_sha256"] = format!("{:x}", Sha256::digest(&body.0)).into();
+                }
                 if matches!(op, "CopyObject" | "UploadPartCopy")
                     && let Some(CopySource::Bucket { bucket, key, .. }) = cx
                         .headers()

@@ -231,7 +231,40 @@ def check_part_copy(folder, fault):
     print(f"UploadPartCopy recovery passed: {fault}")
 
 
+def check_batch(folder):
+    bucket = obj["Bucket"]
+    keys = [obj["Key"], "second"]
+    with server(folder) as (client, _):
+        client.create_bucket(Bucket=bucket)
+        client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+        items = [dict(Key=k, VersionId=client.put_object(Bucket=bucket, Key=k, Body=old)["VersionId"])
+                 for k in keys]
+    # Start with a permanent delete, then exhaust pages creating markers.
+    # A storage error must roll back even the first successful mutation.
+    with server(folder, "full") as (client, _):
+        markers = [{"Key": f"unseen-{n}"} for n in range(999)]
+        expect_full(client.delete_objects, Bucket=bucket, Delete={"Objects": items[:1] + markers})
+    with server(folder, "batch-delete") as (client, proc):
+        assert not client.list_object_versions(Bucket=bucket).get("DeleteMarkers")
+        try:
+            client.delete_objects(Bucket=bucket, Delete={"Objects": items})
+        except ConnectionClosedError:
+            assert proc.wait(timeout=5) == 86
+        else:
+            raise AssertionError("batch deletion was not interrupted")
+    with server(folder) as (client, _):
+        for item in items:
+            assert client.get_object(Bucket=bucket, **item)["Body"].read() == old
+        result = client.delete_objects(Bucket=bucket, Delete={"Objects": items})
+        assert result["Deleted"] == items
+        assert not client.list_object_versions(Bucket=bucket).get("Versions")
+    check_integrity(folder)
+    print("DeleteObjects disk full, crash rollback and retry passed")
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check_batch(directory)
     for point in ("part-copy", "full"):
         with tempfile.TemporaryDirectory() as directory:
             check_part_copy(directory, point)

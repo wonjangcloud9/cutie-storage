@@ -324,10 +324,28 @@ pub fn resolve(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<
 
 pub fn delete(db: &mut Connection, i: DeleteObjectInput) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
+    bucket(&tx, &i.bucket)?;
+    let out = delete_one(&tx, i)?;
+    tx.commit().map_err(write_error)?;
+    Ok(out)
+}
+
+pub(super) fn delete_one(
+    tx: &rusqlite::Transaction<'_>,
+    i: DeleteObjectInput,
+) -> S3Result<DeleteObjectOutput> {
     let (b, k) = (&i.bucket, &i.key);
-    bucket(&tx, b)?;
+    // A missing current object (including a delete marker) fails a delete
+    // precondition without creating another marker.
+    check_write(tx, b, k, i.if_match, None).map_err(|err| {
+        if err.code().as_str() == "NoSuchKey" {
+            s3_error!(PreconditionFailed)
+        } else {
+            err
+        }
+    })?;
     let mut out = DeleteObjectOutput::default();
-    if !enabled(&tx, b)? {
+    if !enabled(tx, b)? {
         if i.version_id.as_deref().is_some_and(|v| v != "null") {
             return Err(s3_error!(NoSuchVersion));
         }
@@ -396,7 +414,6 @@ pub fn delete(db: &mut Connection, i: DeleteObjectInput) -> S3Result<DeleteObjec
         )
         .map_err(write_error)?;
     }
-    tx.commit().map_err(write_error)?;
     Ok(out)
 }
 

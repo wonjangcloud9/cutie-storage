@@ -53,6 +53,8 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 | reader | 지정 버킷의 HeadBucket, GetBucketVersioning, ListObjectsV2, 현재 객체의 HeadObject와 GetObject |
 | writer | reader 권한과 PutObject, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
 
+[일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)는 관리자만 호출할 수 있다. 보호 버킷은 요청 전체가 거부된다. 허용 버킷에서도 각 버전의 법적 보존과 보존 기간을 검사한다. GOVERNANCE 우회 요청은 목록의 모든 항목에 적용되므로 별도 승인을 받은 항목끼리만 묶는다.
+
 일반 사용자는 전체 버킷 나열, 버킷 관리와 객체 삭제 권한이 없다. writer는 같은 버킷에서도 본인이 시작한 미완료 업로드만 조회·수정·완료·취소할 수 있다. 다른 사용자의 ID를 지정하면 NoSuchUpload를 반환한다. 완료한 객체는 기존 버킷 권한을 따른다. 관리자는 전체 세션을 관리할 수 있다. 업그레이드 전에 생성해 소유자 정보가 없는 업로드는 관리자만 처리할 수 있다.
 
 CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽고 대상 버킷에 쓸 수 있어야 한다. 같은 사용자명으로 등록한 다른 키의 권한을 합치지 않는다. UploadPartCopy는 대상의 UploadId와 버킷, 키, 업로드 소유권까지 확인한다. 다른 writer의 작업은 NoSuchUpload로 응답한다. 원본 VersionId 지정과 명시적인 보존 헤더는 관리자 전용이다. ExpectedSourceBucketOwner와 ExpectedBucketOwner를 보내면 각각 설정된 소유자 ID와 비교한다. [복사한 버전의 보존 정책](versions.md#서버에서-객체-복사)은 대상에서 정한다.
@@ -67,6 +69,7 @@ CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽�
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
+- DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `delete_count`와 `delete_errors`는 요청 항목 수와 실패 수다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
 - S3 및 콘솔 응답 시각, 피어, HTTP 상태를 표준 오류에 JSON으로 기록한다. S3 권한 검사에 도달하면 사용자명, 작업, 버킷, 객체 키 SHA256과 접근 키 ID의 SHA256을 포함한다. CopyObject와 UploadPartCopy는 해석 가능한 버킷 형식의 원본에 대해 source_bucket과 source_key_sha256도 기록한다. 키 교체 기간에 같은 사용자의 구 키와 신 키를 지문으로 구분할 수 있다. 비밀 키는 기록하지 않는다. 인증 실패 시 일부 필드는 없다. 응답 생성 이후의 다운로드 중단, TLS 연결 실패와 상태 확인은 기록 범위 밖이다. 다른 오류 메시지도 같은 스트림에 출력된다. 로그 수집기에서 JSON을 선별해 별도 접근 통제와 보존 정책을 적용한다.
 
 ### 실제 SDK 연결의 키 교환 확인

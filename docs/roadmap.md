@@ -703,3 +703,12 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - 하이브리드 TLS에서 다른 writer, 읽기 전용 계정과 버킷 한쪽 권한만 있는 계정의 복사를 거부했다. 보호 버킷의 조건부 완료 후 암호화 사본을 복원해 원본 법적 보존, 대상 COMPLIANCE, 전체 본문과 두 번째 파트를 확인했다. 범위 복사 시 원본 전체 해시는 검증하지 않는다.
 - [프로세스 종료 및 SQLite 용량 부족](../tests/recovery.py) 후 기존 파트가 유지됐고 재시도에 성공했다. [로컬 용량 시험](../tests/multipart_limit.py)에서 32 MiB씩 8개를 복사하고 마지막 파트를 교체한 뒤 1바이트 초과를 거부하고 전체 SHA256을 대조했다. [SDK 직접 호출](s3.md)은 Python·JavaScript 각각 26개다. Java·Go의 기존 회귀는 통과했고 두 SDK의 UploadPartCopy는 미검증이다.
 - 분기 평가팀 10곳 기준 RICE 가정에서 분할 복사(2.6)를 완료했다. 다음은 DeleteObjects의 항목별 보존·권한 검사와 부분 실패 응답 R 4 × I 3 × C 65% ÷ E 3 = 2.6, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치다. 장비와 외부 계정이 필요한 인수 시험은 남아 있다.
+
+## 2026-12-16 · 보안 33차 검증
+
+[AWS DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)와 [조건부 삭제](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)를 확인했다. 일반 버킷 사양은 Content-MD5를 요구한다. [s3fs #931](https://github.com/fsspec/s3fs/issues/931)(2025-01-19)의 일괄 삭제 실패 사례와 [botocore 1.45.0 기본 체크섬 선택](https://github.com/boto/botocore/blob/1.45.0/botocore/httpchecksum.py#L328-L381)을 참고해 SDK가 보내는 CRC32 또는 SHA256 헤더도 허용하고 원본 XML과 대조한다.
+
+- [조건부 삭제와 일괄 삭제](versions.md#조건부-삭제와-일괄-삭제)를 구현했다. 단일 요청과 일괄 요청이 같은 버전·보존 검사를 사용한다. 삭제 요청 XML의 SHA256, 커밋한 요청의 전체 항목 수와 실패 수를 감사 로그에 기록한다.
+- [boto3 시험](../tests/delete_objects.py)에서 1,000건 성공, 1,001건 거부와 잘못된 체크섬·누락 거부를 확인했다. 하이브리드 TLS에서 writer, 보호 버킷, 소유자 불일치 요청은 각각 403이었다. 5건 중 보존 대상 3건을 거부했고 GOVERNANCE 우회 후에도 법적 보존과 COMPLIANCE가 유지됐다. 암호화 사본 복원 후 마커 제거 결과와 두 버전의 보존 상태를 확인했다.
+- [복구 시험](../tests/recovery.py)에서 첫 영구 삭제 후 프로세스를 종료하거나 후속 마커 생성 중 SQLite 페이지 한도에 도달해도 두 버전 모두 남았다. 재시도와 DB 무결성 검사도 통과했다. [JavaScript](../tests/js/sdk.test.mjs)에서는 부분 실패와 Quiet 응답을 확인했다. [직접 호출 수](s3.md)는 Python과 JavaScript 각각 27개다. Java와 Go는 기존 회귀만 확인했고 일괄 삭제는 미검증이다.
+- 분기 평가팀 10곳 기준 RICE 가정에서 일괄 삭제(2.6)를 완료했다. 다음은 Go·Java의 하이브리드 TLS 일괄 삭제 및 체크섬 호환성 R 3 × I 2 × C 80% ÷ E 2 = 2.4, 실물 KMS·HSM 인수 3 × 3 × 50% ÷ 2 = 2.25, Java CRT 전송 2 × 2 × 50% ÷ 2 = 1.0이다. 도달 팀 수와 확신도는 추정치이며 외부 장비와 계정을 이용한 검증은 남아 있다.

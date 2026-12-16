@@ -88,6 +88,21 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.deleteObject(src);
   });
 
+  await t.test("batch deletion reports a stale ETag alongside a successful delete", async () => {
+    const Key = "보관/파일 & 문서";
+    const { ETag } = await s3.putObject({ Bucket, Key, Body: "keep" });
+    const Objects = [{ Key, ETag: "stale" }, { Key: "absent" }];
+    const mixed = await s3.deleteObjects({ Bucket, Delete: { Objects } });
+    assert.equal(mixed.Errors[0].Code, "PreconditionFailed");
+    assert.equal(mixed.Errors[0].Key, Key);
+    assert.equal(mixed.Deleted[0].Key, "absent");
+    assert.equal((await s3.headObject({ Bucket, Key })).ETag, ETag);
+    const quiet = await s3.deleteObjects({ Bucket, Delete: { Objects: [{ Key, ETag }], Quiet: true } });
+    assert.equal(quiet.Errors, undefined);
+    assert.equal(quiet.Deleted, undefined);
+    await assert.rejects(s3.headObject({ Bucket, Key }), e => e.$metadata.httpStatusCode === 404);
+  });
+
   await t.test("conditional GET and HEAD revalidate a cached object", async () => {
     const obj = { Bucket, Key: "cache.bin" };
     const first = await s3.putObject({ ...obj, Body: "original" });

@@ -134,6 +134,12 @@ impl Context {
         }
     }
 
+    pub fn batch(&self, count: usize, failed: usize) {
+        let mut request = self.request.borrow_mut();
+        request["delete_count"] = count.into();
+        request["delete_errors"] = failed.into();
+    }
+
     pub fn response(&self, console: bool, status: u16) -> impl Future<Output = ()> + use<> {
         let record = json!({
             "event":if console {"console"} else {"s3"}, "id": self.id, "peer":self.peer,"tls_group":self.tls_group,
