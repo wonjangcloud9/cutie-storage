@@ -845,3 +845,18 @@ RICE 추정으로 실장비·실계정 인수는 R 3 × I 3 × C 50% ÷ E 2 = 2.
 - [S3 소유권과 ACL](https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html), [AWS CLI #2681](https://github.com/aws/aws-cli/issues/2681)(2017-06-26, 패키지 업로드에 소유자 권한 인자가 필요한 사례), [ListBuckets](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html)를 확인했다. 기존 업로드 도구의 소유자 전용 ACL 처리와 버킷 페이지 조회는 5 × 2 × 80% ÷ 2 = 4, [범위 밖의 키와 오류 회귀](../tests/scope_denials.py)는 8 × 3 × 85% ÷ 2 = 10.2로 추정했다. 저장 데이터와 접근 경계 검사를 우선했다.
 - Python, JavaScript, Java와 Go에서 bucket-owner-full-control로 단일·멀티파트 쓰기, Python과 JavaScript에서 복사와 목록 페이지 이동을 시험했다. AWS CLI의 sync와 cp도 같은 ACL로 검증했다. 기존 CLI 기본 멀티파트 복사에서 응답 헤더 두 개를 함께 보존하지 못한 현상은 남았다. 범용 ACL 설정, 다중 소유자와 다중 리전은 미지원이다.
 - [119개 작업 목록](s3.md)에서 Python 직접 호출 66개 모두 오류 항목 없는 2xx, 허용되지 않은 범위의 유효한 키에 대한 403 및 감사 기록, 관리자 요청의 별도 4xx를 확인했다. 수명주기·알림의 이전 명칭 세 개가 같은 서버 경로를 써서 감사 작업명은 63개다. 추가 개별 4xx를 33개 작업에서 관찰했다. 직접 호출 수는 그대로이며 미검증 53개, 다른 SDK별 거부와 세부 옵션 검사가 남는다. 다음은 복구 세대별 WAL 공간과 지연 측정, 객체별 키 복구(2.7), 별도 노드의 증분 복제와 쓰기 차단 검증이다.
+
+## 2026-12-17 · 50차 증분 전송과 읽기 전용 복구
+
+- [SQLite 백업 중 일관성](https://www.sqlite.org/howtocorrupt.html), [WAL과 체크포인트](https://www.sqlite.org/wal.html), [SQLCipher의 페이지 암호화](https://www.zetetic.net/sqlcipher/design/), [Litestream #1332](https://github.com/benbjohnson/litestream/issues/1332)(2026-07-02, 전체 인코딩 중 쓰기 잠금 지연), [S3 복제 대상과 잠금](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-what-is-isnot-replicated.html)을 검토했다. 원본을 읽기 전용으로 고정하고 이전 복구 사본의 복사본만 수정해 바뀌지 않은 페이지의 암호문을 유지했다. 양쪽 모두 매 세대 전체 DB와 이전 해시를 대조한다.
+- [두 세대 시험](../tests/snapshot.py)에서 16 MiB 보존 본문을 유지한 채 작은 객체, 주석, 태그, 삭제 마커와 파트를 변경했다. 현재 버전의 전체 전송은 17309848바이트, 증분은 197025바이트였다. fa1dbf9 원본 시험에서는 각각 17301656바이트와 197024바이트였다. 한정된 자료에서 관측한 전송 크기다. 모든 페이지를 훑고 독립된 전체 DB를 저장하는 비용은 남는다.
+- 같은 시험에서 WAL 제한 초과 전후의 사본 공개 거부, 원본 쓰기 유지, 다른 설치와 스키마 혼용 거부, 이전 해시 불일치, 변조, 재전송, 이력 순번과 종료 후 대조를 확인했다. 읽기 전용 S3에서 관리자도 보존 해제·덮어쓰기·삭제를 할 수 없었고 감사 이벤트의 세대 해시와 종료 후 파일 해시가 일치했다. [KMS 루프백 시험](../tests/kms_recovery.py)은 재포장 후 이전 키가 꺼진 상태에서 증분 사본의 보존 버전과 미완료 파트를 읽었다. 실물 장비와 원격 KMS 권한은 미검증이다.
+- [Linux 격리 시험](../tests/offline.py)에서 네트워크가 없는 ARM64 컨테이너의 1 MiB 전체·무변경 증분 사본, 전달, 종료 및 별도 볼륨 검사가 한 차례 0.92초 걸렸다. 읽기 전용 마운트에서 리스너 기동도 확인했다. 물리 노드 장애 전환 시간으로 일반화하지 않는다.
+- 분기 평가팀 10곳에 대한 RICE 가정은 읽기 전용 복구와 쓰기 차단 7 × 3 × 80% ÷ 3 = 5.6, WAL 감시와 변경분 전송 6 × 3 × 75% ÷ 4 = 3.375다. 자동 전환, 외부 쓰기 차단 장치와 실서버 간 증분 전송은 남는다.
+
+## 2026-12-17 · 51차 버킷 접근 로그
+
+- [PutBucketLogging](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketLogging.html), [서버 접근 로그](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerLogs.html), [로그 형식](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html), [Terraform AWS Provider #31139](https://github.com/hashicorp/terraform-provider-aws/issues/31139)(2023-05-03, 로그 설정 조회에서 간헐적으로 빈 결과를 받은 사례)를 확인했다. 설정을 읽어 본 뒤 실제 대상 버킷에서 기록이 생성되는지도 시험했다. Terraform 자체는 미검증이다.
+- [Python](../tests/access_logging.py), JavaScript, Java, Go와 AWS CLI에서 활성화, 설정 조회, 기록 생성과 해제를 확인했다. Python에서는 별도 버킷 권한, 전송 거부 정책, 버전 이력, 설정 복원, 키 원문 제외도 확인했다. 요청마다 한 객체를 쓰는 방식이다. 내구성 있는 큐, 전체 AWS 필드, 대량 로그의 처리량은 미검증 또는 미지원이다.
+- [119개 작업](s3.md) 중 Python 67개에서 성공과 범위 밖 403, 별도 관리자 오류를 확인했다. 감사 작업은 64종이고 개별 4xx 상태를 추가 대조한 작업은 34개다. 나머지 52개의 성공과 다른 SDK별 오류 검증이 남는다. CLI 기본 멀티파트 복사의 두 응답 헤더 동시 보존 문제도 재현됐다.
+- 접근 로그의 RICE는 6 × 2 × 75% ÷ 2 = 4.5로 추정했다. 다음은 객체별 키와 복구(2.7), 실제 독립 노드 전환 시 쓰기 차단과 로그 손실 관측이다. 수요와 노력은 현장 실측이 필요하다.

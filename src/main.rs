@@ -110,12 +110,30 @@ async fn run(
         .transpose()?;
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
-    let command = args.next();
+    let mut command = args.next();
+    let archive = if command.as_deref() == Some(std::ffi::OsStr::new("--serve-snapshot")) {
+        if profile.is_none() || args.len() != 1 {
+            return Err("expected security profile and --serve-snapshot SHA256".into());
+        }
+        command = None;
+        let digest = args
+            .next()
+            .unwrap()
+            .into_string()
+            .map_err(|_| "invalid SHA256")?;
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid snapshot SHA256".into());
+        }
+        Some(digest.to_ascii_lowercase())
+    } else {
+        None
+    };
+    let read_only = archive.is_some();
     // Recovery workers need the DB key, never admin credentials or the TLS private key.
     if let Some(arg) = command.as_deref() {
         if arg == "--snapshot" || arg == "--restore-snapshot" {
-            if args.len() != 2 {
-                return Err("expected --snapshot SOURCE_DB SOURCE_PROFILE or --restore-snapshot SNAPSHOT_DB SHA256".into());
+            if args.len() != 2 && !(arg == "--snapshot" && args.len() == 4) {
+                return Err("expected --snapshot SOURCE_DB SOURCE_PROFILE [BASE_DB SHA256] or --restore-snapshot SNAPSHOT_DB SHA256".into());
             }
             let key = profile
                 .as_ref()
@@ -126,7 +144,13 @@ async fn run(
             let extra = args.next().unwrap();
             if arg == "--snapshot" {
                 let previous = security::Profile::load(extra.into())?.key().await?;
-                return security::snapshot::create(&source, &previous, &path, &key);
+                let parent = args.next().map(std::path::PathBuf::from);
+                let digest = args.next();
+                let base = match (parent.as_deref(), digest.as_deref()) {
+                    (Some(p), Some(h)) => Some((p, h.to_str().ok_or("invalid SHA256")?)),
+                    _ => None,
+                };
+                return security::snapshot::create(&source, &previous, &path, &key, base);
             }
             return security::snapshot::restore(
                 &source,
@@ -207,10 +231,12 @@ async fn run(
             db_key.ok_or("security profile required")?,
         );
     }
-    std::fs::create_dir_all(&dir)?;
+    if !read_only {
+        std::fs::create_dir_all(&dir)?;
+    }
     #[cfg(unix)]
     let _lock = lock_directory(&dir)?;
-    if path.with_extension("snapshot").try_exists()? {
+    if !read_only && path.with_extension("snapshot").try_exists()? {
         return Err("archive directory cannot serve traffic, use --restore-snapshot".into());
     }
     if path.with_extension("encrypting").try_exists()? {
@@ -226,8 +252,19 @@ async fn run(
         STANDARD.encode(format!("{key}:{secret}"))
     ));
     let mut keys = SimpleAuth::from_single(key.clone(), secret);
-    let policy = profile.map(|p| p.policy(key, &mut keys)).transpose()?;
-    let db = store::Store::open(path, db_key)?;
+    let policy = profile
+        .map(|p| p.policy(key, &mut keys, archive.clone()))
+        .transpose()?;
+    let db = if let Some(expected) = archive {
+        let db_key = db_key.ok_or("security profile required")?;
+        // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
+        let path = std::path::Path::new(&dir).canonicalize()?.join("cutie.db");
+        security::snapshot::validate_archive(&path, &db_key, &expected)?;
+        eprintln!("Read-only snapshot {expected}");
+        store::Store::archive(path, db_key)?
+    } else {
+        store::Store::open(path, db_key)?
+    };
     let mut builder = S3ServiceBuilder::new(db.clone());
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
@@ -260,6 +297,9 @@ async fn run(
     let worker_db = db.clone();
     let worker_audit = audit.clone();
     let worker = tokio::spawn(async move {
+        if read_only {
+            return;
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -271,6 +311,7 @@ async fn run(
             }
         }
     });
+    let (log_queue, log_worker) = db.start_access_logs();
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -288,6 +329,7 @@ async fn run(
         };
         let (s3, db, auth) = (s3.clone(), db.clone(), auth.clone());
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
+        let log_queue = log_queue.clone();
         let tls = tls.clone();
         let audit = audit.clone();
         tokio::spawn(async move {
@@ -314,6 +356,7 @@ async fn run(
             let held = active.clone();
             let svc = service_fn(move |req: Request<Incoming>| {
                 let held = held.clone();
+                let log_queue = log_queue.clone();
                 let pool = match *req.method() {
                     hyper::Method::GET => reads.clone(),
                     hyper::Method::PUT | hyper::Method::POST => writes.clone(),
@@ -342,7 +385,7 @@ async fn run(
                             let _ = held.set(permit);
                         }
                         if console {
-                            return Ok(console::render(req, db, &auth).await);
+                            return Ok(console::render(req, db, &auth, read_only).await);
                         }
                         if health {
                             return Ok(Response::new(Body::from("ok".to_string())));
@@ -383,6 +426,7 @@ async fn run(
                                     "publicAccessBlock",
                                     "policy",
                                     "lifecycle",
+                                    "logging",
                                 ]
                                 .iter()
                                 .any(|q| has_query(q))
@@ -400,7 +444,14 @@ async fn run(
                             };
                             req.extensions_mut().insert(store::XmlBody(bytes));
                         }
+                        let probe = db.probe();
+                        if let Some(tracker) = &probe {
+                            req.extensions_mut().insert(tracker.clone());
+                        }
                         let mut response = s3.call(req).await?;
+                        if let Some(tracker) = probe {
+                            tracker.submit(&log_queue, response.status().as_u16());
+                        }
                         store::cors::apply(&db, browser, response.headers_mut()).await;
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(
@@ -418,7 +469,13 @@ async fn run(
                     }
                     audit::CURRENT
                         .scope(audit::Context::new(audit, peer, tls_group), async move {
-                            let result = serve.await;
+                            let mut result = serve.await;
+                            if read_only && let Ok(response) = &mut result {
+                                response.headers_mut().insert(
+                                    "x-cutie-mode",
+                                    hyper::header::HeaderValue::from_static("read-only-snapshot"),
+                                );
+                            }
                             let status =
                                 result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
                             audit::CURRENT
@@ -450,5 +507,9 @@ async fn run(
     let _drained = tokio::time::timeout(Duration::from_secs(8), slots.acquire_many(CONNECTIONS))
         .await
         .map_err(|_| "connections still active at shutdown deadline")??;
+    drop(log_queue);
+    tokio::time::timeout(Duration::from_secs(8), log_worker)
+        .await
+        .map_err(|_| "access log queue still active at shutdown deadline")??;
     Ok(())
 }

@@ -29,7 +29,21 @@ fn schema(view: View<'_>) -> Result<Vec<(String, String, String)>, Error> {
         .collect::<Result<_, _>>()?)
 }
 
-fn ident(name: &str) -> Result<String, Error> {
+pub(super) fn matching_tables(db: &Connection) -> Result<Vec<String>, Error> {
+    let original = schema(View {
+        db,
+        name: "original",
+    })?;
+    if original != schema(View { db, name: "main" })? {
+        return Err("base schema changed, create a full snapshot".into());
+    }
+    Ok(original
+        .into_iter()
+        .filter_map(|(kind, name, _)| (kind == "table").then_some(name))
+        .collect())
+}
+
+pub(super) fn ident(name: &str) -> Result<String, Error> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err("unsupported database identifier".into());
     }

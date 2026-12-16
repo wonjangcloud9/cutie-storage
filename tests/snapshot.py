@@ -1,5 +1,6 @@
 """Online encrypted generations, separate recovery keys and cold promotion drill."""
 import hashlib
+import boto3
 import json
 import os
 from pathlib import Path
@@ -43,9 +44,9 @@ def run(dest, config, *args, fail=False):
     return json.loads(p.stdout.splitlines()[-1])
 
 
-def blocked(dest, config, reason):
+def blocked(dest, config, reason, *args):
     settings = dict(env(dest,config), CUTIE_BIND="127.0.0.1:0")
-    proc = subprocess.run([binary], env=settings, capture_output=True, timeout=10)
+    proc = subprocess.run([binary, *args], env=settings, capture_output=True, timeout=10)
     assert proc.returncode != 0 and reason in proc.stderr, proc.stderr
 
 
@@ -76,7 +77,10 @@ def transfer(root, standby, file, second, digest, following):
         if not fail:
             return json.loads(process.stdout)
     a = send(file, 1, digest)
-    b = send(second, 2, following, "--previous", digest)
+    b = send(second, 2, following, "--previous", digest, "--base", file)
+    full = send(second, 2, following, "--previous", digest)
+    assert len(b) < len(full)//2, (len(b), len(full))
+    print(f"Incremental transfer {len(b)} bytes, full transfer {len(full)} bytes")
     for packet in (b, a[:15], a[:-1], a+b"x", bytes([a[0]^1])+a[1:], a[:-1]+bytes([a[-1]^1])):
         receive(packet, fail=True)
     receive(a, fail=True, stream="another")
@@ -93,7 +97,19 @@ def transfer(root, standby, file, second, digest, following):
     manifest.write_bytes(original[:-1])
     receive(b, fail=True)
     manifest.write_bytes(original)
+    for packet in (b[:-1], b+b"x", b[:120]+b"\x03"+b[121:], b[:-1]+bytes([b[-1]^1])):
+        receive(packet, fail=True)
+    receive(b, fail=True, limit=len(b))
+    with (first / "cutie.db").open("r+b") as db:
+        byte = db.read(1)
+        db.seek(0)
+        db.write(bytes([byte[0]^1]))
+        db.flush()
+        receive(b, fail=True)
+        db.seek(0)
+        db.write(byte)
     assert receive(b)["generation"] == 2
+    assert hashlib.sha256((archive / "0000000000000002" / "cutie.db").read_bytes()).hexdigest() == following
     assert not list(archive.glob(".incoming-*"))
     verify = [*tool, "verify", "--root", archive, "--generation", "2", "--sha256", following]
     assert json.loads(subprocess.check_output(verify, timeout=30))["verified_generations"] == 2
@@ -154,6 +170,7 @@ with tempfile.TemporaryDirectory() as folder:
                     p.send_signal(signal.SIGCONT)
             out, err = p.communicate(timeout=90)
             assert p.returncode == 0, (out, err)
+        assert b"Snapshot WAL initial_bytes=" in err and b"peak_bytes=" in err
         report, receipt = map(json.loads, out.splitlines())
         assert report["verified"] and report["pending_uploads"] == 1
         file = vault / "cutie.db"
@@ -165,11 +182,48 @@ with tempfile.TemporaryDirectory() as folder:
         run(vault, standby, *snap, fail=True)
         run(root / "wrong", standby, *snap[:-1], standby, fail=True)
         assert not (root / "wrong" / "cutie.db").exists()
+        run(root / "bad-parent", standby, *snap, file, "0"*64, fail=True)
+        assert not (root / "bad-parent" / "cutie.db").exists()
+        run(root / "wrong-base-key", primary, *snap, file, digest, fail=True)
+        assert not (root / "wrong-base-key" / "cutie.db").exists()
+        s3.put_object(**obj, Body=b"edited")
+        s3.put_object_annotation(**obj, AnnotationName="new", AnnotationPayload=b"new review")
+        s3.put_object_tagging(**obj, Tagging={"TagSet":[dict(Key="updated",Value="true")]})
+        empty = dict(**b, Key="empty")
+        s3.put_object(**empty, Body=b"")
+        gone = dict(**b, Key="deleted")
+        s3.put_object(**gone, Body=b"old")
+        marker = s3.delete_object(**gone)
+        s3.put_bucket_tagging(**b, Tagging={"TagSet":[dict(Key="dr",Value="copy")]})
         second = root / "next"
-        generation = run(second, standby, *snap)
+        generation = run(second, standby, *snap, file, digest)
         assert generation["snapshot_sha256"] != digest
         assert hashlib.sha256(file.read_bytes()).hexdigest() == digest
         assert run(second, standby, "--check-all")["pending_uploads"] == 0
+        limited = root / "limited"
+        before = subprocess.run([binary, *snap], capture_output=True, timeout=30,
+            env=dict(env(limited, standby), CUTIE_SNAPSHOT_MAX_WAL_BYTES="1"))
+        assert before.returncode and b"WAL limit exceeded before export" in before.stderr
+        assert not (limited / "cutie.db").exists()
+        if os.name == "posix":
+            interrupted = root / "interrupt"
+            wal = source / "cutie.db-wal"
+            cap = wal.stat().st_size
+            with subprocess.Popen([binary, *snap, file, digest], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=dict(env(interrupted, standby), CUTIE_SNAPSHOT_MAX_WAL_BYTES=str(cap))) as p:
+                assert p.stderr.readline().strip() == b"Snapshot read view pinned", p.communicate(timeout=30)
+                p.send_signal(signal.SIGSTOP)
+                try:
+                    s3.put_object(**b, Key="pressure", Body=data)
+                    assert wal.stat().st_size > cap
+                finally:
+                    p.send_signal(signal.SIGCONT)
+                stdout, stderr = p.communicate(timeout=60)
+                assert p.returncode and b"WAL limit exceeded during export" in stderr, (stdout,stderr)
+            assert not (interrupted / "cutie.db").exists()
+            assert s3.head_object(**b, Key="pressure")["ContentLength"] == len(data)
+            assert s3.get_object(**obj)["Body"].read() == b"edited"
+            print("Snapshot WAL limits stopped export before and during concurrent writes")
     recovery.release = binary
     # No production keys or live DB at the recovery site.
     run(vault, primary, "--check-all", fail=True)
@@ -181,6 +235,49 @@ with tempfile.TemporaryDirectory() as folder:
     delivered, latest = transfer(root, standby, file, second / "cutie.db", digest, generation["snapshot_sha256"])
     (root / "offline-private").rename(private)
     blocked(latest.parent, standby, b"archive directory")
+    archive_hash = generation["snapshot_sha256"]
+    blocked(latest.parent, standby, b"snapshot SHA256 mismatch", "--serve-snapshot", digest)
+    sidecar = latest.with_suffix(".db-wal")
+    sidecar.touch()
+    blocked(latest.parent, standby, b"unexpected archive sidecar", "--serve-snapshot", archive_hash)
+    sidecar.unlink()
+    credentials = secrets.token_hex(32)
+    (root / "writer").write_text(credentials)
+    config = json.loads(standby.read_text())
+    config["users"] = [dict(name="limited", access_key="limited", role="writer",
+                            secret_file=str(root/"writer"), buckets=["archive"])]
+    standby.write_text(json.dumps(config))
+    with (root / "read-only").open("wb") as log, recovery.server(
+            latest.parent, security=standby.parent, error_log=log, snapshot=archive_hash) as (s3, _):
+        user = boto3.client("s3", endpoint_url=s3.meta.endpoint_url, region_name="us-east-1",
+                            verify=str(standby.parent/"cert"), aws_access_key_id="limited",
+                            aws_secret_access_key=credentials)
+        assert s3.list_buckets()["Buckets"][0]["Name"] == "archive"
+        assert s3.head_object(**obj)["ResponseMetadata"]["HTTPHeaders"]["x-cutie-mode"] == "read-only-snapshot"
+        assert user.get_object(**obj)["Body"].read() == b"edited"
+        assert s3.get_object(**obj, VersionId=old["VersionId"], Range="bytes=1-20")["Body"].read() == data[1:21]
+        assert s3.get_object_legal_hold(**obj, VersionId=old["VersionId"])["LegalHold"]["Status"] == "ON"
+        assert s3.get_object_annotation(**obj, AnnotationName="new")["AnnotationPayload"].read() == b"new review"
+        writes = [(s3.put_object, dict(**obj, Body=b"denied")), (user.put_object, dict(**obj, Body=b"denied")),
+                  (user.get_object, dict(Bucket="unassigned", Key="reports/locked")),
+                  (s3.delete_object, obj), (s3.delete_objects, dict(**b, Delete={"Objects":[{"Key":"later"}]})),
+                  (s3.create_multipart_upload, obj), (s3.copy_object, dict(**later, CopySource=obj)),
+                  (s3.put_object_legal_hold, dict(**obj, VersionId=old["VersionId"], LegalHold={"Status":"OFF"})),
+                  (s3.delete_bucket_tagging, b), (s3.delete_object_annotation, dict(**obj, AnnotationName="new"))]
+        for method, params in writes:
+            try:
+                method(**params)
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "AccessDenied", (method,exc)
+            else:
+                raise AssertionError(method)
+        assert s3.get_object(**later)["Body"].read() == b"after pin"
+    events = [json.loads(line) for line in (root / "read-only").read_text().splitlines() if line.startswith("{")]
+    denials = [e for e in events if e.get("status")==403]
+    assert len(denials)==len(writes) and all(e["request"]["snapshot_sha256"]==archive_hash for e in denials)
+    assert {p.name for p in latest.parent.iterdir()} == {"cutie.db", "cutie.snapshot"}
+    assert hashlib.sha256(latest.read_bytes()).hexdigest() == archive_hash
+    print("Verified immutable S3 standby, audit digest, scoped reads and admin write refusals")
     inbound = root / "transfer"
     shutil.copyfile(delivered, inbound)
     recovered = root / "recovered"
@@ -188,6 +285,14 @@ with tempfile.TemporaryDirectory() as folder:
     with (root / "log").open("ab") as log, recovery.server(recovered, security=standby.parent, error_log=log) as (s3, _):
         assert s3.get_object(**later)["Body"].read() == b"after pin"
         assert not s3.list_multipart_uploads(**b).get("Uploads")
+        assert s3.get_object(**obj)["Body"].read() == b"edited"
+        assert s3.get_object_annotation(**obj, AnnotationName="new")["AnnotationPayload"].read() == b"new review"
+        assert s3.get_object_tagging(**obj)["TagSet"] == [dict(Key="updated",Value="true")]
+        assert s3.get_bucket_tagging(**b)["TagSet"] == [dict(Key="dr",Value="copy")]
+        assert s3.get_object(**empty)["Body"].read() == b""
+        absent(s3, gone)
+        assert s3.list_object_versions(**b)["DeleteMarkers"][0]["VersionId"] == marker["VersionId"]
+        assert s3.get_object_legal_hold(**obj, VersionId=old["VersionId"])["LegalHold"]["Status"] == "ON"
         s3.put_object(**b, Key="post-fence", Body=b"recovered")
     restore = ["--restore-snapshot", inbound, digest]
     run(root / "bad-key", profile(root / "wrong-key"), *restore, fail=True)
@@ -218,3 +323,55 @@ with tempfile.TemporaryDirectory() as folder:
         assert s3.get_object(**pending)["Body"].read() == b"pending bytes"
     assert run(dest, standby, "--check-all")["verified"]
     print("Live snapshot, independent keys, generation pin, held history and staged parts passed")
+
+# Refuse to merge independent installations or schemas. Compare the new
+# generation with a stopped primary after replacing and deleting actual rows.
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder)
+    live = profile(root / "live")
+    dr = profile(root / "dr")
+    src = root / "db"
+    snap = ["--snapshot", src / "cutie.db", live]
+    bucket = dict(Bucket="documents")
+    obj = dict(**bucket, Key="replace")
+    with (root/"audit").open("wb") as log, recovery.server(src, security=live.parent, error_log=log) as (client,_):
+        client.create_bucket(**bucket)
+        client.create_bucket(Bucket="delivery")
+        client.put_object(**obj, Body=b"before")
+        a = run(root/"a",dr,*snap)
+        parent = [root/"a"/"cutie.db", a["snapshot_sha256"]]
+        client.put_object(**obj, Body=b"second")
+        client.put_object(**bucket, Key="discard", Body=b"discard")
+        client.put_bucket_logging(**bucket, BucketLoggingStatus={
+            "LoggingEnabled":dict(TargetBucket="delivery", TargetPrefix="log/")})
+        b = run(root/"b",dr,*snap,*parent)
+        sha = b["snapshot_sha256"]
+        assert sha != a["snapshot_sha256"]
+        parent = [root/"b"/"cutie.db",sha]
+        idle = run(root/"idle",dr,*snap,*parent)
+        assert idle == b
+        with (root/"audit-other").open("wb") as other, recovery.server(
+                root/"other", security=live.parent, error_log=other) as (foreign,_):
+            foreign.create_bucket(**bucket)
+            run(root/"foreign",dr,"--snapshot",root/"other"/"cutie.db",live,*parent,fail=True)
+            assert not (root/"foreign"/"cutie.db").exists()
+        client.put_bucket_logging(**bucket, BucketLoggingStatus={})
+        client.delete_object(**bucket, Key="discard")
+        client.put_bucket_versioning(**bucket, VersioningConfiguration={"Status":"Enabled"})
+        run(root/"schema",dr,*snap,*parent,fail=True)
+        assert not (root/"schema"/"cutie.db").exists()
+        c = run(root/"c",dr,*snap)
+        fresh = client.put_object(**obj, Body=b"third")
+        client.delete_object(**obj, VersionId=fresh["VersionId"])
+        upload = client.create_multipart_upload(**obj)
+        client.upload_part(**obj, UploadId=upload["UploadId"], PartNumber=1, Body=b"partial")
+        run(root/"d",dr,*snap,root/"c"/"cutie.db",c["snapshot_sha256"])
+    result = subprocess.check_output([binary, "--verify-copy",src/"cutie.db",live],
+                                     env=env(root/"d",dr),timeout=45)
+    assert result == b"Logical copy verified\n"
+    with (root/"audit-ro").open("wb") as log, recovery.server(
+            root/"b", security=dr.parent, snapshot=sha, error_log=log) as (client,_):
+        assert client.get_bucket_logging(**bucket)["LoggingEnabled"]["TargetBucket"]=="delivery"
+        assert client.get_object(**obj)["Body"].read() == b"second"
+        assert not client.list_objects_v2(Bucket="delivery").get("Contents")
+    print("Incremental owner, schema boundary, idle, logging, sequence gap and stopped comparison passed")

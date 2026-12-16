@@ -48,6 +48,22 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   await s3.deleteBucket({ Bucket: "sdk-tests-two" });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
 
+  await t.test("owner-controlled access log delivery", async () => {
+    const target = { Bucket: "node-logs" };
+    await s3.createBucket(target);
+    const LoggingEnabled = { TargetBucket: target.Bucket, TargetPrefix: "s3/" };
+    await s3.putBucketLogging({ Bucket, BucketLoggingStatus: { LoggingEnabled } });
+    assert.equal((await s3.getBucketLogging({ Bucket })).LoggingEnabled.TargetBucket, target.Bucket);
+    for (let n = 0; ; n++) {
+      const entries = await s3.listObjectsV2({ ...target, Prefix: "s3/" });
+      if (entries.KeyCount > 0) break;
+      assert.ok(n < 50);
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    await s3.putBucketLogging({ Bucket, BucketLoggingStatus: {} });
+    assert.equal((await s3.getBucketLogging({ Bucket })).LoggingEnabled, undefined);
+  });
+
   await t.test("private bucket configuration and object attributes", async () => {
     const Tagging = { TagSet: [{ Key: "team", Value: "storage" }] };
     await s3.putBucketTagging({ Bucket, Tagging });

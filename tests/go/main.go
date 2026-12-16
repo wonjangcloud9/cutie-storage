@@ -203,6 +203,21 @@ func main() {
 	data := make([]byte, 32<<20)
 	must(rand.Read(data))
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
+	logs := aws.String("go-logs")
+	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: logs}))
+	logging := &types.BucketLoggingStatus{LoggingEnabled: &types.LoggingEnabled{TargetBucket: logs, TargetPrefix: aws.String("s3/")}}
+	must(client.PutBucketLogging(ctx, &s3.PutBucketLoggingInput{Bucket: bucket, BucketLoggingStatus: logging}))
+	route := must(client.GetBucketLogging(ctx, &s3.GetBucketLoggingInput{Bucket: bucket}))
+	require(aws.ToString(route.LoggingEnabled.TargetBucket) == *logs, "log target")
+	for i := 0; ; i++ {
+		entries := must(client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: logs, Prefix: aws.String("s3/")}))
+		if len(entries.Contents) > 0 {
+			break
+		}
+		require(i < 50, "access log delivery")
+		time.Sleep(40 * time.Millisecond)
+	}
+	must(client.PutBucketLogging(ctx, &s3.PutBucketLoggingInput{Bucket: bucket, BucketLoggingStatus: &types.BucketLoggingStatus{}}))
 	checkCors(ctx, client, bucket)
 	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))

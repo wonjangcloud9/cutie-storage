@@ -82,6 +82,9 @@
   "PutBucketLifecycleConfiguration": [
     "400"
   ],
+  "PutBucketLogging": [
+    "400"
+  ],
   "PutBucketPolicy": [
     "400"
   ],

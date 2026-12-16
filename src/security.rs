@@ -1,4 +1,5 @@
 mod compare;
+mod incremental;
 pub mod snapshot;
 use s3s::{
     S3Request, S3Result,
@@ -77,6 +78,7 @@ pub enum Principal {
 }
 
 pub struct Policy {
+    archive: Option<String>,
     admin: String,
     bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
@@ -172,7 +174,12 @@ impl Profile {
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    pub fn policy(self, admin: String, auth: &mut SimpleAuth) -> Result<Policy, Error> {
+    pub fn policy(
+        self,
+        admin: String,
+        auth: &mut SimpleAuth,
+        archive: Option<String>,
+    ) -> Result<Policy, Error> {
         if self
             .bucket_owner_id
             .as_ref()
@@ -197,6 +204,7 @@ impl Profile {
             users.insert(user.access_key.clone(), user);
         }
         Ok(Policy {
+            archive,
             admin,
             bucket_owner_id: self.bucket_owner_id,
             users,
@@ -274,6 +282,7 @@ impl S3Access for DevelopmentAccess {
         if cx.credentials().is_none() {
             return Err(s3_error!(AccessDenied, "Signature is required"));
         }
+        crate::store::access_log::capture(cx);
         check_storage_headers(cx.headers(), cx.s3_op().name())?;
         check_owner(cx.headers(), None)
     }
@@ -282,6 +291,7 @@ impl S3Access for DevelopmentAccess {
 #[async_trait::async_trait]
 impl S3Access for Policy {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        crate::store::access_log::capture(cx);
         let xml_body = cx.extensions_mut().get::<crate::store::XmlBody>().cloned();
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
@@ -306,6 +316,9 @@ impl S3Access for Policy {
                     "actor": actor, "operation": op, "bucket": bucket, "key_sha256": key_hash,
                     "access_key_sha256": credential
                 });
+                if let Some(digest) = &self.archive {
+                    request["snapshot_sha256"] = digest.clone().into();
+                }
                 if op.ends_with("ObjectAnnotation")
                     && let Some(query) = cx.uri().query()
                 {
@@ -340,6 +353,11 @@ impl S3Access for Policy {
             })
             .await
             .map_err(|_| s3_error!(ServiceUnavailable))?;
+        if self.archive.is_some()
+            && !matches!(*cx.method(), hyper::Method::GET | hyper::Method::HEAD)
+        {
+            return Err(s3_error!(AccessDenied, "Read-only snapshot"));
+        }
         check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
         check_storage_headers(cx.headers(), op)?;
         if bucket.is_some_and(|b| self.protected.contains(b))
@@ -590,9 +608,15 @@ pub fn encrypt_copy(
     dest: &std::path::Path,
     key: DbKey,
 ) -> Result<(), Error> {
-    export(source, source_key.as_ref(), dest, &key, false)?;
+    export(source, source_key.as_ref(), dest, &key, Export::Cold)?;
     println!("Encrypted copy verified");
     Ok(())
+}
+
+enum Export<'a> {
+    Cold,
+    Full,
+    Incremental(&'a std::path::Path, &'a str),
 }
 
 fn export(
@@ -600,7 +624,7 @@ fn export(
     source_key: Option<&DbKey>,
     dest: &std::path::Path,
     key: &DbKey,
-    online: bool,
+    mode: Export<'_>,
 ) -> Result<(), Error> {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use rusqlite::{Connection, OpenFlags, params};
@@ -619,13 +643,23 @@ fn export(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&staging)?;
+    let online = !matches!(mode, Export::Cold);
+    let incremental = matches!(mode, Export::Incremental(..));
+    {
+        let mut out = options.open(&staging)?;
+        if let Export::Incremental(base, digest) = mode {
+            snapshot::seed(base, digest, &mut out)?;
+        }
+    }
     {
         let copy = Connection::open_with_flags(
             &staging,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
         )?;
         unlock(&copy, Some(key))?;
+        if incremental {
+            incremental::prepare(&copy)?;
+        }
         let previous = source_key.as_ref().map(|k| k.as_str()).unwrap_or("");
         copy.execute(
             "ATTACH DATABASE ?1 AS original KEY ?2",
@@ -644,12 +678,18 @@ fn export(
             copy.query_row("SELECT EXISTS(SELECT 1 FROM original.buckets)", [], |_| {
                 Ok(())
             })?;
-            eprintln!("Snapshot read view pinned");
-        }
-        copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
-        if online {
-            compare::attached(&copy)?;
+            snapshot::watch_wal(&path, &copy, || {
+                if incremental {
+                    incremental::apply(&copy)?;
+                } else {
+                    copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
+                }
+                compare::attached(&copy)?;
+                Ok(())
+            })?;
             copy.execute_batch("COMMIT")?;
+        } else {
+            copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
         }
     }
     if online {

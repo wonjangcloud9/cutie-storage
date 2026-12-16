@@ -2,7 +2,12 @@ use crate::store::{Store, capacity};
 use hyper::{Request, Response, body::Incoming};
 use s3s::Body;
 use subtle::ConstantTimeEq;
-pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<Body> {
+pub async fn render(
+    req: Request<Incoming>,
+    db: Store,
+    auth: &str,
+    read_only: bool,
+) -> Response<Body> {
     const POLICY: &str = concat!(
         "default-src 'none'; style-src 'unsafe-inline'; ",
         "frame-ancestors 'none'; base-uri 'none'"
@@ -118,6 +123,11 @@ pub async fn render(req: Request<Incoming>, db: Store, auth: &str) -> Response<B
             let pending = incomplete_uploads(&db).map_err(s3s::S3Error::internal_error)?;
             Ok(format!(
                 include_str!("console.html"),
+                mode = if read_only {
+                    "Read-only snapshot"
+                } else {
+                    "Single node"
+                },
                 database_size = database_size,
                 free = free,
                 retention = retention.html(),

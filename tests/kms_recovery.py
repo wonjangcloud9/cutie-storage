@@ -123,7 +123,25 @@ def exercise(root, kms, hybrid):
                             env=verify_env, capture_output=True, timeout=30)
     assert result.returncode == 0 and result.stdout == b"Logical copy verified\n"
     assert raw not in result.stderr and b64encode(raw) not in result.stderr
+    live = root / "snap-source"
+    shutil.copytree(copy, live)
+    with (root / "audit").open("ab") as log, server(live, security=root, error_log=log) as (client, _):
+        snap = [release, "--snapshot", live / "cutie.db", original_profile]
+        initial = root / "generation-1"
+        first_report = subprocess.check_output(snap, env=dict(verify_env, CUTIE_DATA=str(initial)), timeout=45)
+        previous = json.loads(first_report.splitlines()[-1])["snapshot_sha256"]
+        client.put_object(**obj, Body=b"DR")
+        client.put_object(**obj, Body=b"latest")
+        updated = root / "generation-2"
+        report = subprocess.check_output([*snap, initial / "cutie.db", previous],
+                env=dict(verify_env, CUTIE_DATA=str(updated)), timeout=45)
+        expected = json.loads(report.splitlines()[-1])["snapshot_sha256"]
+        assert previous != expected
     kms.enabled = {new}
+    with (root / "audit").open("ab") as log, server(updated, security=root, snapshot=expected, error_log=log) as (client, _):
+        assert client.get_object(**held)["Body"].read() == payload
+        assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
+        assert client.list_parts(**session)["Parts"][0]["ChecksumSHA256"] == part["ChecksumSHA256"]
     scan = subprocess.run([release, "--check-all"], env=verify_env, capture_output=True, timeout=15)
     assert scan.returncode == 0
     assert json.loads(scan.stdout) == dict(verified=True, buckets=1, failed_buckets=0,

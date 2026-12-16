@@ -11,6 +11,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub(crate) mod access_log;
 mod annotations;
 mod attributes;
 mod batch;
@@ -33,6 +34,7 @@ pub const LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Store {
+    logs: access_log::Index,
     writer: Arc<Mutex<Connection>>,
     path: Arc<std::path::PathBuf>,
     key: Option<crate::security::DbKey>,
@@ -88,6 +90,7 @@ impl Store {
         );")?;
         db.execute_batch(cors::SCHEMA)?;
         db.execute_batch(controls::SCHEMA)?;
+        db.execute_batch(access_log::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         db.execute_batch(tags::SCHEMA)?;
@@ -101,9 +104,31 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            logs: access_log::Index::load(&db)?,
             writer: Arc::new(Mutex::new(db)),
             path: Arc::new(path),
             key,
+        })
+    }
+    pub fn archive(
+        path: std::path::PathBuf,
+        key: crate::security::DbKey,
+    ) -> rusqlite::Result<Self> {
+        let db = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        crate::security::unlock(&db, Some(&key))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if mode != "delete" {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(Self {
+            logs: access_log::Index::default(),
+            writer: Arc::new(Mutex::new(db)),
+            path: Arc::new(path),
+            key: Some(key),
         })
     }
     pub fn database_bytes(&self) -> std::io::Result<u64> {
@@ -515,7 +540,16 @@ impl S3 for Store {
         &self,
         r: S3Request<GetBucketLoggingInput>,
     ) -> S3Result<S3Response<GetBucketLoggingOutput>> {
-        self.existing(r.input.bucket).await?;
+        let logging_enabled = self
+            .snapshot(move |db| access_log::get(&db, &r.input.bucket))
+            .await?;
+        Ok(S3Response::new(GetBucketLoggingOutput { logging_enabled }))
+    }
+    async fn put_bucket_logging(
+        &self,
+        r: S3Request<PutBucketLoggingInput>,
+    ) -> S3Result<S3Response<PutBucketLoggingOutput>> {
+        access_log::configure(self, r).await?;
         Ok(S3Response::new(Default::default()))
     }
     async fn get_bucket_request_payment(
@@ -637,6 +671,7 @@ impl S3 for Store {
         &self,
         r: S3Request<DeleteBucketInput>,
     ) -> S3Result<S3Response<DeleteBucketOutput>> {
+        let index = self.logs.clone();
         self.run(move |db| {
             let b = r.input.bucket;
             bucket(db, &b)?;
@@ -644,16 +679,17 @@ impl S3 for Store {
                 .execute(
                     "DELETE
  FROM buckets
- WHERE name=?1 AND NOT EXISTS(SELECT 1
+ WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
  FROM objects
  WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM history WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
-                    [b],
+                    [&b],
                 )
                 .map_err(write_error)?
                 == 0
             {
                 return Err(s3_error!(BucketNotEmpty));
             }
+            index.remove(&b);
             Ok(S3Response::new(Default::default()))
         })
         .await

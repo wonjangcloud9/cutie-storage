@@ -31,6 +31,10 @@ with tempfile.TemporaryDirectory() as folder:
         (source / "note.txt").write_text("첨부파일 보관")
         (source / "large.bin").write_bytes(os.urandom(40 * 1024 * 1024))
         cli("s3", "mb", "s3://archive")
+        cli("s3", "mb", "s3://archive-logs")
+        logging = dict(LoggingEnabled=dict(TargetBucket="archive-logs", TargetPrefix="s3/"))
+        cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", json.dumps(logging))
+        assert json.loads(cli("s3api", "get-bucket-logging", "--bucket", "archive")) == logging
         cors = {"CORSRules": [{"AllowedOrigins": ["https://files.example.org"],
                                "AllowedMethods": ["PUT", "GET"], "AllowedHeaders": ["content-type"],
                                "ExposeHeaders": ["ETag"], "MaxAgeSeconds": 60}]}
@@ -74,4 +78,6 @@ with tempfile.TemporaryDirectory() as folder:
                                 "--delete", json.dumps({"Objects": [{"Key": v["Key"]} for v in page["Contents"]]})))
         assert not result.get("Errors") and len(result["Deleted"]) == 4
         assert not s3.list_objects_v2(Bucket="archive").get("Contents")
-        print("CLI CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
+        cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", "{}")
+        assert s3.list_objects_v2(Bucket="archive-logs", Prefix="s3/")["KeyCount"] > 0
+        print("CLI logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")

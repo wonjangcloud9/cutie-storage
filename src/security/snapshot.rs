@@ -22,15 +22,39 @@ fn fresh(dest: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn fingerprint(path: &Path) -> Result<(String, u64), Error> {
+    let mut hash = Sha256::new();
+    let bytes = io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok((format!("{:x}", hash.finalize()), bytes))
+}
+
+pub fn validate_archive(path: &Path, key: &DbKey, expected: &str) -> Result<(), Error> {
+    if !path
+        .with_extension("snapshot")
+        .symlink_metadata()?
+        .is_file()
+        || !path.symlink_metadata()?.is_file()
+    {
+        return Err("expected sealed archive".into());
+    }
+    for ext in ["db-wal", "db-journal", "db-shm"] {
+        if path.with_extension(ext).try_exists()? {
+            return Err("unexpected archive sidecar".into());
+        }
+    }
+    if !fingerprint(path)?.0.eq_ignore_ascii_case(expected) {
+        return Err("snapshot SHA256 mismatch".into());
+    }
+    crate::store::bodies::validate_all(path, Some(key), false)
+}
+
 pub(super) fn finish(
     staging: &Path,
     dest: &Path,
     key: &DbKey,
     expected: Option<&str>,
 ) -> Result<(), Error> {
-    let mut hash = Sha256::new();
-    let bytes = io::copy(&mut fs::File::open(staging)?, &mut hash)?;
-    let digest = format!("{:x}", hash.finalize());
+    let (digest, bytes) = fingerprint(staging)?;
     if expected.is_some_and(|v| v != digest) {
         return Err("snapshot SHA256 mismatch".into());
     }
@@ -43,10 +67,46 @@ pub(super) fn finish(
     Ok(())
 }
 
-pub fn create(source: &Path, previous: &DbKey, dest: &Path, key: &DbKey) -> Result<(), Error> {
+pub(super) fn seed(base: &Path, digest: &str, out: &mut fs::File) -> Result<(), Error> {
+    use std::io::{Read, Write};
+    if !base.symlink_metadata()?.is_file()
+        || digest.len() != 64
+        || !digest.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("expected private base snapshot and SHA256".into());
+    }
+    let mut input = fs::File::open(base)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
+        return Err("base snapshot SHA256 mismatch".into());
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
+pub fn create(
+    source: &Path,
+    previous: &DbKey,
+    dest: &Path,
+    key: &DbKey,
+    base: Option<(&Path, &str)>,
+) -> Result<(), Error> {
     fresh(dest)?;
     fs::File::create_new(dest.with_extension("snapshot"))?.sync_all()?;
-    export(source, Some(previous), dest, key, true)
+    let mode = match base {
+        None => super::Export::Full,
+        Some((path, hash)) => super::Export::Incremental(path, hash),
+    };
+    export(source, Some(previous), dest, key, mode)
 }
 
 pub fn restore(source: &Path, expected: &str, dest: &Path, key: &DbKey) -> Result<(), Error> {
@@ -71,4 +131,76 @@ pub fn restore(source: &Path, expected: &str, dest: &Path, key: &DbKey) -> Resul
     out.sync_all()?;
     drop(out);
     finish(&staging, dest, key, Some(&expected.to_ascii_lowercase()))
+}
+
+// Count the file length (including retained frames). A soft limit cannot
+// guarantee free space between polls. It must never change the primary.
+pub(super) fn watch_wal(
+    source: &Path,
+    db: &rusqlite::Connection,
+    work: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::{Duration, Instant};
+    let max = match std::env::var_os("CUTIE_SNAPSHOT_MAX_WAL_BYTES") {
+        Some(v) => Some(
+            v.to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .ok_or("expected positive CUTIE_SNAPSHOT_MAX_WAL_BYTES")?,
+        ),
+        None => None,
+    };
+    let mut path = source.as_os_str().to_owned();
+    path.push("-wal");
+    let size = || match fs::metadata(&path) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    };
+    let start = Instant::now();
+    let initial = size()?;
+    let exceeded = |bytes| max.is_some_and(|n| bytes > n);
+    if exceeded(initial) {
+        return Err("snapshot WAL limit exceeded before export".into());
+    }
+    let cancel = db.get_interrupt_handle();
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let (stop, done) = channel::<()>();
+        let monitor =
+            std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<u64> {
+                let mut peak = initial;
+                loop {
+                    let finished = !matches!(
+                        done.recv_timeout(Duration::from_millis(100)),
+                        Err(RecvTimeoutError::Timeout)
+                    );
+                    match size() {
+                        Ok(bytes) => peak = peak.max(bytes),
+                        Err(e) => {
+                            cancel.interrupt();
+                            return Err(e);
+                        }
+                    }
+                    if exceeded(peak) {
+                        cancel.interrupt();
+                    }
+                    if finished {
+                        return Ok(peak);
+                    }
+                }
+            })?;
+        eprintln!("Snapshot read view pinned");
+        let result = work();
+        drop(stop);
+        let peak = monitor.join().map_err(|_| "snapshot monitor failed")??;
+        eprintln!(
+            "Snapshot WAL initial_bytes={initial} peak_bytes={peak} elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
+        if exceeded(peak) {
+            return Err("snapshot WAL limit exceeded during export".into());
+        }
+        result
+    })
 }

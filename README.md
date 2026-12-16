@@ -89,7 +89,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, ListBuckets, DeleteBucket |
-| [버킷 관리](docs/bucket-controls.md) | 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
+| [버킷 관리](docs/bucket-controls.md) | [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, 객체 읽기·쓰기·삭제 거부 정책, 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |
@@ -219,7 +219,7 @@ set +a
 - 쓰기 요청이 HTTP 500 `InternalError`로 실패하면 서버 로그를 확인하세요. `SQLITE_FULL`이 기록됐다면 쓰기를 일시 중단하고 데이터 볼륨의 여유 공간, 할당량과 DB 크기 제한을 점검하세요. 용량을 확보한 뒤 기존 객체의 ETag와 `ListParts` 결과를 대조하고 실패한 파트부터 다시 전송하세요. 완료 응답이 유실된 경우에는 먼저 최종 객체를 확인하세요.
 - 첫 기동 시 SQLite를 WAL 모드로 전환하며 synchronous=FULL을 사용합니다. 업그레이드 전에 백업하고 로컬 디스크에만 배치하세요. 긴 읽기와 연속 쓰기가 겹치면 체크포인트가 지연되어 WAL 파일이 커질 수 있습니다. 콘솔의 WAL file은 `cutie.db-wal`의 현재 파일 길이입니다. 실제 디스크 여유 공간도 함께 확인하세요. `-wal`과 `-shm` 파일을 임의로 삭제하지 마세요.
 - SQLite가 체크포인트를 마치고 로그를 다시 사용할 때 남기는 파일 크기를 16 MiB로 설정했습니다. 진행 중인 읽기나 큰 쓰기 때문에 사용 중인 WAL은 16 MiB를 초과할 수 있습니다. 다운로드 종료 직후 쓰기가 없다면 큰 파일이 그대로 남을 수도 있습니다. 증가가 계속되면 장시간 읽기와 백업 작업을 확인하고, 디스크가 부족하면 새 쓰기 유입을 줄이세요.
-- 백업은 별도 디스크의 새 경로에 보관하세요. 실행 중 DB 파일만 복사하면 일관성이 깨질 수 있습니다. 아래 SQLite CLI 예제는 평문 모드 전용입니다. 암호화 모드에서는 [실행 중 전체 사본과 대기 서버 복구](docs/standby.md) 또는 [콜드 백업 절차](docs/security.md)를 따르세요. 아래는 SQLite CLI를 사용하는 바이너리 배포 예입니다.
+- 백업은 별도 디스크의 새 경로에 보관하세요. 실행 중 DB 파일만 복사하면 일관성이 깨질 수 있습니다. 아래 SQLite CLI 예제는 평문 모드 전용입니다. 암호화 모드에서는 [실행 중 백업, 변경분 전송과 읽기 전용 복구](docs/standby.md) 또는 [콜드 백업 절차](docs/security.md)를 따르세요. 아래는 SQLite CLI를 사용하는 바이너리 배포 예입니다.
 
 ```sh
 umask 077

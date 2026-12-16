@@ -83,6 +83,11 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
     payload = docker("exec", cid, "cat", "/data/g1/cutie.db")
     if hashlib.sha256(payload).hexdigest() != manifest["snapshot_sha256"]:
         raise RuntimeError("Transport checksum mismatch")
+    unchanged = docker("exec", "-e", "CUTIE_SECURITY_FILE=/data/dr.json", "-e", "CUTIE_DATA=/data/g2",
+                       cid, "cutie-storage", "--snapshot", "/data/cutie.db", "/data/live.json",
+                       "/data/g1/cutie.db", manifest["snapshot_sha256"])
+    if json.loads(unchanged.splitlines()[-1]) != manifest:
+        raise RuntimeError("Idle incremental export rewrote unchanged ciphertext")
     docker("kill", cid)
     install(standby, "transfer", payload)
     # No source volume, service credentials, TLS private key or original DB key.
@@ -94,7 +99,19 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
     check = json.loads(docker(*dr, "--check-all"))
     if not check["verified"] or check["verified_bytes"] != size or check["buckets"] != 1:
         raise RuntimeError("Standby content check failed")
-    print(f"Offline encrypted snapshot, transfer, stop and isolated recovery: {time.monotonic()-started:.2f}s")
+    print(f"Offline full and idle incremental snapshots, transfer, stop and isolated recovery: {time.monotonic()-started:.2f}s")
+    # Exercise a sealed volume mounted read-only with the same ephemeral test credentials.
+    readonly = docker("run", "-d", *flags, *credentials, "-v", f"{primary}:/data:ro",
+                      "-e", "CUTIE_DATA=/data/g2", "-e", "CUTIE_SECURITY_FILE=/data/dr.json",
+                      image, "--serve-snapshot", manifest["snapshot_sha256"], env=env).decode().strip()
+    cleanup.callback(docker, "rm", "-f", readonly)
+    ready = docker("exec", readonly, "/bin/bash", "-ec",
+                   "for i in {1..80}; do if (echo >/dev/tcp/127.0.0.1/9000) "
+                   "2>/dev/null; then echo ready; exit; fi; sleep .1; done")
+    if ready.strip() != b"ready":
+        raise RuntimeError("Standby could not open a read-only volume")
+    docker("stop", readonly)
+    print("Read-only snapshot listener on a read-only volume passed")
 
 
 def run(image, standby=False):

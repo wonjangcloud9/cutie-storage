@@ -1,4 +1,4 @@
-"""Stream full encrypted snapshots over a trusted pipe. Never start a server."""
+"""Stream full or incremental encrypted snapshots over a trusted pipe. Never start a server."""
 import argparse
 import fcntl
 import hashlib
@@ -20,6 +20,8 @@ from audit_log import private_file
 # Format, stream hash, generation, byte length, previous DB hash, this DB hash.
 HEADER = struct.Struct(">8s32sQQ32s32s")
 MAGIC = b"CUTIEDR1"
+DELTA = b"CUTIEDD1"
+DELTA_BLOCK = 64 * 1024
 ZERO = bytes(32)
 BLOCK = 1024 * 1024
 
@@ -46,6 +48,35 @@ def copy(source, target, size, expected):
     require(actual.digest() == expected, "snapshot digest mismatch")
 
 
+def delta(source, target, base, size, previous, expected, *, encode):
+    """One tag per aligned block. A reuse tag never names a path or offset."""
+    require(hashlib.file_digest(base, "sha256").digest() == previous, "base digest mismatch")
+    base.seek(0)
+    actual = hashlib.sha256()
+    while size:
+        length = min(size, DELTA_BLOCK)
+        old = base.read(length)
+        if encode:
+            block = source.read(length)
+            require(len(block) == length, "short snapshot")
+            if block == old:
+                target.write(b"\x00")
+            else:
+                target.write(b"\x01")
+                target.write(block)
+        else:
+            tag = source.read(1)
+            require(tag in (b"\x00", b"\x01"), "invalid delta block")
+            block = old if tag == b"\x00" else source.read(length)
+            require(len(block) == length, "missing base or literal block")
+            require(tag == b"\x00" or block != old, "redundant literal")
+            target.write(block)
+        actual.update(block)
+        size -= length
+    require(not source.read(1), "unexpected trailing data")
+    require(actual.digest() == expected, "reconstructed snapshot digest mismatch")
+
+
 def send(args, key, stream):
     previous = digest(args.previous) if args.previous else ZERO
     require(0 < args.generation < 10**16 and (previous == ZERO) == (args.generation == 1),
@@ -55,10 +86,15 @@ def send(args, key, stream):
         size = os.fstat(source.fileno()).st_size
         require(size >= 4096 and source.read(16) != b"SQLite format 3\0", "expected encrypted snapshot")
         source.seek(0)
-        header = HEADER.pack(MAGIC, stream, args.generation, size, previous, expected)
+        require(not args.base or args.generation > 1, "first generation must be full")
+        header = HEADER.pack(DELTA if args.base else MAGIC, stream, args.generation, size, previous, expected)
         out = sys.stdout.buffer
         out.write(header + hmac.digest(key, header, "sha256"))
-        copy(source, out, size, expected)
+        if args.base:
+            with private_file(args.base) as base:
+                delta(source, out, base, size, previous, expected, encode=True)
+        else:
+            copy(source, out, size, expected)
         out.flush()
 
 
@@ -66,8 +102,9 @@ def parse(record, key, stream):
     header, mac = record[:HEADER.size], record[HEADER.size:]
     require(hmac.compare_digest(hmac.digest(key, header, "sha256"), mac), "invalid manifest authentication")
     magic, identity, generation, size, previous, expected = HEADER.unpack(header)
-    require(magic == MAGIC and identity == stream, "wrong format or stream")
-    return generation, size, previous, expected
+    require(magic in (MAGIC, DELTA) and identity == stream, "wrong format or stream")
+    require(magic != DELTA or generation > 1, "missing initial generation")
+    return generation, size, previous, expected, magic
 
 
 def check_chain(root, key, stream, *, scrub=False):
@@ -80,7 +117,7 @@ def check_chain(root, key, stream, *, scrub=False):
         count += 1
         require(path.name == f"{count:016d}" and stat.S_ISDIR(path.lstat().st_mode), "unexpected generation")
         with private_file(path / "cutie.snapshot") as f:
-            generation, size, parent, current = parse(f.read(HEADER.size+33), key, stream)
+            generation, size, parent, current, _ = parse(f.read(HEADER.size+33), key, stream)
         info = (path / "cutie.db").lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_size == size and not info.st_mode & 0o077,
                 "missing or resized generation")
@@ -128,7 +165,7 @@ def receive(args, key, stream):
     signal.alarm(args.timeout)
     incoming = sys.stdin.buffer
     record = incoming.read(HEADER.size + 32)
-    generation, size, previous, expected = parse(record, key, stream)
+    generation, size, previous, expected, magic = parse(record, key, stream)
     require(4096 <= size <= args.max_bytes, "snapshot size outside local limit")
     with private_file(root / ".lock", append=True, create=True):
         count, parent, seen = check_chain(root, key, stream)
@@ -139,7 +176,10 @@ def receive(args, key, stream):
             folder = Path(staging)
             for name in ("cutie.db", "cutie.snapshot"):
                 with (folder / name).open("xb") as out:
-                    if name == "cutie.db":
+                    if name == "cutie.db" and magic == DELTA:
+                        with private_file(root / f"{count:016d}" / "cutie.db") as base:
+                            delta(incoming, out, base, size, previous, expected, encode=False)
+                    elif name == "cutie.db":
                         copy(incoming, out, size, expected)
                     else:
                         out.write(record)
@@ -170,6 +210,7 @@ def main():
     sender.add_argument("--sha256", required=True)
     sender.add_argument("--generation", required=True, type=int)
     sender.add_argument("--previous")
+    sender.add_argument("--base", type=Path, help="send changed blocks against this previous generation")
     receiver = modes.add_parser("receive")
     receiver.add_argument("--root", type=Path, required=True)
     receiver.add_argument("--binary", type=Path, required=True)

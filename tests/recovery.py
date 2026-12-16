@@ -36,7 +36,7 @@ blocks = [b"A" * (5 * 1024 * 1024), b"B" * (3 * 1024 * 1024)]
 
 
 @contextmanager
-def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None):
+def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None, snapshot=None):
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
@@ -47,6 +47,8 @@ def server(folder, fault=None, *, capture_errors=False, security=None, error_log
         scheme = "https"
         verify = str(security / "cert")
     args = [release]
+    if snapshot is not None:
+        args.extend(["--serve-snapshot",snapshot])
     if fault:
         args = [test_binary(), "--ignored", "--exact", "recovery::server", "--nocapture"]
         env["CUTIE_TEST_FAULT"] = fault

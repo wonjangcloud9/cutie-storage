@@ -65,6 +65,16 @@ class Hybrid {
                 .forcePathStyle(true).region(Region.US_EAST_1)
                 .credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
             s3.createBucket(b -> b.bucket(bucket));
+            var logs = "java-logs";
+            s3.createBucket(b -> b.bucket(logs));
+            s3.putBucketLogging(b -> b.bucket(bucket).bucketLoggingStatus(l ->
+                l.loggingEnabled(t -> t.targetBucket(logs).targetPrefix("s3/"))));
+            require(logs.equals(s3.getBucketLogging(b -> b.bucket(bucket)).loggingEnabled().targetBucket()), "log target");
+            for (int n = 0; s3.listObjectsV2(b -> b.bucket(logs).prefix("s3/")).contents().isEmpty(); n++) {
+                require(n < 50, "access log delivery");
+                Thread.sleep(40);
+            }
+            s3.putBucketLogging(b -> b.bucket(bucket).bucketLoggingStatus(l -> {}));
             var rule = CORSRule.builder().allowedOrigins("https://files.example.org").allowedMethods("GET", "PUT")
                     .allowedHeaders("content-type", "x-amz-*").exposeHeaders("ETag").maxAgeSeconds(60).build();
             s3.putBucketCors(b -> b.bucket(bucket).corsConfiguration(c -> c.corsRules(rule)));

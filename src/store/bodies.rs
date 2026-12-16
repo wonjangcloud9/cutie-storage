@@ -224,6 +224,14 @@ pub(crate) fn all(
     path: &std::path::Path,
     key: Option<&crate::security::DbKey>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_all(path, key, true)
+}
+
+pub(crate) fn validate_all(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    report: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = snapshot(path, key)?;
     let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if ok != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
@@ -242,11 +250,13 @@ pub(crate) fn all(
         uploads += report.pending.uploads;
     }
     let verified = failed == 0;
-    println!(
-        "{}",
-        serde_json::json!({"verified":verified,"buckets":buckets,"failed_buckets":failed,
+    if report {
+        println!(
+            "{}",
+            serde_json::json!({"verified":verified,"buckets":buckets,"failed_buckets":failed,
         "verified_bytes":verified_bytes,"pending_uploads":uploads})
-    );
+        );
+    }
     if !verified {
         return Err("body verification incomplete or inconsistent".into());
     }
