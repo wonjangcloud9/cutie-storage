@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import sys
 import time
+import tempfile
 
 LIMIT = 65536
 MAX_STREAMS = 16
@@ -36,6 +37,38 @@ def unique_fields(fields):
     return result
 
 
+def fingerprint(value):
+    encoded = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).digest()
+
+
+def request_id(event):
+    ident = event.get("id")
+    if not isinstance(ident, str) or not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,10}-[0-9]{1,20}", ident):
+        raise ValueError("invalid audit request ID")
+    return ident
+
+
+def scratch_index(stack, directory, limit_mib):
+    # Only the disposable comparison index lives here. Never attach the storage DB.
+    location = ""
+    if directory is not None:
+        private = stack.enter_context(tempfile.TemporaryDirectory(dir=directory, prefix="cutie-check-"))
+        location = str(Path(private) / "index.db")
+    db = stack.enter_context(closing(sqlite3.connect(location)))
+    db.execute("PRAGMA cache_size=-2048")
+    db.execute("PRAGMA mmap_size=0")
+    # All changes are discarded together on error or close. Avoid a second copy.
+    db.execute("PRAGMA journal_mode=OFF")
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    if limit_mib is not None:
+        pages = limit_mib * 1024 * 1024 // page_size
+        if db.execute(f"PRAGMA max_page_count={pages}").fetchone()[0] != pages:
+            raise ValueError("cannot apply index size limit")
+    db.execute("BEGIN")
+    return db, page_size
+
+
 class Responses:
     """Index only request IDs and digests. Stream both input sources in any order."""
     def __init__(self, db):
@@ -45,12 +78,10 @@ class Responses:
             id TEXT PRIMARY KEY, journal BLOB, server BLOB) WITHOUT ROWID""")
 
     def add(self, event, source):
-        ident = event.get("id")
-        if (not isinstance(ident, str) or not re.fullmatch(r"[0-9]{1,20}-[0-9]{1,10}-[0-9]{1,20}", ident)
-                or not isinstance(event.get("status"), int) or "request" not in event):
+        ident = request_id(event)
+        if not isinstance(event.get("status"), int) or "request" not in event:
             raise ValueError("invalid response fields")
-        digest = hashlib.sha256(json.dumps(event, sort_keys=True, allow_nan=False,
-                                           separators=(",", ":")).encode()).digest()
+        digest = fingerprint(event)
         # The column names are internal constants, never taken from record data.
         cur = self.db.execute(f"""INSERT INTO responses(id, {source}) VALUES(?, ?)
             ON CONFLICT(id) DO UPDATE SET {source}=excluded.{source}
@@ -86,9 +117,10 @@ class Responses:
 
 class Pairs:
     """Compare authenticated requests with their responses in a complete journal."""
-    def __init__(self, responses):
+    def __init__(self, db, responses):
         self.responses = responses
-        self.pending = {}
+        self.db = db
+        self.db.execute("CREATE TABLE pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL) WITHOUT ROWID")
         self.matched = self.unexpected = self.duplicates = self.changed = 0
 
     def observe(self, payload):
@@ -99,20 +131,25 @@ class Pairs:
         if kind == "s3_authenticated":
             if not isinstance(event.get("request"), dict):
                 raise ValueError("missing authenticated request details")
-            if event["id"] in self.pending:
+            params = (request_id(event), fingerprint(event["request"]))
+            if not self.db.execute("INSERT OR IGNORE INTO pending VALUES(?,?)", params).rowcount:
                 self.duplicates += 1
-            self.pending[event["id"]] = event["request"]
+                self.db.execute("UPDATE pending SET digest=?2 WHERE id=?1", params)
         elif kind == "s3" and event.get("request") is not None:
-            original = self.pending.pop(event["id"], None)
+            ident = (request_id(event),)
+            original = self.db.execute("SELECT digest FROM pending WHERE id=?", ident).fetchone()
             if original is None:
                 self.unexpected += 1
-            elif original != event["request"]:
+                return
+            self.db.execute("DELETE FROM pending WHERE id=?", ident)
+            if original[0] != fingerprint(event["request"]):
                 self.changed += 1
             else:
                 self.matched += 1
 
     def summary(self):
-        return dict(matched=self.matched, missing_responses=len(self.pending),
+        remaining = self.db.execute("SELECT count(*) FROM pending").fetchone()[0]
+        return dict(matched=self.matched, missing_responses=remaining,
                     missing_requests=self.unexpected, duplicate_requests=self.duplicates,
                     mismatched_requests=self.changed)
 
@@ -260,7 +297,13 @@ def main():
     parser.add_argument("--reconcile", action="store_true", help="verify request and response pairs")
     parser.add_argument("--server-log", type=Path, action="append",
                         help="compare against raw service stderr, repeat for rotated files")
+    parser.add_argument("--work-dir", type=Path, help="parent directory for a private reconciliation index")
+    parser.add_argument("--max-index-mib", type=int, help="limit the SQLite comparison index in MiB")
     args = parser.parse_args()
+    if (args.work_dir is not None or args.max_index_mib is not None) and not args.reconcile:
+        parser.error("work directory and index limit require --reconcile")
+    if args.max_index_mib is not None and not 1 <= args.max_index_mib <= 1048576:
+        parser.error("--max-index-mib must be between 1 and 1048576")
     if args.server_log and not args.reconcile:
         parser.error("--server-log requires --reconcile")
     if args.ack and not args.socket:
@@ -285,9 +328,12 @@ def main():
         fcntl.flock(fd, (fcntl.LOCK_EX if args.socket else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         stream.seek(0)
         responses = None
-        if args.server_log:
-            responses = Responses(stack.enter_context(closing(sqlite3.connect(""))))
-        pairs = Pairs(responses) if args.reconcile else None
+        pairs = None
+        if args.reconcile:
+            db, page_size = scratch_index(stack, args.work_dir, args.max_index_mib)
+            if args.server_log:
+                responses = Responses(db)
+            pairs = Pairs(db, responses)
         sequence, previous = verify(stream, key, args.anchor, pairs)
         if args.socket:
             if args.ack:
@@ -309,6 +355,7 @@ def main():
                     comparison = responses.summary()
                     summary["responses"] = comparison
                     failed |= any(value for field, value in comparison.items() if field != "identical")
+                summary["index_bytes"] = db.execute("PRAGMA page_count").fetchone()[0] * page_size
                 print(json.dumps(dict(checkpoint=checkpoint(sequence, previous), **summary)))
                 if failed:
                     raise ValueError("unpaired or inconsistent audit records")
@@ -319,5 +366,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, sqlite3.Error, RecursionError) as exc:
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_FULL", 13) or "database or disk is full" in str(exc):
+            sys.exit("audit index full: check --max-index-mib and temporary disk space")
+        sys.exit(str(exc))
+    except (OSError, ValueError, RecursionError) as exc:
         sys.exit(str(exc))

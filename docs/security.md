@@ -227,3 +227,17 @@ python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
 - 저널 HMAC과 지정한 외부 검증값을 확인한 뒤 서버 기록을 읽는다. S3와 콘솔의 응답 전체를 JSON 키 순서와 공백을 정규화해 비교한다. 인증 전 거부된 요청도 응답이 기록되면 포함한다. 임시 SQLite 인덱스에는 요청 ID와 응답 해시가 들어간다. 별도 작업 공간의 여유를 확인한다.
 - 결과의 responses에는 일치 건수 identical, 저널 누락 missing_from_journal, 서버 누락 missing_from_server, 내용 차이 different, 각 입력의 중복 duplicate_server 및 duplicate_journal이 표시된다. 누락 및 내용 차이의 요청 ID는 sample_ids에 최대 10건만 표시한다. 응답 데이터나 자격 증명은 출력하지 않는다.
 - 불일치, 중복 또는 입력 오류 시 종료 코드가 0이 아니다. 두 파일의 수집 기간, 교체 경계 및 원본 보존 상태를 확인한다. 서버 표준 오류 자체는 인증되지 않으며 두 자료에서 동시에 사라진 응답은 탐지할 수 없다. 요청 처리 성공 여부는 버전 ID와 실제 객체 상태도 함께 대조한다.
+
+### 대용량 감사 로그 대조
+
+`--reconcile`은 아직 응답이 없는 요청을 포함해 대조에 필요한 ID와 SHA-256 해시를 임시 SQLite 인덱스에 저장한다. 운영 DB와 분리된 작업 디렉터리를 지정하면 저장소 볼륨 사용을 줄일 수 있다. 해당 디렉터리는 접근을 제한하고 미리 준비한다.
+
+```sh
+python3 tools/audit_log.py /archive/receipts.log --key-file /secure/audit.key \
+  --anchor "$TRUSTED_TIP" --reconcile --server-log /separate/server.log \
+  --work-dir /scratch/audit --max-index-mib 256
+```
+
+- `--work-dir`을 생략하면 SQLite가 임시 저장 위치를 선택한다. 지정하면 실행마다 비공개 하위 디렉터리를 생성한다. 정상 종료와 처리된 오류에서는 정리된다. 강제 종료 뒤에는 진행 중인 검사가 없는지 확인하고 남은 작업 디렉터리를 점검한다.
+- `--max-index-mib`는 선택 사항이다. 1~1048576 사이의 정수로 SQLite 인덱스 크기를 제한한다. 페이지 캐시 목표는 2 MiB다. 프로세스 전체 메모리 사용량과 파일시스템 오버헤드는 별도로 고려한다. 제한을 생략하면 도구가 추가 상한을 적용하지 않는다.
+- 출력의 `index_bytes`는 검사 종료 시 인덱스의 논리 페이지 수와 페이지 크기의 곱이다. 여유 공간이나 크기 제한이 부족하면 결과 JSON 없이 실패한다. 원본 저널과 외부 검증값을 유지한 채 작업 공간이나 상한을 조정해 처음부터 재실행한다. 실패한 검사를 누락 0건으로 처리하지 않는다.
