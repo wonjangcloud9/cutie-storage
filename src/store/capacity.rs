@@ -1,10 +1,91 @@
-//! Estimate incremental space for the initial version history copy.
+//! Estimate incremental space for body writes and the initial history copy.
 //! No credit for reusable database pages or WAL frames: neither is guaranteed.
 use super::*;
 use std::io;
 
+const MIB: u64 = 1024 * 1024;
+
+/// Opt-in admission budget, not a filesystem quota. Never rely on pages
+/// becoming reusable from an overwrite, an abort or a completed upload.
+#[derive(Clone, Default)]
+pub(crate) struct Reserve {
+    pub bytes: u64,
+    rejected: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Reserve {
+    pub(crate) fn configured() -> io::Result<Self> {
+        let Some(value) = std::env::var_os("CUTIE_RESERVE_MIB") else {
+            return Ok(Self::default());
+        };
+        let bytes = value
+            .to_str()
+            .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|n| n.checked_mul(MIB))
+            .ok_or_else(|| {
+                io::Error::other(
+                    "CUTIE_RESERVE_MIB must be a nonnegative integer MiB count that fits in bytes",
+                )
+            })?;
+        if bytes > 0 && !cfg!(unix) {
+            return Err(io::Error::other("CUTIE_RESERVE_MIB requires Unix"));
+        }
+        Ok(Self {
+            bytes,
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn rejected(&self) -> u64 {
+        self.rejected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn admit(&self, space: &Space, needed: u64) -> S3Result<()> {
+        if needed > space.available_bytes {
+            self.rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(s3_error!(
+                ServiceUnavailable,
+                "Insufficient storage headroom. Check the data volume before retrying."
+            ));
+        }
+        Ok(())
+    }
+
+    // Called inside the immediate write transaction after access checks.
+    // Staged parts have no history copy until completion.
+    pub(super) fn body(
+        &self,
+        db: &Connection,
+        destination: Option<&str>,
+        bytes: u64,
+    ) -> S3Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let history = destination
+            .map(|b| versions::enabled(db, b))
+            .transpose()?
+            .unwrap_or(false);
+        let space = Space::read(db).map_err(internal)?;
+        self.admit(&space, space.body_required(bytes, history, self))
+    }
+}
+
+impl Space {
+    fn body_required(&self, bytes: u64, history: bool, reserve: &Reserve) -> u64 {
+        let amount = if history {
+            bytes.saturating_mul(2)
+        } else {
+            bytes
+        };
+        self.growth(amount).saturating_add(reserve.bytes)
+    }
+}
+
 #[cfg(unix)]
-fn available(path: &str) -> io::Result<u64> {
+pub(super) fn available(path: &str) -> io::Result<u64> {
     let path = std::ffi::CString::new(path)?;
     let mut out = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: path is NUL terminated and lives across the call. Only read the
@@ -20,7 +101,7 @@ fn available(path: &str) -> io::Result<u64> {
 }
 
 #[cfg(not(unix))]
-fn available(_: &str) -> io::Result<u64> {
+pub(super) fn available(_: &str) -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -48,13 +129,15 @@ impl Space {
             pending_growth_bytes: logical.saturating_sub(file),
         })
     }
-    pub fn required(&self, bucket: &Inventory) -> u64 {
+    pub fn required(&self, bucket: &Inventory, reserve: &Reserve) -> u64 {
         if bucket.versioned {
             return 0;
         }
+        self.growth(bucket.copy_bytes).saturating_add(reserve.bytes)
+    }
+    fn growth(&self, copy: u64) -> u64 {
         // Budget one copy in the main DB and one in the WAL, with a 25% margin
         // on both for page layout and frame overhead plus 4 MiB for schema growth.
-        let copy = bucket.copy_bytes;
         copy.saturating_add(copy.div_ceil(4))
             .saturating_mul(2)
             .saturating_add(4 * 1024 * 1024)
@@ -113,14 +196,47 @@ pub fn inventory(db: &Connection, bucket: &str) -> rusqlite::Result<Inventory> {
 }
 
 #[cfg(unix)]
-pub(super) fn check(db: &Connection, b: &str) -> S3Result<()> {
+pub(super) fn check(db: &Connection, b: &str, reserve: &Reserve) -> S3Result<()> {
     let usage = inventory(db, b).map_err(internal)?;
     let space = Space::read(db).map_err(internal)?;
-    if space.required(&usage) > space.available_bytes {
+    if reserve.bytes > 0 {
+        return reserve.admit(&space, space.required(&usage, reserve));
+    }
+    if space.required(&usage, reserve) > space.available_bytes {
         return Err(s3_error!(
             InvalidRequest,
             "Insufficient free space for versioning. Check the admin console."
         ));
+    }
+    Ok(())
+}
+
+pub fn check_write(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    name: &str,
+    bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reserve = Reserve::configured()?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    crate::security::unlock(&db, key)?;
+    db.execute_batch("PRAGMA query_only=ON; BEGIN DEFERRED")?;
+    bucket(&db, name)?;
+    let history = versions::enabled(&db, name)?;
+    let space = Space::read(&db)?;
+    let required = space.body_required(bytes, history, &reserve);
+    let enough = required <= space.available_bytes;
+    println!(
+        "{}",
+        serde_json::json!({
+            "bucket":name, "versioned":history, "object_bytes":bytes,
+            "reserve_bytes":reserve.bytes, "space":space,
+            "estimated_required_bytes":required, "sufficient":enough,
+            "shortfall_bytes":required.saturating_sub(space.available_bytes)
+        })
+    );
+    if !enough {
+        return Err("insufficient free space for object publication".into());
     }
     Ok(())
 }
@@ -136,12 +252,13 @@ pub fn report(
     bucket(&db, name)?;
     let usage = inventory(&db, name)?;
     let space = Space::read(&db)?;
-    let required = space.required(&usage);
+    let reserve = Reserve::configured()?;
+    let required = space.required(&usage, &reserve);
     let enough = required <= space.available_bytes;
     println!(
         "{}",
         serde_json::json!({
-            "bucket":name,"inventory":usage,"space":space,"estimated_required_bytes":required,
+            "bucket":name,"reserve_bytes":reserve.bytes,"inventory":usage,"space":space,"estimated_required_bytes":required,
             "sufficient":enough,"shortfall_bytes":required.saturating_sub(space.available_bytes)
         })
     );
@@ -155,6 +272,25 @@ pub fn report(
 mod tests {
     use super::*;
     #[test]
+    fn publication_budget_and_boundary() {
+        let reserve = Reserve {
+            bytes: 8 * MIB,
+            ..Reserve::default()
+        };
+        let space = Space {
+            available_bytes: 22 * MIB + 17,
+            pending_growth_bytes: 17,
+        };
+        assert_eq!(space.body_required(2 * MIB, false, &reserve), 17 * MIB + 17);
+        let exact = space.body_required(2 * MIB, true, &reserve);
+        assert_eq!(exact, space.available_bytes);
+        assert_eq!(space.body_required(u64::MAX, true, &reserve), u64::MAX);
+        reserve.admit(&space, exact).unwrap();
+        assert!(reserve.clone().admit(&space, exact + 1).is_err());
+        assert_eq!(reserve.rejected(), 1);
+    }
+
+    #[test]
     fn estimates_include_checkpoint_and_round_up() {
         let space = Space {
             available_bytes: 0,
@@ -166,10 +302,13 @@ mod tests {
             body_bytes: 1,
             copy_bytes: 1,
         };
-        assert_eq!(space.required(&usage), 4 * 1024 * 1024 + 104);
+        assert_eq!(
+            space.required(&usage, &Reserve::default()),
+            4 * 1024 * 1024 + 104
+        );
         usage.copy_bytes = u64::MAX;
-        assert_eq!(space.required(&usage), u64::MAX);
+        assert_eq!(space.required(&usage, &Reserve::default()), u64::MAX);
         usage.versioned = true;
-        assert_eq!(space.required(&usage), 0);
+        assert_eq!(space.required(&usage, &Reserve::default()), 0);
     }
 }

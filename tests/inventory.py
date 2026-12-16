@@ -205,6 +205,21 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CUTIE_INVEN
         due = conn.execute("SELECT due FROM inventory_jobs").fetchone()[0]
         assert 0 < due - time.time() <= 301
         conn.execute("UPDATE inventory_jobs SET due=0")
+    # Keep the complete report unpublished under low space, then resume the
+    # same queued job after encryption with the reserve back at normal.
+    low = root / "low-space"
+    with patch.dict(os.environ, CUTIE_RESERVE_MIB=str(2**44-1)), low.open("wb") as log, start(
+        pending, error_log=log
+    ) as (s3, _, _):
+        deadline = time.monotonic() + 15
+        while b'"status":503' not in low.read_bytes():
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        assert not keys(s3) and not s3.list_object_versions(**target).get("Versions")
+    with sqlite3.connect(db) as conn:
+        due = conn.execute("SELECT due FROM inventory_jobs").fetchone()[0]
+        assert 0 < due - time.time() <= 301
+        conn.execute("UPDATE inventory_jobs SET due=0")
     with patch.dict(os.environ):
         del os.environ["CUTIE_INVENTORY_BUCKET"]
         with start(pending) as (s3, _, _):

@@ -352,6 +352,7 @@ pub(super) fn execute(
         i.object_lock_retain_until_date,
         i.object_lock_legal_hold_status,
     )?;
+    store.reserve.body(&tx, Some(&i.bucket), size as u64)?;
     // A versioned source lives in history even when the two names coincide.
     let in_place = same && seq.is_none();
     let sizes = tag

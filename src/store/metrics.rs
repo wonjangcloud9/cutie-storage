@@ -135,10 +135,26 @@ impl Index {
 }
 
 impl Store {
-    pub(crate) fn request_metrics(&self) -> String {
+    pub(crate) async fn request_metrics(&self) -> String {
         let mut result = String::from(
             "# HELP cutie_s3_requests_total Authenticated S3 responses by bucket filter and status class.\n# TYPE cutie_s3_requests_total counter\n",
         );
+        if self.reserve.bytes > 0 {
+            let path = self.path.clone();
+            let free =
+                tokio::task::spawn_blocking(move || capacity::available(path.to_str()?).ok())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "NaN".to_owned(), |v| v.to_string());
+            result.push_str(&format!(
+                "# TYPE cutie_data_available_bytes gauge\ncutie_data_available_bytes {free}\n"
+            ));
+            result.push_str(&format!(
+                "# TYPE cutie_write_reserve_bytes gauge\ncutie_write_reserve_bytes {}\n# TYPE cutie_write_reserve_rejections_total counter\ncutie_write_reserve_rejections_total {}\n",
+                self.reserve.bytes, self.reserve.rejected()
+            ));
+        }
         let index = self.metrics.0.read().unwrap_or_else(|e| e.into_inner());
         for (b, filters) in index.iter() {
             for (id, rule) in filters {

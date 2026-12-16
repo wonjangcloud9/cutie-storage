@@ -73,6 +73,7 @@ pub(super) async fn create_multipart_upload(
     {
         return Err(s3_error!(NotImplemented));
     }
+    let reserve = store.reserve.clone();
     store
         .run(move |db| {
             bucket(db, &i.bucket)?;
@@ -83,6 +84,7 @@ pub(super) async fn create_multipart_upload(
                 .map_err(write_error)?;
             let tags = tags::parse(i.tagging.as_deref())?;
             policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
+            reserve.body(&tx, None, 0)?;
             let sequence: i64 = tx
                 .query_row(
                     "INSERT INTO upload_sequence(singleton,value) VALUES(1,1)
@@ -148,6 +150,7 @@ pub(super) async fn upload_part(
     store: &Store,
     r: S3Request<UploadPartInput>,
 ) -> S3Result<UploadPartOutput> {
+    let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let number = r.input.part_number;
@@ -203,15 +206,9 @@ pub(super) async fn upload_part(
             if algorithm.is_some() && algorithm != supplied {
                 return Err(s3_error!(InvalidRequest));
             }
-            save_part(
-                &tx,
-                &id,
-                number,
-                &etag,
-                (&crc, &i.checksum_sha256),
-                &data,
-                limit,
-            )?;
+            check_capacity(&tx, &id, number, data.len(), limit)?;
+            reserve.body(&tx, None, data.len() as u64)?;
+            save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), &data)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
@@ -247,9 +244,7 @@ fn save_part(
     etag: &str,
     (crc, sha): (&Option<Crc>, &Option<String>),
     data: &[u8],
-    limit: i64,
 ) -> S3Result<i64> {
-    check_capacity(tx, id, number, data.len(), limit)?;
     if data.len() > LIMIT {
         let updated = tx.query_row(
             "INSERT OR REPLACE INTO upload_parts VALUES(?,?,unixepoch(),?,?,?,zeroblob(?)) RETURNING updated",
@@ -299,6 +294,7 @@ pub(super) async fn upload_part_copy(
     store: &Store,
     r: S3Request<UploadPartCopyInput>,
 ) -> S3Result<UploadPartCopyOutput> {
+    let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let i = r.input;
@@ -356,6 +352,7 @@ pub(super) async fn upload_part_copy(
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
             let _admission = admit_write(range.len(), part_limit)?;
             check_capacity(&tx,&i.upload_id,i.part_number,range.len(),limit)?;
+            reserve.body(&tx, None, range.len() as u64)?;
             let copy::PartDigest {tag, crc, sha: checksum_sha256} =
                 source.verify_part(&tx, &bucket, &key, &range, algorithm)?;
             let updated = tx.query_row(
@@ -555,6 +552,7 @@ pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<CompleteMultipartUploadOutput> {
+    let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
     let i = r.input;
@@ -690,6 +688,7 @@ pub(super) async fn complete_multipart_upload(
                 return Err(s3_error!(InvalidRequest));
             }
 
+            reserve.body(&tx, Some(&i.bucket), total as u64)?;
             let tag = format!("{:x}-{count}", tags.finalize());
             let validated = Instant::now();
             // No reader can see the placeholder or a partially assembled object.

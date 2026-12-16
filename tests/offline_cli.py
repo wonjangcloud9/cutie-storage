@@ -13,6 +13,7 @@ import tempfile
 
 from local_store import test_certificate
 from offline import docker
+from cli_capacity import large_put, preflight
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("server")
@@ -196,30 +197,6 @@ def full_disk(aws, cid, shared):
         assert (shared / "restored").read_bytes() == expected
 
 
-def large_put(aws, shared):
-    aws("s3api", "create-bucket", "--bucket", "retained", "--object-lock-enabled-for-bucket")
-    digest = hashlib.sha256()
-    with (shared / "single").open("wb") as stream:
-        for _ in range(256):
-            block = secrets.token_bytes(1024**2)
-            stream.write(block)
-            digest.update(block)
-    args = ["--bucket", "retained", "--object-lock-legal-hold-status", "ON"]
-    original = json.loads(aws("s3api", "put-object", *args, "--key", "direct",
-                              "--body", "/client/single", "--checksum-algorithm", "SHA256"))
-    assert original["ChecksumSHA256"] == base64.b64encode(digest.digest()).decode()
-    copied = json.loads(aws("s3api", "copy-object", *args, "--key", "copied",
-                            "--copy-source", "retained/direct", "--copy-source-if-match", original["ETag"]))
-    for key, result in (("direct", original), ("copied", copied)):
-        lock = json.loads(aws("s3api", "get-object-legal-hold", "--bucket", "retained",
-                              "--key", key, "--version-id", result["VersionId"]))
-        assert lock["LegalHold"]["Status"] == "ON"
-    aws("s3api", "get-object", "--bucket", "retained", "--key", "copied", "--checksum-mode", "ENABLED",
-        "/client/result")
-    with (shared / "result").open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").digest() == digest.digest()
-
-
 def image_id(name):
     return docker("image", "inspect", "--format", "{{.Id}}", name).decode().strip()
 
@@ -298,7 +275,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     elif options.copy_part:
         storage.extend(["-e", "CUTIE_COPY_PART_MIB=128", "-e", "CUTIE_PUT_MIB=128"])
     elif options.large_put:
-        storage.extend(["-e", "CUTIE_PUT_MIB=256"])
+        storage.extend(["-e", "CUTIE_PUT_MIB=256", "-e", "CUTIE_RESERVE_MIB=512"])
 
     def launch(image):
         cid = (
@@ -487,6 +464,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         if options.disk_full:
             full_disk(aws, cid, shared)
         elif options.large_put:
+            stat = docker("exec", cid, "df", "-kP", "/data").splitlines()[-1].split()
+            preflight(shared, int(stat[3]) * 1024)
             large_put(aws, shared)
         elif options.copy_part:
             copy_part(aws, shared)

@@ -161,6 +161,23 @@ async fn run(
                 &key,
             );
         }
+        if arg == "--check-write" {
+            let usage = "expected --check-write BUCKET BYTES";
+            let name = args
+                .next()
+                .and_then(|n| n.into_string().ok())
+                .ok_or(usage)?;
+            let bytes = args
+                .next()
+                .and_then(|v| v.to_str()?.parse().ok())
+                .filter(|_| args.len() == 0)
+                .ok_or(usage)?;
+            let db_key = match &profile {
+                Some(p) => Some(p.key().await?),
+                None => None,
+            };
+            return store::capacity::check_write(&path, db_key.as_ref(), &name, bytes);
+        }
         if arg == "--check-all" {
             if args.len() != 0 {
                 return Err("expected --check-all without arguments".into());
@@ -172,6 +189,11 @@ async fn run(
             return store::bodies::all(&path, db_key.as_ref());
         }
     }
+    let reserve = if command.is_none() && !read_only {
+        store::capacity::Reserve::configured()?
+    } else {
+        store::capacity::Reserve::default()
+    };
     if !read_only
         && command.is_none()
         && let Some(p) = &profile
@@ -328,6 +350,7 @@ async fn run(
     } else {
         store::Store::open(path, db_key)?
     };
+    db.reserve = reserve;
     db.part_limit = part_limit;
     db.copy_part_limit = copy_part_limit;
     db.put_limit = put_limit;

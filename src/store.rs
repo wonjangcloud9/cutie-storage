@@ -47,6 +47,7 @@ static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) reserve: capacity::Reserve,
     pub(crate) copy_part_limit: usize,
     pub(crate) part_limit: usize,
     pub(crate) put_limit: usize,
@@ -132,6 +133,7 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            reserve: capacity::Reserve::default(),
             inventory_target: None,
             copy_part_limit: LIMIT,
             part_limit: LIMIT,
@@ -159,6 +161,7 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
+            reserve: capacity::Reserve::default(),
             inventory_target: None,
             copy_part_limit: LIMIT,
             part_limit: LIMIT,
@@ -294,7 +297,8 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
         config_xml::verify(&r, "VersioningConfiguration")?;
         let i = r.input;
-        self.run(move |db| versions::put_versioning(db, i))
+        let reserve = self.reserve.clone();
+        self.run(move |db| versions::put_versioning(db, i, &reserve))
             .await
             .map(S3Response::new)
     }
@@ -316,7 +320,8 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutObjectLockConfigurationOutput>> {
         config_xml::verify(&r, "ObjectLockConfiguration")?;
         let i = r.input;
-        self.run(move |db| versions::configure(db, i))
+        let reserve = self.reserve.clone();
+        self.run(move |db| versions::configure(db, i, &reserve))
             .await
             .map(S3Response::new)
     }
@@ -446,6 +451,7 @@ impl S3 for Store {
         &self,
         r: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
+        let reserve = self.reserve.clone();
         // Never acknowledge protection or grants the store cannot enforce.
         if r.input.acl.is_some()
             || r.headers
@@ -468,7 +474,7 @@ impl S3 for Store {
                 controls::save(&tx, &b, "ownership", &controls::ownership(mode)?)?;
             }
             if r.input.object_lock_enabled_for_bucket == Some(true) {
-                versions::enable(&tx, &b, true)?
+                versions::enable(&tx, &b, true, &reserve)?
             }
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(CreateBucketOutput {
@@ -986,6 +992,7 @@ impl S3 for Store {
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
+        let reserve = self.reserve.clone();
         let (mut i, data, etag, large) = admitted_body(r, self.put_limit).await?;
         self.run(move |db| {
             let _admission = large;
@@ -1007,6 +1014,7 @@ impl S3 for Store {
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
+            reserve.body(&tx, Some(&i.bucket), data.len() as u64)?;
             if data.len() > LIMIT {
                 tx.execute(
                     "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(?))",

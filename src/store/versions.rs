@@ -178,13 +178,13 @@ fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
     }
     Ok(())
 }
-pub fn enable(db: &Connection, b: &str, locked: bool) -> S3Result<()> {
+pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserve) -> S3Result<()> {
     bucket(db, b)?;
     // All callers already hold an immediate transaction. Recheck under the
     // writer lock before installing triggers or changing the bucket state.
     #[cfg(unix)]
     if !enabled(db, b)? {
-        capacity::check(db, b)?;
+        capacity::check(db, b, reserve)?;
         #[cfg(test)]
         crate::recovery::pause_after_capacity_check();
     }
@@ -709,6 +709,7 @@ pub fn get_versioning(db: &Connection, b: &str) -> S3Result<GetBucketVersioningO
 pub fn put_versioning(
     db: &mut Connection,
     i: PutBucketVersioningInput,
+    reserve: &capacity::Reserve,
 ) -> S3Result<PutBucketVersioningOutput> {
     let v = i.versioning_configuration;
     if i.mfa.is_some()
@@ -718,7 +719,7 @@ pub fn put_versioning(
         return Err(s3_error!(NotImplemented));
     }
     let tx = begin(db)?;
-    enable(&tx, &i.bucket, false)?;
+    enable(&tx, &i.bucket, false, reserve)?;
     #[cfg(test)]
     crate::recovery::interrupt("version-before-commit");
     tx.commit().map_err(write_error)?;
@@ -727,6 +728,7 @@ pub fn put_versioning(
 pub fn configure(
     db: &mut Connection,
     i: PutObjectLockConfigurationInput,
+    reserve: &capacity::Reserve,
 ) -> S3Result<PutObjectLockConfigurationOutput> {
     let c = i
         .object_lock_configuration
@@ -769,7 +771,7 @@ pub fn configure(
     if destination {
         return Err(s3_error!(InvalidBucketState));
     }
-    enable(&tx, &i.bucket, true)?;
+    enable(&tx, &i.bucket, true, reserve)?;
     tx.execute(
         "UPDATE versioning SET mode=?,days=?,years=? WHERE bucket=?",
         params![m, d, y, i.bucket],

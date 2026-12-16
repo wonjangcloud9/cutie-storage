@@ -215,7 +215,12 @@ fn publish(tx: &Connection, target: &str, file: File) -> S3Result<()> {
     Ok(())
 }
 
-fn finish(db: &mut Connection, job: &Job, report: Option<Report>) -> S3Result<bool> {
+fn finish(
+    db: &mut Connection,
+    job: &Job,
+    report: Option<Report>,
+    reserve: &capacity::Reserve,
+) -> S3Result<bool> {
     let tx = versions::begin(db)?;
     let interval = report.as_ref().map_or(300, |r| r.interval);
     // Compare the exact generation before publishing. Deletes and replacements
@@ -234,6 +239,11 @@ fn finish(db: &mut Connection, job: &Job, report: Option<Report>) -> S3Result<bo
         return Ok(false);
     }
     if let Some(report) = report {
+        let total = report
+            .files
+            .iter()
+            .fold(0u64, |sum, file| sum.saturating_add(file.data.len() as u64));
+        reserve.body(&tx, Some(&job.target), total)?;
         for file in report.files {
             publish(&tx, &job.target, file)?;
         }
@@ -278,7 +288,9 @@ impl Store {
             let scan = job.clone();
             let report = self.snapshot(move |db| build(&db, &scan)).await?;
             let publish = job.clone();
-            self.run(move |db| finish(db, &publish, Some(report))).await
+            let reserve = self.reserve.clone();
+            self.run(move |db| finish(db, &publish, Some(report), &reserve))
+                .await
         }
         .await;
         event
@@ -287,12 +299,14 @@ impl Store {
                 match result {
                     Ok(true) => 200,
                     Ok(false) => 409,
+                    Err(ref e) if e.code().as_str() == "ServiceUnavailable" => 503,
                     Err(_) => 500,
                 },
             )
             .await;
         if result.is_err() {
-            self.run(move |db| finish(db, &job, None)).await?;
+            let reserve = self.reserve.clone();
+            self.run(move |db| finish(db, &job, None, &reserve)).await?;
         }
         result.map(|_| ())
     }
@@ -328,8 +342,8 @@ fn replacement_invalidates_in_flight_report() {
             data: vec![],
         }],
     };
-    assert!(!finish(&mut db, &job, Some(report)).unwrap());
-    assert!(!finish(&mut db, &job, None).unwrap());
+    assert!(!finish(&mut db, &job, Some(report), &capacity::Reserve::default()).unwrap());
+    assert!(!finish(&mut db, &job, None, &capacity::Reserve::default()).unwrap());
     assert_eq!(
         db.query_row("SELECT due FROM inventory_jobs", [], |r| r.get::<_, i64>(0))
             .unwrap(),

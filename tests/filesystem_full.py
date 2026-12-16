@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 
 from local_store import test_certificate
 from recovery import (assert_completed, assert_original, check_integrity,
@@ -74,6 +75,37 @@ def preflight(folder, security):
         assert client.get_object(**obj, VersionId="null")["Body"].read() == payload
         assert client.get_bucket_versioning(**bucket)["Status"] == "Enabled"
     print("Versioning retry after releasing reservation passed")
+
+
+def write_guard(folder, security):
+    """Hold space on the private mount only. Verify recovery without a restart."""
+    obj = dict(Bucket="reserve", Key="receipt")
+    with patch.dict(os.environ, CUTIE_RESERVE_MIB="2"), server(folder, security=security) as (client, _):
+        client.create_bucket(Bucket="reserve")
+        client.put_object(**obj, Body=b"original")
+        with tempfile.TemporaryFile(dir=folder) as scratch:
+            block = b"Q" * MIB
+            for _ in range(64):
+                if available(folder) < 8 * MIB:
+                    break
+                scratch.write(block)
+                scratch.flush()
+            os.fsync(scratch.fileno())
+            assert 6 * MIB < available(folder) < 8 * MIB
+            wal = folder / "cutie.db-wal"
+            before = wal.stat().st_size
+            try:
+                client.put_object(**obj, Body=block)
+                raise AssertionError("large write admitted below configured reserve")
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "ServiceUnavailable", exc
+                assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+            assert wal.stat().st_size == before
+            assert client.get_object(**obj)["Body"].read() == b"original"
+            client.put_object(Bucket="reserve", Key="small", Body=b"small")
+        client.put_object(**obj, Body=block)
+        assert client.get_object(**obj)["Body"].read() == block
+    print("Admission before WAL growth, smaller write and in-process retry passed")
 
 
 def exhaust_after_check(folder, security):
@@ -194,6 +226,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=root) as directory:
         preflight(Path(directory), None)
     with tempfile.TemporaryDirectory(dir=root) as directory:
+        write_guard(Path(directory), None)
+    with tempfile.TemporaryDirectory(dir=root) as directory:
         exhaust_after_check(Path(directory), None)
     with tempfile.TemporaryDirectory(dir=root) as directory:
         exercise(Path(directory))
@@ -207,6 +241,8 @@ if __name__ == "__main__":
         print("Repeating on TLS 1.3 with SQLCipher")
         with tempfile.TemporaryDirectory(dir=root) as isolated:
             preflight(Path(isolated), security)
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            write_guard(Path(isolated), security)
         with tempfile.TemporaryDirectory(dir=root) as isolated:
             exhaust_after_check(Path(isolated), security)
         exercise(Path(directory), security)

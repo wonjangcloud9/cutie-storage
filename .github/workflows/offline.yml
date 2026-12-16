@@ -22,6 +22,7 @@ on:
       - 'tests/provider_archive.py'
       - 'tests/recovery.py'
       - 'tests/offline_cli.py'
+      - 'tests/cli_capacity.py'
       - 'tools/standby.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'

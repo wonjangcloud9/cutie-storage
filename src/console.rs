@@ -56,13 +56,14 @@ pub async fn render(
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .header("cache-control", "no-store")
             .header("x-content-type-options", "nosniff")
-            .body(Body::from(db.request_metrics()))
+            .body(Body::from(db.request_metrics().await))
             .unwrap();
     }
     let database_size = db
         .database_bytes()
         .map(|bytes| units(bytes as i64))
         .unwrap_or_else(|_| "Unavailable".into());
+    let reserve = db.reserve.clone();
     let wal_path = db.wal_path();
     let page = db
         .snapshot(move |db| {
@@ -96,7 +97,7 @@ pub async fn render(
                 let estimate = if usage.versioned {
                     "Enabled".into()
                 } else if let Some(space) = &space {
-                    let need = space.required(&usage);
+                    let need = space.required(&usage, &reserve);
                     let label = if need > space.available_bytes {
                         "Low space"
                     } else {
@@ -162,6 +163,7 @@ pub async fn render(
                 },
                 database_size = database_size,
                 free = free,
+                reserve_mib = reserve.bytes / (1024 * 1024),
                 retention = retention.html(),
                 wal_size = wal_size,
                 n = n,
