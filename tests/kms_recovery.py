@@ -123,6 +123,31 @@ def exercise(root, kms, hybrid):
                             env=verify_env, capture_output=True, timeout=30)
     assert result.returncode == 0 and result.stdout == b"Logical copy verified\n"
     assert raw not in result.stderr and b64encode(raw) not in result.stderr
+    # Different KMS identifiers and wrapped blobs still unwrap to the same DB key.
+    refused = root / "rewrap-only"
+    result = subprocess.run([release, "--rotate-key", source / "cutie.db", original_profile],
+                            env=dict(verify_env, CUTIE_DATA=str(refused)), capture_output=True, timeout=30, check=False)
+    assert result.returncode and b"different database key" in result.stderr
+    assert not (refused / "cutie.encrypting").exists() and not (refused / "cutie.db").exists()
+    assert raw not in result.stderr and b64encode(raw) not in result.stderr
+    # Rotate from a provider-backed key and verify a full restore without that provider.
+    replacement = root / "replacement"
+    new_file = root / "replacement.key"
+    new_file.write_bytes(secrets.token_bytes(32))
+    local = root / "replacement.json"
+    local.write_text(json.dumps({"db_key_file": str(new_file)}))
+    offline = dict(verify_env, CUTIE_DATA=str(replacement), CUTIE_SECURITY_FILE=str(local))
+    result = subprocess.run([release, "--rotate-key", source / "cutie.db", original_profile],
+                            env=offline, capture_output=True, timeout=30, check=True)
+    status, receipt = map(json.loads, result.stdout.splitlines())
+    assert status["verified"] and status["pending_uploads"] == 1
+    assert receipt["snapshot_sha256"] == hashlib.sha256((replacement / "cutie.db").read_bytes()).hexdigest()
+    kms.enabled = set()
+    restored = root / "independent"
+    subprocess.run([release, "--restore-snapshot", replacement / "cutie.db", receipt["snapshot_sha256"]],
+                   env=dict(offline, CUTIE_DATA=str(restored)), check=True, capture_output=True, timeout=30)
+    assert hashlib.sha256((restored / "cutie.db").read_bytes()).hexdigest() == receipt["snapshot_sha256"]
+    kms.enabled = {old, new}
     live = root / "snap-source"
     shutil.copytree(copy, live)
     with (root / "audit").open("ab") as log, server(live, security=root, error_log=log) as (client, _):

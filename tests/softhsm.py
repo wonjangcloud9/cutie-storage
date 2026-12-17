@@ -94,6 +94,24 @@ with tempfile.TemporaryDirectory() as directory:
     manage(old_cmd, "--rewrap", "next", wrapped, success=False)
     assert wrapped.read_bytes() == ciphertext and rotated.read_bytes() == saved
 
+    # A KEK change alone must never satisfy the database rotation check.
+    original = root / "original.json"
+    original.write_bytes(offline.read_bytes())
+    configure(new_cmd)
+    rekeyed = root / "rekeyed"
+    rotate = [binary, "--rotate-key", source / "cutie.db", original]
+    rotation_env = dict(os.environ, CUTIE_DATA=str(rekeyed), CUTIE_SECURITY_FILE=str(offline))
+    result = subprocess.run(rotate, env=rotation_env, capture_output=True, timeout=30, check=False)
+    assert result.returncode and b"different database key" in result.stderr
+    assert not (rekeyed / "cutie.db").exists() and not (rekeyed / "cutie.encrypting").exists()
+    fresh_cmd = command("next", root / "fresh")
+    raw.write_bytes(secrets.token_bytes(32))
+    manage(fresh_cmd, "--seal", raw)
+    raw.unlink()
+    configure(fresh_cmd)
+    result = subprocess.run(rotate, env=rotation_env, capture_output=True, timeout=30, check=True)
+    status, receipt = map(json.loads, result.stdout.splitlines())
+    assert status["verified"] and receipt["bytes"] == (rekeyed / "cutie.db").stat().st_size
     configure(command("wrapping", damaged))
     archive.extract_version(root / "bad-version", refuse=True)
     archive.restore(root / "bad-archive", refuse=True)
@@ -111,7 +129,7 @@ with tempfile.TemporaryDirectory() as directory:
         denied = subprocess.run([binary], env=env, capture_output=True, timeout=15)
         assert denied.returncode and not denied.stdout and b"provider failed" in denied.stderr
 
-    for store, cmd in ((copy, new_cmd), (root / "tip", new_cmd), (source, old_cmd)):
+    for store, cmd in ((copy, new_cmd), (root / "tip", new_cmd), (source, old_cmd), (rekeyed, fresh_cmd)):
         configure(cmd)
         with (root / "audit").open("ab") as log, server(store, security=root, error_log=log) as (client, _):
             expected = b"latest" if store == copy else b"after checkpoint"
@@ -125,7 +143,7 @@ with tempfile.TemporaryDirectory() as directory:
             else:
                 raise AssertionError("lost legal hold after rewrap")
     events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
-    assert [e["status"] for e in events if e["status"] >= 400] == [403, 403, 403]
+    assert [e["status"] for e in events if e["status"] >= 400] == [403, 403, 403, 403]
     if hybrid:
         assert all(e["tls_group"] == "X25519MLKEM768" for e in events)
-    print("SoftHSM seal, rewrap, policy checks, tamper rejection, signed archive restore and rollback passed")
+    print("SoftHSM seal, rewrap, distinct DB key rotation, policy checks, tamper rejection, signed archive restore and rollback passed")

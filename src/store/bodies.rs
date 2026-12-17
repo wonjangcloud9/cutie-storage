@@ -214,9 +214,52 @@ struct Report {
     projection_errors: i64,
 }
 
+// GetPart must resolve an upload ID to exactly one object or immutable
+// version. Foreign keys alone do not bind the redundant bucket on a
+// history reference, nor exclude a simultaneous staged upload.
+pub(crate) fn bindings_valid(db: &Connection, bucket: Option<&str>) -> rusqlite::Result<bool> {
+    if !db.table_exists(Some("main"), "completed_parts")? {
+        return Ok(true);
+    }
+    let mut sql = String::from(
+        "SELECT 1 FROM completed_parts c
+         LEFT JOIN history h ON h.seq=c.seq
+         LEFT JOIN versioning v ON v.bucket=c.bucket
+         WHERE ",
+    );
+    if bucket.is_some() {
+        // Scope by both directions without scanning every other bucket's parts.
+        sql.push_str(
+            "c.rowid IN (
+            SELECT rowid FROM completed_parts WHERE bucket=?1
+            UNION ALL
+            SELECT p.rowid FROM history v JOIN completed_parts p ON p.seq=v.seq
+             WHERE v.bucket=?1 AND p.bucket<>?1
+        ) AND ",
+        );
+    }
+    sql.push_str(
+        "(
+        c.upload='' OR c.number NOT BETWEEN 1 AND 10000
+        OR (c.seq IS NOT NULL AND (h.bucket IS NOT c.bucket OR h.etag IS NULL))
+        OR (c.live IS NOT NULL AND v.bucket IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM uploads WHERE id=c.upload)
+        OR (c.bucket,c.live,c.seq) IS NOT (
+            SELECT x.bucket,x.live,x.seq FROM completed_parts x
+            WHERE x.upload=c.upload ORDER BY x.number LIMIT 1)
+    ) LIMIT 1",
+    );
+    Ok(!db
+        .prepare(&sql)?
+        .exists(rusqlite::params_from_iter(bucket))?)
+}
+
 // A valid SQLite image can still bind the wrong tags to a deny rule.
 // Check each policy even if an older writer dropped the activation row.
 pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite::Result<bool> {
+    if !tags::consistent(db, bucket)? {
+        return Ok(false);
+    }
     if !db.table_exists(Some("main"), "bucket_settings")? {
         return Ok(true);
     }
@@ -257,6 +300,7 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
     };
     let verified = locks_valid(db, Some(name))?
         && policies_valid(db, Some(name))?
+        && bindings_valid(db, Some(name))?
         && inventory::valid(db, name)?
         && metrics::verified(db, name)?
         && annotations::valid(db, name)?

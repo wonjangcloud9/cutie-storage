@@ -56,10 +56,84 @@ pub(super) fn parse(header: Option<&str>) -> S3Result<TagSet> {
     Ok(tags)
 }
 
+// Writers remove a row when its last tag is deleted. An empty stored set
+// is not evidence of an untagged object. Never propagate it through COPY.
+fn stored(raw: &str, limit: usize) -> S3Result<TagSet> {
+    // Even with JSON escapes each accepted UTF-16 code unit takes at
+    // most six bytes. Bound allocations before parsing a damaged row.
+    if raw.len() > limit * (6 * (128 + 256) + 64) {
+        return Err(s3_error!(InternalError));
+    }
+    let tags: TagSet = serde_json::from_str(raw).map_err(|_| s3_error!(InternalError))?;
+    if tags.is_empty() || validate(&tags, limit).is_err() {
+        return Err(s3_error!(InternalError));
+    }
+    Ok(tags)
+}
+
+// A valid foreign key does not exclude a tag attached to a delete marker,
+// or one left on the live projection after enabling versioning.
+pub(super) fn consistent(db: &Connection, bucket: Option<&str>) -> rusqlite::Result<bool> {
+    for (table, query, scope, limit) in [
+        (
+            "object_tags",
+            "SELECT t.tags, o.key IS NOT NULL AND v.bucket IS NULL FROM object_tags t
+          LEFT JOIN objects o USING(bucket,key) LEFT JOIN versioning v ON v.bucket=t.bucket",
+            "t.bucket",
+            10,
+        ),
+        (
+            "history_tags",
+            "SELECT t.tags,h.etag IS NOT NULL FROM history_tags t LEFT JOIN history h ON t.seq=h.seq",
+            "h.bucket",
+            10,
+        ),
+        (
+            "upload_tags",
+            "SELECT t.tags,u.id IS NOT NULL FROM upload_tags t LEFT JOIN uploads u ON t.upload=u.id",
+            "u.bucket",
+            10,
+        ),
+        (
+            "bucket_settings",
+            "SELECT value,1 FROM bucket_settings WHERE kind='tags'",
+            "bucket",
+            50,
+        ),
+    ] {
+        if !db.table_exists(Some("main"), table)? {
+            continue;
+        }
+        let mut sql = query.to_owned();
+        if bucket.is_some() {
+            sql.push_str(if table == "bucket_settings" {
+                " AND "
+            } else {
+                " WHERE "
+            });
+            sql.push_str(scope);
+            sql.push_str("=?1");
+        }
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bucket))?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)?
+                || !row
+                    .get_ref(0)?
+                    .as_str()
+                    .is_ok_and(|v| stored(v, limit).is_ok())
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn decode_row(row: rusqlite::Result<String>) -> S3Result<TagSet> {
     row.optional()
         .map_err(internal)?
-        .map(|s| serde_json::from_str(&s).map_err(internal))
+        .map(|s| stored(&s, 10))
         .transpose()
         .map(Option::unwrap_or_default)
 }

@@ -106,7 +106,26 @@ with tempfile.TemporaryDirectory() as directory:
     first, second = keys
     converted, rotated = root / "encrypted", root / "new"
     run(converted, "--encrypt-copy", db, profile=first)
-    run(rotated, "--encrypt-copy", converted / "cutie.db", first, profile=second)
+    encrypted = converted / "cutie.db"
+    baseline = hashlib.sha256(encrypted.read_bytes()).digest()
+    for index, (args, target) in enumerate([
+        ([encrypted], second), ([encrypted, first], first),
+        ([encrypted, second], first), ([db, first], second), ([encrypted, first], None),
+    ]):
+        rejected = root / f"rotation-{index}"
+        run(rejected, "--rotate-key", *args, profile=target, success=False)
+        assert not (rejected / "cutie.db").exists()
+    status, receipt = map(json.loads, run(rotated, "--rotate-key", encrypted, first, profile=second).splitlines())
+    assert status == report
+    final = rotated / "cutie.db"
+    assert receipt == {"snapshot_sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+                       "bytes": final.stat().st_size}
+    restored = root / "restored"
+    run(restored, "--restore-snapshot", final, receipt["snapshot_sha256"], profile=second)
+    assert json.loads(run(restored, "--check-all", profile=second)) == report
+    run(rotated, "--rotate-key", encrypted, first, profile=second, success=False)
+    assert hashlib.sha256(encrypted.read_bytes()).digest() == baseline
+    assert hashlib.sha256(final.read_bytes()).hexdigest() == receipt["snapshot_sha256"]
     assert run(rotated, "--verify-copy", db, profile=second) == b"Logical copy verified\n"
     run(rotated, "--verify-copy", converted / "cutie.db", first, profile=second)
     run(rotated, "--verify-copy", converted / "cutie.db", second, profile=second, success=False)
@@ -139,6 +158,12 @@ with tempfile.TemporaryDirectory() as directory:
         if "zeroblob" in sql:
             rejected = json.loads(run(target, "--check-all", success=False))
             assert not rejected["verified"] and rejected["failed_buckets"] == 1
+            # The legacy copier can faithfully reproduce an already damaged DB.
+            damaged = root / f"preexisting-{index}"
+            run(damaged, "--encrypt-copy", target / "cutie.db", profile=first)
+            refused = root / f"reject-{index}"
+            run(refused, "--rotate-key", damaged / "cutie.db", first, profile=second, success=False)
+            assert not (refused / "cutie.db").exists() and (refused / "cutie.encrypting").exists()
     # A source that cannot be validated must never receive a published destination.
     invalid = root / "invalid"
     shutil.copytree(source, invalid)
@@ -151,6 +176,10 @@ with tempfile.TemporaryDirectory() as directory:
 
     shutil.copyfile(second, root / "profile.json")
     with (root / "audit").open("wb") as log, server(rotated, security=root, error_log=log) as (s3, _):
+        if os.name == "posix":
+            busy = root / "busy"
+            run(busy, "--rotate-key", rotated / "cutie.db", second, profile=first, success=False)
+            assert not (busy / "cutie.db").exists() and not (busy / "cutie.encrypting").exists()
         fake = check_headers(s3, obj, pending)
         assert s3.get_object(**held)["Body"].read() == body
         assert s3.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"

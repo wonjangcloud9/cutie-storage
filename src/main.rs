@@ -243,11 +243,17 @@ async fn run(
             }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }
-        if (arg != "--repack-copy" && arg != "--encrypt-copy" && arg != "--verify-copy")
+        if arg == "--rotate-key" && args.len() != 2 {
+            return Err("expected --rotate-key SOURCE_DB SOURCE_PROFILE".into());
+        }
+        if (arg != "--rotate-key"
+            && arg != "--repack-copy"
+            && arg != "--encrypt-copy"
+            && arg != "--verify-copy")
             || !(1..=2).contains(&args.len())
         {
             return Err(
-                "expected --encrypt-copy, --repack-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE]".into(),
+                "expected --encrypt-copy, --repack-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE], or --rotate-key SOURCE_DB SOURCE_PROFILE".into(),
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
@@ -271,7 +277,9 @@ async fn run(
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         let _lock = lock_directory(&dir)?;
-        let copy = if arg == "--repack-copy" {
+        let copy = if arg == "--rotate-key" {
+            security::rotate_key
+        } else if arg == "--repack-copy" {
             security::repack_copy
         } else {
             security::encrypt_copy

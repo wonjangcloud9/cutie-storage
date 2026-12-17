@@ -101,6 +101,19 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
                "-v", f"{source}:/source", image]
     docker(*convert, "--encrypt-copy", "/source/cutie.db")
     docker(*convert, "--verify-copy", "/source/cutie.db")
+    # Rotate a stopped database using only two recovery profiles. The
+    # source volume remains mounted for the independent comparison.
+    rotated = [*worker, "-e", "CUTIE_SECURITY_FILE=/data/dr-key.json",
+               "-e", "CUTIE_DATA=/data/rotated", image]
+    summary, receipt = map(json.loads, docker(*rotated, "--rotate-key", "/data/cutie.db",
+                                             "/data/live-key.json").splitlines())
+    if not summary["verified"] or summary["verified_bytes"] != size:
+        raise RuntimeError("Rotated body verification failed")
+    docker(*rotated, "--verify-copy", "/data/cutie.db", "/data/live-key.json")
+    data = docker(*worker, "--entrypoint", "/bin/cat", image, "/data/rotated/cutie.db")
+    if len(data) != receipt["bytes"] or hashlib.sha256(data).hexdigest() != receipt["snapshot_sha256"]:
+        raise RuntimeError("Rotated file receipt mismatch")
+    print("Offline database key rotation and ciphertext receipt verified")
     cid = docker("run", "-d", *live, image, env=env).decode().strip()
     cleanup.callback(docker, "rm", "-f", cid)
     ready = docker("exec", cid, "/bin/bash", "-ec",

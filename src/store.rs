@@ -124,6 +124,12 @@ impl Store {
             );
             return Err(rusqlite::Error::InvalidQuery);
         }
+        if !bodies::bindings_valid(&db, None)? {
+            eprintln!(
+                "inconsistent multipart binding metadata; verify a stopped backup with --check-all"
+            );
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
         db.create_scalar_function(
@@ -162,6 +168,7 @@ impl Store {
         if mode != "delete"
             || !bodies::locks_valid(&db, None)?
             || !bodies::policies_valid(&db, None)?
+            || !bodies::bindings_valid(&db, None)?
         {
             return Err(rusqlite::Error::InvalidQuery);
         }

@@ -1326,3 +1326,20 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 외부 본문 회수와 별도 장치 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
 
 [실측과 남은 차이](adoption.md#조건부-변경과-구간-복구)를 기준으로 다음에는 운영 본문에 객체별 키를 적용하는 경로와 버전·복사·멀티파트·복구 시의 키 수명을 검증한다. 복구 파일 암호화는 S3 버킷 기본 암호화 API 성공 개수에 포함하지 않는다.
+
+## 2026-12-17 · 110차 DB 키 교체와 복구 권한 정보 대조
+
+[AWS KMS 키 교체 지침](https://docs.aws.amazon.com/kms/latest/developerguide/rotate-keys.html)에 따르면 보호 키 교체 뒤에도 이미 발급된 데이터 키와 암호문이 남는다. 로컬의 키 재포장 시험에서도 서로 다른 보호 키 식별자가 같은 DB 키를 반환했다. DB 키 자체를 바꾸는 절차에 키 재료 대조와 복원 검증을 추가했다.
+
+[AWS 태그 제약](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-tagging.html), [기존 태그 조건](https://docs.aws.amazon.com/AmazonS3/latest/userguide/tagging-and-policies.html), [GetPart의 업로드 식별자](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetPart.html)를 확인했다. [AWS CLI 공개 이슈 5375](https://github.com/aws/aws-cli/issues/5375)의 복사 추적에도 GetObjectTagging이 등장한다. 이 사례는 클라이언트가 태그에 의존하는 경로를 보여 준다. 로컬 복구 결함의 재현 근거는 [격리 시험](../tests/lock_integrity.py)이다. SQLite의 [integrity_check](https://www.sqlite.org/pragma.html#pragma_integrity_check)와 외래 키 점검이 모두 성공하는 사본에서도 잘못된 태그와 업로드 참조를 재현했다.
+
+아래 RICE 값은 분기당 평가 팀 10곳을 가정한 추정치다. 데이터 보존과 접근 제어 결함을 먼저 처리했다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 태그와 업로드 참조 복구 검증 | 7 | 3 | 0.90 | 1 | 18.90 |
+| DB 키 교체와 독립 복원 확인 | 8 | 3 | 0.90 | 1.5 | 14.40 |
+| 운영 객체별 데이터 키와 버킷 기본 암호화 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 별도 장치의 본문 파일 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
+
+[실측](adoption.md#db-키-교체와-권한-정보-복구)을 바탕으로 다음에는 운영 본문의 객체별 키 수명을 검증한다. 복사 대상 키 분리, 이전 버전의 범위 읽기, 미완료 파트 재개, 키 교체 도중 강제 종료와 복원까지 검증하기 전에는 객체별 SSE 성공으로 집계하지 않는다.

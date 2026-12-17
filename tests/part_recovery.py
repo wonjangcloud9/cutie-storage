@@ -137,7 +137,9 @@ with tempfile.TemporaryDirectory() as folder:
             del os.environ["CUTIE_PART_MIB"]
         if extended:
             del os.environ["CUTIE_MULTIPART_MIB"]
-        offline(dst, new, "--encrypt-copy", src / "cutie.db", old / "profile.json")
+        receipt = json.loads(offline(dst, new, "--rotate-key", src / "cutie.db", old / "profile.json"))
+        with (dst / "cutie.db").open("rb") as db:
+            assert hashlib.file_digest(db, "sha256").hexdigest() == receipt["snapshot_sha256"]
         offline(dst, new, "--verify-copy", src / "cutie.db", old / "profile.json")
         offline(dst, old, "--check-all", fail=True)
         with server(dst, security=new, error_log=audit) as (s3, _):

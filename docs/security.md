@@ -364,7 +364,7 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 ```
 
 - 키 파일은 32바이트다. 키 제공자를 사용하면 `db_key_file`을 빼고 `db_key_command`에 절대 경로로 시작하는 인자 배열을 지정한다. 선택 항목 `db_key_timeout_seconds`의 범위는 1~120초다. 프로필은 실행할 프로그램을 지정할 수 있으므로 수신한 백업에서 가져오지 않는다.
-- 점검 명령 `--check-all`, `--check-bodies`, `--check-parts`, `--check-versioning`, `--check-write`, `--verify-copy`와 사본 명령 `--snapshot`, `--restore-snapshot`, `--encrypt-copy`, `--repack-copy`에서 지원한다. [복구용 디스크 사전 점검](standby.md#복구용-디스크-사전-점검)은 키 없이 실행한다.
+- 점검 명령 `--check-all`, `--check-bodies`, `--check-parts`, `--check-versioning`, `--check-write`, `--verify-copy`와 사본 명령 `--snapshot`, `--restore-snapshot`, `--encrypt-copy`, `--rotate-key`, `--repack-copy`에서 지원한다. [복구용 디스크 사전 점검](standby.md#복구용-디스크-사전-점검)은 키 없이 실행한다.
 - 일반 서버와 `--serve-snapshot`은 키 전용 프로필을 거부한다. 운영 전환 전에 전체 서비스 설정과 인증서, 접근 권한, 감사 수집기를 별도로 검사한다. 이전 바이너리를 다시 사용하려면 이전 전체 프로필과 해당 명령에 필요한 자격증명을 준비한다. 영구 DB 및 전송 파일 형식은 바뀌지 않았다.
 
 ## 복원 사본의 본문 검사
@@ -411,8 +411,14 @@ CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
 ./cutie-storage --encrypt-copy /backup/plain/cutie.db
 
 # 암호화 DB를 새 키로 복사
-./cutie-storage --encrypt-copy /backup/encrypted/cutie.db /secure/old-profile.json
+./cutie-storage --rotate-key /backup/encrypted/cutie.db /secure/old-profile.json
 ```
+
+키 교체 시에는 먼저 `--check-recovery encrypt /backup/encrypted/cutie.db`로 대상 공간을 확인한다. `--rotate-key`는 원본과 대상의 키 공급자를 각각 호출해 실제 DB 키가 같은 경우 거부한다. Unix에서는 원본과 대상 디렉터리를 모두 잠근다. 원본과 사본의 논리 대조 후 새 키로 사본을 다시 열어 현재 객체, 이전 버전, 진행 중인 파트의 본문과 보존 조건을 검사한다. 파트 배치를 모르는 구형 사본 등 전체 검증에 실패하는 경우 전환을 중단한다. 이전 `--encrypt-copy`는 같은 키로도 실행할 수 있는 변환 도구로 원본의 본문 오류까지 그대로 복사할 수 있다.
+
+성공하면 표준 출력에 두 줄의 JSON이 나온다. 첫 줄의 `verified`가 참이고 마지막 줄에 `snapshot_sha256`과 `bytes`가 있으며 종료 코드가 0인지 모두 확인한다. 해시는 서비스 재기동 전 암호화 파일 기준이다. 별도 저장한 해시로 [복원 시험](standby.md)을 하고, 이전 키와 백업은 보존 기간과 사고 대응 절차에 따라 분리 관리한다. 키 교체는 이미 유출된 사본을 회수하지 않는다.
+
+기동, 읽기 전용 사본 개방, 복사 대조와 전체 점검에서 버킷·객체·이력·미완료 업로드의 태그 형식과 연결을 검사한다. 완료 파트의 업로드 ID가 진행 중인 ID와 겹치거나 이력의 버킷과 다르면 거부한다. 태그가 모두 삭제된 경우나 다른 유효한 값으로 교체된 경우에는 신뢰할 수 있는 백업과 대조해야 한다. 기동 검사는 저장된 태그와 파트 참조 수에 따라 시간이 늘어난다. 손상된 원본에 직접 SQL을 실행해 통과시키지 않는다.
 
 암호화 변환과 DB 키 교체는 최종 이름을 만들기 전에 [원본과 사본 대조](#원본과-복원-사본-대조)를 자동 실행한다. Unix에서 대상 파일을 소유자만 읽고 쓸 수 있도록 생성한다. 기존 대상은 덮어쓰지 않는다. 검증한 파일을 동기화한 뒤 최종 이름을 하드 링크로 만든다. Unix에서는 최종 이름 생성 후와 임시 이름 삭제 후에 대상 디렉터리를 각각 동기화한다. 디렉터리 동기화를 지원하지 않는 Unix 파일시스템에서는 오류로 종료할 수 있다.
 
@@ -468,7 +474,7 @@ umask 077
   /run/cutie/database.wrapped --rewrap wrapping-next /run/cutie/database.next
 ```
 
-- `--rewrap`은 기존 암호문을 인증하고 동일한 DB 키를 새 보호 키로 감싼다. DB 키는 관리 프로세스 메모리에 평문으로 존재한다. 평문 파일이나 표준 출력으로 내보내지 않는다. 서로 다른 레이블과 객체 핸들만으로 키 재료의 독립성을 입증할 수 없다. DB 키가 노출됐다면 새 DB 키와 `--encrypt-copy`를 사용한다.
+- `--rewrap`은 기존 암호문을 인증하고 동일한 DB 키를 새 보호 키로 감싼다. DB 키는 관리 프로세스 메모리에 평문으로 존재한다. 평문 파일이나 표준 출력으로 내보내지 않는다. 서로 다른 레이블과 객체 핸들만으로 키 재료의 독립성을 입증할 수 없다. DB 키가 노출됐다면 새 DB 키와 `--rotate-key`를 사용한다.
 - **업그레이드 시 주의**. `--seal`과 `--rewrap` 모두 새 암호문을 만들 때 대상 키의 TOKEN과 SENSITIVE가 참이고 EXTRACTABLE이 거짓이며 VALUE_LEN이 32바이트인지 검사한다. 속성을 읽을 수 없거나 생성한 암호문을 다시 복호화해 원본과 대조할 수 없으면 실패한다. 기존 60바이트 암호문의 기동용 읽기 형식은 유지한다.
 - 출력은 하드 링크를 지원하는 로컬 파일시스템의 접근 제한 디렉터리에 둔다. 검증한 암호문을 비공개 임시 파일에 기록하고 동기화한 뒤 새 이름에 연결한다. 원본과 기존 대상 파일은 교체하지 않는다.
 - 새 프로필에서 `--label`을 `wrapping-next`로, 입력을 `/run/cutie/database.next`로 함께 바꾼다. 기동 명령에는 관리 옵션을 넣지 않는다. 컨텍스트를 유지하고 [복원 인수 절차](#재포장-후-복원-인수)를 따른다. 이전 백업이 의존하는 토큰 키와 암호문, 프로필도 보관한다.
@@ -492,7 +498,7 @@ python tools/kms_key.py ap-northeast-2 alias/cutie /secure/db.v1 site-a \
 - 발급·재포장·복호화에 키 ARN을 직접 지정하면 해당 응답 ARN이 정확히 일치해야 한다. 별칭은 나중에 대상을 바꿀 수 있다. 교체 기록에 양쪽 키 ARN, 컨텍스트와 암호문 파일의 SHA256을 남긴다. 키 ID 비교만으로 키 재료의 독립성이나 복구 가능성을 판단할 수 없다.
 - 두 관리 명령은 암호문만 받아 새 파일에 저장한다. 기존 파일은 덮어쓰지 않는다. 서버의 db_key_command에는 관리 옵션을 넣지 않는다. 기동 시 서버가 평문 DB 키를 메모리에서 사용한다.
 - 교체 후에는 db_key_command의 키 식별자와 암호문 경로를 함께 바꾼 별도 프로필로 백업 복원과 읽기를 검증한다. 컨텍스트는 유지한다. 실패하면 이전 프로필과 파일로 복구한다. 이전 백업 복원에 필요한 키와 암호문을 보관한다.
-- DB 키 자체가 노출됐다면 새 키를 발급하고 위의 --encrypt-copy로 DB를 다시 암호화한다. --rewrap은 같은 DB 키를 계속 사용한다.
+- DB 키 자체가 노출됐다면 새 키를 발급하고 위의 `--rotate-key`로 DB를 다시 암호화한다. --rewrap은 같은 DB 키를 계속 사용한다.
 
 ### 재포장 후 복원 인수
 

@@ -772,6 +772,25 @@ pub fn encrypt_copy(
     Ok(())
 }
 
+// Rewrapping a provider handle may return exactly the same database key.
+// Require distinct key material and verify the exported bodies before linking.
+pub fn rotate_key(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    use subtle::ConstantTimeEq;
+    let old = source_key.ok_or("source security profile required")?;
+    if bool::from(old.as_bytes().ct_eq(key.as_bytes())) {
+        return Err("key rotation requires a different database key".into());
+    }
+    let path = source.canonicalize()?;
+    #[cfg(unix)]
+    let _lock = crate::lock_directory(path.parent().ok_or("missing source directory")?)?;
+    export(&path, Some(&old), dest, &key, Export::Rotate)
+}
+
 pub fn repack_copy(
     source: &std::path::Path,
     source_key: Option<DbKey>,
@@ -787,6 +806,7 @@ pub fn repack_copy(
 }
 
 enum Export<'a> {
+    Rotate,
     Repack,
     Cold,
     Full,
@@ -817,7 +837,7 @@ fn export(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let online = !matches!(mode, Export::Cold | Export::Repack);
+    let online = matches!(mode, Export::Full | Export::Incremental(..));
     let repack = matches!(mode, Export::Repack);
     let incremental = matches!(mode, Export::Incremental(..));
     {
@@ -832,6 +852,7 @@ fn export(
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
         )?;
         unlock(&copy, Some(key))?;
+        copy.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA main.synchronous=FULL")?;
         if incremental {
             incremental::prepare(&copy)?;
         }
@@ -841,9 +862,7 @@ fn export(
             params![uri, previous],
         )?;
         if online {
-            copy.execute_batch(
-                "PRAGMA trusted_schema=OFF; PRAGMA main.synchronous=FULL; BEGIN DEFERRED",
-            )?;
+            copy.execute_batch("BEGIN DEFERRED")?;
             let mode: String =
                 copy.query_row("PRAGMA original.journal_mode", [], |row| row.get(0))?;
             if mode != "wal" {
@@ -873,10 +892,12 @@ fn export(
             })?;
         }
     }
-    if online {
+    if !online {
+        compare::verify(&path, source_key, &staging, Some(key), repack)?;
+    }
+    if online || matches!(mode, Export::Rotate) {
         snapshot::finish(&staging, dest, key, None)
     } else {
-        compare::verify(&path, source_key, &staging, Some(key), repack)?;
         if repack {
             crate::store::bodies::validate_all(&staging, Some(key), false)?;
         }
