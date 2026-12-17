@@ -447,3 +447,29 @@ python3 tools/promotion_authority.py verify --ledger "$VERIFIED_SOURCE" --mirror
 ```
 
 4. 재검증 뒤 승인 서버의 두 경로를 갱신하고 새 세대와 고정 해시를 사용한다. 복사는 쓰기 권한을 발급하거나 기존 세대를 재사용하지 않는다. 두 디렉터리와 외부 기준값을 함께 과거로 되돌리면 이 검사로 탐지할 수 없다. 이 절차에는 자동 선출이나 분산 합의가 없다.
+
+### 복구 시점 이후의 변경 확인
+
+원본이 살아 있고 다음 사본을 만들 수 있을 때 사용한다. 대기 측에서 마지막으로 복원 시험과 수신 점검을 마친 세대의 번호와 SHA256을 외부 기록에서 가져온다. 같은 스트림의 원본 측에서 [생성 절차](#복원-시점과-시험-경과-시간-점검)를 따라 두 번째 사본을 만든다. 두 생성 기록과 사본을 덮어쓰지 않는다. 다음 예는 1세대 이후에 생성한 사본을 전송하기 전에 실행한다. 호출할 때마다 [새 난수로 수신 영수증](#수신-영수증과-세대-차이)을 요청해 `CHALLENGE`와 `receipt.bin`을 준비한다. 수신 중인 세대가 있거나 기준 세대와 수신 기록이 다르면 비교를 중단한다. `NEXT_PIN`은 방금 발행한 생성 기록의 해시 필드 `snapshot_sha256`을 별도로 보관한 값이다.
+
+```sh
+umask 077
+rc=0
+CUTIE_SECURITY_FILE=/secure/dr.json \
+  python3 tools/recovery_drill.py --key-file /secure/transfer.key --stream site-a \
+  gap --binary ./cutie-storage --challenge "$CHALLENGE" --generation 1 --sha256 "$PIN" \
+  --capture-file capture.json --base /backup/g1/cutie.db \
+  --next-capture next.json --next-db /backup/g2/cutie.db --next-sha256 "$NEXT_PIN" < receipt.bin || rc=$?
+case "$rc" in
+  0) echo '두 사본의 저장 행이 같습니다.' ;;
+  3) echo '변경 내역을 확인하고 전송과 복원 시험을 진행하세요.' ;;
+  *) echo '비교 실패. 전환을 보류하세요.' >&2; exit "$rc" ;;
+esac
+```
+
+- MAC으로 인증한 생성 기록의 스트림, 이전 해시, 세대 순서와 시간 순서를 검사한다. 내용이 같은 증분 사본은 같은 번호를 유지한다. 독립적으로 만든 전체 사본은 암호문 해시가 달라도 행이 같을 수 있다.
+- 두 사본은 같은 복구 키로 열려야 한다. 도구는 각각 전체 검사를 수행하고 동일한 저장소 식별자와 스키마를 요구한다. 삭제나 재작성 없이 기본 키 순으로 읽는다. 공통 행의 본문은 복호화해 256 KiB씩 비교한다. 두 사본 전체를 여러 번 읽으므로 운영 I/O 예산에 맞춰 실행한다.
+- JSON의 `changes`에는 차이가 난 테이블만 표시한다. 기준에서 다음 사본으로 이동할 때 추가·삭제·수정된 행은 `added`, `removed`, `modified`다. `content_changed`는 기존 행의 본문이 달라진 경우다. `old_body_bytes`는 삭제 또는 교체된 이전 본문, `new_body_bytes`는 추가 또는 교체된 다음 본문의 전체 크기다. 메타데이터만 수정하면 두 값은 0이다.
+- `objects`는 현재 조회 결과, `history`는 버전, `delete_markers`는 삭제 마커, `upload_parts`는 미완료 파트다. 같은 내용이 현재 조회 결과와 버전에 함께 나타날 수 있어 합산하지 않는다. `history.protection_changed`는 기존 버전의 법적 보존, 보존 모드 또는 기한 변경 건수다. 추가·제거된 버전에 법적 보존이나 보존 기한이 기록돼 있으면 `added_with_protection`과 `removed_with_protection`에 집계한다. 이미 지난 기한도 포함한다. 태그, 파트 구성, 버킷 정책, 키 재료 등은 별도 행으로 표시한다.
+- 두 시점 사이에서 생성 후 삭제된 객체, 다음 사본 이후의 쓰기, 별도 감사 로그와 외부 카탈로그는 이 비교로 복원할 수 없다. 실제 전송량이나 미복제 API 요청 수를 나타내지 않는다. 변경이 없어도 수신·복원 확인, 원본 쓰기 차단과 승인 절차는 모두 필요하다.
+- `--prometheus`를 추가하면 고정된 지표만 출력한다. 변경 여부는 `cutie_snapshot_gap_changed`, 기존 버전 보호 변경은 `cutie_snapshot_gap_protection_changed`, 새 파트 본문 크기는 `cutie_snapshot_gap_new_body_bytes{table="upload_parts"}`에서 확인한다. 각 값은 최근 비교 한 번에 대한 게이지다. 이전 결과가 남아 있을 수 있으므로 `cutie_snapshot_gap_checked_timestamp_seconds`와 원본 사본의 `cutie_snapshot_gap_next_timestamp_seconds`도 확인한다. 파일 교체는 종료 0과 3에서만 수행한다.

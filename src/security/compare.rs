@@ -58,13 +58,28 @@ pub(super) fn ident(name: &str) -> Result<String, Error> {
     Ok(format!("\"{name}\""))
 }
 
-fn compare_table(
-    a: View<'_>,
-    b: View<'_>,
-    table: &str,
-    buffers: &mut [Vec<u8>; 2],
-    mode: Mode,
-) -> Result<(), Error> {
+mod gap;
+pub(crate) use gap::snapshot_gap;
+
+struct Projection {
+    columns: Vec<String>,
+    order: Vec<String>,
+    body: Option<usize>,
+}
+
+impl Projection {
+    fn sql(&self, view: View, table: &str) -> Result<String, Error> {
+        Ok(format!(
+            "SELECT rowid,{} FROM {}.{} ORDER BY {}",
+            self.columns.join(","),
+            view.name,
+            ident(table)?,
+            self.order.join(",")
+        ))
+    }
+}
+
+fn projection(a: View, table: &str) -> Result<Projection, Error> {
     let mut columns = Vec::new();
     let mut order = Vec::new();
     let mut body = None;
@@ -99,27 +114,30 @@ fn compare_table(
         }
     }
     if table == "sqlite_sequence" {
-        order.push((1, "name".to_owned()));
+        order.push((1, ident("name")?));
     }
     if order.is_empty() {
         return Err("missing primary key".into());
     }
     order.sort();
-    let order = order
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect::<Vec<_>>()
-        .join(",");
-    let table_name = ident(table)?;
-    let sql = |view: View| {
-        format!(
-            "SELECT rowid,{} FROM {}.{table_name} ORDER BY {order}",
-            columns.join(","),
-            view.name
-        )
-    };
-    let mut left = a.db.prepare(&sql(a))?;
-    let mut right = b.db.prepare(&sql(b))?;
+    Ok(Projection {
+        columns,
+        order: order.into_iter().map(|(_, name)| name).collect(),
+        body,
+    })
+}
+
+fn compare_table(
+    a: View<'_>,
+    b: View<'_>,
+    table: &str,
+    buffers: &mut [Vec<u8>; 2],
+    mode: Mode,
+) -> Result<(), Error> {
+    let plan = projection(a, table)?;
+    let mut left = a.db.prepare(&plan.sql(a, table)?)?;
+    let mut right = b.db.prepare(&plan.sql(b, table)?)?;
+    let Projection { columns, body, .. } = plan;
     let mut source = left.query([])?;
     let mut target = right.query([])?;
     loop {

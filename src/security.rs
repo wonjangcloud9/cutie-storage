@@ -5,6 +5,7 @@ mod roles;
 pub(crate) mod sts;
 pub use expiry::MetricsTokens;
 mod compare;
+pub(crate) use compare::snapshot_gap;
 mod incremental;
 pub(crate) mod recovery_space;
 mod repack;

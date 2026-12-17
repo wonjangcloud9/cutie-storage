@@ -44,6 +44,19 @@ class ProviderArchive:
         sha = manifest["snapshot_sha256"]
         assert manifest["generation"] == number and not manifest["idle"]
         pin = ["--generation", str(number), "--sha256", sha]
+        if number == 2:
+            nonce = secrets.token_hex(32)
+            wire = subprocess.check_output(
+                [*self.tool, "receipt", "--root", self.archive, "--challenge", nonce], env=settings, timeout=30)
+            gap = subprocess.run(
+                [*drill, "gap", "--challenge", nonce, "--generation", "1", "--sha256", self.first, "--base", base,
+                 "--capture-file", self.archive.parent / "capture-1.json", "--next-capture", point,
+                 "--next-sha256", sha, "--next-db", snapshot / "cutie.db", "--binary", binary],
+                input=wire, env=settings, capture_output=True, check=False, timeout=45)
+            assert gap.returncode == 3, gap.stderr
+            changes = json.loads(gap.stdout)["changes"]
+            assert changes and changes.keys() & {"objects", "history", "delete_markers", "upload_parts"}, changes
+            print("Verified source changes before transfer of generation", number)
         sender = [*self.tool, "send", snapshot / "cutie.db", *pin, *previous]
         packet = subprocess.check_output(sender, env=settings, timeout=15)
         receiver = [*self.tool, "receive", "--root", self.archive, "--binary", binary,

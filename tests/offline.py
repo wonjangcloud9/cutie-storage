@@ -134,6 +134,12 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
                        "/data/g1/cutie.db", manifest["snapshot_sha256"])
     if json.loads(unchanged.splitlines()[-1]) != manifest:
         raise RuntimeError("Idle incremental export rewrote unchanged ciphertext")
+    digest = manifest["snapshot_sha256"]
+    gap = json.loads(docker("run", "--rm", *flags, "-v", f"{primary}:/data:ro",
+                            "-e", "CUTIE_SECURITY_FILE=/data/dr-key.json", "-e", "CUTIE_DATA=/data/g2",
+                            image, "--snapshot-gap", "/data/g1/cutie.db", digest, digest))
+    assert gap == dict(base_sha256=digest, snapshot_sha256=digest, changes={})
+    print("Offline snapshot comparison on a read-only volume passed")
     docker("kill", cid)
     install(standby, "transfer", payload)
     # No source volume, service credentials, TLS private key or original DB key.

@@ -160,6 +160,22 @@ async fn run(
         if let Some(action) = security::sealed_version::Action::parse(arg) {
             return action.run(&path, args.collect()).await;
         }
+        if arg == "--snapshot-gap" {
+            if args.len() != 3 {
+                return Err("expected --snapshot-gap BASE_DB BASE_SHA256 NEW_SHA256".into());
+            }
+            let base = std::path::PathBuf::from(args.next().unwrap());
+            let old = args.next().unwrap();
+            let new = args.next().unwrap();
+            let key = recovery_key().await?.ok_or("security profile required")?;
+            return security::snapshot_gap(
+                &base,
+                old.to_str().ok_or("invalid SHA256")?,
+                &path,
+                new.to_str().ok_or("invalid SHA256")?,
+                &key,
+            );
+        }
         if arg == "--snapshot" || arg == "--restore-snapshot" {
             if args.len() != 2 && !(arg == "--snapshot" && args.len() == 4) {
                 return Err("expected --snapshot SOURCE_DB SOURCE_PROFILE [BASE_DB SHA256] or --restore-snapshot SNAPSHOT_DB SHA256".into());

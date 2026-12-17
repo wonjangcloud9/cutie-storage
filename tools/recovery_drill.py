@@ -207,6 +207,81 @@ def check(args, key, stream):
         raise SystemExit(3)
 
 
+def gap(args, key, stream):
+    """Compare the trusted recovery point with its next local capture, before sending it."""
+    require(os.environ.get("CUTIE_SECURITY_FILE"), "recovery profile required")
+    receipt = standby.read_receipt(args, key, stream)
+    require(receipt["status"] == "current", "base is not the confirmed receiver tip")
+    point, _ = pinned(args, key, stream)
+    current, _ = read(args.next_capture, key, stream, "capture-v1")
+    standby.digest(args.next_sha256)
+    idle = args.next_sha256 == args.sha256
+    require(
+        current["previous"] == args.sha256
+        and current["snapshot_sha256"] == args.next_sha256
+        and current["generation"] == args.generation + int(not idle)
+        and current["idle"] is idle,
+        "not the next capture",
+    )
+    require(
+        point["finished_ns"] <= current["started_ns"] <= current["finished_ns"] <= time.time_ns(),
+        "overlapping or reversed capture times",
+    )
+    for db, record in ((args.base, point), (args.next_db, current)):
+        require(db.name == "cutie.db", "expected cutie.db")
+        verify_file(db, record["bytes"], record["snapshot_sha256"])
+    env = dict(os.environ, CUTIE_DATA=str(args.next_db.parent))
+    for name in ("CUTIE_ACCESS_KEY", "CUTIE_SECRET_KEY"):
+        env.pop(name, None)
+    raw = subprocess.check_output(
+        [args.binary.resolve(strict=True), "--snapshot-gap", args.base, args.sha256, args.next_sha256],
+        stdin=subprocess.DEVNULL,
+        env=env,
+        timeout=args.timeout,
+    )
+    result = json.loads(raw)
+    require(
+        result["base_sha256"] == args.sha256
+        and result["snapshot_sha256"] == args.next_sha256
+        and isinstance(result["changes"], dict),
+        "unexpected comparison result",
+    )
+    result.update(
+        base_generation=point["generation"],
+        generation=current["generation"],
+        base_started_ns=point["started_ns"],
+        started_ns=current["started_ns"],
+    )
+    changes = result["changes"]
+    if args.prometheus:
+        # A fixed set of series per collector. Never interpolate DB identifiers into labels.
+        lines = [
+            f"cutie_snapshot_gap_checked_timestamp_seconds {time.time_ns() // SECOND}",
+            f"cutie_snapshot_gap_base_timestamp_seconds {point['started_ns'] // SECOND}",
+            f"cutie_snapshot_gap_next_timestamp_seconds {current['started_ns'] // SECOND}",
+            f"cutie_snapshot_gap_changed {int(bool(changes))}",
+        ]
+        for table in ("objects", "history", "delete_markers", "uploads", "upload_parts"):
+            for field in (
+                "added",
+                "removed",
+                "modified",
+                "content_changed",
+                "new_body_bytes",
+                "old_body_bytes",
+            ):
+                value = int(changes[table][field]) if table in changes else 0
+                lines.append(f'cutie_snapshot_gap_{field}{{table="{table}"}} {value}')
+        for field in ("protection_changed", "added_with_protection", "removed_with_protection"):
+            value = int(changes["history"][field]) if "history" in changes else 0
+            lines.append(f"cutie_snapshot_gap_{field} {value}")
+        print("\n".join(lines))
+    else:
+        print(json.dumps(result, sort_keys=True))
+    if changes:
+        sys.exit(3)
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -228,13 +303,21 @@ def main():
     compare.add_argument("--prometheus", action="store_true")
     for name in ("point-age", "drill-age", "restore"):
         compare.add_argument("--max-" + name, type=int, required=True, help="maximum seconds")
-    for cmd in (create, restore, compare):
+    delta = commands.add_parser("gap", help="compare two consecutive authenticated captures")
+    delta.add_argument("--challenge", required=True, help="fresh receiver challenge for the base on stdin")
+    delta.add_argument("--prometheus", action="store_true")
+    delta.add_argument("--base", type=Path, required=True)
+    delta.add_argument("--next-capture", type=Path, required=True)
+    delta.add_argument("--next-db", type=Path, required=True)
+    delta.add_argument("--next-sha256", required=True)
+    for cmd in (create, restore, compare, delta):
         cmd.add_argument("--generation", type=int, required=True)
     for cmd in (create, restore):
         cmd.add_argument("--dest", type=Path, required=True)
+    for cmd in (create, restore, delta):
         cmd.add_argument("--binary", type=Path, required=True)
         cmd.add_argument("--timeout", type=int, default=3600)
-    for cmd in (restore, compare):
+    for cmd in (restore, compare, delta):
         cmd.add_argument("--capture-file", type=Path, required=True)
         cmd.add_argument("--sha256", required=True)
     compare.add_argument("--drill-file", type=Path, required=True)
@@ -246,7 +329,7 @@ def main():
         standby.digest(args.sha256)
     key = standby.transfer_key(args.key_file)
     stream = hashlib.sha256(args.stream.encode()).digest()
-    {"capture": capture, "drill": drill, "check": check}[args.mode](args, key, stream)
+    {"capture": capture, "drill": drill, "check": check, "gap": gap}[args.mode](args, key, stream)
 
 
 if __name__ == "__main__":
