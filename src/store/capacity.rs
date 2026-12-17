@@ -27,6 +27,29 @@ impl Drop for Ticket {
     }
 }
 
+struct EvidenceUsage {
+    versions: u64,
+    markers: u64,
+    bytes: u64,
+}
+
+impl EvidenceUsage {
+    // Account for immutable versions even when they are no longer visible in
+    // objects. Read the same history snapshot as the write transaction.
+    fn read(db: &Connection, bucket: &str) -> S3Result<Self> {
+        db.query_row(
+            "SELECT count(*), count(*)-count(etag), coalesce(sum(length(data)),0) FROM history WHERE bucket=?",
+            [bucket],
+            |r| Ok(Self { versions: r.get::<_, i64>(0)? as u64, markers: r.get::<_, i64>(1)? as u64, bytes: r.get::<_, i64>(2)? as u64 }),
+        ).map_err(internal)
+    }
+
+    fn fits(&self, limits: crate::security::EvidenceLimits, incoming: u64) -> bool {
+        self.versions < limits.max_versions.get()
+            && incoming <= limits.max_bytes.get().saturating_sub(self.bytes)
+    }
+}
+
 /// Opt-in admission budget, not a filesystem quota. Never rely on pages
 /// becoming reusable from an overwrite, an abort or a completed upload.
 #[derive(Clone, Default)]
@@ -35,6 +58,7 @@ pub(crate) struct Reserve {
     extra_slots: usize,
     active: Arc<Mutex<Active>>,
     rejected: Arc<std::sync::atomic::AtomicU64>,
+    evidence_rejections: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Reserve {
@@ -76,6 +100,26 @@ impl Reserve {
 
     pub(crate) fn rejected(&self) -> u64 {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn admit_evidence(
+        &self,
+        db: &Connection,
+        bucket: &str,
+        limits: crate::security::EvidenceLimits,
+        bytes: u64,
+    ) -> S3Result<()> {
+        if !EvidenceUsage::read(db, bucket)?.fits(limits, bytes) {
+            self.evidence_rejections
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(s3_error!(InvalidRequest, "Evidence bucket limit exceeded"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn evidence_rejections(&self) -> u64 {
+        self.evidence_rejections
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn large_write_metrics(&self) -> String {
@@ -353,6 +397,7 @@ pub fn check_write(
     key: Option<&crate::security::DbKey>,
     name: &str,
     bytes: u64,
+    evidence: Option<crate::security::EvidencePublisher>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let reserve = Reserve::configured()?;
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -375,16 +420,34 @@ pub fn check_write(
         .saturating_mul(slots as u64)
         .saturating_add(reserve.bytes);
     let enough = required <= space.available_bytes;
-    println!(
-        "{}",
-        serde_json::json!({
-            "bucket":name, "versioned":history, "object_bytes":bytes, "scratch_bytes":scratch,
-            "planned_writes":slots,"parallel_required_bytes":parallel,"parallel_sufficient":parallel<=space.available_bytes,
-            "reserve_bytes":reserve.bytes, "space":space,
-            "estimated_required_bytes":required, "sufficient":enough,
-            "shortfall_bytes":required.saturating_sub(space.available_bytes)
-        })
-    );
+    let mut report = serde_json::json!({
+        "bucket":name, "versioned":history, "object_bytes":bytes, "scratch_bytes":scratch,
+        "planned_writes":slots,"parallel_required_bytes":parallel,"parallel_sufficient":parallel<=space.available_bytes,
+        "reserve_bytes":reserve.bytes, "space":space,
+        "estimated_required_bytes":required, "sufficient":enough,
+        "shortfall_bytes":required.saturating_sub(space.available_bytes)
+    });
+    if let Some(publisher) = evidence {
+        versions::require_lock(&db, name)?;
+        let usage = EvidenceUsage::read(&db, name)?;
+        let fits = publisher.0.is_none_or(|limits| usage.fits(limits, bytes));
+        report["evidence"] = serde_json::json!({
+            "versions":usage.versions,"delete_markers":usage.markers,"body_bytes":usage.bytes,
+            "max_versions":publisher.0.map(|l|l.max_versions.get()),
+            "max_bytes":publisher.0.map(|l|l.max_bytes.get()),
+            "remaining_versions":publisher.0.map(|l|l.max_versions.get().saturating_sub(usage.versions)),
+            "remaining_bytes":publisher.0.map(|l|l.max_bytes.get().saturating_sub(usage.bytes)),
+            "within_limits":fits
+        });
+        report["sufficient"] = serde_json::json!(fits && enough);
+        report["parallel_sufficient"] =
+            serde_json::json!(fits && parallel <= space.available_bytes);
+        if !fits {
+            println!("{report}");
+            return Err("evidence bucket limit exceeded".into());
+        }
+    }
+    println!("{report}");
     if !enough {
         return Err("insufficient free space for object publication".into());
     }

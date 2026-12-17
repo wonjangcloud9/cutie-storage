@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -24,9 +25,10 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 	var suite struct {
 		Admin, Access, Manager, Token string
 		Cases                         []struct {
-			Name   string
-			Params map[string]any
-			Status int
+			Name      string
+			Params    map[string]any
+			Status    int
+			Publisher bool
 		}
 	}
 	if err := json.Unmarshal([]byte(input), &suite); err != nil {
@@ -45,7 +47,7 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 	owner, scoped := makeClient("test", suite.Admin, ""), makeClient(suite.Access, suite.Manager, suite.Token)
 	for _, test := range suite.Cases {
 		sdk := owner
-		if test.Status == 403 {
+		if test.Publisher || test.Status == 403 {
 			sdk = scoped
 		}
 		method := reflect.ValueOf(sdk).MethodByName(test.Name)
@@ -77,6 +79,12 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 		}
 		result := method.Call([]reflect.Value{reflect.ValueOf(ctx), request})
 		err, _ := result[1].Interface().(error)
+		if err == nil && test.Publisher && test.Status == 200 {
+			saved := result[0].Interface().(*s3.PutObjectOutput)
+			raw := middleware.GetRawResponse(saved.ResultMetadata).(*smithyhttp.Response)
+			fmt.Println(test.Name, raw.StatusCode, aws.ToString(saved.VersionId))
+			continue
+		}
 		var response *smithyhttp.ResponseError
 		var api smithy.APIError
 		require(errors.As(err, &response) && errors.As(err, &api), test.Name+" missing service error")

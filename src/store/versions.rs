@@ -163,7 +163,7 @@ pub(super) fn enabled(db: &Connection, b: &str) -> S3Result<bool> {
     )
     .map_err(internal)
 }
-fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
+pub(super) fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
     bucket(db, b)?;
     if !db
         .query_row(

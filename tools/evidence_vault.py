@@ -210,6 +210,7 @@ def run(args):
             if args.discover_version:
                 require(existing(client, ref) == version, "history changed during discovery")
         report["version_id"] = version
+    report["bytes"] = len(body)
     with tempfile.TemporaryDirectory() as scratch:
         review = verify(args, body, Path(scratch))
     if args.action == "restore":

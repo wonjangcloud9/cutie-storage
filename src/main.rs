@@ -212,8 +212,8 @@ async fn run(
                 &key,
             );
         }
-        if arg == "--check-write" {
-            let usage = "expected --check-write BUCKET BYTES";
+        if arg == "--check-write" || arg == "--check-evidence" {
+            let usage = "expected --check-write or --check-evidence BUCKET BYTES";
             let name = args
                 .next()
                 .and_then(|n| n.into_string().ok())
@@ -223,8 +223,26 @@ async fn run(
                 .and_then(|v| v.to_str()?.parse().ok())
                 .filter(|_| args.len() == 0)
                 .ok_or(usage)?;
+            if arg == "--check-evidence" {
+                if !(1..=8 * 1024 * 1024).contains(&bytes) {
+                    return Err("expected evidence size from 1 to 8388608 bytes".into());
+                }
+                let profile = security::Profile::load(
+                    env::var_os("CUTIE_SECURITY_FILE")
+                        .ok_or("security profile required")?
+                        .into(),
+                )?;
+                let key = profile.key().await?;
+                return store::capacity::check_write(
+                    &path,
+                    Some(&key),
+                    &name,
+                    bytes,
+                    Some(security::EvidencePublisher(profile.evidence_limits)),
+                );
+            }
             let db_key = recovery_key().await?;
-            return store::capacity::check_write(&path, db_key.as_ref(), &name, bytes);
+            return store::capacity::check_write(&path, db_key.as_ref(), &name, bytes, None);
         }
         if arg == "--check-all" {
             if args.len() != 0 {

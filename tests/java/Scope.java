@@ -58,8 +58,13 @@ class Scope {
         var body = params.field("Body").or(() -> params.field("AnnotationPayload"));
         try {
             if (body.isPresent()) {
-                S3Client.class.getMethod(method, model, RequestBody.class)
+                var saved = S3Client.class.getMethod(method, model, RequestBody.class)
                         .invoke(client, request, RequestBody.fromString(body.get().asString()));
+                if (test.field("publisher").isPresent() &&
+                        saved instanceof software.amazon.awssdk.services.s3.model.PutObjectResponse put) {
+                    System.out.println(name + " " + put.sdkHttpResponse().statusCode() + " " + put.versionId());
+                    return;
+                }
             } else {
                 S3Client.class.getMethod(method, model).invoke(client, request);
             }
@@ -83,7 +88,9 @@ class Scope {
                 input.field("manager").orElseThrow().asString(), input.field("token").orElseThrow().asString());
              var admin = client(args[0], "test", input.field("admin").orElseThrow().asString(), "")) {
             for (var test : input.field("cases").orElseThrow().asArray()) {
-                probe("403".equals(test.field("status").orElseThrow().asNumber()) ? manager : admin, test);
+                boolean scoped = test.field("publisher").map(JsonNode::asBoolean).orElse(false) ||
+                        "403".equals(test.field("status").orElseThrow().asNumber());
+                probe(scoped ? manager : admin, test);
             }
         }
     }

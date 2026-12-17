@@ -69,6 +69,8 @@ pub struct Profile {
     #[serde(default)]
     assume_roles: Vec<roles::Grant>,
     protected_buckets: HashSet<String>,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    pub(crate) evidence_limits: Option<EvidenceLimits>,
 }
 
 // Never accept this reduced profile on a network listener. Preserve
@@ -137,8 +139,15 @@ pub struct EventConsumer;
 #[derive(Clone)]
 struct EvidenceReader;
 
-#[derive(Clone)]
-pub(crate) struct EvidencePublisher;
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EvidenceLimits {
+    pub max_versions: std::num::NonZeroU64,
+    pub max_bytes: std::num::NonZeroU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EvidencePublisher(pub Option<EvidenceLimits>);
 
 fn evidence_key(key: &str) -> bool {
     let hash = key
@@ -167,6 +176,7 @@ pub struct Policy {
     sessions: sts::Sessions,
     roles: Arc<roles::Bindings>,
     protected: HashSet<String>,
+    evidence_limits: Option<EvidenceLimits>,
 }
 
 impl Policy {
@@ -347,6 +357,7 @@ impl Profile {
             bucket_owner_id: self.bucket_owner_id,
             users,
             protected: self.protected_buckets,
+            evidence_limits: self.evidence_limits,
         })
     }
 }
@@ -607,7 +618,8 @@ impl S3Access for Policy {
                 _ => return Err(s3_error!(AccessDenied)),
             }
             fields.attach(cx.extensions_mut());
-            cx.extensions_mut().insert(EvidencePublisher);
+            cx.extensions_mut()
+                .insert(EvidencePublisher(self.evidence_limits));
             cx.extensions_mut()
                 .insert(Principal::User(user.name.clone()));
             return Ok(());

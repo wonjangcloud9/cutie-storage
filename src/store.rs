@@ -1126,7 +1126,7 @@ impl S3 for Store {
         let evidence = r
             .extensions
             .get::<crate::security::EvidencePublisher>()
-            .is_some();
+            .copied();
         crate::security::fields::Fields::put(&mut r)?;
         representation::unique(&r.headers)?;
         let encoding = representation::encoding(
@@ -1173,10 +1173,13 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
-            if evidence {
-                versions::require_new_evidence(&tx, &i.bucket, &i.key)?;
-            }
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
+            if let Some(publisher) = evidence {
+                versions::require_new_evidence(&tx, &i.bucket, &i.key)?;
+                if let Some(limits) = publisher.0 {
+                    reserve.admit_evidence(&tx, &i.bucket, limits, data.len() as u64)?;
+                }
+            }
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = representation::Extra {

@@ -10,12 +10,16 @@ const client = (accessKeyId, secretAccessKey, sessionToken) => new S3({
 const scoped = client(access, manager, token || undefined);
 const owner = client("test", admin);
 try {
-  for (const { name, params, status } of cases) {
+  for (const { name, params, status, publisher } of cases) {
     const method = name[0].toLowerCase() + name.slice(1);
     if (params.Retention) params.Retention.RetainUntilDate = new Date(params.Retention.RetainUntilDate);
-    const sdk = status === 403 ? scoped : owner;
+    const sdk = publisher || status === 403 ? scoped : owner;
     try {
-      await sdk[method](params);
+      const response = await sdk[method](params);
+      if (publisher && status === 200) {
+        console.log(name, response.$metadata.httpStatusCode, response.VersionId);
+        continue;
+      }
     } catch (error) {
       if (!error.$metadata?.httpStatusCode) throw error;
       console.log(name, error.$metadata.httpStatusCode, error.name);

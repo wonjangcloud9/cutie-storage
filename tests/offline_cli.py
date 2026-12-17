@@ -370,6 +370,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                                  role="reader", buckets=["archive"], session_tokens=True),
                             dict(name="delegate", access_key="delegate", secret_file="/data/delegate",
                                  role="issuer", buckets=[])]
+        profile["evidence_limits"] = dict(max_versions=1, max_bytes=9)
         profile["users"].append(dict(name="publisher", access_key="publisher", secret_file="/data/publisher",
                                      role="evidence_publisher", buckets=["evidence"], session_tokens=True))
         profile["users"].append(dict(name="auditor", access_key="auditor", secret_file="/data/auditor",
@@ -593,6 +594,9 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             data = (source / "small").read_bytes()
             path = "cutie-evidence/v1/" + hashlib.sha256(data).hexdigest() + ".json"
             record = ["--bucket", "evidence", "--key", path]
+            preflight_command = ["exec", cid, "cutie-storage", "--check-evidence", "evidence", str(len(data))]
+            before = json.loads(docker(*preflight_command))
+            assert before["sufficient"] and before["evidence"]["remaining_bytes"] == len(data)
             parent = dict(AWS_ACCESS_KEY_ID="publisher", AWS_SECRET_ACCESS_KEY=publisher_secret)
             session = json.loads(aws("sts", "get-session-token", "--duration-seconds", "900",
                                      credentials=parent))["Credentials"]
@@ -609,6 +613,16 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                        "--checksum-sha256", base64.b64encode(hashlib.sha256(data).digest()).decode()]
             require_denial(publisher, command)
             saved = json.loads(publisher(*command, "--if-none-match", "*"))
+            after = json.loads(docker(*preflight_command, check=False))
+            assert not after["sufficient"] and not after["evidence"]["within_limits"]
+            assert after["evidence"]["remaining_bytes"] == after["evidence"]["remaining_versions"] == 0
+            print("Live Linux vault preflight matched actual publication bytes and version count")
+            extra_body = b"abcdefghi"
+            (shared / "extra-record").write_bytes(extra_body)
+            extra_path = "cutie-evidence/v1/" + hashlib.sha256(extra_body).hexdigest() + ".json"
+            changes = {path: extra_path, "/client/input/small": "/client/extra-record",
+                       command[-1]: base64.b64encode(hashlib.sha256(extra_body).digest()).decode()}
+            require_denial(publisher, [*(changes.get(arg, arg) for arg in command), "--if-none-match", "*"])
             require_denial(publisher, ["s3api", "list-object-versions", "--bucket", "evidence"])
             scoped = json.loads(publisher("s3api", "list-object-versions", "--bucket", "evidence", "--prefix", path))
             assert [v["VersionId"] for v in scoped["Versions"]] == [saved["VersionId"]]
@@ -737,9 +751,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         assert all(e["request"]["access_key_sha256"] == issue["result"]["issued_access_key_sha256"]
                    for e in publications)
         writes = [(e["request"]["operation"], e["status"]) for e in publications]
-        assert writes == [("PutObject", 403), ("PutObject", 200), ("ListObjectVersions", 403),
+        assert writes == [("PutObject", 403), ("PutObject", 200), ("PutObject", 400),
+                          ("ListObjectVersions", 403),
                           ("ListObjectVersions", 200), ("DeleteObject", 403)], writes
-        print("Offline evidence publisher verified conditional PUT, scoped version list, delete denial and session audit")
+        print("Offline evidence publisher verified conditional PUT, scoped version list, delete denial and session audit with quota refusal")
         evidence = [(e["request"]["operation"], e["status"]) for e in events if e["request"]["actor"] == "auditor"]
         assert evidence == [("GetObject", 403), ("DeleteObject", 403), ("GetObject", 200),
                             ("GetObjectLegalHold", 200)], evidence

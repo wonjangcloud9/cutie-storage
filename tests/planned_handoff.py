@@ -305,6 +305,141 @@ def check_publisher(client, profile, credentials, bucket):
     )
 
 
+def check_evidence_limits(root, security, config, publisher):
+    import base64
+    import ssl
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+    from urllib.request import Request, urlopen
+
+    import boto3
+    from botocore.exceptions import ClientError
+    from sealed_version import call
+    from sealed_version import profile as new_key
+
+    from recovery import release, secret
+
+    database = root / "limited-vault"
+    profile = security / "profile.json"
+    original = profile.read_bytes()
+    bucket = "records"
+
+    def configure(versions, size):
+        profile.write_text(
+            json.dumps(dict(config, evidence_limits=dict(max_versions=versions, max_bytes=size)))
+        )
+
+    def probe(size, ok):
+        result = subprocess.run(
+            [release, "--check-evidence", bucket, str(size)],
+            check=False,
+            env=dict(os.environ, CUTIE_DATA=str(database), CUTIE_SECURITY_FILE=str(profile)),
+            capture_output=True,
+            timeout=10,
+        )
+        assert (result.returncode == 0) == ok, result.stderr
+        report = json.loads(result.stdout)
+        assert report["sufficient"] == report["parallel_sufficient"] == ok
+        assert report["evidence"]["within_limits"] == ok
+        return report["evidence"]
+
+    def signer(client):
+        return closing(
+            boto3.client(
+                "s3",
+                endpoint_url=client.meta.endpoint_url,
+                verify=str(security / "cert"),
+                region_name="us-east-1",
+                aws_access_key_id=publisher["AWS_ACCESS_KEY_ID"],
+                aws_secret_access_key=publisher["AWS_SECRET_ACCESS_KEY"],
+            )
+        )
+
+    def put(body):
+        sha = hashlib.sha256(body)
+        try:
+            return user.put_object(
+                Bucket=bucket,
+                Key=f"cutie-evidence/v1/{sha.hexdigest()}.json",
+                Body=body,
+                ChecksumSHA256=base64.b64encode(sha.digest()).decode(),
+                ObjectLockLegalHoldStatus="ON",
+                ServerSideEncryption="AES256",
+                IfNoneMatch="*",
+            )["VersionId"]
+        except ClientError as error:
+            return error.response["Error"]["Code"]
+
+    first, second, third = (secrets.token_bytes(96) for _ in range(3))
+    try:
+        configure(3, 192)
+        with (
+            server(database, security=security, error_log=subprocess.DEVNULL) as (client, _),
+            signer(client) as user,
+        ):
+            client.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+            ref = dict(Bucket=bucket, Key=f"cutie-evidence/v1/{hashlib.sha256(first).hexdigest()}.json")
+            original_id = put(first)
+            assert client.delete_object(**ref)["DeleteMarker"]
+            usage = probe(96, True)
+            assert usage["delete_markers"] == usage["remaining_versions"] == 1
+            assert usage["remaining_bytes"] == usage["body_bytes"] == 96
+            probe(97, False)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(put, (second, third)))
+            assert results.count("InvalidRequest") == 1, results
+            assert probe(1, False)["versions"] == 3
+            assert put(first) == "PreconditionFailed"
+            token = base64.b64encode(f"test:{secret}".encode()).decode()
+            req = Request(
+                client.meta.endpoint_url + "/_cutie/metrics", headers={"Authorization": "Basic " + token}
+            )
+            with urlopen(
+                req, context=ssl.create_default_context(cafile=str(security / "cert")), timeout=5
+            ) as response:
+                assert b"cutie_evidence_limit_rejections_total 1\n" in response.read()
+
+        # Recompute limits from a restored, independently keyed copy.
+        backup_key = new_key(root / "quota-key")
+        snapshot = root / "quota-snapshot"
+        pin = call(snapshot, backup_key, "--snapshot", database / "cutie.db", profile)["snapshot_sha256"]
+        database = root / "quota-restored"
+        call(database, backup_key, "--restore-snapshot", snapshot / "cutie.db", pin)
+        call(database, profile, "--check-evidence", bucket, "1", fail=True)
+        config = dict(config, **json.loads(backup_key.read_bytes()))
+        print("Rekeyed evidence snapshot restored and previous database key refused")
+
+        for limits in ((3, 500), (5, 191), (4, 193)):
+            configure(*limits)
+            with (
+                server(database, security=security, error_log=subprocess.DEVNULL) as (client, _),
+                signer(client) as user,
+            ):
+                pinned = dict(ref, VersionId=original_id)
+                assert user.get_object(**pinned)["Body"].read() == first
+                assert user.get_object_legal_hold(**pinned)["LegalHold"]["Status"] == "ON"
+                allowed = limits == (4, 193)
+                assert probe(1, allowed)["body_bytes"] == 192
+                result = put(b"x")
+                if allowed:
+                    assert probe(1, False)["body_bytes"] == 193
+                else:
+                    assert result == "InvalidRequest"
+        for invalid in (None, {}, {"max_versions": 0, "max_bytes": 2}, {"max_versions": 1, "max_bytes": 0}):
+            profile.write_text(json.dumps(dict(config, evidence_limits=invalid)))
+            result = subprocess.run(
+                [release, "--check-evidence", bucket, "1"],
+                check=False,
+                env=dict(os.environ, CUTIE_DATA=str(database), CUTIE_SECURITY_FILE=str(profile)),
+                capture_output=True,
+                timeout=10,
+            )
+            assert result.returncode and not result.stdout
+    finally:
+        profile.write_bytes(original)
+    print("Evidence quotas preserved held history across marker, concurrent admission, resize and restart")
+
+
 def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
     from pathlib import Path
 
@@ -420,7 +555,9 @@ evidence_vault.main()
             return
         return json.loads(result.stdout)
 
+    check_evidence_limits(root, security, config, publisher)
     plan = invoke("plan", source)
+    assert 0 < plan["bytes"] <= 8388608
     assert not plan["review_required"]
     bucket = "records"
     target = {"Bucket": bucket, "Key": plan["key"]}
