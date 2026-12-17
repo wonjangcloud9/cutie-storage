@@ -639,6 +639,10 @@ def replay(args, fd, source, target, route):
     if route is not None:
         scope["replication_role_sha256"] = sha(args.replication_role.encode())
     state = load(fd, scope, args.verify_only or args.check_backlog)
+    if args.check_backlog and args.resume_from is not None:
+        with exclusive(args.points_dir) as points:
+            validate_points(fd, points)
+            compare_anchor(state, point_state(points, args.resume_from))
     require(not state.get("aborting"), "finish approved abort before replay")
     started = datetime.now(UTC)
     modified = {} if args.check_backlog else None
@@ -741,7 +745,10 @@ def replay(args, fd, source, target, route):
             source_history(args, source) == src and receiver_history(args, target) == dst,
             "inventory changed during backlog check",
         )
-        return backlog(state, plans, modified, started)
+        result = backlog(state, plans, modified, started)
+        if args.resume_from is not None:
+            result["anchor_sha256"] = args.resume_from
+        return result
     if args.plan or args.plan_sha256:
         # Bind the approved changes to both sites, the journal and the limit.
         plan_hash = sha(
@@ -943,7 +950,11 @@ def publish_point(points, state):
 
 def check_anchor(fd, points, pin):
     anchor = point_state(points, pin)
-    current = load(fd, anchor["scope"], True)
+    compare_anchor(load(fd, anchor["scope"], True), anchor)
+
+
+def compare_anchor(current, anchor):
+    require(current["scope"] == anchor["scope"], "checkpoint scope changed")
     n = len(anchor["rows"])
     require(current["rows"][:n] == anchor["rows"], "journal predates recovery point")
 
@@ -1021,11 +1032,15 @@ def credentials(directory, fd, points):
         os.close(root)
 
 
-def follow(args, fd, points, replica):
+def validate_points(fd, points):
     require(
         not os.fstat(points).st_mode & 0o077 and not os.path.samestat(os.fstat(fd), os.fstat(points)),
         "expected separate private recovery directory",
     )
+
+
+def follow(args, fd, points, replica):
+    validate_points(fd, points)
     anchor = args.resume_from
     iteration = 0
     while True:
@@ -1165,10 +1180,12 @@ def main():
         else:
             require(
                 args.passes is None
-                and args.points_dir is None
-                and args.resume_from is None
+                and (
+                    (args.points_dir is None and args.resume_from is None)
+                    or (args.check_backlog and args.points_dir and args.resume_from)
+                )
                 and args.session_dir is None,
-                "expected follow mode",
+                "expected follow mode or anchored backlog check",
             )
         cancelling = args.abort_plan or args.abort_sha256 is not None
         if args.replication_role is not None:

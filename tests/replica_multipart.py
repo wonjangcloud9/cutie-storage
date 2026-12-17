@@ -543,7 +543,7 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
                 signed = invoke(*flags, "--check-backlog", *request, "--report-key", key, code=3)
                 assert signed["payload"]["report"]["pending_bytes"] == mib * MIB
 
-                def verify_alarm():
+                def verify_alarm(*extra):
                     return subprocess.run(
                         [
                             sys.executable,
@@ -557,6 +557,7 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
                             der[-32:].hex(),
                             "--max-age-seconds",
                             "600",
+                            *extra,
                         ],
                         check=False,
                         input=json.dumps(signed).encode(),
@@ -575,6 +576,29 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
                 alert = json.loads(result.stdout)
                 assert alert["signatures_verified"] and not alert["within_limits"] and alert["remaining"] == 1
                 print("Signed read-only backlog alarm verified without any staging access")
+                directory = root / "textfiles"
+                directory.mkdir(mode=0o750)
+                for bound, expected_code in ((mib * MIB - 1, 3), (mib * MIB, 0)):
+                    request[-1] = secrets.token_hex(32)
+                    signed = invoke(*flags, "--check-backlog", *request, "--report-key", key, code=3)
+                    result = verify_alarm(
+                        "--max-lag-seconds",
+                        "600",
+                        "--max-pending-bytes",
+                        str(bound),
+                        "--prometheus",
+                        "cold",
+                        "--textfile-dir",
+                        directory,
+                    )
+                    assert result.returncode == expected_code and not result.stdout, result.stderr
+                    gauges = (directory / "cutie_replication_cold.prom").read_text()
+                    assert 'pending_bytes{route="cold"} ' + str(mib * MIB) in gauges
+                    assert 'within_limits{route="cold"} ' + str(int(expected_code == 0)) in gauges
+                    assert all(secret not in gauges for secret in ("private.bin", "docs/", reader, writer))
+                print(
+                    "Signed multipart backlog published a 33 MiB textfile alarm and exact threshold recovery"
+                )
             assert path.read_bytes() == before_check
             print("Read-only STS backlog account saw pending bytes without access to staged parts")
         assert target.get_object(**obj)["Body"].read() == b"prior"

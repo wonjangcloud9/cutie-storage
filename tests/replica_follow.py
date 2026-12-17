@@ -61,6 +61,21 @@ def exercise(root, previous, outage, rule):
     left, right = root / "left", root / "right"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
+    monitor = right / "monitor"
+    monitor.write_text(secrets.token_hex(32))
+    monitor.chmod(0o600)
+    profile_path = right / "profile.json"
+    config = json.loads(profile_path.read_bytes())
+    config["users"].append(
+        dict(
+            config["users"][0],
+            name="monitor",
+            role="replica_reader",
+            access_key="monitor",
+            secret_file=str(monitor),
+        )
+    )
+    profile_path.write_text(json.dumps(config))
     journal, points = root / "journal", root / "points"
     for folder in (journal, points):
         folder.mkdir(mode=0o700)
@@ -162,8 +177,12 @@ def exercise(root, previous, outage, rule):
                 assert not result.stdout and result.stderr
             else:
                 body = json.loads(result.stdout)
-                assert body["signatures_verified"] == ("--follow-public" in extra)
+                assert body["signatures_verified"] == (
+                    "--follow-public" in extra or "--backlog-public" in extra
+                )
                 assert body["within_limits"] is (expected == 0)
+                assert body["anchor_compared"] == ("--require-anchor" in extra)
+                assert body["observer_compared"] == ("--observer-report" in extra)
                 assert body["restore_compared"] == ("--replica-report" in extra)
 
         obj = dict(Bucket="archive", Key="docs/secret-file")
@@ -234,6 +253,42 @@ def exercise(root, previous, outage, rule):
         sites.write_text(json.dumps(dict(pinned, prefix="other/")))
         check(signed, *validation, expected=1)
         sites.write_text(json.dumps(pinned))
+        monitor_key, monitor_public = signer("monitor.pem")
+        monitor_session = login(dst, right, "monitor", monitor.read_text())
+        monitor_env = {"CUTIE_REPLICA_" + k: v for k, v in monitor_session.items()}
+        triple = secrets.token_hex(32)
+        direct = secrets.token_hex(32)
+        observer_file = root / "observer.json"
+
+        anchored = ["--check-backlog", "--points-dir", points, "--resume-from", pin]
+
+        def observe(nonce):
+            prior = (journal / "versions.json").read_bytes()
+            with patch.dict(env, monitor_env):
+                (observation,) = invoke(
+                    *anchored, *request, "--report-challenge", nonce, "--report-key", monitor_key
+                )
+            assert prior == (journal / "versions.json").read_bytes()
+            return observation
+
+        before_follow = observe(triple)
+        (signed_final,) = invoke(*follow, *signing, "--report-challenge", triple)
+        observer_args = ["--observer-report", observer_file, "--observer-public", monitor_public]
+        verify_three = [*validation, "--report-challenge", triple, *observer_args, "--require-anchor", pin]
+        observer_file.write_text(json.dumps(before_follow))
+        check(signed_final, *verify_three, expected=1)
+        if rule:
+            cfg["Rules"][0]["ID"] = "changed"
+            src.put_bucket_replication(Bucket="archive", ReplicationConfiguration=cfg)
+            observer_file.write_text(json.dumps(observe(triple)))
+            check(signed_final, *verify_three, expected=1)
+            cfg["Rules"][0]["ID"] = "archive"
+            src.put_bucket_replication(Bucket="archive", ReplicationConfiguration=cfg)
+        observer_file.write_text(json.dumps(observe(triple)))
+        check(signed_final, *verify_three, "--observer-public", follow_public, expected=1)
+        check(signed_final, *verify_three, "--require-anchor", "0" * 64, expected=1)
+        standalone = observe(direct)
+        assert standalone["payload"]["report"]["anchor_sha256"] == pin
         single = secrets.token_hex(32)
         (live,) = invoke(*follow, *signing, "--report-challenge", single)
         check(live, *validation, "--report-challenge", single)
@@ -347,6 +402,20 @@ def exercise(root, previous, outage, rule):
         assert changed["pending_bytes"] == 17 and changed["pending_markers"] == 2
         check(changed, expected=3)
         check(changed, "--max-lag-seconds", "600")
+        limits = [
+            "--max-lag-seconds",
+            "600",
+            "--max-pending-bytes",
+            "17",
+            "--max-pending-rows",
+            "4",
+            "--max-pending-markers",
+            "2",
+        ]
+        check(changed, *limits)
+        for flag, bound in (("bytes", 17), ("rows", 4), ("markers", 2)):
+            check(changed, *limits, "--max-pending-" + flag, str(bound - 1), expected=3)
+        print("Independent lag, 17-byte, four-row and two-marker boundaries passed")
         check(stable)
         check(dict(stable, clock_skew_detected=True), expected=1)
         check(dict(stable, observed_at="2099-01-01T00:00:00Z"), expected=1)
@@ -362,7 +431,16 @@ def exercise(root, previous, outage, rule):
         stale = (journal / "versions.json").read_bytes()
         (journal / "versions.json").write_bytes(saved)
         invoke(*follow, "--resume-from", second, expected=1)
+        invoke(*anchored, "--resume-from", second, expected=1)
         (journal / "versions.json").write_bytes(stale)
+        invoke("--check-backlog", "--resume-from", second, expected=1)
+        invoke("--check-backlog", "--points-dir", points, expected=1)
+        invoke(*anchored, "--points-dir", journal, expected=1)
+        invoke(*anchored, "--resume-from", "../" + second, expected=1)
+        (progress,) = invoke(*anchored)
+        assert progress["anchor_sha256"] == pin and progress["checkpoint_sha256"] == second
+        assert (journal / "versions.json").read_bytes() == stale
+        print("Anchored read-only backlog accepted a newer checkpoint and rejected a rolled-back journal")
         invoke(*follow, "--resume-from", "../" + second, expected=1)
         print(
             "Append-only follow caught two markers, a later body and an earlier key, rejected a stale journal and kept the first point"
@@ -544,6 +622,48 @@ def exercise(root, previous, outage, rule):
         print(
             "Independent Ed25519 follow and restore signatures checked, swapped keys, tamper and replay refused"
         )
+        for nonce in (triple, direct):
+            (receipt,) = invoke(
+                "--state-dir",
+                cold_point,
+                "--checkpoint-sha256",
+                pin,
+                *request,
+                "--report-challenge",
+                nonce,
+                "--report-key",
+                restore_key,
+            )
+            proof.write_text(json.dumps(receipt))
+            comparison = [*compare_args, "--replica-public", restore_public]
+            if nonce == triple:
+                check(
+                    signed_final, *verify_three, *comparison, "--observer-public", restore_public, expected=1
+                )
+                check(signed_final, *verify_three, *comparison)
+                check(signed_final, *verify_three, *comparison, expected=1)
+            else:
+                readonly = [
+                    *request,
+                    "--report-challenge",
+                    direct,
+                    "--sites",
+                    sites,
+                    "--challenge-dir",
+                    consumed,
+                    "--backlog-public",
+                    monitor_public,
+                    *comparison,
+                ]
+                readonly.extend(["--require-anchor", pin])
+                check(standalone, *readonly, "--require-anchor", second, expected=1)
+                check(standalone, *readonly, "--checkpoint-sha256", second, expected=1)
+                check(standalone, *readonly)
+                check(standalone, *readonly, expected=1)
+        assert set(consumed.iterdir()) == expected_nonces | {
+            consumed / n for n in (challenge, triple, direct)
+        }
+        print("Three independent signatures and read-only comparison against a restored checkpoint passed")
         assert cold.get_object(**obj)["Body"].read() == b"hidden-body"
         assert cold.get_object_legal_hold(**obj)["LegalHold"]["Status"] == "ON"
         print(

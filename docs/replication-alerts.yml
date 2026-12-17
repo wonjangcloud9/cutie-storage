@@ -1,0 +1,29 @@
+# Replace the job, instance and route in every selector for each monitored site.
+# These samples assume anchored checks every minute and a 120 second lag budget.
+groups:
+  - name: cutie-replication-site-a
+    interval: 1m
+    rules:
+      - alert: CutieReplicationEvidenceMissing
+        expr: absent(cutie_replication_scan_started_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_a"})
+        for: 1m
+        labels:
+          severity: critical
+      - alert: CutieReplicationScanStale
+        expr: time() - cutie_replication_scan_started_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_a"} > 300
+        labels:
+          severity: critical
+      - alert: CutieReplicationBudgetExceeded
+        expr: cutie_replication_within_limits{job="node",instance="monitor.example.org:9100",route="site_a"} == 0
+        labels:
+          severity: critical
+      - alert: CutieReplicationAnchorMissing
+        expr: cutie_replication_anchor_compared{job="node",instance="monitor.example.org:9100",route="site_a"} == 0
+        labels:
+          severity: critical
+      - alert: CutieReplicationPendingTooLong
+        expr: |
+          (time() - cutie_replication_oldest_pending_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_a"} > 120)
+          and (cutie_replication_pending_rows{job="node",instance="monitor.example.org:9100",route="site_a"} > 0)
+        labels:
+          severity: critical

@@ -1,10 +1,12 @@
-"""Check a trusted follow report on stdin, optionally against a restored receiver report."""
+"""Check replication lag and compare signed follow, read-only and restore reports."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -115,7 +117,11 @@ def read_report(raw, scope, now, args):
         require(payload["scope_sha256"] == scope_digest(args.expected_sites, scope))
         require(payload["domain"] == DOMAIN and payload["challenge"] == args.report_challenge)
         require(re.fullmatch("[0-9a-f]{128}", report["signature"]))
-        key = args.replica_public if scope == "replica" else args.source_public
+        key = {
+            "replica": args.replica_public,
+            "follow": args.follow_public,
+            "backlog": args.backlog_public or args.observer_public,
+        }[scope]
         verify_receipt(args.openssl, key, wire(payload), bytes.fromhex(report["signature"]))
         report = payload["report"]
     require(report["scope"] == scope)
@@ -129,10 +135,134 @@ def read_report(raw, scope, now, args):
     return report, started, observed
 
 
+def validate_scan(report, scope, started, observed, args):
+    require(report["clock_skew_detected"] is False)
+    if scope == "follow":
+        require(datetime.fromisoformat(report["attempt_started_at"]) <= started)
+    else:
+        if args.require_anchor is not None:
+            require(report["anchor_sha256"] == args.require_anchor)
+        require(type(report["requires_reconciliation"]) is bool)
+        require(report["requires_reconciliation"] is (report["checkpoint_sha256"] is None))
+        require(re.fullmatch("[0-9a-f]{64}", report["source_history_sha256"]))
+    pin = report["checkpoint_sha256"]
+    oldest = None
+    for key in ("pending_markers", "pending_bytes"):
+        require(type(report[key]) is int and report[key] >= 0)
+    require(report["pending_markers"] <= report["remaining"])
+    if report["remaining"]:
+        require(pin is None and args.replica_report is None and args.observer_report is None)
+        oldest = datetime.fromisoformat(report["oldest_pending_at"])
+        require(oldest <= observed and type(report["oldest_pending_seconds"]) is int)
+        require(report["oldest_pending_seconds"] == int((observed - oldest).total_seconds()))
+    else:
+        if scope == "backlog":
+            require(report["source_history_sha256"] == report["confirmed_history_sha256"])
+        if scope != "backlog" or not report["requires_reconciliation"]:
+            require(re.fullmatch("[0-9a-f]{64}", pin))
+        require(report["oldest_pending_at"] is None and report["oldest_pending_seconds"] is None)
+        require(report["pending_bytes"] == 0)
+    if args.source_public is not None and "replication_role" in args.expected_sites:
+        require(re.fullmatch("[0-9a-f]{64}", report["replication_rule_sha256"]))
+    return oldest
+
+
+def compare_point(report, other, checked, observed):
+    require(checked >= observed and report["remaining"] == 0 and report["checkpoint_sha256"] is not None)
+    for key in ("checkpoint_sha256", "confirmed_history_sha256", "verified", "markers", "remaining"):
+        require(other[key] == report[key])
+
+
+def metrics(route, status, started, oldest, finished):
+    # Export event times so a dead collector cannot freeze a low lag value.
+    gauges = {
+        "within_limits": int(status["within_limits"]),
+        "scan_started_timestamp_seconds": int(started.timestamp()),
+        "checked_timestamp_seconds": int(finished.timestamp()),
+        "oldest_pending_timestamp_seconds": int(oldest.timestamp()) if oldest else 0,
+        "pending_rows": status["remaining"],
+        "pending_bytes": status["pending_bytes"],
+        "pending_markers": status["pending_markers"],
+        "observer_compared": int(status["observer_compared"]),
+        "anchor_compared": int(status["anchor_compared"]),
+        "restore_compared": int(status["restore_compared"]),
+    }
+    help_text = {
+        "within_limits": "Whether all configured bounds passed at verification time.",
+        "scan_started_timestamp_seconds": "Unix time when the signed source scan began.",
+        "checked_timestamp_seconds": "Unix time when the verifier checked the reports.",
+        "oldest_pending_timestamp_seconds": "Unix time of the oldest pending version, or zero if none.",
+        "pending_rows": "Unconfirmed versions including delete markers.",
+        "pending_bytes": "Full body sizes of unconfirmed versions in bytes.",
+        "pending_markers": "Unconfirmed delete markers.",
+        "observer_compared": "Whether a separate reader confirmed the follow report.",
+        "anchor_compared": "Whether the reader checked a required earlier recovery point.",
+        "restore_compared": "Whether a restored copy matched the pinned checkpoint.",
+    }
+    lines = []
+    for suffix, value in gauges.items():
+        name = "cutie_replication_" + suffix
+        lines.append(f"# HELP {name} {help_text[suffix]}")
+        lines.extend((f"# TYPE {name} gauge", f'{name}{{route="{route}"}} {value}'))
+    return "\n".join(lines)
+
+
+def publish(directory, route, started, text):
+    # Lock the containing directory across the ordering check and rename.
+    # The exporter only sees complete .prom files, even if we die mid-write.
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o027)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        target = "cutie_replication_" + route + ".prom"
+        prefix = ("# cutie-replication-v1 " + route + " ").encode()
+        try:
+            old = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(old, "rb") as stream:
+                meta = os.fstat(stream.fileno())
+                require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.geteuid())
+                header = stream.readline(160)
+                require(header.startswith(prefix) and header.endswith(b"\n"))
+                require(datetime.fromisoformat(header[len(prefix) : -1].decode("ascii")) < started)
+        tmp = ".metrics-" + secrets.token_hex(16)
+        handle = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(prefix + started.isoformat().encode("ascii") + b"\n")
+                stream.write(text.encode("ascii") + b"\n")
+                stream.flush()
+                os.fchmod(handle, 0o640)
+                os.fsync(handle)
+            os.replace(tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            raise
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--prometheus", metavar="ROUTE", help="emit signed evidence results as textfile gauges"
+    )
+    parser.add_argument("--textfile-dir", help="publish gauges atomically to this node exporter directory")
+    parser.add_argument("--require-anchor", help="trusted earlier point required in signed backlog evidence")
     parser.add_argument("--max-age-seconds", type=int, required=True, help="maximum age from scan start")
     parser.add_argument("--max-lag-seconds", type=int, default=0, help="zero rejects any pending row")
+    parser.add_argument("--max-pending-bytes", type=int, help="limit total unconfirmed body bytes")
+    parser.add_argument("--max-pending-rows", type=int, help="limit unconfirmed versions including markers")
+    parser.add_argument("--max-pending-markers", type=int, help="limit unconfirmed delete markers")
+    parser.add_argument("--observer-report", help="independent signed --check-backlog after a final follow")
+    parser.add_argument("--observer-public", help="dedicated Ed25519 public key for that observer")
     parser.add_argument("--replica-report", help="JSON from a fresh --replica-only run")
     parser.add_argument("--checkpoint-sha256", help="independently trusted checkpoint for restore comparison")
     parser.add_argument("--openssl", help="absolute OpenSSL path for signed reports")
@@ -145,10 +275,26 @@ def main():
     parser.add_argument("--challenge-dir", help="private durable directory of consumed challenges")
     args = parser.parse_args()
     try:
+        limits = dict(
+            remaining=args.max_pending_rows,
+            pending_bytes=args.max_pending_bytes,
+            pending_markers=args.max_pending_markers,
+        )
+        require(all(v is None or v >= 0 for v in limits.values()))
+        require((args.observer_public is None) == (args.observer_report is None))
+        require(args.observer_report is None or args.follow_public is not None)
         require(args.max_age_seconds > 0 and args.max_lag_seconds >= 0)
         require((args.replica_report is None) == (args.checkpoint_sha256 is None))
         options = (args.openssl, args.report_challenge, args.challenge_dir, args.replica_public, args.sites)
         args.source_public = args.follow_public if args.backlog_public is None else args.backlog_public
+        if args.require_anchor is not None:
+            require(
+                (args.backlog_public or args.observer_public)
+                and re.fullmatch("[0-9a-f]{64}", args.require_anchor)
+            )
+        require(args.textfile_dir is None or args.prometheus is not None)
+        if args.prometheus is not None:
+            require(args.source_public and re.fullmatch("[a-z][a-z0-9_-]{0,47}", args.prometheus))
         if args.source_public is None:
             require(all(value is None for value in options))
         else:
@@ -158,46 +304,31 @@ def main():
                 and re.fullmatch("[0-9a-f]{64}", args.report_challenge or "")
             )
             require((args.replica_public is None) == (args.replica_report is None))
-            require(args.source_public != args.replica_public and args.sites)
-            require(args.backlog_public is None or args.replica_report is None)
+            keys = [
+                k for k in (args.source_public, args.observer_public, args.replica_public) if k is not None
+            ]
+            require(args.sites and len(set(keys)) == len(keys))
+            require(all(re.fullmatch("[0-9a-f]{64}", key) for key in keys))
             args.expected_sites = read_sites(args)
         raw = sys.stdin.buffer.read(16385)
         now = datetime.now(UTC)
         scope = "backlog" if args.backlog_public is not None else "follow"
         report, started, observed = read_report(raw, scope, now, args)
-        require(report["clock_skew_detected"] is False)
-        if scope == "follow":
-            require(datetime.fromisoformat(report["attempt_started_at"]) <= started)
-        else:
-            require(type(report["requires_reconciliation"]) is bool)
-            require(report["requires_reconciliation"] is (report["checkpoint_sha256"] is None))
-            require(re.fullmatch("[0-9a-f]{64}", report["source_history_sha256"]))
-        passed = True
+        oldest = validate_scan(report, scope, started, observed, args)
         pin = report["checkpoint_sha256"]
-        oldest = None
-        for key in ("pending_markers", "pending_bytes"):
-            require(type(report[key]) is int and report[key] >= 0)
-        require(report["pending_markers"] <= report["remaining"])
-        if report["remaining"]:
-            require(pin is None and args.replica_report is None)
-            oldest = datetime.fromisoformat(report["oldest_pending_at"])
-            require(oldest <= observed)
-            require(report["oldest_pending_seconds"] == int((observed - oldest).total_seconds()))
-        else:
-            if scope == "backlog":
-                require(report["source_history_sha256"] == report["confirmed_history_sha256"])
-            if scope == "backlog" and report["requires_reconciliation"]:
-                passed = False
-            else:
-                require(re.fullmatch("[0-9a-f]{64}", pin))
-            require(report["oldest_pending_at"] is None and report["oldest_pending_seconds"] is None)
-            require(report["pending_bytes"] == 0)
+        passed = bool(pin) or bool(report["remaining"])
+        for key, limit in limits.items():
+            passed = passed and (limit is None or report[key] <= limit)
+        if args.observer_report is not None:
+            observer, checked, end = read_report(read_file(args.observer_report), "backlog", now, args)
+            validate_scan(observer, "backlog", checked, end, args)
+            compare_point(report, observer, checked, observed)
+            require(observer.get("replication_rule_sha256") == report.get("replication_rule_sha256"))
+            observed = end
         if args.replica_report is not None:
             require(pin == args.checkpoint_sha256)
             replica, checked, _ = read_report(read_file(args.replica_report), "replica", now, args)
-            require(checked >= observed)
-            for key in ("checkpoint_sha256", "confirmed_history_sha256", "verified", "markers", "remaining"):
-                require(replica[key] == report[key])
+            compare_point(report, replica, checked, observed)
         if args.source_public is not None:
             consume(args.challenge_dir, args.report_challenge)
         # Include signature verification and the durable replay check in the age budget.
@@ -209,19 +340,27 @@ def main():
         if oldest is not None:
             lag = (finished - oldest).total_seconds()
             passed = passed and args.max_lag_seconds > 0 and lag <= args.max_lag_seconds
-        print(
-            json.dumps(
-                dict(
-                    within_limits=passed,
-                    signatures_verified=args.source_public is not None,
-                    scope=scope,
-                    remaining=report["remaining"],
-                    scan_age_seconds=int(age),
-                    lag_seconds=None if lag is None else int(lag),
-                    restore_compared=args.replica_report is not None,
-                )
-            )
+        status = dict(
+            within_limits=passed,
+            signatures_verified=args.source_public is not None,
+            scope=scope,
+            remaining=report["remaining"],
+            pending_bytes=report["pending_bytes"],
+            pending_markers=report["pending_markers"],
+            observer_compared=args.observer_report is not None,
+            anchor_compared=args.require_anchor is not None,
+            scan_age_seconds=int(age),
+            lag_seconds=None if lag is None else int(lag),
+            restore_compared=args.replica_report is not None,
         )
+        if args.prometheus is None:
+            print(json.dumps(status))
+        else:
+            text = metrics(args.prometheus, status, started, oldest, finished)
+            if args.textfile_dir is None:
+                print(text)
+            else:
+                publish(args.textfile_dir, args.prometheus, started, text)
         return 0 if passed else 3
     except (
         subprocess.SubprocessError,

@@ -8,7 +8,7 @@
 - 원본 접두사와 같은 키를 사용한다. 접두사를 빈 문자열로 주면 버킷 전체가 대상이다. 신규 작업에서는 수신 범위가 비어 있어야 한다. 다른 프로그램, 수명주기 작업, 충돌하는 복사 작업이 이 범위에 쓸 수 없도록 한다. 기본 모드에서는 양쪽의 쓰기·태그·보존 설정 변경을 중지한다. 디렉터리 잠금은 같은 로컬 작업 디렉터리에서만 유효하다.
 - 한 범위에 본문과 삭제 마커를 합해 기본 1,024개다. 계획, 실행, 검증과 복원에 같은 `--history-limit 2048`을 지정하면 최대 2,048개까지 허용한다. 회차당 쓰기는 최대 1,024개이며 이력 파일은 16 MiB 이내여야 한다. 기본 본문 한도는 32 MiB다. 수신 서버의 `CUTIE_PUT_MIB`를 늘렸다면 실제 한도 이내로 `--put-mib 64`까지 지정할 수 있다. 계획과 실행에 같은 값을 쓴다. 서버 설정을 자동으로 조회하지 않는다. 기본 모드에서는 본문 한 개를 메모리로 읽고 단일 PUT으로 쓴다. 이보다 큰 버전은 아래 멀티파트 옵션을 따로 켜야 한다.
 - 본문, 사용자 메타데이터, Content-Type, Content-Disposition, Content-Encoding, Content-Language, Cache-Control, Expires, 태그, 법적 보류, 유효한 GOVERNANCE·COMPLIANCE 기한을 대조한다. 새 기한은 초 미만을 올림한다. 버전 ID, ETag, 최종 수정 시각, 파트 경계, 원본의 체크섬 알고리즘은 달라질 수 있다. SHA-256으로 실제 본문을 비교한다.
-- null 버전, 주석이 있는 버전, 이미 만료된 원본 기한의 신규 등록은 중단한다. 버킷 정책, 알림, 계정, 진행 중인 업로드와 전역 상태는 전달하지 않는다. 전체 서비스 복구에는 [암호화 스냅샷](standby.md)을 유지한다. S3 복제 설정 API, 실시간 전달과 자동 승격은 지원하지 않는다.
+- null 버전, 주석이 있는 버전, 이미 만료된 원본 기한의 신규 등록은 중단한다. 버킷 정책, 알림, 계정, 진행 중인 업로드와 전역 상태는 전달하지 않는다. 전체 서비스 복구에는 [암호화 스냅샷](standby.md)을 유지한다. S3 복제 설정은 아래의 단일 규칙에 한정한다. 서버 자체의 실시간 전달과 자동 승격은 지원하지 않는다.
 
 ## 준비
 
@@ -164,6 +164,58 @@ mkdir -m 700 /secure/relay-proof || exit 1
 ```
 
 서명은 단일 회차에서만 지원한다. 동일 난수를 중간 점검과 최종 대조에 재사용하지 않는다. `--challenge-dir`은 신뢰하는 로컬 파일시스템에서 동일한 검증 주체가 계속 사용한다. 수신 성공과 경보마다 파일이 하나 생긴다. 검사 유효 기간과 시계 오차를 고려해 용량을 관리한다. 검증 중단 후에는 새 난수로 다시 대조한다. 원장을 과거 상태로 복원하거나 감시 호스트 여러 대가 서로 다른 원장을 쓰면 중복 수락을 막지 못한다. 이 검사는 자동 승격 권한을 부여하지 않는다.
+
+### 이전 복구 시점과 지연 한도 확인
+
+두 사이트와 이력 파일이 함께 과거 상태로 돌아가면 현재 목록끼리만 대조해서는 누락을 찾기 어렵다. 이전에 확인한 복구 시점의 디렉터리와 해시를 별도 경로에 보관한다. 감시자가 그 해시를 `anchor`로 지정한다. 예시는 원본과 수신에 각각 읽기 전용 계정을 사용하는 점검이다. 같은 디렉터리에서 추적 작업이 실행 중이면 잠금이 거부되므로 회차 사이에 실행하거나 일관된 별도 이력 사본으로 점검한다.
+
+```bash
+# 읽기 전용 점검 호스트
+"${tool[@]}" "${source_args[@]}" "${target_args[@]}" --check-backlog \
+  --points-dir /secure/points-a --resume-from "$anchor" \
+  --openssl /usr/bin/openssl --report-key /secure/relay-proof/sign.pem \
+  --report-challenge "$nonce" > backlog.json
+
+# 감시 호스트
+python3 -S tools/replica_health.py --backlog-public "$monitor_public" \
+  --require-anchor "$anchor" --report-challenge "$nonce" \
+  --challenge-dir /secure/seen --sites /secure/sites.json --openssl /usr/bin/openssl \
+  --max-age-seconds 300 --max-lag-seconds 120 --max-pending-bytes 33554432 \
+  --max-pending-rows 8 --max-pending-markers 0 \
+  --prometheus site_a --textfile-dir /secure/textfiles < backlog.json
+```
+
+이력의 시작 부분이 고정한 시점의 모든 행과 일치해야 한다. 이후 새 행은 허용한다. 점검자가 확인한 과거 해시는 `anchor_sha256`이며 현재 복구 시점의 해시와 다를 수 있다. 서명 검증 시 `--require-anchor`를 지정하면 과거 해시가 없거나 다를 때 거부한다. 점검 호스트와 감시 호스트 모두 최신 도구가 필요하다.
+
+- `--max-age-seconds`는 스캔 시작부터 검증까지, `--max-lag-seconds`는 아직 확정되지 않은 가장 오래된 버전부터 검증까지의 한도다. 허용 지연을 생략하면 한 건도 허용하지 않는다.
+- 위 예시에서는 미확정 본문 총 32 MiB와 마커 포함 8건까지 허용하고 삭제 마커는 즉시 경보를 낸다. 이미 전송한 파트가 있어도 미확정 본문 전체 크기로 센다. 세 수량 한도는 각각 생략할 수 있고 초과 시 종료 코드 3을 반환한다. 한도 안의 지연을 허용한 결과는 복구 완료 증거로 쓸 수 없다.
+- 기본 출력은 JSON이다. `--prometheus site_a`만 추가하면 텍스트를 표준 출력으로 보낸다. 경로 이름은 소문자로 시작하는 1~48자의 영문 소문자·숫자·밑줄·하이픈 조합이다. 이름에 업무 식별자를 넣지 않는다. 서명이 확인된 결과만 지표로 내보낸다.
+
+### Prometheus로 점검 중단 감지
+
+검증 계정이 소유한 전용 로컬 디렉터리를 미리 만든다. 수집기가 별도 계정이면 디렉터리 그룹과 새 파일의 그룹이 수집기와 일치하도록 하고 디렉터리 모드는 0750으로 둔다. 수집기에는 상위 경로 탐색 권한과 해당 파일 읽기 권한만 준다. node_exporter의 `--collector.textfile.directory`를 이 경로로 지정한다.
+
+`--textfile-dir`을 쓰면 검증기는 성공 또는 경보 결과를 `cutie_replication_site_a.prom`에 0640으로 원자 교체한다. 같은 이름에 검사 주체를 섞지 않는다. 이전 시작 시각과 같거나 더 오래된 스캔, 링크, 다른 형식의 파일, 잠금 경합은 거부한다. 검증 실패나 출력 실패는 종료 코드로 별도 경보를 낸다. 난수가 이미 소비됐을 수 있으므로 새 난수로 다시 점검한다.
+
+[경보 예시](replication-alerts.yml)는 매분 점검하는 한 경로에서 지표 누락, 5분 이상 갱신되지 않은 스캔(300초 초과), 한도 초과, 기준 해시 검사 누락과 120초 초과 지연을 구분한다. 파일이 그대로 남아도 시간 차이는 계속 늘어난다. 실제 job, instance, route와 한도에 맞춰 규칙과 [시험 입력](replication-alerts.test.yml)을 함께 바꾼다. 감시 서버 자체의 중단은 별도 경로로 탐지해야 한다.
+
+### 읽기 전용 검사와 복원 결과를 함께 대조하기
+
+쓰기를 차단한 상태에서 감시 호스트가 한 번의 훈련에 새 난수를 발급한다. 다음 순서로 세 호스트가 각각 다른 키로 같은 난수에 서명한다.
+
+1. 작업자가 마지막 추적을 완료하고 복구 시점 해시 `pin`을 별도 신뢰 경로에 기록한다.
+2. 읽기 전용 점검자가 위의 `--check-backlog`로 이전 시점부터 현재까지 대조한다. 이 단계에서 개별 보고서 검증으로 난수를 소비하지 않는다.
+3. 복원 담당자가 수신 사본을 복원하고 위의 `--replica-only`로 검사한다. 감시자는 세 결과를 한 번에 확인한다.
+
+```bash
+python3 -S tools/replica_health.py --max-age-seconds 3600 \
+  --openssl /usr/bin/openssl --follow-public "$follow_public" \
+  --observer-public "$monitor_public" --observer-report backlog.json --require-anchor "$anchor" \
+  --replica-public "$restore_public" --replica-report restored.json --checkpoint-sha256 "$pin" \
+  --report-challenge "$nonce" --challenge-dir /secure/seen --sites /secure/drill-sites.json < final.json
+```
+
+세 스캔이 시간순이고 미확정 행이 없으며 현재 복구 시점, 이력 해시, 버전 수와 마커 수가 같아야 한다. 규칙을 고정한 경우 작업자와 읽기 전용 점검자가 본 규칙 해시도 일치해야 한다. 사이트 시계를 동기화한다. 작업자 없이 이미 보관한 시점을 검사할 때는 위 명령에서 `--follow-public`과 `--observer-report`를 빼고 `--observer-public`을 `--backlog-public`으로 바꿔 `backlog.json`을 표준 입력에 넣는다. 이 경로도 두 서명과 독립적으로 보관한 현재 해시가 필요하다.
 
 ### 임시 키 교체
 

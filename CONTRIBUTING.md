@@ -119,6 +119,8 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 
 ### 버전 이력 복사 시험
 
+서명 검증과 지표 파일은 `python3 -S tests/offline_reports.py`로 검사합니다. 경보 규칙을 변경하면 [오프라인 검사](docs/offline.md#복제-감시-도구-업그레이드)로 임계값 초과, 지표 누락 및 정상 복귀를 재현할 수 있습니다. 세 서명 대조는 아래의 `--rule --outage` 시험에 포함됩니다.
+
 `--rule`은 원본에 S3 복제 규칙을 만들고 현재 도구로 역할과 대상이 일치할 때만 전송합니다. 이전 도구를 시험할 때는 이 옵션을 제외합니다. 다음 명령은 임시 서버를 사용합니다.
 
 ```sh

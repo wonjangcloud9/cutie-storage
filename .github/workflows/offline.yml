@@ -10,6 +10,7 @@ on:
       - 'compose.yaml'
       - 'compose.secure.yaml'
       - 'docs/profile.example.json'
+      - 'docs/replication-alerts*.yml'
       - 'tools/audit_log.py'
       - 'tools/check_tls.mjs'
       - 'tools/kms_key.py'
@@ -89,6 +90,8 @@ jobs:
           grep -q "  tools/replica_health.py$" SHA256SUMS
           .venv/bin/python tools/replicate_versions.py --help
           .venv/bin/python tools/replica_health.py --help
+          grep -q "  docs/replication-alerts.yml$" SHA256SUMS
+          grep -q "  docs/replication-alerts.test.yml$" SHA256SUMS
           .venv/bin/python -S tests/offline_reports.py
           .venv/bin/python tools/evidence_vault.py plan --help
           .venv/bin/python tools/evidence_vault.py publish --help

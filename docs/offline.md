@@ -100,3 +100,22 @@ python3 -S tests/offline_reports.py
 `8800c11`에서 보류한 암호화 객체를 새 서버로 열고 [복제 규칙](replication.md#s3-복제-규칙으로-전송-제어하기)을 등록한 뒤 원본 스냅샷 복원과 DB 키 교체를 시험했다. 기존 버킷 설정 테이블에 새 종류의 행을 저장한다. 이전 바이너리로 새 규칙을 집행할 수 없다. 관리자는 배포 전에 이전 DB, 외부 본문, 키와 작업자 이력을 별도로 백업하고 복원 시험을 마친다. 되돌릴 경우 양쪽 쓰기를 중지하고 전환 뒤 추가된 이력을 먼저 대조한다. 이전 서버로 새 DB를 직접 여는 경로는 검증하지 않았다.
 
 업그레이드 시 서버와 `tools/replicate_versions.py`, `tools/replica_health.py`를 같은 커밋으로 준비한다. 기존 수동 작업은 기존 옵션을 유지한다. 규칙을 적용할 신규 작업에는 전용 이력 경로와 빈 수신 범위를 사용한다. 이전 도구는 역할 고정과 해당 범위의 보고서 검증을 지원하지 않는다. 두 작업자가 같은 수신 범위에 동시에 쓰지 않게 한다.
+
+## 복제 감시 도구 업그레이드
+
+`cf5d1b6`에서 생성한 이력과 미완료 작업은 같은 형식으로 읽는다. 새 옵션 없이 기존 점검을 계속할 수 있다. 이전 버전으로는 서명된 과거 시점 확인과 세 보고서 대조를 수행할 수 없으므로 작업자, 읽기 전용 점검자와 감시 호스트의 도구를 함께 교체한다. S3 서버의 DB 형식은 그대로다. 관리 중인 사이트 설정과 이미 소비한 난수 원장은 재사용한다.
+
+폐쇄망 패키지에 [경보 예시](replication-alerts.yml)와 [시험 입력](replication-alerts.test.yml)이 포함된다. Prometheus 실행 파일은 포함하지 않는다. 별도로 준비한 promtool이 있을 때 패키지 루트에서 다음을 실행한다.
+
+```sh
+promtool check rules docs/replication-alerts.yml
+promtool test rules docs/replication-alerts.test.yml
+```
+
+[지표 발행](replication.md#prometheus로-점검-중단-감지)은 선택 사항이다. 감시 호스트에서 Python 표준 라이브러리와 OpenSSL만으로 서명, 난수 재사용 거부, 과거 파일 덮어쓰기 방지와 경보 복구를 시험할 수 있다. 실제 수집기 연결과 경보 전송은 각 사이트에서 검증한다.
+
+신뢰할 수 있는 node_exporter 바이너리가 준비되어 있으면 패키지에서 다음 선택 시험을 실행한다. 기본 수집기를 끄고 테스트용 루프백 포트에서 임시 파일의 정상, 삭제 마커 경보, 정상 복귀를 차례로 확인한다. 실행 중인 수집기와 실제 경보 대상은 변경하지 않는다.
+
+```sh
+python3 -S tests/offline_reports.py --node-exporter /opt/monitoring/node_exporter
+```

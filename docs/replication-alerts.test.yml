@@ -1,0 +1,66 @@
+rule_files:
+  - replication-alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: a different route cannot satisfy the required check
+    interval: 1m
+    input_series:
+      - series: 'cutie_replication_scan_started_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_b"}'
+        values: '0 60 120'
+    alert_rule_test:
+      - alertname: CutieReplicationEvidenceMissing
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: &site
+              job: node
+              instance: monitor.example.org:9100
+              route: site_a
+              severity: critical
+  - name: frozen success, marker-only lag, missing anchor and recovery
+    interval: 1m
+    input_series:
+      - series: 'cutie_replication_scan_started_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_a"}'
+        values: '0 0 0 0 0 0 0 420'
+      - series: 'cutie_replication_within_limits{job="node",instance="monitor.example.org:9100",route="site_a"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'cutie_replication_anchor_compared{job="node",instance="monitor.example.org:9100",route="site_a"}'
+        values: '1 0 1 1 1 1 1 1'
+      - series: 'cutie_replication_oldest_pending_timestamp_seconds{job="node",instance="monitor.example.org:9100",route="site_a"}'
+        values: '0 60 60 60 60 0 0 0'
+      - series: 'cutie_replication_pending_rows{job="node",instance="monitor.example.org:9100",route="site_a"}'
+        values: '0 1 1 1 1 0 0 0'
+    alert_rule_test:
+      - alertname: CutieReplicationEvidenceMissing
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CutieReplicationBudgetExceeded
+        eval_time: 1m
+        exp_alerts: &alarm
+          - exp_labels: *site
+      - alertname: CutieReplicationBudgetExceeded
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CutieReplicationAnchorMissing
+        eval_time: 1m
+        exp_alerts: *alarm
+      - alertname: CutieReplicationAnchorMissing
+        eval_time: 2m
+        exp_alerts: []
+      - alertname: CutieReplicationPendingTooLong
+        eval_time: 3m
+        exp_alerts: []
+      - alertname: CutieReplicationPendingTooLong
+        eval_time: 4m
+        exp_alerts: *alarm
+      - alertname: CutieReplicationPendingTooLong
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: CutieReplicationScanStale
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: CutieReplicationScanStale
+        eval_time: 6m
+        exp_alerts: *alarm
+      - alertname: CutieReplicationScanStale
+        eval_time: 7m
+        exp_alerts: []
