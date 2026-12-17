@@ -3,7 +3,9 @@
 **The boring S3 storage that just works.**
 
 Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설치해 사용하는 단일 노드 객체 저장소입니다.
-하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
+Rust 실행 파일 하나에 S3 API와 두 가지 저장 엔진이 들어 있습니다. 기본 엔진은 SQLite와 조회 콘솔을 사용합니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
+
+**[실험용 파일 엔진 stripe-v1](docs/stripe.md)** 은 SQLite 없이 암호화한 본문을 세 볼륨에 나누어 저장합니다. 관리자 전용 HTTPS 환경에서 기본 객체 작업과 멀티파트 업로드를 지원합니다. 버전 관리, Object Lock, 기존 사용자 권한이 필요한 환경은 기본 엔진을 사용하세요. 아래 설정과 호환성 수치는 별도 표시가 없으면 기본 엔진 기준입니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
 단일 PUT은 [기본 32 MiB, 설정 시 최대 768 MiB](docs/adoption.md#단일-put-용량과-rclone-복구), 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
@@ -104,7 +106,7 @@ curl -fsS http://127.0.0.1:9000/_health
 
 ## 호환 범위
 
-[SDK 작업별 시험](docs/s3.md)은 botocore 1.45.0의 119개 작업을 기준으로 합니다. Python은 119개를 직접 호출합니다. JavaScript·Java·Go는 각 115개를 직접 호출하고 이전 수명주기·알림 작업 4개는 테스트용 어댑터로 확인합니다. [적용 조건과 제한](docs/compatibility.md)을 확인하세요.
+기본 엔진의 [SDK 작업별 시험](docs/s3.md)은 botocore 1.45.0의 119개 작업을 기준으로 합니다. Python은 119개를 직접 호출합니다. JavaScript·Java·Go는 각 115개를 직접 호출하고 이전 수명주기·알림 작업 4개는 테스트용 어댑터로 확인합니다. [적용 조건과 제한](docs/compatibility.md)을 확인하세요.
 
 [DuckDB와 PyIceberg 시험](docs/adoption.md#duckdb와-pyiceberg) · [restic 백업과 복원 시험](docs/adoption.md#restic-백업과-복원) · [SDK 작업별 검증 목록](docs/s3.md) · [기업 도입 우선순위와 근거](docs/roadmap.md)
 

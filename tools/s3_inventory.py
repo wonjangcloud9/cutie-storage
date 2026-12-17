@@ -102,6 +102,7 @@ adapters = {sdk: (legacy if sdk != "Python" else set()) for sdk in groups}
 if any(set(groups[sdk]) & extra for sdk, extra in adapters.items()):
     sys.exit("Native SDK calls must not be counted twice")
 print("# S3 작업별 검증 목록\n")
+print("기본 SQLite 엔진의 결과입니다. [파일 엔진 검증 범위](stripe.md)는 별도로 관리합니다.\n")
 print(f"botocore {botocore.__version__}의 {len(model.operation_names)}개 작업 중 네 SDK에 공통으로 있는 직접 호출은 {len(common)}개입니다. "
       "✓는 SDK의 해당 메서드로 검증한 작업입니다. 변환은 테스트용 어댑터가 이전 수명주기·알림 호출을 신형 Configuration 메서드로 변환한 경우입니다. "
       "서버 동작과 SDK 호출 수는 다를 수 있습니다.\n")

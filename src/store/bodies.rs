@@ -501,3 +501,38 @@ pub(crate) fn validate_copy(
     }
     Ok(())
 }
+
+// All checks and the subsequent export share this exact read transaction.
+pub(super) fn import_snapshot(
+    path: &std::path::Path,
+    key: &crate::security::DbKey,
+    name: &str,
+) -> Result<Connection, Box<dyn std::error::Error>> {
+    let db = snapshot(path, Some(key))?;
+    sealed_parts::check(&db, true)?;
+    bucket(&db, name)?;
+    // Reject even newly introduced bucket-scoped state unless explicitly supported.
+    let mut stmt=db.prepare("SELECT m.name FROM sqlite_schema m WHERE m.type='table' AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name='bucket')")?;
+    for table in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let table = table?;
+        if matches!(
+            table.as_str(),
+            "objects" | "object_checksums" | "object_parts" | "completed_parts" | "sealed_live_v1"
+        ) {
+            continue;
+        }
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM \"{}\" WHERE bucket=?)",
+            table.replace('"', "\"\"")
+        );
+        if db.query_row(&sql, [name], |r| r.get::<_, bool>(0))? {
+            return Err("unsupported bucket state, source left unchanged".into());
+        }
+    }
+    drop(stmt);
+    let result = inspect(&db, name, false)?;
+    if !result.verified || result.versioned || result.pending.uploads != 0 {
+        return Err("expected verified unversioned objects without pending uploads".into());
+    }
+    Ok(db)
+}

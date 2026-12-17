@@ -179,7 +179,7 @@ impl Body {
         if output.len() != self.len() {
             return Err(s3_error!(InternalError));
         }
-        let mut write = |offset: usize, chunk: &[u8]| {
+        let write = |offset: usize, chunk: &[u8]| {
             output.write_at(chunk, offset).map_err(write_error)?;
             #[cfg(test)]
             if offset == 0 {
@@ -191,6 +191,13 @@ impl Body {
             }
             Ok(())
         };
+        self.replay(write)?;
+        output.close().map_err(write_error)
+    }
+    pub(super) fn replay(
+        self,
+        mut write: impl FnMut(usize, &[u8]) -> S3Result<()>,
+    ) -> S3Result<()> {
         if let Some(scratch) = self.scratch {
             scratch.replay(write)?;
         } else {
@@ -198,21 +205,18 @@ impl Body {
                 write(index * CHUNK, chunk)?;
             }
         }
-        output.close().map_err(write_error)
+        Ok(())
     }
 }
 
 pub(super) async fn receive(
-    store: &Store,
+    store: &impl IngestTarget,
     i: &mut PutObjectInput,
     limit: usize,
     algorithm: Option<&str>,
 ) -> S3Result<(Body, Hashes)> {
     let scratch = if limit > LIMIT {
-        let dir = store
-            .path
-            .parent()
-            .ok_or_else(|| s3_error!(InternalError))?;
+        let dir = store.scratch_dir()?;
         Some(Box::new(tokio::task::block_in_place(|| {
             Scratch::new(dir, limit)
         })?))

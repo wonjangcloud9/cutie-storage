@@ -45,7 +45,7 @@ impl Conditions {
         Ok(unchanged)
     }
 
-    fn check(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
+    pub(super) fn check(self, tag: &ETag, modified: &Timestamp) -> S3Result<()> {
         if self.unchanged(tag, modified)? {
             let mut headers = hyper::HeaderMap::new();
             headers.insert(hyper::header::ETAG, tag.to_http_header().map_err(internal)?);

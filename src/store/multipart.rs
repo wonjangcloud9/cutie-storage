@@ -680,7 +680,7 @@ pub(super) async fn list_multipart_uploads(
 // Stored part ETags are raw lowercase MD5 hex. Derive the composite before
 // allocating the object so an ETag update cannot rewrite the assembled BLOB.
 // The copy loop still checks each part against the requested ETag.
-fn part_digest(tag: &str) -> S3Result<[u8; 16]> {
+pub(super) fn part_digest(tag: &str) -> S3Result<[u8; 16]> {
     if tag.len() != 32 || !tag.is_ascii() {
         return Err(s3_error!(BadDigest));
     }

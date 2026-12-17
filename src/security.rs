@@ -217,6 +217,16 @@ impl Policy {
 }
 
 impl Profile {
+    pub(crate) fn stripe_admin_only(&self) -> bool {
+        self.users.is_empty()
+            && self.writer_guard.is_none()
+            && self.protected_buckets.is_empty()
+            && self.assume_roles.is_empty()
+            && self.evidence_limits.is_none()
+            && !self.replica_multipart
+            && self.replica_staging_limits.is_none()
+            && self.replica_max_retention_days.is_none()
+    }
     pub fn claim_writer(
         &mut self,
         database: &std::path::Path,

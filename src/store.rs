@@ -43,6 +43,7 @@ mod rename;
 mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
+pub(crate) mod stripe;
 mod tags;
 mod tiering;
 mod versions;
@@ -2237,8 +2238,20 @@ fn size_object(tx: &rusqlite::Transaction<'_>, size: usize) -> S3Result<i64> {
     Ok(row)
 }
 
+trait IngestTarget: Sync {
+    fn scratch_dir(&self) -> S3Result<&std::path::Path>;
+    fn encrypted(&self) -> bool;
+}
+impl IngestTarget for Store {
+    fn scratch_dir(&self) -> S3Result<&std::path::Path> {
+        self.path.parent().ok_or_else(|| s3_error!(InternalError))
+    }
+    fn encrypted(&self) -> bool {
+        self.sealed_bodies
+    }
+}
 async fn admitted_body(
-    store: &Store,
+    store: &impl IngestTarget,
     r: S3Request<PutObjectInput>,
     cap: usize,
     default_crc: bool,
@@ -2253,7 +2266,7 @@ async fn admitted_body(
 }
 
 async fn bounded_body(
-    store: &Store,
+    store: &impl IngestTarget,
     r: S3Request<PutObjectInput>,
     limit: usize,
     default_crc: bool,
@@ -2345,7 +2358,9 @@ async fn bounded_body(
     {
         return Err(s3_error!(InvalidRequest));
     }
-    if store.unsupported_sse(i.server_side_encryption.as_ref())
+    if i.server_side_encryption
+        .as_ref()
+        .is_some_and(|s| !store.encrypted() || s.as_str() != "AES256")
         || i.sse_customer_algorithm.is_some()
         || i.acl
             .as_ref()

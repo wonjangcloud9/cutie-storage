@@ -135,6 +135,51 @@ async fn run(
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     let mut command = args.next();
+    let stripe = match env::var_os("CUTIE_ENGINE").as_deref().map(|s| s.to_str()) {
+        None | Some(Some("sqlite")) => false,
+        Some(Some("stripe-v1")) => true,
+        _ => return Err("unknown CUTIE_ENGINE".into()),
+    };
+    if std::path::Path::new(&dir)
+        .join("stripe-volume")
+        .try_exists()?
+    {
+        return Err("a stripe volume cannot serve as a catalog or database".into());
+    }
+    if stripe {
+        if path.try_exists()?
+            || path.with_extension("snapshot").try_exists()?
+            || env::var_os("CUTIE_OBJECT_KMS_CONFIG").is_some()
+        {
+            return Err("stripe-v1 requires a separate directory and its own key profile".into());
+        }
+        if command.as_deref() == Some(std::ffi::OsStr::new("--import-stripe-bucket")) {
+            if args.len() != 3 {
+                return Err("expected SOURCE_DIRECTORY SOURCE_PROFILE BUCKET".into());
+            }
+            return store::stripe::Engine::import(
+                &dir,
+                args.next().unwrap().into(),
+                args.next().unwrap().into(),
+                args.next()
+                    .unwrap()
+                    .into_string()
+                    .map_err(|_| "invalid bucket name")?,
+            )
+            .await;
+        }
+        if let Some(arg) = command.as_ref() {
+            if args.len() != 0 {
+                return Err("unexpected arguments".into());
+            }
+            let key = recovery_key().await?.ok_or("security profile required")?;
+            return store::stripe::Engine::maintenance(&dir, &key, arg);
+        }
+    } else if std::path::Path::new(&dir).join("stripe-v1").try_exists()?
+        || env::var_os("CUTIE_VOLUMES").is_some()
+    {
+        return Err("stripe-v1 directory or volumes require CUTIE_ENGINE=stripe-v1".into());
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("--check-recovery")) {
         return security::recovery_space::report(&path, &args.collect::<Vec<_>>());
     }
@@ -389,9 +434,29 @@ async fn run(
         store::capacity::Reserve::default()
     };
     let guard = match &mut profile {
-        Some(p) if !read_only => p.claim_writer(&path)?,
+        Some(p) if !read_only && !stripe => p.claim_writer(&path)?,
         _ => None,
     };
+    if stripe
+        && (guard.is_some()
+            || !profile
+                .as_ref()
+                .is_some_and(security::Profile::stripe_admin_only)
+            || [
+                "CUTIE_LARGE_WRITES",
+                "CUTIE_INVENTORY_BUCKET",
+                "CUTIE_RESERVE_MIB",
+                "CUTIE_MULTIPART_MIB",
+                "CUTIE_PRIVATE_ACLS",
+            ]
+            .iter()
+            .any(|v| env::var_os(v).is_some()))
+    {
+        return Err(
+            "stripe-v1 requires an administrator-only profile without legacy policies or limits"
+                .into(),
+        );
+    }
     let key = env::var("CUTIE_ACCESS_KEY")?;
     let secret = env::var("CUTIE_SECRET_KEY")?;
     if !valid_credentials(&key, &secret) {
@@ -447,28 +512,39 @@ async fn run(
         "CUTIE_MULTIPART_MIB",
         store::DEFAULT_MULTIPART_MIB as usize * 1024 * 1024,
     )?;
-    let mut db = if let Some(expected) = archive {
-        let db_key = db_key.ok_or("security profile required")?;
-        // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
-        let path = std::path::Path::new(&dir).canonicalize()?.join("cutie.db");
-        security::snapshot::validate_archive(&path, &db_key, &expected)?;
-        eprintln!("Read-only snapshot {expected}");
-        store::Store::archive(path, db_key)?
+    let (db, mut builder) = if stripe {
+        let engine = store::stripe::Engine::open(
+            &dir,
+            db_key.as_ref().ok_or("missing key")?,
+            put_limit,
+            part_limit,
+        )?;
+        (None, S3ServiceBuilder::new(engine))
     } else {
-        if let Some(guard) = guard {
-            guard
-                .promote(&path, db_key.as_ref().ok_or("writer requires encryption")?)
-                .await?;
-        }
-        store::Store::open(path, db_key)?
+        let mut db = if let Some(expected) = archive {
+            let db_key = db_key.ok_or("security profile required")?;
+            // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
+            let path = std::path::Path::new(&dir).canonicalize()?.join("cutie.db");
+            security::snapshot::validate_archive(&path, &db_key, &expected)?;
+            eprintln!("Read-only snapshot {expected}");
+            store::Store::archive(path, db_key)?
+        } else {
+            if let Some(guard) = guard {
+                guard
+                    .promote(&path, db_key.as_ref().ok_or("writer requires encryption")?)
+                    .await?;
+            }
+            store::Store::open(path, db_key)?
+        };
+        db.reserve = reserve;
+        db.part_limit = part_limit;
+        db.copy_part_limit = copy_part_limit;
+        db.put_limit = put_limit;
+        db.multipart_limit = multipart_limit as i64;
+        db.inventory_target = target.map(Into::into);
+        let builder = S3ServiceBuilder::new(db.clone());
+        (Some(db), builder)
     };
-    db.reserve = reserve;
-    db.part_limit = part_limit;
-    db.copy_part_limit = copy_part_limit;
-    db.put_limit = put_limit;
-    db.multipart_limit = multipart_limit as i64;
-    db.inventory_target = target.map(Into::into);
-    let mut builder = S3ServiceBuilder::new(db.clone());
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
     config.enable_sig_v2 = false;
@@ -480,7 +556,9 @@ async fn run(
     }
     let (keys, sts) = security::sts::build(keys, policy.as_ref());
     builder.set_auth(keys);
-    builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
+    if let Some(db) = &db {
+        builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
+    }
     if let Some(policy) = policy {
         builder.set_access(policy);
     } else {
@@ -506,6 +584,7 @@ async fn run(
     let worker_db = db.clone();
     let worker_audit = audit.clone();
     let worker = tokio::spawn(async move {
+        let Some(worker_db) = worker_db else { return };
         if read_only {
             return;
         }
@@ -525,7 +604,7 @@ async fn run(
             }
         }
     });
-    let (log_queue, log_worker) = db.start_access_logs();
+    let (log_queue, log_worker) = db.as_ref().map(store::Store::start_access_logs).unzip();
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -627,6 +706,12 @@ async fn run(
                             let _ = held.set(permit);
                         }
                         if console {
+                            let Some(db) = db else {
+                                return Ok(Response::builder()
+                                    .status(404)
+                                    .body(Body::empty())
+                                    .unwrap());
+                            };
                             return Ok(console::render(
                                 req,
                                 db,
@@ -641,7 +726,13 @@ async fn run(
                         }
                         let browser = store::cors::BrowserRequest::parse(&req);
                         if req.method() == "OPTIONS" {
-                            return Ok(store::cors::preflight(&db, browser).await);
+                            let Some(db) = &db else {
+                                return Ok(Response::builder()
+                                    .status(403)
+                                    .body(Body::empty())
+                                    .unwrap());
+                            };
+                            return Ok(store::cors::preflight(db, browser).await);
                         }
                         let mut req = if req
                             .headers()
@@ -759,7 +850,7 @@ async fn run(
                                 .set_limit(Some(security::sts::MAX_BODY as u64));
                             return sts.call(req).await.map(security::sts::query_response);
                         }
-                        let probe = db.probe();
+                        let probe = db.as_ref().and_then(store::Store::probe);
                         if let Some(tracker) = &probe {
                             req.extensions_mut().insert(tracker.clone());
                         }
@@ -782,10 +873,12 @@ async fn run(
                                 .to_owned(),
                             );
                         }
-                        if let Some(tracker) = probe {
+                        if let (Some(tracker), Some(log_queue)) = (probe, log_queue) {
                             tracker.submit(&log_queue, response.status().as_u16());
                         }
-                        store::cors::apply(&db, browser, response.headers_mut()).await;
+                        if let Some(db) = db {
+                            store::cors::apply(&db, browser, response.headers_mut()).await;
+                        }
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(
                             "content-security-policy",
@@ -844,8 +937,10 @@ async fn run(
         totals.report();
     }
     drop(log_queue);
-    tokio::time::timeout(Duration::from_secs(8), log_worker)
-        .await
-        .map_err(|_| "access log queue still active at shutdown deadline")??;
+    if let Some(log_worker) = log_worker {
+        tokio::time::timeout(Duration::from_secs(8), log_worker)
+            .await
+            .map_err(|_| "access log queue still active at shutdown deadline")??;
+    }
     Ok(())
 }
