@@ -59,7 +59,9 @@ with tempfile.TemporaryDirectory() as directory:
     profile = root / "profile.json"
     hybrid = os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1"
 
+    offline = root / "offline.json"
     def configure(cmd):
+        offline.write_text(json.dumps({"db_key_command": cmd}))
         profile.write_text(json.dumps(dict(certificate=str(root / "cert"), private_key=str(root / "private"),
                                            db_key_command=cmd, hybrid_only=hybrid, users=[], protected_buckets=[])))
 
@@ -71,7 +73,8 @@ with tempfile.TemporaryDirectory() as directory:
         version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
         held = dict(**target, VersionId=version)
         client.put_object(**target, Body=b"latest")
-        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(profile)))
+        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(offline),
+                                               CUTIE_RECOVERY_RESERVE_MIB="1"))
         client.put_object(**target, Body=b"after checkpoint")
     archive.advance(source)
     damaged = root / "damaged"

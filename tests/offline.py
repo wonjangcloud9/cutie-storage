@@ -75,7 +75,9 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
         config = dict(certificate="/data/cert", private_key="/data/private",
                       db_key_file="/data/" + key_name, users=[], protected_buckets=[], hybrid_only=True)
         install(vol, key_name, db_key)
-        install(vol, key_name+".json", json.dumps(config).encode())
+        install(vol, key_name+"-key.json", json.dumps({"db_key_file": config["db_key_file"]}).encode())
+        if vol == primary:
+            install(vol, key_name+".json", json.dumps(config).encode())
 
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
@@ -90,8 +92,15 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
     provision(standby, "dr", dr_key)
     credentials = ["-e", "CUTIE_ACCESS_KEY", "-e", "CUTIE_SECRET_KEY"]
     live = [*flags, *credentials, "-v", f"{primary}:/data", "-e", "CUTIE_SECURITY_FILE=/data/live.json"]
-    docker("run", "--rm", *live, "-v", f"{source}:/source", image,
-           "--encrypt-copy", "/source/cutie.db", env=env)
+    # No service credentials or network are supplied to the recovery workers.
+    worker = ["run", "--rm", *flags, "-v", f"{primary}:/data", "-e", "CUTIE_RECOVERY_RESERVE_MIB=1"]
+    estimate = json.loads(docker(*worker, "-v", f"{source}:/source:ro", image,
+                                 "--check-recovery", "encrypt", "/source/cutie.db"))
+    assert estimate["sufficient"] and estimate["reserve_bytes"] == 1024**2
+    convert = [*worker, "-e", "CUTIE_SECURITY_FILE=/data/live-key.json",
+               "-v", f"{source}:/source", image]
+    docker(*convert, "--encrypt-copy", "/source/cutie.db")
+    docker(*convert, "--verify-copy", "/source/cutie.db")
     cid = docker("run", "-d", *live, image, env=env).decode().strip()
     cleanup.callback(docker, "rm", "-f", cid)
     ready = docker("exec", cid, "/bin/bash", "-ec",
@@ -100,14 +109,15 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
     if ready.strip() != b"ready":
         raise RuntimeError("Encrypted primary unavailable")
     started = time.monotonic()
-    receipt = docker("exec", "-e", "CUTIE_SECURITY_FILE=/data/dr.json", "-e", "CUTIE_DATA=/data/g1",
-                     cid, "cutie-storage", "--snapshot", "/data/cutie.db", "/data/live.json")
+    export = [*worker, "-e", "CUTIE_SECURITY_FILE=/data/dr-key.json"]
+    receipt = docker(*export, "-e", "CUTIE_DATA=/data/g1", image,
+                     "--snapshot", "/data/cutie.db", "/data/live-key.json")
     manifest = json.loads(receipt.splitlines()[-1])
     payload = docker("exec", cid, "cat", "/data/g1/cutie.db")
     if hashlib.sha256(payload).hexdigest() != manifest["snapshot_sha256"]:
         raise RuntimeError("Transport checksum mismatch")
-    unchanged = docker("exec", "-e", "CUTIE_SECURITY_FILE=/data/dr.json", "-e", "CUTIE_DATA=/data/g2",
-                       cid, "cutie-storage", "--snapshot", "/data/cutie.db", "/data/live.json",
+    unchanged = docker(*export, "-e", "CUTIE_DATA=/data/g2", image,
+                       "--snapshot", "/data/cutie.db", "/data/live-key.json",
                        "/data/g1/cutie.db", manifest["snapshot_sha256"])
     if json.loads(unchanged.splitlines()[-1]) != manifest:
         raise RuntimeError("Idle incremental export rewrote unchanged ciphertext")
@@ -115,7 +125,7 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
     install(standby, "transfer", payload)
     # No source volume, service credentials, TLS private key or original DB key.
     dr = ["run", "--rm", *flags, "-v", f"{standby}:/data", "-e", "CUTIE_DATA=/data/recovered",
-          "-e", "CUTIE_SECURITY_FILE=/data/dr.json", image]
+          "-e", "CUTIE_SECURITY_FILE=/data/dr-key.json", "-e", "CUTIE_RECOVERY_RESERVE_MIB=1", image]
     result = docker(*dr, "--restore-snapshot", "/data/transfer", manifest["snapshot_sha256"])
     if json.loads(result.splitlines()[-1]) != manifest:
         raise RuntimeError("Standby receipt mismatch")

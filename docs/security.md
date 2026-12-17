@@ -347,9 +347,23 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 
 [세대별 전송과 전환 절차](standby.md)를 따른다. `--snapshot`은 원본의 WAL 읽기 시점을 고정하고 새 키로 전체 사본을 만들 수 있다. 수신 측에서는 인증된 목록과 본문을 검사한다. `--restore-snapshot`은 외부에서 보관한 해시와 대조한 후 새 경로에만 복원한다. Unix에서는 실행 중인 동일 데이터 디렉터리의 중복 기동을 거부한다. 복구본을 기동하기 전에 별도 호스트의 기존 쓰기를 반드시 차단한다.
 
+## 복구 작업의 최소 권한
+
+로컬 점검과 사본 생성은 파일 권한과 DB 키로 수행한다. 복구용 프로세스에는 S3 관리자 키, TLS 개인 키, 사용자 비밀 파일이나 지표 토큰을 제공할 필요가 없다. 암호화 DB의 모든 데이터에 접근할 수 있는 권한이므로 신뢰하는 복구 계정에만 허용한다. 백업 디렉터리와 프로필, 키 파일의 소유자 및 권한을 함께 확인한다.
+
+`CUTIE_SECURITY_FILE`과 원본 프로필 인자에 기존 서버 프로필 또는 다음 형태의 키 전용 JSON을 사용한다. 경로는 복구 프로세스의 파일시스템 기준이다.
+
+```json
+{"db_key_file":"/secure/recovery.key"}
+```
+
+- 키 파일은 32바이트다. 키 제공자를 사용하면 `db_key_file`을 빼고 `db_key_command`에 절대 경로로 시작하는 인자 배열을 지정한다. 선택 항목 `db_key_timeout_seconds`의 범위는 1~120초다. 프로필은 실행할 프로그램을 지정할 수 있으므로 수신한 백업에서 가져오지 않는다.
+- 점검 명령 `--check-all`, `--check-bodies`, `--check-parts`, `--check-versioning`, `--check-write`, `--verify-copy`와 사본 명령 `--snapshot`, `--restore-snapshot`, `--encrypt-copy`, `--repack-copy`에서 지원한다. [복구용 디스크 사전 점검](standby.md#복구용-디스크-사전-점검)은 키 없이 실행한다.
+- 일반 서버와 `--serve-snapshot`은 키 전용 프로필을 거부한다. 운영 전환 전에 전체 서비스 설정과 인증서, 접근 권한, 감사 수집기를 별도로 검사한다. 이전 바이너리를 다시 사용하려면 이전 전체 프로필과 해당 명령에 필요한 자격증명을 준비한다. 영구 DB 및 전송 파일 형식은 바뀌지 않았다.
+
 ## 복원 사본의 본문 검사
 
-서버를 시작하기 전에 **격리한 복원 사본**에서 실행한다. 암호화 사본의 `--check-all`에는 복구용 프로필과 DB 키 또는 키 제공 명령만 필요하다. 이 검사는 S3 관리자 환경 변수, TLS 인증서와 개인 키의 유효성을 확인하지 않는다. `--check-bodies`와 실제 기동에는 기존 관리자 환경 변수와 TLS 파일도 준비한다. 평문 사본이면 `CUTIE_SECURITY_FILE`을 해제한다.
+서버를 시작하기 전에 **격리한 복원 사본**에서 실행한다. 암호화 사본의 `--check-all`에는 복구용 프로필과 DB 키 또는 키 제공 명령만 필요하다. 이 검사는 S3 관리자 환경 변수, TLS 인증서와 개인 키의 유효성을 확인하지 않는다. 실제 서비스 기동에는 기존 관리자 환경 변수와 전체 TLS 프로필도 준비한다. 평문 사본이면 `CUTIE_SECURITY_FILE`을 해제한다.
 
 ```sh
 CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \

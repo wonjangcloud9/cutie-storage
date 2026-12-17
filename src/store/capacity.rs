@@ -222,7 +222,7 @@ impl Space {
 }
 
 #[cfg(unix)]
-pub(super) fn available(path: &str) -> io::Result<u64> {
+pub(crate) fn available(path: &str) -> io::Result<u64> {
     let path = std::ffi::CString::new(path)?;
     let mut out = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: path is NUL terminated and lives across the call. Only read the
@@ -238,7 +238,7 @@ pub(super) fn available(path: &str) -> io::Result<u64> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn available(_: &str) -> io::Result<u64> {
+pub(crate) fn available(_: &str) -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 

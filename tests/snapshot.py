@@ -5,6 +5,7 @@ import boto3
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import secrets
 import shutil
 import signal
@@ -89,6 +90,8 @@ def transfer(root, standby, file, second, digest, following):
         receive(packet, fail=True)
     receive(a, fail=True, stream="another")
     receive(a, fail=True, limit=1024)
+    with patch.dict(os.environ, CUTIE_RECOVERY_RESERVE_MIB=high):
+        receive(a, fail=True, reserve="0")
     receive(a, fail=True, reserve=high)
     receive(a, fail=True, reserve="-1")
     receive(a, fail=True, config=profile(root / "unrelated"))
@@ -144,6 +147,10 @@ def transfer(root, standby, file, second, digest, following):
             assert json.loads(result.stdout) == receipt
 
     historical = root / "historical"
+    with patch.dict(os.environ, CUTIE_RECOVERY_RESERVE_MIB=high):
+        restore(historical, reserve="0")
+        restore(historical, point=(1, digest))
+        assert not historical.exists()
     restore(historical, reserve=high)
     restore(historical, point=(1, digest), reserve=high)
     assert not historical.exists()
@@ -220,6 +227,16 @@ def transfer(root, standby, file, second, digest, following):
             assert usage["sufficient"] == sufficient
             assert usage["shortfall_bytes"] == max(0,usage["estimated_required_bytes"]-estimate["available_bytes"])
     assert not rotated.exists()
+    with patch.dict(os.environ, CUTIE_RECOVERY_RESERVE_MIB=high):
+        estimate = json.loads(subprocess.check_output([*plan, "--reserve-mib", "1"], timeout=30))
+        assert not estimate["restore"]["sufficient"] and not estimate["rotate_transport"]["sufficient"]
+        rejected([*rotate, replacement, "--reserve-mib", "0"])
+    with patch.dict(os.environ, CUTIE_RECOVERY_RESERVE_MIB="1"):
+        estimate = json.loads(subprocess.check_output([*plan, "--reserve-mib", "2"], timeout=30))
+        assert estimate["reserve_bytes"] == 2*1024**2
+    with patch.dict(os.environ, CUTIE_RECOVERY_RESERVE_MIB="-1"):
+        rejected(plan)
+    print("Recovery reserve enforced across receive, plan, rotation, current and previous restore")
     rejected([*plan, "--sha256", "0"*64])
     rejected([*plan, "--reserve-mib", str(2**44)])
     rejected([*rotate, replacement, "--reserve-mib", high])

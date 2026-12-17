@@ -4,6 +4,7 @@ pub(crate) mod sts;
 pub use expiry::MetricsTokens;
 mod compare;
 mod incremental;
+pub(crate) mod recovery_space;
 mod repack;
 pub mod snapshot;
 mod writer_guard;
@@ -64,6 +65,29 @@ pub struct Profile {
     #[serde(default)]
     assume_roles: Vec<roles::Grant>,
     protected_buckets: HashSet<String>,
+}
+
+// Never accept this reduced profile on a network listener. Preserve
+// strict decoding (including duplicate field checks) for both formats.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryKey {
+    db_key_file: Option<PathBuf>,
+    db_key_command: Option<Vec<String>>,
+    db_key_timeout_seconds: Option<u64>,
+}
+
+pub(crate) async fn offline_key(path: PathBuf) -> Result<DbKey, Error> {
+    let bytes = fs::read(path)?;
+    if let Ok(key) = serde_json::from_slice::<RecoveryKey>(&bytes) {
+        return Profile::read_db_key(
+            &key.db_key_file,
+            &key.db_key_command,
+            key.db_key_timeout_seconds,
+        )
+        .await;
+    }
+    serde_json::from_slice::<Profile>(&bytes)?.key().await
 }
 
 #[derive(Clone, Deserialize)]
@@ -154,8 +178,21 @@ impl Profile {
     }
 
     pub async fn key(&self) -> Result<DbKey, Error> {
+        Self::read_db_key(
+            &self.db_key_file,
+            &self.db_key_command,
+            self.db_key_timeout_seconds,
+        )
+        .await
+    }
+
+    async fn read_db_key(
+        file: &Option<PathBuf>,
+        command: &Option<Vec<String>>,
+        timeout: Option<u64>,
+    ) -> Result<DbKey, Error> {
         let mut bytes = Zeroizing::new([0u8; 32]);
-        match (&self.db_key_file, &self.db_key_command) {
+        match (file, command) {
             (Some(path), None) => {
                 use std::io::Read;
                 if !path.metadata()?.is_file() {
@@ -168,7 +205,7 @@ impl Profile {
                 }
             }
             (None, Some(cmd)) if !cmd.is_empty() && std::path::Path::new(&cmd[0]).is_absolute() => {
-                let seconds = self.db_key_timeout_seconds.unwrap_or(30);
+                let seconds = timeout.unwrap_or(30);
                 if !(1..=120).contains(&seconds) {
                     return Err("db_key_timeout_seconds must be 1 through 120".into());
                 }
@@ -785,7 +822,7 @@ fn export(
     {
         let mut out = options.open(&staging)?;
         if let Export::Incremental(base, digest) = mode {
-            snapshot::seed(base, digest, &mut out)?;
+            snapshot::seed(base, digest, &mut out, &staging)?;
         }
     }
     {
@@ -815,7 +852,7 @@ fn export(
             copy.query_row("SELECT EXISTS(SELECT 1 FROM original.buckets)", [], |_| {
                 Ok(())
             })?;
-            snapshot::watch_wal(&path, &copy, || {
+            snapshot::watch_export(Some(&path), &staging, &copy, || {
                 if incremental {
                     incremental::apply(&copy)?;
                 } else {
@@ -826,10 +863,13 @@ fn export(
             })?;
             copy.execute_batch("COMMIT")?;
         } else {
-            copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
-            if repack {
-                repack::rebuild(&copy)?;
-            }
+            snapshot::watch_export(None, &staging, &copy, || {
+                copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
+                if repack {
+                    repack::rebuild(&copy)?;
+                }
+                Ok(())
+            })?;
         }
     }
     if online {
@@ -839,6 +879,7 @@ fn export(
         if repack {
             crate::store::bodies::validate_all(&staging, Some(key), false)?;
         }
+        recovery_space::remaining(&staging)?;
         publish_copy(&staging, dest)?;
         Ok(())
     }

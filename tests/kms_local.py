@@ -47,6 +47,8 @@ with tempfile.TemporaryDirectory() as directory, make_server(
                        users=[], protected_buckets=[], db_key_command=cmd,
                        db_key_timeout_seconds=8)
         Path(env["CUTIE_SECURITY_FILE"]).write_text(json.dumps(profile))
+        offline = root / "offline.json"
+        offline.write_text(json.dumps({"db_key_command": cmd, "db_key_timeout_seconds": 8}))
         if n:
             Path(wrapped[0]).unlink()
             archive.restore(root / "latest")
@@ -63,7 +65,8 @@ with tempfile.TemporaryDirectory() as directory, make_server(
                 s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
                 version = s3.put_object(**obj, Body=data, ObjectLockLegalHoldStatus="ON")["VersionId"]
                 s3.delete_object(**obj)
-                archive = ProviderArchive(root, root / "data", env)
+                archive = ProviderArchive(root, root / "data", dict(env, CUTIE_SECURITY_FILE=str(offline),
+                                          CUTIE_RECOVERY_RESERVE_MIB="1"))
                 s3.put_object(**obj, Body=b"after checkpoint")
             else:
                 versions = s3.list_object_versions(Bucket=obj["Bucket"])

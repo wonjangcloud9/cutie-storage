@@ -36,19 +36,26 @@ def digest(value):
     return bytes.fromhex(value)
 
 
-def copy(source, target, size, expected):
+def check_remaining(directory, reserve_mib):
+    if reserve_mib:
+        require(available_bytes(directory) >= reserve_mib * BLOCK, "recovery reserve exhausted")
+
+
+def copy(source, target, size, expected, *, reserve_mib=None):
     actual = hashlib.sha256()
     while size:
         chunk = source.read(min(size, BLOCK))
         require(chunk, "short snapshot")
         actual.update(chunk)
         target.write(chunk)
+        if reserve_mib:
+            check_remaining(target.name, reserve_mib)
         size -= len(chunk)
     require(not source.read(1), "unexpected trailing data")
     require(actual.digest() == expected, "snapshot digest mismatch")
 
 
-def delta(source, target, base, size, previous, expected, *, encode):
+def delta(source, target, base, size, previous, expected, *, encode, reserve_mib=None):
     """One tag per aligned block. A reuse tag never names a path or offset."""
     require(hashlib.file_digest(base, "sha256").digest() == previous, "base digest mismatch")
     base.seek(0)
@@ -73,6 +80,8 @@ def delta(source, target, base, size, previous, expected, *, encode):
             target.write(block)
         actual.update(block)
         size -= length
+        if reserve_mib and size % BLOCK < DELTA_BLOCK:
+            check_remaining(target.name, reserve_mib)
     require(not source.read(1), "unexpected trailing data")
     require(actual.digest() == expected, "reconstructed snapshot digest mismatch")
 
@@ -212,7 +221,7 @@ def rotate_transport(args, root, key, stream, chain):
             generation, size, _, expected, _ = parse(record, key, stream)
             require(generation == number, "unexpected source generation")
             with private_file(source / "cutie.db") as db, (folder / "cutie.db").open("xb") as out:
-                copy(db, out, size, expected)
+                copy(db, out, size, expected, reserve_mib=args.reserve_mib)
                 out.flush()
                 os.fsync(out.fileno())
             header = record[:HEADER.size]
@@ -226,6 +235,7 @@ def rotate_transport(args, root, key, stream, chain):
                 "rotated archive mismatch")
         # Until all independent copies have been verified and synced, this
         # marker makes ordinary verify, restore and receive reject the archive.
+        check_remaining(dest, args.reserve_mib)
         marker.unlink()
         sync_dir(dest)
 
@@ -242,6 +252,8 @@ def restore_verified(args, root, number, selected, lock):
     env = dict(os.environ, CUTIE_DATA=str(dest))
     env.pop("CUTIE_ACCESS_KEY", None)
     env.pop("CUTIE_SECRET_KEY", None)
+    if args.reserve_mib is not None:
+        env["CUTIE_RECOVERY_RESERVE_MIB"] = str(args.reserve_mib)
     result = subprocess.check_output(
         [args.binary.resolve(strict=True), "--restore-snapshot", source, selected.hex()],
         env=env, stdin=subprocess.DEVNULL, pass_fds=(lock.fileno(),), timeout=args.timeout)
@@ -310,9 +322,10 @@ def receive(args, key, stream):
                 with (folder / name).open("xb") as out:
                     if name == "cutie.db" and magic == DELTA:
                         with private_file(root / f"{count:016d}" / "cutie.db") as base:
-                            delta(incoming, out, base, size, previous, expected, encode=False)
+                            delta(incoming, out, base, size, previous, expected,
+                                  encode=False, reserve_mib=args.reserve_mib)
                     elif name == "cutie.db":
-                        copy(incoming, out, size, expected)
+                        copy(incoming, out, size, expected, reserve_mib=args.reserve_mib)
                     else:
                         out.write(record)
                     out.flush()
@@ -326,6 +339,7 @@ def receive(args, key, stream):
             require(json.loads(report)["verified"] is True, "standby verification failed")
             require(set(os.listdir(folder)) == {"cutie.snapshot","cutie.db"}, "unexpected database sidecar")
             sync_dir(folder)
+            check_remaining(folder, args.reserve_mib)
             folder.rename(final)
             sync_dir(root)
     print(json.dumps(dict(generation=generation, snapshot_sha256=expected.hex(), bytes=size)))
@@ -368,8 +382,14 @@ def main():
         command.add_argument("--generation", type=int, required=True)
         command.add_argument("--sha256", required=True)
     args = parser.parse_args()
-    if getattr(args, "reserve_mib", None) is not None:
-        require(0 <= args.reserve_mib < 2**44, "invalid destination reserve")
+    if hasattr(args, "reserve_mib"):
+        if args.reserve_mib is not None:
+            require(0 <= args.reserve_mib < 2**44, "invalid destination reserve")
+        configured = os.environ.get("CUTIE_RECOVERY_RESERVE_MIB")
+        if configured is not None:
+            require(re.fullmatch("[0-9]+", configured) and int(configured) < 2**44,
+                    "invalid CUTIE_RECOVERY_RESERVE_MIB")
+            args.reserve_mib = max(args.reserve_mib or 0, int(configured))
     key = transfer_key(args.key_file)
     require(args.stream, "invalid stream")
     stream = hashlib.sha256(args.stream.encode()).digest()

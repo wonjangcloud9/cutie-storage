@@ -5,6 +5,7 @@ import time
 from botocore.exceptions import ClientError
 import os
 import secrets
+import signal
 import subprocess
 from functools import partial
 from pathlib import Path
@@ -306,6 +307,86 @@ def lock_full(folder, security):
     print("Legal hold WAL exhaustion, process kill, COMPLIANCE preservation and retry passed")
 
 
+def consume_recovery_space(dest, competing):
+    for _ in range(64):
+        if available(dest) < 18 * MIB:
+            break
+        competing.write(b"x" * MIB)
+        competing.flush()
+    os.fsync(competing.fileno())
+    assert 15 * MIB < available(dest) < 22 * MIB
+
+
+def recovery_floor(dest, security):
+    """Reduce space only on the isolated mount, after the live view is pinned."""
+    source = security / "live"
+    key = security / "recovery-key"
+    key.write_bytes(secrets.token_bytes(32))
+    config = security / "recovery.json"
+    config.write_text(json.dumps({"db_key_file": str(key)}))
+    env = dict(os.environ, CUTIE_SECURITY_FILE=str(config),
+               CUTIE_DATA=str(dest / "first"), CUTIE_RECOVERY_RESERVE_MIB="22")
+    for name in ("CUTIE_ACCESS_KEY", "CUTIE_SECRET_KEY"):
+        env.pop(name, None)
+    cmd = [release, "--snapshot", source / "cutie.db", security / "profile.json"]
+    obj = {"Bucket": "evidence", "Key": "held"}
+    data = secrets.token_bytes(4 * MIB)
+    with server(source, security=security, error_log=subprocess.DEVNULL) as (s3, _):
+        s3.create_bucket(Bucket="evidence", ObjectLockEnabledForBucket=True)
+        version = s3.put_object(**obj, Body=data, ObjectLockLegalHoldStatus="ON")
+        with tempfile.TemporaryFile(dir=dest) as competing, subprocess.Popen(
+                cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
+            line = worker.stderr.readline()
+            assert line.strip() == b"Snapshot read view pinned", line
+            worker.send_signal(signal.SIGSTOP)
+            try:
+                consume_recovery_space(dest, competing)
+            finally:
+                worker.send_signal(signal.SIGCONT)
+            out, error = worker.communicate(timeout=60)
+            assert worker.returncode and b"recovery reserve exhausted" in error, error
+            assert not out and not (dest / "first" / "cutie.db").exists()
+            assert (dest / "first" / "cutie.snapshot").is_file()
+        reply = s3.get_object(**obj, VersionId=version["VersionId"])
+        assert reply["ObjectLockLegalHoldStatus"] == "ON" and reply["Body"].read() == data
+        env["CUTIE_DATA"] = str(dest / "retry")
+        report = subprocess.check_output(cmd, env=env, timeout=60)
+        assert json.loads(report.splitlines()[0])["verified"]
+        assert json.loads(subprocess.check_output([release, "--check-all"], env=env, timeout=60))["verified"]
+    print("Snapshot reserve exhausted after pin, no published DB, held source and fresh retry verified")
+    # Pause the sender after admission. A failed receive must leave no generation
+    # or temporary copy and the identical authenticated stream must be retryable.
+    transport = security / "transport"
+    transport.write_bytes(secrets.token_bytes(32))
+    transport.chmod(0o600)
+    archive = dest / "archive"
+    archive.mkdir(mode=0o700)
+    tool = [sys.executable, "tools/standby.py", "--key-file", transport, "--stream", "space"]
+    digest = json.loads(report.splitlines()[-1])["snapshot_sha256"]
+    payload = subprocess.check_output([*tool, "send", dest / "retry" / "cutie.db",
+                                       "--generation", "1", "--sha256", digest], env=env, timeout=30)
+    receive = [*tool, "receive", "--root", archive, "--binary", release,
+               "--max-bytes", str(len(payload)), "--timeout", "30"]
+    with tempfile.TemporaryFile(dir=dest) as competing, subprocess.Popen(
+            receive, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
+        offset = MIB + 4096
+        worker.stdin.write(payload[:offset])
+        worker.stdin.flush()
+        for _ in range(500):
+            if any(p.stat().st_size >= MIB for p in archive.glob(".incoming-*/cutie.db")):
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("no staged first block")
+        consume_recovery_space(dest, competing)
+        out, error = worker.communicate(payload[offset:], timeout=45)
+        assert worker.returncode and b"recovery reserve exhausted" in error, error
+        assert not out and set(os.listdir(archive)) == {".lock"}
+    receipt = subprocess.check_output(receive, input=payload, env=env, timeout=45)
+    assert json.loads(receipt)["snapshot_sha256"] == digest
+    print("Mid-stream reserve exhaustion, archive cleanup and identical generation retry passed")
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve(strict=True)
     info = os.statvfs(root)
@@ -329,6 +410,8 @@ if __name__ == "__main__":
             certificate=str(security / "cert"), private_key=str(security / "private"),
             db_key_file=str(security / "key"), hybrid_only=False, users=[], protected_buckets=[])))
         print("Repeating on TLS 1.3 with SQLCipher")
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            recovery_floor(Path(isolated), security)
         with tempfile.TemporaryDirectory(dir=root) as isolated:
             preflight(Path(isolated), security)
         with tempfile.TemporaryDirectory(dir=root) as isolated:

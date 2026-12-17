@@ -119,17 +119,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(env::args_os().skip(1)).await
 }
 
+async fn recovery_key() -> Result<Option<security::DbKey>, Box<dyn std::error::Error>> {
+    match env::var_os("CUTIE_SECURITY_FILE") {
+        Some(p) => Ok(Some(security::offline_key(p.into()).await?)),
+        None => Ok(None),
+    }
+}
+
 async fn run(
     mut args: impl ExactSizeIterator<Item = std::ffi::OsString>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let profile = env::var_os("CUTIE_SECURITY_FILE")
-        .map(|p| security::Profile::load(p.into()))
-        .transpose()?;
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     let mut command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--check-recovery")) {
+        return security::recovery_space::report(&path, &args.collect::<Vec<_>>());
+    }
     let archive = if command.as_deref() == Some(std::ffi::OsStr::new("--serve-snapshot")) {
-        if profile.is_none() || args.len() != 1 {
+        if env::var_os("CUTIE_SECURITY_FILE").is_none() || args.len() != 1 {
             return Err("expected security profile and --serve-snapshot SHA256".into());
         }
         command = None;
@@ -152,23 +159,31 @@ async fn run(
             if args.len() != 2 && !(arg == "--snapshot" && args.len() == 4) {
                 return Err("expected --snapshot SOURCE_DB SOURCE_PROFILE [BASE_DB SHA256] or --restore-snapshot SNAPSHOT_DB SHA256".into());
             }
-            let key = profile
-                .as_ref()
-                .ok_or("security profile required")?
-                .key()
-                .await?;
             let source = std::path::PathBuf::from(args.next().unwrap());
             let extra = args.next().unwrap();
             if arg == "--snapshot" {
-                let previous = security::Profile::load(extra.into())?.key().await?;
                 let parent = args.next().map(std::path::PathBuf::from);
                 let digest = args.next();
                 let base = match (parent.as_deref(), digest.as_deref()) {
                     (Some(p), Some(h)) => Some((p, h.to_str().ok_or("invalid SHA256")?)),
                     _ => None,
                 };
+                security::recovery_space::check(
+                    &path,
+                    if base.is_some() {
+                        "incremental"
+                    } else {
+                        "snapshot"
+                    },
+                    &source,
+                    parent.as_deref(),
+                )?;
+                let key = recovery_key().await?.ok_or("security profile required")?;
+                let previous = security::offline_key(extra.into()).await?;
                 return security::snapshot::create(&source, &previous, &path, &key, base);
             }
+            security::recovery_space::check(&path, "restore", &source, None)?;
+            let key = recovery_key().await?.ok_or("security profile required")?;
             return security::snapshot::restore(
                 &source,
                 extra.to_str().ok_or("invalid SHA256")?,
@@ -187,51 +202,23 @@ async fn run(
                 .and_then(|v| v.to_str()?.parse().ok())
                 .filter(|_| args.len() == 0)
                 .ok_or(usage)?;
-            let db_key = match &profile {
-                Some(p) => Some(p.key().await?),
-                None => None,
-            };
+            let db_key = recovery_key().await?;
             return store::capacity::check_write(&path, db_key.as_ref(), &name, bytes);
         }
         if arg == "--check-all" {
             if args.len() != 0 {
                 return Err("expected --check-all without arguments".into());
             }
-            let db_key = match &profile {
-                Some(p) => Some(p.key().await?),
-                None => None,
-            };
+            let db_key = recovery_key().await?;
             return store::bodies::all(&path, db_key.as_ref());
         }
-    }
-    let reserve = if command.is_none() && !read_only {
-        store::capacity::Reserve::configured()?
-    } else {
-        store::capacity::Reserve::default()
-    };
-    if !read_only
-        && command.is_none()
-        && let Some(p) = &profile
-    {
-        p.claim_writer(&path)?;
-    }
-    let key = env::var("CUTIE_ACCESS_KEY")?;
-    let secret = env::var("CUTIE_SECRET_KEY")?;
-    if !valid_credentials(&key, &secret) {
-        return Err("invalid admin credentials".into());
-    }
-    let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
-    let db_key = match &profile {
-        Some(p) => Some(p.key().await?),
-        None => None,
-    };
-    if let Some(arg) = command {
         if arg == "--check-versioning" || arg == "--check-parts" || arg == "--check-bodies" {
             let name = args
                 .next()
                 .ok_or("expected a bucket name")?
                 .into_string()
                 .map_err(|_| "invalid bucket")?;
+            let db_key = recovery_key().await?;
             if arg == "--check-bodies" {
                 if args.len() != 0 {
                     return Err("expected --check-bodies BUCKET".into());
@@ -261,13 +248,23 @@ async fn run(
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
+        if arg != "--verify-copy" {
+            let operation = if arg == "--repack-copy" {
+                "repack"
+            } else {
+                "encrypt"
+            };
+            security::recovery_space::check(&path, operation, &source, None)?;
+        }
+        let db_key = recovery_key().await?;
         let previous = match args.next() {
-            Some(p) => Some(security::Profile::load(p.into())?.key().await?),
+            Some(p) => Some(security::offline_key(p.into()).await?),
             None => None,
         };
         if arg == "--verify-copy" {
             return security::verify_copy(&source, previous.as_ref(), &path, db_key.as_ref());
         }
+        let target_key = db_key.ok_or("security profile required")?;
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         let _lock = lock_directory(&dir)?;
@@ -276,13 +273,29 @@ async fn run(
         } else {
             security::encrypt_copy
         };
-        return copy(
-            &source,
-            previous,
-            &path,
-            db_key.ok_or("security profile required")?,
-        );
+        return copy(&source, previous, &path, target_key);
     }
+    let profile = env::var_os("CUTIE_SECURITY_FILE")
+        .map(|p| security::Profile::load(p.into()))
+        .transpose()?;
+    let reserve = if !read_only {
+        store::capacity::Reserve::configured()?
+    } else {
+        store::capacity::Reserve::default()
+    };
+    if !read_only && let Some(p) = &profile {
+        p.claim_writer(&path)?;
+    }
+    let key = env::var("CUTIE_ACCESS_KEY")?;
+    let secret = env::var("CUTIE_SECRET_KEY")?;
+    if !valid_credentials(&key, &secret) {
+        return Err("invalid admin credentials".into());
+    }
+    let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
+    let db_key = match &profile {
+        Some(p) => Some(p.key().await?),
+        None => None,
+    };
     let domain = addressing::Domain::configured()?;
     if !read_only {
         std::fs::create_dir_all(&dir)?;

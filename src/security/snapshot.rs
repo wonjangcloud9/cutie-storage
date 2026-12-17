@@ -1,5 +1,5 @@
 //! Full encrypted generations. Never modify an existing recovery directory.
-use super::{DbKey, Error, export, publish_copy};
+use super::{DbKey, Error, export, publish_copy, recovery_space};
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
 
@@ -59,6 +59,7 @@ pub(super) fn finish(
         return Err("snapshot SHA256 mismatch".into());
     }
     crate::store::bodies::all(staging, Some(key))?;
+    recovery_space::remaining(staging)?;
     publish_copy(staging, dest)?;
     println!(
         "{}",
@@ -67,7 +68,12 @@ pub(super) fn finish(
     Ok(())
 }
 
-pub(super) fn seed(base: &Path, digest: &str, out: &mut fs::File) -> Result<(), Error> {
+pub(super) fn seed(
+    base: &Path,
+    digest: &str,
+    out: &mut fs::File,
+    staging: &Path,
+) -> Result<(), Error> {
     use std::io::{Read, Write};
     if !base.symlink_metadata()?.is_file()
         || digest.len() != 64
@@ -85,6 +91,7 @@ pub(super) fn seed(base: &Path, digest: &str, out: &mut fs::File) -> Result<(), 
         }
         hash.update(&buf[..n]);
         out.write_all(&buf[..n])?;
+        recovery_space::remaining(staging)?;
     }
     if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest) {
         return Err("base snapshot SHA256 mismatch".into());
@@ -127,7 +134,17 @@ pub fn restore(source: &Path, expected: &str, dest: &Path, key: &DbKey) -> Resul
         options.mode(0o600);
     }
     let mut out = options.open(&staging)?;
-    io::copy(&mut input, &mut out)?;
+    // finish() verifies the on-disk digest. Bound the copy between free
+    // space checks without computing a second hash of the input stream.
+    if std::env::var_os("CUTIE_RECOVERY_RESERVE_MIB").is_some() {
+        use std::io::Read;
+        const BLOCK: u64 = 1024 * 1024;
+        while io::copy(&mut (&mut input).take(BLOCK), &mut out)? == BLOCK {
+            recovery_space::remaining(&staging)?;
+        }
+    } else {
+        io::copy(&mut input, &mut out)?;
+    }
     out.sync_all()?;
     drop(out);
     finish(&staging, dest, key, Some(&expected.to_ascii_lowercase()))
@@ -135,14 +152,19 @@ pub fn restore(source: &Path, expected: &str, dest: &Path, key: &DbKey) -> Resul
 
 // Count the file length (including retained frames). A soft limit cannot
 // guarantee free space between polls. It must never change the primary.
-pub(super) fn watch_wal(
-    source: &Path,
+pub(super) fn watch_export(
+    online_source: Option<&Path>,
+    staging: &Path,
     db: &rusqlite::Connection,
     work: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::time::{Duration, Instant};
-    let max = match std::env::var_os("CUTIE_SNAPSHOT_MAX_WAL_BYTES") {
+    if online_source.is_none() && std::env::var_os("CUTIE_RECOVERY_RESERVE_MIB").is_none() {
+        return work();
+    }
+    recovery_space::remaining(staging)?;
+    let max = match online_source.and_then(|_| std::env::var_os("CUTIE_SNAPSHOT_MAX_WAL_BYTES")) {
         Some(v) => Some(
             v.to_str()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -151,12 +173,20 @@ pub(super) fn watch_wal(
         ),
         None => None,
     };
-    let mut path = source.as_os_str().to_owned();
-    path.push("-wal");
-    let size = || match fs::metadata(&path) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
+    let path = online_source.map(|source| {
+        let mut path = source.as_os_str().to_owned();
+        path.push("-wal");
+        path
+    });
+    let size = || {
+        let Some(path) = &path else {
+            return Ok(0);
+        };
+        match fs::metadata(path) {
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        }
     };
     let start = Instant::now();
     let initial = size()?;
@@ -175,6 +205,10 @@ pub(super) fn watch_wal(
                         done.recv_timeout(Duration::from_millis(100)),
                         Err(RecvTimeoutError::Timeout)
                     );
+                    if let Err(e) = recovery_space::remaining(staging) {
+                        cancel.interrupt();
+                        return Err(e);
+                    }
                     match size() {
                         Ok(bytes) => peak = peak.max(bytes),
                         Err(e) => {
@@ -190,14 +224,18 @@ pub(super) fn watch_wal(
                     }
                 }
             })?;
-        eprintln!("Snapshot read view pinned");
+        if online_source.is_some() {
+            eprintln!("Snapshot read view pinned");
+        }
         let result = work();
         drop(stop);
         let peak = monitor.join().map_err(|_| "snapshot monitor failed")??;
-        eprintln!(
-            "Snapshot WAL initial_bytes={initial} peak_bytes={peak} elapsed_ms={}",
-            start.elapsed().as_millis()
-        );
+        if online_source.is_some() {
+            eprintln!(
+                "Snapshot WAL initial_bytes={initial} peak_bytes={peak} elapsed_ms={}",
+                start.elapsed().as_millis()
+            );
+        }
         if exceeded(peak) {
             return Err("snapshot WAL limit exceeded during export".into());
         }
