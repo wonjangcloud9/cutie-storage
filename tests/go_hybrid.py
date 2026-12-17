@@ -46,7 +46,15 @@ def encrypted_copy(root, original, mode):
             db.execute("DROP TABLE history_parts")
     env = dict(os.environ, CUTIE_DATA=str(root / "db"), CUTIE_SECURITY_FILE=str(root / "profile.json"),
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
-    subprocess.run([binary, "--encrypt-copy", source], env=env, check=True, timeout=30)
+    if legacy:
+        refused = root / "refused"
+        attempt = subprocess.run([binary, "--encrypt-copy", source], env=dict(env, CUTIE_DATA=str(refused)),
+                                 check=False, capture_output=True, timeout=30)
+        assert attempt.returncode and not (refused / "cutie.db").exists()
+    mode_arg = "--encrypt-legacy-copy" if legacy else "--encrypt-copy"
+    result = subprocess.run([binary, mode_arg, source], env=env, check=True, timeout=30, capture_output=True)
+    if legacy:
+        assert b"unverified multipart" in result.stdout and b"cannot be verified" in result.stderr
     report = subprocess.run([binary, "--check-parts", "legacy"], env=env, capture_output=True, timeout=15)
     assert (report.returncode != 0) == legacy and b"private-stream" not in report.stdout
     summary = json.loads(report.stdout)

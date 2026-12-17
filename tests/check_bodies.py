@@ -112,6 +112,11 @@ if __name__ == "__main__":
                 assert db.execute(sql).rowcount
             db.close()
             before = digest(damaged)
+            with tempfile.TemporaryDirectory(dir=root) as rejected:
+                proc = subprocess.run([binary, "--encrypt-copy", damaged / "cutie.db"],
+                                      env=dict(env, CUTIE_DATA=rejected), timeout=30, capture_output=True, check=False)
+                assert proc.returncode and not (Path(rejected) / "cutie.db").exists()
+                assert b"private-name" not in proc.stderr + proc.stdout
             report = check(damaged, "archive", verified=False)
             assert before == digest(damaged)
             if field == "projection_errors":
@@ -121,3 +126,19 @@ if __name__ == "__main__":
             else:
                 assert report[field]["mismatched"] == 1
         print("Body verification passed encrypted copy and rejected ten inconsistent restore fixtures")
+
+        # The legacy exception is limited to missing part boundaries. It
+        # must still check live objects and pending parts that can be read.
+        legacy = root / "pre-layout"
+        shutil.copytree(source, legacy)
+        with sqlite3.connect(legacy / "cutie.db") as db:
+            for table in ("completed_parts", "history_parts", "object_parts"):
+                db.execute(f"DROP TABLE {table}")
+            assert db.execute("UPDATE upload_parts SET data=zeroblob(length(data))").rowcount
+        db.close()
+        rejected = root / "legacy-blocked"
+        proc = subprocess.run([binary, "--encrypt-legacy-copy", legacy / "cutie.db"],
+                              env=dict(env, CUTIE_DATA=str(rejected)), capture_output=True, timeout=30, check=False)
+        assert proc.returncode and b"cannot be verified" in proc.stderr
+        assert not (rejected / "cutie.db").exists()
+        print("Legacy conversion refused a damaged staged part even without multipart layouts")

@@ -288,7 +288,11 @@ pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite:
     Ok(true)
 }
 
-fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Error>> {
+fn inspect(
+    db: &Connection,
+    name: &str,
+    legacy: bool,
+) -> Result<Report, Box<dyn std::error::Error>> {
     let live = scan(db, name, false)?;
     let history = scan(db, name, true)?;
     let pending = staged(db, name)?;
@@ -310,7 +314,7 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
         && (versioned || history.bodies == 0)
         && [&live, &history]
             .iter()
-            .all(|s| s.mismatched == 0 && s.missing_layout == 0);
+            .all(|s| s.mismatched == 0 && (legacy || s.missing_layout == 0));
     Ok(Report {
         verified,
         versioned,
@@ -338,7 +342,7 @@ pub(crate) fn report(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = snapshot(path, key)?;
     bucket(&db, name)?;
-    let result = inspect(&db, name)?;
+    let result = inspect(&db, name, false)?;
     println!("{}", serde_json::to_string(&result)?);
     if !result.verified {
         return Err("body verification incomplete or inconsistent".into());
@@ -359,22 +363,48 @@ pub(crate) fn validate_all(
     key: Option<&crate::security::DbKey>,
     report: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    validate_copy(path, key, report, false)
+}
+
+pub(crate) fn validate_copy(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    report: bool,
+    legacy: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = snapshot(path, key)?;
+    if legacy {
+        for table in ["object_parts", "history_parts", "completed_parts"] {
+            if db.table_exists(Some("main"), table)? {
+                return Err(
+                    "legacy conversion requires a database predating multipart layouts".into(),
+                );
+            }
+        }
+    }
     let ok: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if ok != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database failed integrity check".into());
     }
+    let mut skipped = 0;
     let mut list = db.prepare("SELECT name FROM buckets")?;
     let mut rows = list.query([])?;
     let (mut buckets, mut failed, mut verified_bytes, mut uploads) = (0u64, 0u64, 0u64, 0i64);
     while let Some(row) = rows.next()? {
-        let report = inspect(&db, &row.get::<_, String>(0)?)?;
+        let report = inspect(&db, &row.get::<_, String>(0)?, legacy)?;
         buckets += 1;
+        skipped += report.live.missing_layout + report.history.missing_layout;
         failed += u64::from(!report.verified);
         verified_bytes += report.live.verified_bytes
             + report.history.verified_bytes
             + report.pending.verified_bytes;
         uploads += report.pending.uploads;
+    }
+    if legacy {
+        if skipped == 0 {
+            return Err("no missing multipart layouts, use --encrypt-copy".into());
+        }
+        eprintln!("WARNING: {skipped} multipart rows lack boundaries and cannot be verified");
     }
     let verified = failed == 0;
     if report {

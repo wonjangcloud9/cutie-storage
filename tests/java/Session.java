@@ -1,4 +1,10 @@
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.security.MessageDigest;
+import java.util.Base64;
+import java.util.Map;
 import java.time.Duration;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import java.nio.charset.StandardCharsets;
@@ -42,11 +48,26 @@ class Session {
                 if (delegated && !"arn:aws:sts::123456789012:assumed-role/Archive/client+job".equals(identity.arn()))
                     throw new AssertionError("role arn");
                 if (!"123456789012".equals(identity.account())) throw new AssertionError("account");
-                s3.putObject(r -> r.bucket("archive").key("issued"), RequestBody.fromString("temporary"));
-                if (!"temporary".equals(s3.getObjectAsBytes(r -> r.bucket("archive").key("issued")).asUtf8String()))
-                    throw new AssertionError("session object");
+                s3.putObject(r -> r.bucket("archive").key("issued"), RequestBody.fromString("previous"));
                 try (var signer = S3Presigner.builder().endpointOverride(endpoint).region(Region.US_EAST_1)
                         .credentialsProvider(credentials).build()) {
+                    var digest = MessageDigest.getInstance("SHA-256").digest("temporary".getBytes(StandardCharsets.UTF_8));
+                    var put = signer.presignPutObject(r -> r.signatureDuration(Duration.ofMinutes(1))
+                        .putObjectRequest(o -> o.bucket("archive").key("issued").tagging("unit=issued")
+                            .metadata(Map.of("session", "worker")).checksumSHA256(Base64.getEncoder().encodeToString(digest))));
+                    var http = HttpClient.newHttpClient();
+                    for (var body : new String[] {"temporary", "incorrect"}) {
+                        var request = HttpRequest.newBuilder(put.url().toURI()).PUT(HttpRequest.BodyPublishers.ofString(body));
+                        put.signedHeaders().forEach((name, values) -> {
+                            if (!name.equalsIgnoreCase("host") && !name.equalsIgnoreCase("content-length"))
+                                values.forEach(value -> request.header(name, value));
+                        });
+                        var status = http.send(request.build(), HttpResponse.BodyHandlers.discarding()).statusCode();
+                        if (status != ("temporary".equals(body) ? 200 : 400))
+                            throw new AssertionError("signed upload status " + status);
+                    }
+                    if (!"temporary".equals(s3.getObjectAsBytes(r -> r.bucket("archive").key("issued")).asUtf8String()))
+                        throw new AssertionError("session object");
                     var url = signer.presignGetObject(r -> r.signatureDuration(Duration.ofMinutes(1))
                             .getObjectRequest(o -> o.bucket("archive").key("issued"))).url();
                     try (var data = url.openStream()) {

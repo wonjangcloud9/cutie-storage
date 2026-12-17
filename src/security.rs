@@ -1,4 +1,6 @@
 mod expiry;
+pub(crate) mod fields;
+use fields::Fields;
 mod roles;
 pub(crate) mod sts;
 pub use expiry::MetricsTokens;
@@ -398,6 +400,7 @@ impl S3Access for DevelopmentAccess {
         crate::store::access_log::capture(cx);
         sts::permanent_only(cx.headers(), cx.uri())?;
         check_storage_headers(cx.headers(), cx.s3_op().name())?;
+        Fields::parse(cx.uri(), cx.headers(), cx.s3_op().name(), None)?.attach(cx.extensions_mut());
         check_owner(cx.headers(), None)
     }
 }
@@ -412,6 +415,7 @@ impl S3Access for Policy {
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let user = self.resolve(&creds.access_key, cx.headers(), cx.uri())?;
         let admin = creds.access_key == self.admin;
+        let fields = Fields::parse(cx.uri(), cx.headers(), op, self.bucket_owner_id.as_deref());
         let actor = if admin {
             Some("admin")
         } else {
@@ -439,7 +443,11 @@ impl S3Access for Policy {
                     request["annotation_query_sha256"] =
                         format!("{:x}", Sha256::digest(query.as_bytes())).into();
                 }
-                if let Some(tags) = cx.headers().get("x-amz-tagging") {
+                if let Some(tags) = cx
+                    .headers()
+                    .get("x-amz-tagging")
+                    .or_else(|| fields.as_ref().ok().and_then(Fields::tags))
+                {
                     request["tagging_header_sha256"] =
                         format!("{:x}", Sha256::digest(tags.as_bytes())).into();
                 }
@@ -481,6 +489,7 @@ impl S3Access for Policy {
         }
         check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
         check_storage_headers(cx.headers(), op)?;
+        let fields = fields?;
         if bucket.is_some_and(|b| self.protected.contains(b))
             && matches!(
                 op,
@@ -496,13 +505,15 @@ impl S3Access for Policy {
             return Err(s3_error!(AccessDenied));
         }
         if admin {
+            fields.attach(cx.extensions_mut());
             cx.extensions_mut().insert(Principal::Admin);
             return Ok(());
         }
-        if cx
-            .headers()
-            .keys()
-            .any(|k| k.as_str().starts_with("x-amz-object-lock-"))
+        if fields.has_lock()
+            || cx
+                .headers()
+                .keys()
+                .any(|k| k.as_str().starts_with("x-amz-object-lock-"))
         {
             return Err(s3_error!(AccessDenied));
         }
@@ -516,6 +527,7 @@ impl S3Access for Policy {
             ) {
                 return Err(s3_error!(AccessDenied));
             }
+            fields.attach(cx.extensions_mut());
             cx.extensions_mut().insert(EventConsumer);
             cx.extensions_mut()
                 .insert(Principal::User(user.name.clone()));
@@ -554,6 +566,7 @@ impl S3Access for Policy {
             }
             _ => Err(s3_error!(AccessDenied)),
         }?;
+        fields.attach(cx.extensions_mut());
         cx.extensions_mut()
             .insert(Principal::User(user.name.clone()));
         Ok(())
@@ -761,6 +774,17 @@ pub fn verify_copy(
     Ok(())
 }
 
+pub fn encrypt_legacy_copy(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    export(source, source_key.as_ref(), dest, &key, Export::Legacy)?;
+    println!("Legacy copy created with unverified multipart bodies");
+    Ok(())
+}
+
 pub fn encrypt_copy(
     source: &std::path::Path,
     source_key: Option<DbKey>,
@@ -807,6 +831,7 @@ pub fn repack_copy(
 
 enum Export<'a> {
     Rotate,
+    Legacy,
     Repack,
     Cold,
     Full,
@@ -898,9 +923,12 @@ fn export(
     if online || matches!(mode, Export::Rotate) {
         snapshot::finish(&staging, dest, key, None)
     } else {
-        if repack {
-            crate::store::bodies::validate_all(&staging, Some(key), false)?;
-        }
+        crate::store::bodies::validate_copy(
+            &staging,
+            Some(key),
+            false,
+            matches!(mode, Export::Legacy),
+        )?;
         recovery_space::remaining(&staging)?;
         publish_copy(&staging, dest)?;
         Ok(())
@@ -973,6 +1001,7 @@ pub(crate) async fn authorize_route(
         }
         sts::permanent_only(&request.headers, &request.uri)?;
         check_storage_headers(&request.headers, operation)?;
+        Fields::parse(&request.uri, &request.headers, operation, None)?;
         check_owner(&request.headers, None)?;
         return Ok(PartAccess::Admin);
     };
@@ -1012,6 +1041,12 @@ pub(crate) async fn authorize_route(
     }
     check_owner(&request.headers, policy.bucket_owner_id.as_deref())?;
     check_storage_headers(&request.headers, operation)?;
+    Fields::parse(
+        &request.uri,
+        &request.headers,
+        operation,
+        policy.bucket_owner_id.as_deref(),
+    )?;
     if account.is_some()
         && (policy.bucket_owner_id.as_deref() != account
             || (policy.archive.is_some() && request.method != hyper::Method::GET))

@@ -1343,3 +1343,20 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 별도 장치의 본문 파일 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
 
 [실측](adoption.md#db-키-교체와-권한-정보-복구)을 바탕으로 다음에는 운영 본문의 객체별 키 수명을 검증한다. 복사 대상 키 분리, 이전 버전의 범위 읽기, 미완료 파트 재개, 키 교체 도중 강제 종료와 복원까지 검증하기 전에는 객체별 SSE 성공으로 집계하지 않는다.
+
+## 2026-12-17 · 111차 서명 URL의 보존 조건과 암호화 사본 발행
+
+[AWS 서명 URL 안내](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)는 발급자의 권한 범위와 업로드 체크섬을 설명한다. [AWS JavaScript SDK 서명 코드](https://github.com/aws/aws-sdk-js-v3/blob/main/packages/s3-request-presigner/src/presigner.ts)는 헤더를 쿼리로 옮길 수 있으며 SSE 헤더는 기본적으로 옮기지 않는다. [공개 이슈 2643](https://github.com/faiscadev/fakecloud/issues/2643)은 쿼리에만 있는 메타데이터 등이 사라지는 사례다. [AWS Object Lock 운영 지침](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html)에 따라 보존 상태는 기록 이후 해당 버전에서 확인했다.
+
+로컬에서 이전 커밋 `e2f46c3`을 실행한 결과, 쿼리로 지정한 SHA256과 다른 본문을 200으로 받았고 해당 버전의 법적 보존은 OFF였다. 별도 시험에서 이미 손상된 이력을 암호화 사본으로 발행했다. 두 재현 모두 보존 결함으로 판단해 객체별 암호화에 앞서 수정했다. [AWS 멀티파트 체크섬 안내](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)를 참고해 파트 경계를 모르는 사본은 정상 검증 결과에서 제외했다.
+
+분기당 평가 팀 10곳을 가정한 RICE 추정치다. 재현 횟수는 고객 비율을 의미하지 않는다.
+
+| 과제 | R | I | C | E | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 서명된 쓰기 조건과 보존 검사 | 8 | 3 | 0.95 | 1.5 | 15.20 |
+| 손상 사본 발행 거부와 구형 변환 분리 | 6 | 3 | 0.90 | 1.5 | 10.80 |
+| 운영 본문의 객체별 암호화 키 분리 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 별도 장치의 본문 파일 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
+
+[검증 결과와 이전 버전 주의사항](adoption.md#서명-url과-암호화-변환)을 참고한다. 다음은 운영 본문의 키 수명, 복사 대상과 원본의 키 분리, 이전 버전 읽기와 미완료 파트 복원이다. SSE 옵션의 명시적 거부는 지원으로 집계하지 않는다.

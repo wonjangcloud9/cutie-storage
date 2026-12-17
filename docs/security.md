@@ -208,6 +208,23 @@ s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
 
 [범위 검증 시험](../src/recovery/external/ranges.rs)에서 각 청크의 SHA256 입력에는 형식 식별자, 파일 ID, 버전 순번, 전체 길이와 해시, 청크 순번과 시작 위치, 본문이 들어간다. SQLCipher 카탈로그의 참조와 인덱스는 함께 커밋한다. 선택한 청크의 데이터나 순번을 바꾸면 해당 범위 검증에 실패한다. 선택하지 않은 청크의 손상은 부분 읽기로 발견할 수 없다. 전체 대조와 키 교체는 모든 청크를 검사한다.
 
+## 서명 URL의 업로드 조건
+
+서버는 SigV4 검증 후 URL 쿼리로 전달된 다음 필드를 처리한다. URL을 받은 클라이언트는 SDK가 별도로 서명한 실제 헤더도 그대로 보낸다. 프록시에서 쿼리를 제거하거나 재인코딩하지 않는다.
+
+| 요청 | 지원하는 쿼리 필드 |
+| --- | --- |
+| PutObject, CreateMultipartUpload | `x-amz-meta-*`, `x-amz-tagging`, Object Lock 모드·종료 시각·법적 보존, `STANDARD`, `bucket-owner-full-control` |
+| PutObject, UploadPart | CRC32, CRC32C, CRC64NVME, SHA256 체크섬 값과 `x-amz-sdk-checksum-algorithm` |
+| CreateMultipartUpload | 지원하는 `x-amz-checksum-algorithm`과 `x-amz-checksum-type` 조합 |
+| GetObject, HeadObject | `x-amz-checksum-mode=ENABLED` |
+
+`x-amz-expected-bucket-owner`는 설정한 소유자와 같아야 한다. 태그는 권한 정책과 저장 트랜잭션에서 기존 헤더와 동일하게 평가한다. 보존 설정에는 관리자 권한과 Object Lock 버킷이 필요하다. 같은 옵션을 쿼리에 두 번 쓰거나 실제 헤더와 중복하면 거부한다. 복사 원본은 서명된 헤더로만 지정한다. SSE를 비롯해 지원하지 않는 저장 옵션을 쿼리로 보내도 성공하지 않는다.
+
+[JavaScript 예제와 시험](../tests/js/sdk.test.mjs)처럼 업로드할 실제 바이트의 SHA256을 Base64로 계산해 `ChecksumSHA256`에 넣고 URL을 발급한다. 빈 본문으로 계산한 체크섬을 다른 본문에 재사용하면 400이 발생한다. SDK가 태그나 메타데이터를 URL로 옮길 수 있으므로 민감한 값은 넣지 않는다. URL 전체를 프록시나 애플리케이션 로그에 남기지 않는다.
+
+**업그레이드 주의**　이전 버전은 쿼리의 저장 조건을 무시하고 성공할 수 있었다. 기존 파일의 헤더·태그·보존은 자동 보정되지 않는다. 업무 시스템의 발급 기록과 실제 객체 버전별 상태를 대조한다. 이전 URL은 만료 후 새로 발급하고, 보존 조건을 검증하는 동안 삭제 권한을 제한한다.
+
 ## 암호화와 감사
 
 SQLCipher는 DB 전체에 적용된다. 객체마다 키를 분리하는 SSE-S3, SSE-KMS와 고객 제공 키 방식인 SSE-C는 지원하지 않는다. 읽기, 복사 원본과 멀티파트를 포함해 서명된 요청에서 `x-amz-server-side-encryption*`과 `x-amz-copy-source-server-side-encryption*` 헤더를 발견하면 불완전한 옵션도 거부한다. 기존에 일부 헤더가 무시되던 요청은 업그레이드 후 실패할 수 있다. 정책상 객체별 암호화가 필수이면 도입을 보류한다. 개발용 HTTP에는 실제 키를 보내지 않는다.
@@ -364,7 +381,7 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 ```
 
 - 키 파일은 32바이트다. 키 제공자를 사용하면 `db_key_file`을 빼고 `db_key_command`에 절대 경로로 시작하는 인자 배열을 지정한다. 선택 항목 `db_key_timeout_seconds`의 범위는 1~120초다. 프로필은 실행할 프로그램을 지정할 수 있으므로 수신한 백업에서 가져오지 않는다.
-- 점검 명령 `--check-all`, `--check-bodies`, `--check-parts`, `--check-versioning`, `--check-write`, `--verify-copy`와 사본 명령 `--snapshot`, `--restore-snapshot`, `--encrypt-copy`, `--rotate-key`, `--repack-copy`에서 지원한다. [복구용 디스크 사전 점검](standby.md#복구용-디스크-사전-점검)은 키 없이 실행한다.
+- 점검 명령 `--check-all`, `--check-bodies`, `--check-parts`, `--check-versioning`, `--check-write`, `--verify-copy`와 사본 명령 `--snapshot`, `--restore-snapshot`, `--encrypt-copy`, `--encrypt-legacy-copy`, `--rotate-key`, `--repack-copy`에서 지원한다. [복구용 디스크 사전 점검](standby.md#복구용-디스크-사전-점검)은 키 없이 실행한다.
 - 일반 서버와 `--serve-snapshot`은 키 전용 프로필을 거부한다. 운영 전환 전에 전체 서비스 설정과 인증서, 접근 권한, 감사 수집기를 별도로 검사한다. 이전 바이너리를 다시 사용하려면 이전 전체 프로필과 해당 명령에 필요한 자격증명을 준비한다. 영구 DB 및 전송 파일 형식은 바뀌지 않았다.
 
 ## 복원 사본의 본문 검사
@@ -414,7 +431,15 @@ CUTIE_DATA=/srv/restore-test CUTIE_SECURITY_FILE=/etc/cutie/restore.json \
 ./cutie-storage --rotate-key /backup/encrypted/cutie.db /secure/old-profile.json
 ```
 
-키 교체 시에는 먼저 `--check-recovery encrypt /backup/encrypted/cutie.db`로 대상 공간을 확인한다. `--rotate-key`는 원본과 대상의 키 공급자를 각각 호출해 실제 DB 키가 같은 경우 거부한다. Unix에서는 원본과 대상 디렉터리를 모두 잠근다. 원본과 사본의 논리 대조 후 새 키로 사본을 다시 열어 현재 객체, 이전 버전, 진행 중인 파트의 본문과 보존 조건을 검사한다. 파트 배치를 모르는 구형 사본 등 전체 검증에 실패하는 경우 전환을 중단한다. 이전 `--encrypt-copy`는 같은 키로도 실행할 수 있는 변환 도구로 원본의 본문 오류까지 그대로 복사할 수 있다.
+키 교체 시에는 먼저 `--check-recovery encrypt /backup/encrypted/cutie.db`로 대상 공간을 확인한다. `--rotate-key`는 원본과 대상의 키 공급자를 각각 호출해 실제 DB 키가 같은 경우 거부한다. Unix에서는 원본과 대상 디렉터리를 모두 잠근다. 원본과 사본의 논리 대조 후 새 키로 사본을 다시 열어 현재 객체, 이전 버전, 진행 중인 파트의 본문과 보존 조건을 검사한다. 파트 배치를 모르는 구형 사본 등 전체 검증에 실패하는 경우 전환을 중단한다. `--encrypt-copy`도 이제 발행 전에 같은 본문 검사를 수행하지만 두 키가 다른지 확인하지 않는다. 실제 키 교체에는 `--rotate-key`를 사용한다.
+
+### 이전 버전의 멀티파트 변환
+
+기존 `--encrypt-copy`가 성공하던 원본이라도 파트 경계가 없거나 체크섬이 맞지 않으면 이제 실패한다. 먼저 정지한 원본의 작업용 사본에서 `--check-all`과 버킷별 `--check-parts BUCKET`을 실행한다. 원본과 보관 중인 해시를 보존한다.
+
+오래된 DB에 파트 배치 테이블 세 개가 모두 없고 경계를 알 수 없는 멀티파트 객체가 있을 때만 별도 격리 디렉터리에서 `--encrypt-legacy-copy SOURCE_DB [SOURCE_PROFILE]`을 사용할 수 있다. 이 명령은 원본과 변환본이 논리적으로 일치하는지 확인하고 검사 가능한 단일 객체와 미완료 파트를 검증한다. 경계가 없는 멀티파트의 본문은 검증하지 못한다. 표준 오류의 미검증 행 수에는 같은 버전의 현재 행과 이력 행이 각각 포함될 수 있다. 테이블 일부만 사라진 DB에는 사용할 수 없다. 테이블을 삭제해서 검사를 우회하지 않는다.
+
+구형 변환의 종료 코드 0은 복구 인수 완료를 의미하지 않는다. 미검증 객체는 격리한 환경에서 버전별로 전체 GET을 실행하고 별도 보관한 SHA256과 대조한다. 원래의 보존 기간, 법적 보존과 식별자가 필요한 경우 사본만으로 원본을 대체하지 않는다. 파트 경계가 복원되기 전까지 해당 DB의 전체 검사와 엄격한 키 교체는 계속 실패한다.
 
 성공하면 표준 출력에 두 줄의 JSON이 나온다. 첫 줄의 `verified`가 참이고 마지막 줄에 `snapshot_sha256`과 `bytes`가 있으며 종료 코드가 0인지 모두 확인한다. 해시는 서비스 재기동 전 암호화 파일 기준이다. 별도 저장한 해시로 [복원 시험](standby.md)을 하고, 이전 키와 백업은 보존 기간과 사고 대응 절차에 따라 분리 관리한다. 키 교체는 이미 유출된 사본을 회수하지 않는다.
 

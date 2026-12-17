@@ -27,7 +27,7 @@ export CUTIE_DATA=/backup/g2 CUTIE_RECOVERY_RESERVE_MIB=1024
 | `snapshot` | 운영 DB | E | `--snapshot` |
 | `incremental` | 운영 DB, 이전 사본 B | E와 B 중 큰 값에 B의 크기를 더한다. 전체 사본과 롤백 저널이 공존할 수 있다. | `--snapshot`에 이전 DB와 SHA256 추가 |
 | `restore` | 봉인된 DB | 파일 길이 | `--restore-snapshot` |
-| `encrypt` | 정지한 원본 DB | E | `--encrypt-copy`, [`--rotate-key`](security.md#콜드-백업-전환과-db-키-교체) |
+| `encrypt` | 정지한 원본 DB | E | `--encrypt-copy`, [구형 변환](security.md#이전-버전의-멀티파트-변환), [`--rotate-key`](security.md#콜드-백업-전환과-db-키-교체) |
 | `repack` | 정지한 이전 형식 DB | 3 × E | `--repack-copy` |
 
 - JSON의 `estimated_required_bytes`, `available_bytes`, `shortfall_bytes`와 `sufficient`를 확인한다. 공간이 부족하면 JSON을 출력하고 0 이외의 종료 코드를 반환한다. 개별 파일과 WAL 크기는 점검 중에도 달라질 수 있다. 증분 전송 파일 길이로 전체 복원 공간을 계산하지 않는다.

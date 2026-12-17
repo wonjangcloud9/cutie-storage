@@ -158,11 +158,13 @@ with tempfile.TemporaryDirectory() as directory:
         if "zeroblob" in sql:
             rejected = json.loads(run(target, "--check-all", success=False))
             assert not rejected["verified"] and rejected["failed_buckets"] == 1
-            # The legacy copier can faithfully reproduce an already damaged DB.
+            # Even an identical logical copy fails verification before publication.
             damaged = root / f"preexisting-{index}"
-            run(damaged, "--encrypt-copy", target / "cutie.db", profile=first)
+            run(damaged, "--encrypt-copy", target / "cutie.db", profile=first, success=False)
+            assert not (damaged / "cutie.db").exists()
+            run(root / f"legacy-{index}", "--encrypt-legacy-copy", target / "cutie.db", profile=first, success=False)
             refused = root / f"reject-{index}"
-            run(refused, "--rotate-key", damaged / "cutie.db", first, profile=second, success=False)
+            run(refused, "--rotate-key", damaged / "cutie.encrypting", first, profile=second, success=False)
             assert not (refused / "cutie.db").exists() and (refused / "cutie.encrypting").exists()
     # A source that cannot be validated must never receive a published destination.
     invalid = root / "invalid"

@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { Upload } from "@aws-sdk/lib-storage";
 import { observe } from "./observe.mjs";
-import { S3 } from "@aws-sdk/client-s3";
+import { S3, PutObjectCommand, GetObjectCommand, CreateMultipartUploadCommand, UploadPartCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 const binary = process.env.CUTIE_BIN ?? fileURLToPath(new URL("../../target/release/cutie-storage", import.meta.url));
 
@@ -49,6 +50,42 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
   assert.equal(next.ContinuationToken, undefined);
   await s3.deleteBucket({ Bucket: "sdk-tests-two" });
   assert.deepEqual((await s3.listBuckets()).Buckets.map(b => b.Name), [Bucket]);
+
+  await t.test("presigned PUT and multipart honor signed metadata, tags and checksums", async () => {
+    const obj = { Bucket, Key: "signed-fields" };
+    const Body = "signed bytes";
+    const ChecksumSHA256 = createHash("sha256").update(Body).digest("base64");
+    const props = { Metadata: { report: "a+b %2F" }, Tagging: "unit=team%2B1" };
+    const url = await getSignedUrl(s3, new PutObjectCommand({ ...obj, ...props, Body, ChecksumSHA256 }));
+    assert.equal(new URL(url).searchParams.get("x-amz-tagging"), props.Tagging);
+    assert.equal(new URL(url).searchParams.get("x-amz-checksum-sha256"), ChecksumSHA256);
+    const send = (target, body) => fetch(target, { method: "PUT", body, redirect: "error" });
+    assert.equal((await send(url, Body)).status, 200);
+    assert.equal((await send(url, "wrong bytes!")).status, 400);
+    const check = async () => {
+      assert.deepEqual((await s3.headObject(obj)).Metadata, props.Metadata);
+      assert.deepEqual((await s3.getObjectTagging(obj)).TagSet, [{ Key: "unit", Value: "team+1" }]);
+      const get = await getSignedUrl(s3, new GetObjectCommand({ ...obj, ChecksumMode: "ENABLED" }));
+      const result = await fetch(get);
+      assert.equal(await result.text(), Body);
+      return result.headers;
+    };
+    assert.equal((await check()).get("x-amz-checksum-sha256"), ChecksumSHA256);
+    await s3.deleteObject(obj);
+    const init = await getSignedUrl(s3, new CreateMultipartUploadCommand({ ...obj, ...props, ChecksumAlgorithm: "SHA256" }));
+    const response = await fetch(init, { method: "POST" });
+    assert.equal(response.status, 200);
+    const UploadId = (await response.text()).match(/<UploadId>([^<]+)<\/UploadId>/)?.[1];
+    assert.ok(UploadId);
+    const part = await getSignedUrl(s3, new UploadPartCommand({ ...obj, Body, UploadId, PartNumber: 1, ChecksumSHA256 }));
+    const uploaded = await send(part, Body);
+    assert.equal(uploaded.status, 200);
+    assert.equal((await send(part, "wrong bytes!")).status, 400);
+    const ETag = uploaded.headers.get("etag");
+    await s3.completeMultipartUpload({ ...obj, UploadId, MultipartUpload: { Parts: [{ ETag, PartNumber: 1, ChecksumSHA256 }] } });
+    await check();
+    await s3.deleteObject(obj);
+  });
 
   await t.test("bucket discovery and missing-bucket errors", async () => {
     assert.equal((await s3.getBucketAbac({ Bucket })).AbacStatus.Status, "Disabled");

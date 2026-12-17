@@ -249,11 +249,12 @@ async fn run(
         if (arg != "--rotate-key"
             && arg != "--repack-copy"
             && arg != "--encrypt-copy"
+            && arg != "--encrypt-legacy-copy"
             && arg != "--verify-copy")
             || !(1..=2).contains(&args.len())
         {
             return Err(
-                "expected --encrypt-copy, --repack-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE], or --rotate-key SOURCE_DB SOURCE_PROFILE".into(),
+                "expected --encrypt-copy, --encrypt-legacy-copy, --repack-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE], or --rotate-key SOURCE_DB SOURCE_PROFILE".into(),
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
@@ -279,6 +280,8 @@ async fn run(
         let _lock = lock_directory(&dir)?;
         let copy = if arg == "--rotate-key" {
             security::rotate_key
+        } else if arg == "--encrypt-legacy-copy" {
+            security::encrypt_legacy_copy
         } else if arg == "--repack-copy" {
             security::repack_copy
         } else {

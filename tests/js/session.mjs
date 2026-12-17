@@ -1,6 +1,7 @@
 import { STS } from "@aws-sdk/client-sts";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { GetObjectCommand, S3 } from "@aws-sdk/client-s3";
+import { createHash } from "node:crypto";
+import { GetObjectCommand, PutObjectCommand, S3 } from "@aws-sdk/client-s3";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 
@@ -24,8 +25,17 @@ assert.equal(identity.Account, "123456789012");
 if (delegated) assert.equal(identity.Arn, "arn:aws:sts::123456789012:assumed-role/Archive/client+job");
 const s3 = new S3({ ...config, credentials, forcePathStyle: true });
 const obj = { Bucket: "archive", Key: "issued" };
-await s3.putObject({ ...obj, Body: "temporary" });
-assert.equal(await (await s3.getObject(obj)).Body.transformToString(), "temporary");
+await s3.putObject({ ...obj, Body: "previous" });
+const Body = "temporary";
+const putURL = await getSignedUrl(s3, new PutObjectCommand({
+  ...obj, Body, Metadata: { session: "worker" }, Tagging: "unit=issued",
+  ChecksumSHA256: createHash("sha256").update(Body).digest("base64"),
+}), { expiresIn: 60 });
+assert.equal((await fetch(putURL, { method: "PUT", body: Body, redirect: "error" })).status, 200);
+assert.equal((await fetch(putURL, { method: "PUT", body: "incorrect", redirect: "error" })).status, 400);
+const stored = await s3.getObject(obj);
+assert.equal(stored.Metadata.session, "worker");
+assert.equal(await stored.Body.transformToString(), Body);
 const url = await getSignedUrl(s3, new GetObjectCommand(obj), { expiresIn: 60 });
 const response = await fetch(url, { redirect: "error" });
 assert.equal(response.status, 200);

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -40,7 +42,23 @@ func sessionTest(ctx context.Context, cfg aws.Config, endpoint, password, action
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) { o.UsePathStyle = true })
 	bucket, key := aws.String("archive"), aws.String("issued")
 	data := []byte("temporary")
-	must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(data)}))
+	must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader([]byte("previous"))}))
+	digest := sha256.Sum256(data)
+	put := must(s3.NewPresignClient(client).PresignPutObject(ctx, &s3.PutObjectInput{
+		Bucket: bucket, Key: key, Tagging: aws.String("unit=issued"),
+		Metadata:       map[string]string{"session": "worker"},
+		ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(digest[:])),
+	}))
+	for _, attempt := range []struct {
+		body   string
+		status int
+	}{{"temporary", 200}, {"incorrect", 400}} {
+		request := must(http.NewRequestWithContext(ctx, put.Method, put.URL, bytes.NewReader([]byte(attempt.body))))
+		request.Header = put.SignedHeader.Clone()
+		result := must(cfg.HTTPClient.Do(request))
+		result.Body.Close()
+		require(result.StatusCode == attempt.status, "signed upload checksum")
+	}
 	require(bytes.Equal(data, read(must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key})))), "session object")
 	signed := must(s3.NewPresignClient(client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key}))
 	request := must(http.NewRequestWithContext(ctx, signed.Method, signed.URL, nil))

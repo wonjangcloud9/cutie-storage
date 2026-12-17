@@ -33,6 +33,7 @@ cargo build --locked --release
 .venv/bin/python tests/part_reads.py
 .venv/bin/python tests/check_bodies.py
 .venv/bin/python tests/rotation_integrity.py
+.venv/bin/python tests/presigned_fields.py
 .venv/bin/python tests/lock_integrity.py
 .venv/bin/python tests/lock_policy.py
 .venv/bin/python tests/tag_policy.py

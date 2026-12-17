@@ -34,7 +34,12 @@ def session_server(runtime, action):
             admin.create_bucket(Bucket="archive")
             admin.create_bucket(Bucket="outside")
             yield admin.meta.endpoint_url, root / "cert", password
-            assert admin.get_object(Bucket="archive", Key="issued")["Body"].read() == b"temporary"
+            stored = admin.get_object(Bucket="archive", Key="issued")
+            assert stored["Body"].read() == b"temporary"
+            assert stored["Metadata"] == {"session": "worker"}
+            assert admin.get_object_tagging(Bucket="archive", Key="issued")["TagSet"] == [
+                {"Key": "unit", "Value": "issued"}
+            ]
         raw = (root / "audit").read_text()
         assert password not in raw and "team+one" not in raw and "client+job" not in raw
         events = [json.loads(line) for line in raw.splitlines() if line.startswith("{")]
@@ -45,13 +50,14 @@ def session_server(runtime, action):
             assert observed.pop(0) == ("AssumeRole", 403)
             scoped.pop(0)
         assert observed == [(action, 200), ("GetCallerIdentity", 200),
-                            ("PutObject", 200), ("GetObject", 200), ("GetObject", 200), ("GetObject", 403)], observed
+                            ("PutObject", 200), ("PutObject", 200), ("PutObject", 400),
+                            ("GetObject", 200), ("GetObject", 200), ("GetObject", 403)], observed
         assert all(e["request"]["actor"] == actor for e in scoped[1:])
         actors = [e["request"]["access_key_sha256"] for e in scoped]
         assert len(set(actors[1:])) == 1 and actors[0] != actors[1]
         assert scoped[0]["result"]["issued_access_key_sha256"] == actors[1]
         assert 898 <= scoped[0]["result"]["expires_at_unix"] - scoped[0]["time"] <= 900
-        print(runtime, action, "issuance, temporary identity, S3 read/write, presigned GET, bucket denial and hybrid audit passed")
+        print(runtime, action, "issuance, temporary identity, S3 read/write, presigned PUT/GET, digest refusal, bucket denial and hybrid audit passed")
 
 
 if __name__ == "__main__":

@@ -1026,8 +1026,9 @@ impl S3 for Store {
     }
     async fn put_object(
         &self,
-        r: S3Request<PutObjectInput>,
+        mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        crate::security::fields::Fields::put(&mut r)?;
         let preconditions =
             policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref());
         let tags = tags::parse(r.input.tagging.as_deref())?;
@@ -1134,6 +1135,7 @@ impl S3 for Store {
         &self,
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        let checksums = crate::security::fields::Fields::checksums(&r);
         let i = r.input;
         let event_only = r
             .extensions
@@ -1145,7 +1147,7 @@ impl S3 for Store {
                 i.key,
                 true,
                 i.range,
-                i.checksum_mode.is_some(),
+                checksums || i.checksum_mode.is_some(),
                 download::Conditions {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
@@ -1174,6 +1176,7 @@ impl S3 for Store {
         &self,
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
+        let checksums = crate::security::fields::Fields::checksums(&r);
         let i = r.input;
         let o = self
             .read(
@@ -1181,7 +1184,7 @@ impl S3 for Store {
                 i.key,
                 false,
                 i.range,
-                i.checksum_mode.is_some(),
+                checksums || i.checksum_mode.is_some(),
                 download::Conditions {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),

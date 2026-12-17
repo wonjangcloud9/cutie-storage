@@ -48,9 +48,10 @@ fn session(
 }
 pub(super) async fn create_multipart_upload(
     store: &Store,
-    r: S3Request<CreateMultipartUploadInput>,
+    mut r: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<CreateMultipartUploadOutput> {
     let owner = principal(store, &r)?;
+    crate::security::fields::Fields::initiate(&mut r)?;
     let i = r.input;
     let mode = Mode::select(i.checksum_algorithm.as_ref(), i.checksum_type.as_ref())?;
     let kind = mode.map(Mode::kind);
@@ -173,7 +174,7 @@ pub(super) async fn upload_part(
         .key(r.input.key.clone())
         .build()
         .map_err(internal)?;
-    let req = r.map_input(|p| {
+    let mut req = r.map_input(|p| {
         input.body = p.body;
         input.content_length = p.content_length;
         input.content_md5 = p.content_md5;
@@ -184,6 +185,7 @@ pub(super) async fn upload_part(
         input.checksum_algorithm = p.checksum_algorithm;
         input
     });
+    crate::security::fields::Fields::put(&mut req)?;
     let permit = if let Some(n) = req
         .input
         .content_length
