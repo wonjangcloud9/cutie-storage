@@ -1288,3 +1288,21 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 외부 본문 회수와 대용량 복원 | 6 | 3 | 0.6 | 4 | 2.7 |
 
 [실측 결과](adoption.md#지정-버전의-분리-복구)와 [운영 절차](sealed-versions.md)를 분리했다. 다음 검증은 대형 본문의 범위 읽기, 교체 중 보존 이력·파트 일관성과 별도 장치의 장기 복구다. 새로운 보관 파일은 운영 DB 크기와 단일 노드 한도를 바꾸지 않는다.
+
+## 2026-12-17 · 108차 버킷 태그에 따른 객체 접근 제한과 복구
+
+[AWS PutBucketAbac](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketAbac.html)와 [일반 버킷 ABAC 전환 절차](https://docs.aws.amazon.com/AmazonS3/latest/userguide/buckets-tagging-enable-abac.html)를 기준으로 활성화 후 GetBucketTagging은 유지하고 기존 태그 교체·삭제를 거부한다. [버킷 태그 조건](https://docs.aws.amazon.com/AmazonS3/latest/userguide/buckets-tagging.html) 중 객체 작업에 쓰는 s3:BucketTag를 기존 명시적 거부 정책에 적용했다. [TagResource](https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_TagResource.html), [UntagResource](https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_UntagResource.html), [ListTagsForResource](https://docs.aws.amazon.com/AmazonS3/latest/API/API_control_ListTagsForResource.html)는 별도 S3 Control API다.
+
+[AWS Emulator 이슈 56](https://github.com/aws/aws-emulator/issues/56)은 Terraform AWS 공급자 6.23.0 이후 계정 번호가 붙은 호스트를 해석하지 못한 사례다. [이슈 318](https://github.com/aws/aws-emulator/issues/318)은 별도 Resource Groups Tagging API에서 성공 응답 후 원래 서비스의 태그 변화가 보이지 않았다는 보고다. 이 두 사례를 참고해 실제 계정 하위 도메인 요청, S3와 S3 Control의 교차 조회, 태그 변경 직후 요청의 허용·거부를 시험했다. Terraform 공급자 자체와 Resource Groups Tagging API는 검증하지 않았다.
+
+가정은 분기 평가 팀 10곳 중 예상 적용처 수 × 영향 × 확신 ÷ 인일이다. 고객 수요와 실제 인일은 측정하지 않았다.
+
+| 과제 | 도달 | 영향 | 확신 | 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 태그 조건의 실제 집행과 불일치 사본 차단 | 7 | 3 | 0.90 | 2 | 9.45 |
+| S3 Control의 서명된 계정과 태그 변경 | 6 | 3 | 0.85 | 2 | 7.65 |
+| SDK 네 종의 권한·오류 및 CLI 복구 검증 | 8 | 2 | 0.90 | 2 | 7.20 |
+| 운영 객체별 키, 버킷 기본 암호화와 교체 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 외부 본문 회수와 대용량 복원 | 6 | 3 | 0.60 | 4 | 2.70 |
+
+[인수 결과](adoption.md#버킷-태그-정책과-복구)와 [운영 절차](bucket-controls.md#버킷-태그로-객체-접근-제한)를 함께 관리한다. 다음 우선순위는 운영 객체별 키와 대형 본문의 구간 복구다. 두 작업 모두 기존 버전·법적 보존·미완료 파트와 교체 도중 중단된 DB를 포함해 시험한다.

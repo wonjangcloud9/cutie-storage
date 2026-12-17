@@ -214,6 +214,37 @@ struct Report {
     projection_errors: i64,
 }
 
+// A valid SQLite image can still bind the wrong tags to a deny rule.
+// Check each policy even if an older writer dropped the activation row.
+pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite::Result<bool> {
+    if !db.table_exists(Some("main"), "bucket_settings")? {
+        return Ok(true);
+    }
+    let valid = |b: &str| {
+        let Ok(tags) = controls::abac_tags(db, b) else {
+            return false;
+        };
+        let Ok(document) = controls::get::<String>(db, b, "policy") else {
+            return false;
+        };
+        document.is_none_or(|doc| {
+            policy::uses_bucket_tags(b, &doc).is_ok_and(|required| !required || tags.is_some())
+        })
+    };
+    if let Some(b) = bucket {
+        return Ok(valid(b));
+    }
+    let mut stmt =
+        db.prepare("SELECT DISTINCT bucket FROM bucket_settings WHERE kind IN ('abac','policy')")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if !valid(&row.get::<_, String>(0)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Error>> {
     let live = scan(db, name, false)?;
     let history = scan(db, name, true)?;
@@ -225,6 +256,7 @@ fn inspect(db: &Connection, name: &str) -> Result<Report, Box<dyn std::error::Er
         0
     };
     let verified = locks_valid(db, Some(name))?
+        && policies_valid(db, Some(name))?
         && inventory::valid(db, name)?
         && metrics::verified(db, name)?
         && annotations::valid(db, name)?

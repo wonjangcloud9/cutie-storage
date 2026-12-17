@@ -114,3 +114,38 @@ with tempfile.TemporaryDirectory() as directory:
     with start(source) as (s3, _, _):
         assert s3.get_object(**obj, VersionId=old["VersionId"])["Body"].read() == b"held"
     print(f"Object Lock rejected {len(bad)} intact-body fixtures at startup, offline check and key rotation")
+
+    # The same offline gates must catch changes made by an older tag writer.
+    with start(source) as (s3, _, _):
+        s3.put_bucket_tagging(**bucket, Tagging={"TagSet": [{"Key": "team", "Value": "sealed"}]})
+        s3.put_bucket_abac(**bucket, AbacStatus={"Status": "Enabled"})
+        s3.put_bucket_policy(**bucket, Policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Deny", "Principal": "*", "Action": "s3:GetObjectVersion",
+                "Resource": "arn:aws:s3:::locked-archive/*",
+                "Condition": {"StringEquals": {"s3:BucketTag/team": "sealed"}},
+            }],
+        }))
+    assert json.loads(command(source, "--check-all").stdout)["verified"]
+    for index, sql in enumerate([
+        "DELETE FROM bucket_settings WHERE kind='abac'",
+        "DELETE FROM bucket_settings WHERE kind='tags'",
+        "UPDATE bucket_settings SET value=replace(value,'sealed','open') WHERE kind='tags'",
+        "UPDATE bucket_settings SET value='null' WHERE kind='abac'",
+        "UPDATE bucket_settings SET value='{}' WHERE kind='policy'",
+    ]):
+        fixture = root / f"policy-{index}"
+        shutil.copytree(source, fixture)
+        damage(fixture, sql)
+        before = digest(fixture)
+        assert not check(fixture, bucket["Bucket"], verified=False)["verified"]
+        assert check(fixture, "separate")["verified"]
+        result = command(fixture, "--check-all")
+        assert result.returncode and json.loads(result.stdout)["failed_buckets"] == 1
+        output = root / f"blocked-{index}"
+        assert command(output, "--encrypt-copy", fixture / "cutie.db", profile=profile).returncode
+        assert not (output / "cutie.db").exists() and before == digest(fixture)
+        refused = command(fixture)
+        assert refused.returncode and b"inconsistent bucket policy metadata" in refused.stderr
+    print("Bucket policy and tag binding rejected five inconsistent copies at check, startup and rekey")

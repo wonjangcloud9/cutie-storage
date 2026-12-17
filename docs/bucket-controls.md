@@ -26,7 +26,7 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
 - PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다. PutBucketAcl과 PutObjectAcl은 미지원이다.
 - 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
-- 전송 가속·ABAC·요청자 지불은 기본 상태 조회만 가능하다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
+- 전송 가속·요청자 지불은 기본 상태 조회만 가능하다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
 - s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
 - [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
@@ -94,6 +94,41 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - `s3:RequestObjectTagKeys`는 키 목록의 대소문자를 구분한다. `ForAnyValue`는 적어도 한 키가, `ForAllValues`는 모든 키가 `StringEquals` 또는 `StringNotEquals` 조건을 만족하는지 검사한다. 빈 집합에서는 각각 거짓과 참이다. 필수 태그에는 별도 조건을 사용한다.
 - 이 서버는 복사 시 실제 전달할 태그를 검사한다. COPY는 원본에서 가져오며 REPLACE는 새 태그만 사용한다. 멀티파트의 PutObject 검사는 시작 시 받은 태그를 파트 업로드·파트 복사·완료 시점의 정책과 대조한다. 중간에 정책이 변경되면 기존 파트는 보존하고 쓰기를 거절할 수 있다. 중단 후 재개 또는 취소 여부를 결정한다.
 - 태그 없는 내부 알림, 인벤토리, 로그 전달이나 주석 쓰기도 PutObject 제한에 걸릴 수 있다. 별도 버킷이나 접두사를 사용한다. 위 정책은 태그 값 사이의 상태 전환을 통제하지 않는다. 승인 담당자 분리에는 별도 버킷 권한을 사용한다. 이 동작은 AWS 전체 IAM 조건과 동등하다고 가정하지 않는다.
+
+## 버킷 태그로 객체 접근 제한
+
+일반 버킷의 ABAC를 켜면 관리자가 부서나 업무 상태 태그로 기존 권한을 더 좁힐 수 있다. 다음은 테스트용 finance 버킷에서 승인 대기 중인 문서의 현재 버전과 과거 버전 읽기를 차단하는 예다. PutBucketPolicy는 기존 정책을 교체하므로 운영에서는 기존 거부 규칙을 함께 유지한다. 버전 목록 등 별도 작업은 그대로 남는다.
+
+1. TLS 보안 프로필에 12자리 `bucket_owner_id`를 설정하고 `CUTIE_S3_DOMAIN`을 지정한다. 기본 도메인과 `*.<도메인>`을 인증서와 사내 DNS에 등록한다. S3 Control 클라이언트가 엔드포인트 앞에 계정 번호를 붙인다. 프록시에서 Host, 서명된 경로와 반복 쿼리 값을 보존한다.
+2. 같은 리전과 관리자 자격 증명, 신뢰하는 CA, 기본 도메인으로 boto3의 `s3`와 `s3control` 클라이언트를 만든다. 계정 번호를 엔드포인트에 직접 덧붙이지 않는다. 먼저 `list_tags_for_resource`로 연결을 확인한다.
+3. 현재 정책과 태그를 백업한다. 비어 있는 시험 버킷에 다음 설정을 적용하고 새 요청의 거부와 해제를 확인한다.
+
+```python
+import json
+
+bucket = {"Bucket": "finance"}
+target = {"AccountId": "123456789012", "ResourceArn": "arn:aws:s3:::finance"}
+control.list_tags_for_resource(**target)
+s3.put_bucket_abac(**bucket, AbacStatus={"Status": "Enabled"})
+control.tag_resource(**target, Tags=[{"Key": "stage", "Value": "pending"}])
+rule = {
+    "Effect": "Deny", "Principal": "*",
+    "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+    "Resource": "arn:aws:s3:::finance/records/*",
+    "Condition": {"StringNotEquals": {"s3:BucketTag/stage": "approved"}},
+}
+s3.put_bucket_policy(**bucket, Policy=json.dumps({
+    "Version": "2012-10-17", "Statement": [rule],
+}))
+# stage가 없거나 pending인 동안 records/ 읽기를 거부한다.
+# 승인 후 관리자가 해당 키만 교체한다.
+control.tag_resource(**target, Tags=[{"Key": "stage", "Value": "approved"}])
+```
+
+- 기본값은 Disabled다. 활성화 중에도 GetBucketTagging으로 읽을 수 있다. PutBucketTagging과 DeleteBucketTagging은 InvalidRequest가 된다. TagResource는 같은 키만 교체하며 UntagResource는 지정한 키만 제거한다. 태그가 없을 때 ListTagsForResource는 빈 목록을 돌려준다. 서명된 계정 헤더, 같은 계정의 호스트, 본문 해시와 TLS 관리자 자격이 필요하다.
+- 지원하는 객체 작업에서 `s3:BucketTag/<키>`에 StringEquals, StringNotEquals, Null을 쓸 수 있다. 조건 키는 ASCII 대소문자를 구분하지 않으며 값은 구분한다. 활성 버킷은 대소문자만 다른 중복 키를 거부한다. 객체 태그 조건과 함께 쓰면 모두 충족할 때 거부한다. 같은 키라도 버킷 태그와 객체 태그를 따로 평가한다.
+- 버킷 태그 조건이 남아 있으면 비활성화를 거부한다. 정책부터 동등한 정적 거부 규칙으로 바꾼 뒤 Disabled로 전환한다. 사용 중인 정책을 삭제하면 기존 역할의 접근 범위가 넓어질 수 있다. 태그를 바꾸기 전에 연관된 거부 규칙을 확인한다.
+- 지원 범위는 로컬 일반 버킷 ARN과 기존 객체 작업의 명시적 거부다. IAM Allow, 사용자 속성, aws:ResourceTag, 액세스 포인트, 계정 간 위임, 디렉터리 버킷, 생성 시 태그 지정은 지원하지 않는다. 관리자도 정책과 태그를 바꿀 수 있으므로 보존해야 하는 버전에는 Object Lock을 별도로 사용한다.
 
 ## 미완료 업로드 정리
 

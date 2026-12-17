@@ -916,11 +916,17 @@ pub(crate) enum PartAccess {
     Writer(String),
 }
 
+pub(crate) enum RouteTarget<'a> {
+    Part(&'a str, &'a str),
+    StorageClass,
+    Tags(&'static str, &'a str),
+}
+
 pub(crate) async fn authorize_route(
     policy: Option<&Policy>,
     request: &S3Request<s3s::Body>,
     bucket: &str,
-    part: Option<(&str, &str)>,
+    target: RouteTarget<'_>,
 ) -> S3Result<PartAccess> {
     use crate::store::access_log;
     use sha2::{Digest, Sha256};
@@ -929,17 +935,21 @@ pub(crate) async fn authorize_route(
         .as_ref()
         .ok_or_else(|| s3_error!(AccessDenied))?;
     let access = &credentials.access_key;
-    let operation = if part.is_some() {
-        "GetPart"
-    } else if request.method == hyper::Method::PUT {
-        "PutBucketDefaultStorageClass"
-    } else {
-        "GetBucketDefaultStorageClass"
+    let (operation, part, account) = match target {
+        RouteTarget::Part(key, id) => ("GetPart", Some((key, id)), None),
+        RouteTarget::StorageClass if request.method == hyper::Method::PUT => {
+            ("PutBucketDefaultStorageClass", None, None)
+        }
+        RouteTarget::StorageClass => ("GetBucketDefaultStorageClass", None, None),
+        RouteTarget::Tags(name, account) => (name, None, Some(account)),
     };
     if let Some(probe) = request.extensions.get::<access_log::Probe>() {
         access_log::capture_operation(probe, bucket, part.map(|p| p.0), operation, access);
     }
     let Some(policy) = policy else {
+        if account.is_some() {
+            return Err(s3_error!(AccessDenied));
+        }
         sts::permanent_only(&request.headers, &request.uri)?;
         check_storage_headers(&request.headers, operation)?;
         check_owner(&request.headers, None)?;
@@ -958,6 +968,14 @@ pub(crate) async fn authorize_route(
     if let Some((_, upload)) = part {
         event["upload_sha256"] = hash(upload).into();
     }
+    if account.is_some() {
+        if let Some(body) = request.extensions.get::<crate::store::XmlBody>() {
+            event["configuration_body_sha256"] = format!("{:x}", Sha256::digest(&body.0)).into();
+        }
+        if let Some(query) = request.uri.query() {
+            event["tag_keys_sha256"] = hash(query).into();
+        }
+    }
     if let Some(digest) = &policy.archive {
         event["snapshot_sha256"] = digest.clone().into();
     }
@@ -973,6 +991,12 @@ pub(crate) async fn authorize_route(
     }
     check_owner(&request.headers, policy.bucket_owner_id.as_deref())?;
     check_storage_headers(&request.headers, operation)?;
+    if account.is_some()
+        && (policy.bucket_owner_id.as_deref() != account
+            || (policy.archive.is_some() && request.method != hyper::Method::GET))
+    {
+        return Err(s3_error!(AccessDenied));
+    }
     if admin {
         return Ok(PartAccess::Admin);
     }

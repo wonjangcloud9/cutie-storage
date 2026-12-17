@@ -65,11 +65,6 @@
     "ListBucketAnalyticsConfigurations": {},
     "ListBucketIntelligentTieringConfigurations": {},
     "ListDirectoryBuckets": {},
-    "PutBucketAbac": {
-      "AbacStatus": {
-        "Status": "Enabled"
-      }
-    },
     "PutBucketAccelerateConfiguration": {
       "AccelerateConfiguration": {
         "Status": "Enabled"

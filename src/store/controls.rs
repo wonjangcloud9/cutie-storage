@@ -34,6 +34,79 @@ pub(super) fn get<T: DeserializeOwned>(
     .transpose()
 }
 
+// Pin the tag set when ABAC is enabled. An older writer can change the
+// legacy tag row, but a stale binding must never silently change a decision.
+fn tag_state(db: &Connection, b: &str) -> S3Result<(TagSet, String)> {
+    use sha2::{Digest, Sha256};
+    let tags = get::<TagSet>(db, b, "tags")?.unwrap_or_default();
+    tags::validate(&tags, 50)?;
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&tags).map_err(internal)?)
+    );
+    Ok((tags, fingerprint))
+}
+
+pub(super) fn abac_tags(db: &Connection, b: &str) -> S3Result<Option<TagSet>> {
+    let Some(pin) = get::<String>(db, b, "abac")? else {
+        return Ok(None);
+    };
+    let (tags, current) = tag_state(db, b)?;
+    if pin != current {
+        return Err(s3_error!(AccessDenied));
+    }
+    unique_keys(&tags)?;
+    Ok(Some(tags))
+}
+
+fn unique_keys(tags: &[Tag]) -> S3Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    if tags
+        .iter()
+        .filter_map(|tag| tag.key.as_ref())
+        .any(|k| !seen.insert(k.to_ascii_lowercase()))
+    {
+        return Err(s3_error!(InvalidTag));
+    }
+    Ok(())
+}
+
+pub(super) fn bind_tags(db: &Connection, b: &str) -> S3Result<()> {
+    let (tags, pin) = tag_state(db, b)?;
+    unique_keys(&tags)?;
+    save(db, b, "abac", &pin)
+}
+
+pub(super) fn set_abac(db: &mut Connection, b: &str, enabled: bool) -> S3Result<()> {
+    let tx = versions::begin(db)?;
+    bucket(&tx, b)?;
+    if enabled {
+        if abac_tags(&tx, b)?.is_none() {
+            bind_tags(&tx, b)?;
+        }
+    } else {
+        // Removing an active condition must not widen an existing grant.
+        if let Some(document) = get::<String>(&tx, b, "policy")?
+            && policy::uses_bucket_tags(b, &document)?
+        {
+            return Err(s3_error!(InvalidRequest));
+        }
+        tx.execute(
+            "DELETE FROM bucket_settings WHERE bucket=? AND kind='abac'",
+            [b],
+        )
+        .map_err(write_error)?;
+    }
+    tx.commit().map_err(write_error)
+}
+
+fn allow_legacy_tagging(db: &Connection, b: &str, kind: &str) -> S3Result<()> {
+    if kind == "tags" && get::<String>(db, b, "abac")?.is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
+    Ok(())
+}
+
 impl Store {
     pub(super) async fn setting<T: DeserializeOwned + Send + 'static>(
         &self,
@@ -69,6 +142,7 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            allow_legacy_tagging(&tx, &b, kind)?;
             save(&tx, &b, kind, &value)?;
             tx.commit().map_err(write_error)
         })
@@ -79,6 +153,7 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            allow_legacy_tagging(&tx, &b, kind)?;
             tx.execute(
                 "DELETE FROM bucket_settings WHERE bucket=? AND kind=?",
                 [b.as_str(), kind],

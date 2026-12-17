@@ -118,6 +118,12 @@ impl Store {
             );
             return Err(rusqlite::Error::InvalidQuery);
         }
+        if !bodies::policies_valid(&db, None)? {
+            eprintln!(
+                "inconsistent bucket policy metadata; verify a stopped backup with --check-all"
+            );
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
         db.create_scalar_function(
@@ -153,7 +159,10 @@ impl Store {
         crate::security::unlock(&db, Some(&key))?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        if mode != "delete" || !bodies::locks_valid(&db, None)? {
+        if mode != "delete"
+            || !bodies::locks_valid(&db, None)?
+            || !bodies::policies_valid(&db, None)?
+        {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
@@ -703,14 +712,37 @@ impl S3 for Store {
             .await?;
         Ok(S3Response::new(Default::default()))
     }
+    async fn put_bucket_abac(
+        &self,
+        r: S3Request<PutBucketAbacInput>,
+    ) -> S3Result<S3Response<PutBucketAbacOutput>> {
+        config_xml::verify(&r, "AbacStatus")?;
+        let enabled = match r.input.abac_status.status.as_ref().map(|s| s.as_str()) {
+            Some("Enabled") => true,
+            Some("Disabled") => false,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        self.run(move |db| controls::set_abac(db, &r.input.bucket, enabled))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
     async fn get_bucket_abac(
         &self,
         r: S3Request<GetBucketAbacInput>,
     ) -> S3Result<S3Response<GetBucketAbacOutput>> {
-        self.existing(r.input.bucket).await?;
+        let enabled = self
+            .snapshot(move |db| {
+                bucket(&db, &r.input.bucket)?;
+                Ok(controls::abac_tags(&db, &r.input.bucket)?.is_some())
+            })
+            .await?;
         Ok(S3Response::new(GetBucketAbacOutput {
             abac_status: Some(AbacStatus {
-                status: Some(BucketAbacStatus::from_static("Disabled")),
+                status: Some(BucketAbacStatus::from_static(if enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                })),
             }),
         }))
     }

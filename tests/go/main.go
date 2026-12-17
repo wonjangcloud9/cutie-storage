@@ -151,6 +151,15 @@ func checkControls(ctx context.Context, client *s3.Client, bucket, key *string, 
 	must(client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{Bucket: bucket, Tagging: data}))
 	tags := must(client.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: bucket})).TagSet
 	require(len(tags) == 1 && aws.ToString(tags[0].Value) == "storage", "bucket tags")
+	must(client.PutBucketAbac(ctx, &s3.PutBucketAbacInput{Bucket: bucket, AbacStatus: &types.AbacStatus{Status: "Enabled"}}))
+	require(must(client.GetBucketAbac(ctx, &s3.GetBucketAbacInput{Bucket: bucket})).AbacStatus.Status == "Enabled", "ABAC enabled")
+	bucketRule := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:BucketTag/team":"storage"}}}]}`
+	must(client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: bucket, Policy: &bucketRule}))
+	_, abacErr := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String("abac-denied")})
+	var abacAPI smithy.APIError
+	require(errors.As(abacErr, &abacAPI) && abacAPI.ErrorCode() == "AccessDenied", "bucket tag policy")
+	must(client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: bucket}))
+	must(client.PutBucketAbac(ctx, &s3.PutBucketAbacInput{Bucket: bucket, AbacStatus: &types.AbacStatus{Status: "Disabled"}}))
 	must(client.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: bucket}))
 	block := &types.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(true), BlockPublicPolicy: aws.Bool(true), IgnorePublicAcls: aws.Bool(true), RestrictPublicBuckets: aws.Bool(true)}
 	must(client.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{Bucket: bucket, PublicAccessBlockConfiguration: block}))

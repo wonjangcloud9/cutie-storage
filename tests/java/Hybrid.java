@@ -288,6 +288,22 @@ class Hybrid {
             var bucketTag = Tag.builder().key("team").value("storage").build();
             s3.putBucketTagging(b -> b.bucket(bucket).tagging(t -> t.tagSet(bucketTag)));
             require(s3.getBucketTagging(b -> b.bucket(bucket)).tagSet().equals(java.util.List.of(bucketTag)), "bucket tags");
+            s3.putBucketAbac(b -> b.bucket(bucket).abacStatus(a -> a.status("Enabled")));
+            require("Enabled".equals(s3.getBucketAbac(b -> b.bucket(bucket)).abacStatus().statusAsString()), "ABAC enabled");
+            var bucketRule = """
+                {"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*",
+                "Action":"s3:DeleteObject","Resource":"arn:aws:s3:::%s/*",
+                "Condition":{"StringEquals":{"s3:BucketTag/team":"storage"}}}]}
+                """.formatted(bucket);
+            s3.putBucketPolicy(b -> b.bucket(bucket).policy(bucketRule));
+            try {
+                s3.deleteObject(b -> b.bucket(bucket).key("abac-denied"));
+                throw new AssertionError("bucket tag did not deny deletion");
+            } catch (S3Exception e) {
+                require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "bucket tag policy");
+            }
+            s3.deleteBucketPolicy(b -> b.bucket(bucket));
+            s3.putBucketAbac(b -> b.bucket(bucket).abacStatus(a -> a.status("Disabled")));
             s3.deleteBucketTagging(b -> b.bucket(bucket));
             var accessBlock = PublicAccessBlockConfiguration.builder().blockPublicAcls(true).ignorePublicAcls(true)
                     .blockPublicPolicy(true).restrictPublicBuckets(true).build();

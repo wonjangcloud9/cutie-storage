@@ -99,7 +99,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, GetBucketDefaultStorageClass(STANDARD), ListBuckets, DeleteBucket |
-| [버킷 관리](docs/bucket-controls.md) | [요청 지표](docs/bucket-controls.md#요청-지표), [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), 태그, 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, [객체 태그 조건과 작업별 거부 정책](docs/bucket-controls.md#객체-태그로-읽기-제한), 미완료 업로드 정리 |
+| [버킷 관리](docs/bucket-controls.md) | [요청 지표](docs/bucket-controls.md#요청-지표), [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), [버킷 태그 기반 접근 제한](docs/bucket-controls.md#버킷-태그로-객체-접근-제한), 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, [객체 태그 조건과 작업별 거부 정책](docs/bucket-controls.md#객체-태그로-읽기-제한), 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
 | 버전 | GetBucketVersioning, PutBucketVersioning(Enabled), ListObjectVersions, 버전별 조회와 삭제 |

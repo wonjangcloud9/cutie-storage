@@ -66,9 +66,16 @@ impl Operator {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Request,
+    Existing,
+    Bucket,
+}
+
 struct TagMatch {
     op: Operator,
-    request: bool,
+    source: Source,
     key: String,
     values: Many<String>,
 }
@@ -112,23 +119,24 @@ impl<'de> Deserialize<'de> for Condition {
                 return Err(D::Error::custom("duplicate operator"));
             }
             for (name, values) in keys.0 {
-                let (request, key) = if op.set() {
+                let (source, key) = if op.set() {
                     if name != "s3:RequestObjectTagKeys" {
                         return Err(D::Error::custom("unsupported set condition"));
                     }
-                    (true, name.as_str())
+                    (Source::Request, name.as_str())
                 } else if let Some(k) = name.strip_prefix("s3:RequestObjectTag/") {
-                    (true, k)
+                    (Source::Request, k)
                 } else if let Some(k) = name.strip_prefix("s3:ExistingObjectTag/") {
-                    (false, k)
+                    (Source::Existing, k)
+                } else if let Some(k) = name.strip_prefix("s3:BucketTag/") {
+                    (Source::Bucket, k)
                 } else {
                     return Err(D::Error::custom("unsupported tag condition"));
                 };
                 if !key.is_ascii()
-                    || result
-                        .0
-                        .iter()
-                        .any(|r| r.op == op && r.key.eq_ignore_ascii_case(key))
+                    || result.0.iter().any(|r| {
+                        r.op == op && r.source == source && r.key.eq_ignore_ascii_case(key)
+                    })
                     || values.items().is_empty()
                     || (op == Operator::Null
                         && !matches!(&values, Many::Single(v) if v == "true" || v == "false"))
@@ -147,7 +155,7 @@ impl<'de> Deserialize<'de> for Condition {
                 }
                 result.0.push(TagMatch {
                     op,
-                    request,
+                    source,
                     key: key.to_owned(),
                     values,
                 });
@@ -160,7 +168,9 @@ impl<'de> Deserialize<'de> for Condition {
 impl Condition {
     fn supports(&self, action: &str) -> bool {
         self.0.iter().all(|r| {
-            if r.request {
+            if r.source == Source::Bucket {
+                true
+            } else if r.source == Source::Request {
                 matches!(
                     action,
                     "s3:PutObject" | "s3:PutObjectTagging" | "s3:PutObjectVersionTagging"
@@ -171,9 +181,14 @@ impl Condition {
         })
     }
 
-    fn denies(&self, tags: &TagSet) -> bool {
+    fn denies(&self, object: &[Tag], bucket: &[Tag]) -> bool {
         let mut deny = true;
         for rule in &self.0 {
+            let tags = if rule.source == Source::Bucket {
+                bucket
+            } else {
+                object
+            };
             if rule.op.set() {
                 let equal = matches!(rule.op, Operator::AnyEqual | Operator::AllEqual);
                 let compare = |tag: &Tag| {
@@ -272,11 +287,31 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
     Ok(doc)
 }
 
+pub(super) fn uses_bucket_tags(b: &str, policy: &str) -> S3Result<bool> {
+    let doc = parse(b, policy)?;
+    Ok(doc.statement.items().iter().any(|st| {
+        st.condition
+            .0
+            .iter()
+            .any(|rule| rule.source == Source::Bucket)
+    }))
+}
+
 pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3Result<()> {
     verify_xml(&r)?;
     let i = r.input;
-    parse(&i.bucket, &i.policy)?;
-    store.set_setting(i.bucket, "policy", i.policy).await
+    let requires_abac = uses_bucket_tags(&i.bucket, &i.policy)?;
+    store
+        .run(move |db| {
+            let tx = versions::begin(db)?;
+            bucket(&tx, &i.bucket)?;
+            if requires_abac && controls::abac_tags(&tx, &i.bucket)?.is_none() {
+                return Err(s3_error!(InvalidRequest));
+            }
+            controls::save(&tx, &i.bucket, "policy", &i.policy)?;
+            tx.commit().map_err(write_error)
+        })
+        .await
 }
 
 pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<()> {
@@ -303,6 +338,7 @@ fn denied_with(
     let doc = parse(b, &s)?;
     let arn = format!("arn:aws:s3:::{b}/{k}");
     let mut tags = None;
+    let mut bucket_tags = None;
     for st in doc.statement.items() {
         if !st.action.items().iter().any(|a| a == action)
             || !st
@@ -319,12 +355,30 @@ fn denied_with(
         if st.condition.0.is_empty() {
             return Ok(true);
         }
-        if tags.is_none() {
+        if bucket_tags.is_none()
+            && st
+                .condition
+                .0
+                .iter()
+                .any(|rule| rule.source == Source::Bucket)
+        {
+            bucket_tags = Some(controls::abac_tags(db, b)?.ok_or_else(|| s3_error!(AccessDenied))?);
+        }
+        if tags.is_none()
+            && st
+                .condition
+                .0
+                .iter()
+                .any(|rule| rule.source != Source::Bucket)
+        {
             let loaded = load()?;
             tags::validate(&loaded, 10).map_err(|_| s3_error!(AccessDenied))?;
             tags = Some(loaded);
         }
-        if tags.as_ref().is_some_and(|set| st.condition.denies(set)) {
+        if st.condition.denies(
+            tags.as_deref().unwrap_or_default(),
+            bucket_tags.as_deref().unwrap_or_default(),
+        ) {
             return Ok(true);
         }
     }

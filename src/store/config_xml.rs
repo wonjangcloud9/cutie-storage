@@ -15,7 +15,10 @@ pub(super) fn verify_optional_checksum<T>(request: &S3Request<T>) -> S3Result<()
 }
 
 pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
-    if matches!(root, "InventoryConfiguration" | "MetricsConfiguration") {
+    if matches!(
+        root,
+        "InventoryConfiguration" | "MetricsConfiguration" | "AbacStatus"
+    ) {
         verify_optional_checksum(request)?;
     } else {
         verify_xml(request)?;
@@ -57,7 +60,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                     | ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
                     | ("Rule", "DefaultRetention")
                     | ("DefaultRetention", "Days" | "Years" | "Mode")
-                    | ("LegalHold", "Status")
+                    | ("LegalHold" | "AbacStatus", "Status")
                     | ("Retention", "Mode" | "RetainUntilDate")
                     | ("VersioningConfiguration", "Status" | "MfaDelete" | "MFADelete") => true,
                     _ => false,

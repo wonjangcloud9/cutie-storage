@@ -215,6 +215,9 @@ fn views(a: View<'_>, b: View<'_>, allow_repack: bool) -> Result<(), Error> {
     {
         return Err("inconsistent object lock metadata".into());
     }
+    if !crate::store::bodies::policies_valid(b.db, None)? {
+        return Err("inconsistent bucket policy metadata".into());
+    }
     let mut buffers = [vec![0; 256 * 1024], vec![0; 256 * 1024]];
     for (kind, name, _) in tables {
         if kind == "table" {

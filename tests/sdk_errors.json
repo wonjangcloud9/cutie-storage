@@ -23,6 +23,9 @@
   "DeleteBucketMetricsConfiguration": [
     "404"
   ],
+  "DeleteBucketTagging": [
+    "400"
+  ],
   "DeleteObject": [
     "412"
   ],
@@ -90,6 +93,8 @@
   ],
   "HeadObject": [
     "400",
+    "404",
+    "405",
     "412",
     "416"
   ],
@@ -104,6 +109,9 @@
   ],
   "ListParts": [
     "404"
+  ],
+  "PutBucketAbac": [
+    "400"
   ],
   "PutBucketCors": [
     "400"

@@ -116,7 +116,11 @@ def host_snapshot(root, key):
                               Body=b"staged", ChecksumAlgorithm="SHA256")
         rule = dict(Effect="Deny", Principal="*", Action="s3:PutObject", Resource="arn:aws:s3:::evidence/*",
                     Condition={"StringNotEquals": {"s3:RequestObjectTag/state": ["sealed", "accepted"]}})
-        s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(dict(Version="2012-10-17", Statement=[rule])))
+        s3.put_bucket_tagging(Bucket="evidence", Tagging={"TagSet": [{"Key": "phase", "Value": "sealed"}]})
+        s3.put_bucket_abac(Bucket="evidence", AbacStatus={"Status": "Enabled"})
+        frozen = dict(rule, Resource="arn:aws:s3:::evidence/frozen/*",
+                      Condition={"StringEquals": {"s3:BucketTag/phase": "sealed"}})
+        s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(dict(Version="2012-10-17", Statement=[rule, frozen])))
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(recovery)), primary=primary)
         s3.abort_multipart_upload(**pending, UploadId=upload["UploadId"])
         s3.put_object(**original, Body=b"later", Tagging="state=accepted")
@@ -135,6 +139,11 @@ def verify_point(aws, shared, point):
     assert lock["LegalHold"]["Status"] == "ON"
     require_denial(aws, ["s3api", "delete-object", *key, "--version-id", version])
     require_denial(aws, ["s3api", "put-object", *key, "--body", "/client/ca"])
+    bucket = ["--bucket", "evidence"]
+    assert json.loads(aws("s3api", "get-bucket-abac", *bucket))["AbacStatus"]["Status"] == "Enabled"
+    require_denial(aws, ["s3api", "put-object", *bucket, "--key", "frozen/item", "--body", "/client/ca",
+                         "--tagging", "state=accepted"])
+    aws("s3api", "put-object", *bucket, "--key", "active/item", "--body", "/client/ca", "--tagging", "state=accepted")
     selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
     target = ["--bucket", "evidence", "--key", "pending"]
     aws("s3api", "complete-multipart-upload", *target, "--upload-id", upload,
@@ -555,8 +564,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
     if options.restore_point:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
-        assert failures == [("DeleteObject", 403), ("PutObject", 403)], failures
-        print("Native to Linux restore preserved historical bytes, legal hold, required tags and pending upload")
+        assert failures == [("DeleteObject", 403), ("PutObject", 403), ("PutObject", 403)], failures
+        print("Native to Linux restore preserved historical bytes, legal hold, bucket ABAC, required tags and pending upload")
     if options.upgrade_from:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
         assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures

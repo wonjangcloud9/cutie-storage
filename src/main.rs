@@ -576,13 +576,18 @@ async fn run(
                                 q.split('&').any(|arg| arg.split('=').next() == Some(key))
                             })
                         };
-                        let xml_limit = if req.method() == "POST" && has_query("delete") {
+                        let xml_limit = if req.headers().contains_key("x-amz-account-id")
+                            && req.uri().path().starts_with("/v20180820/")
+                        {
+                            Some(64 * 1024)
+                        } else if req.method() == "POST" && has_query("delete") {
                             Some(8 * 1024 * 1024)
                         } else if req.method() == "PUT"
                             && (has_query("tagging")
                                 || has_query("legal-hold")
                                 || has_query("retention")
                                 || ([
+                                    "abac",
                                     "cors",
                                     "inventory",
                                     "metrics",
@@ -614,6 +619,24 @@ async fn run(
                                 return Ok(response);
                             };
                             req.extensions_mut().insert(store::XmlBody(bytes));
+                        }
+                        // SigV4 sorts repeated parameters by encoded value. The
+                        // dispatcher only sorts by name. UntagResource is set-based.
+                        if req.method() == "DELETE"
+                            && req.headers().contains_key("x-amz-account-id")
+                            && req.uri().path().starts_with("/v20180820/tags/")
+                            && let Some(q) = req.uri().query()
+                            && q.split('&').all(|s| s.starts_with("tagKeys="))
+                        {
+                            let mut keys: Vec<_> = q.split('&').collect();
+                            keys.sort_unstable();
+                            let mut parts = req.uri().clone().into_parts();
+                            parts.path_and_query = Some(
+                                format!("{}?{}", req.uri().path(), keys.join("&"))
+                                    .parse()
+                                    .expect("reordered URI"),
+                            );
+                            *req.uri_mut() = hyper::Uri::from_parts(parts).expect("same URI parts");
                         }
                         if !virtual_bucket
                             && req.method() == "POST"

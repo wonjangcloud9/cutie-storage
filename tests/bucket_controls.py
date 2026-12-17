@@ -53,6 +53,21 @@ with tempfile.TemporaryDirectory() as directory:
         s3.put_bucket_tagging(**bucket, Tagging=tags)
         reject("InvalidTag", s3.put_bucket_tagging, **bucket, Tagging=dict(TagSet=tags["TagSet"]*2))
         reject("BadDigest", s3.put_bucket_tagging, **bucket, Tagging=tags, ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==")
+        reject("BadDigest", s3.put_bucket_abac, **bucket, AbacStatus={"Status":"Enabled"},
+               ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==")
+        reject("InvalidArgument", s3.put_bucket_abac, **bucket, AbacStatus={"Status":"Other"})
+        assert s3.get_bucket_abac(**bucket)["AbacStatus"]["Status"] == "Disabled"
+        s3.put_bucket_abac(**bucket, AbacStatus={"Status":"Enabled"})
+        assert s3.get_bucket_abac(**bucket)["AbacStatus"]["Status"] == "Enabled"
+        assert s3.get_bucket_tagging(**bucket)["TagSet"] == tags["TagSet"]
+        reject("InvalidRequest", s3.delete_bucket_tagging, **bucket)
+        reject("InvalidRequest", s3.put_bucket_tagging, **bucket, Tagging=tags)
+        rule = dict(statement, Condition={"StringEquals":{"s3:BucketTag/team0":"문서"}})
+        s3.put_bucket_policy(**bucket, Policy=json.dumps(dict(policy, Statement=[rule])))
+        reject("AccessDenied", s3.delete_object, **obj)
+        reject("InvalidRequest", s3.put_bucket_abac, **bucket, AbacStatus={"Status":"Disabled"})
+        s3.delete_bucket_policy(**bucket)
+        s3.put_bucket_abac(**bucket, AbacStatus={"Status":"Disabled"})
         s3.put_public_access_block(**bucket, PublicAccessBlockConfiguration=public)
         s3.put_bucket_ownership_controls(**bucket, OwnershipControls=owner)
         reject("NotImplemented", s3.put_bucket_ownership_controls, **bucket,

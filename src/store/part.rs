@@ -1,7 +1,8 @@
 //! GetPart binds a signed upload ID to a staged or completed part. Never
 //! fall back to a GET of the current object if that ID is no longer present.
 use super::*;
-use crate::security::{PartAccess, Policy, authorize_route};
+mod control;
+use crate::security::{PartAccess, Policy, RouteTarget, authorize_route};
 use hyper::{HeaderMap, Method, Uri, http::Extensions};
 use s3s::{Body, route::S3Route};
 
@@ -74,13 +75,23 @@ fn storage_class_query(uri: &Uri) -> bool {
 
 #[async_trait::async_trait]
 impl S3Route for Route {
-    fn is_match(&self, method: &Method, uri: &Uri, _: &HeaderMap, _: &mut Extensions) -> bool {
-        storage_class_query(uri)
+    fn is_match(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        _: &mut Extensions,
+    ) -> bool {
+        control::matches(uri, headers)
+            || storage_class_query(uri)
             || *method == Method::GET
                 && fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "part"))
     }
 
     async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
+        if control::matches(&req.uri, &req.headers) {
+            return control::authorize(req, self.policy.as_ref()).await;
+        }
         let host_bucket = req
             .extensions
             .get::<crate::addressing::Bucket>()
@@ -103,7 +114,7 @@ impl S3Route for Route {
                     _ => return Err(s3_error!(InvalidRequest)),
                 }
             }
-            authorize_route(self.policy.as_ref(), req, bucket, None).await?;
+            authorize_route(self.policy.as_ref(), req, bucket, RouteTarget::StorageClass).await?;
             if req.method != Method::GET || req.headers.contains_key("x-amz-request-payer") {
                 return Err(s3_error!(NotImplemented));
             }
@@ -133,8 +144,13 @@ impl S3Route for Route {
         let number = part
             .filter(|n| (1..=10000).contains(n))
             .ok_or_else(|| s3_error!(InvalidArgument))?;
-        let access =
-            authorize_route(self.policy.as_ref(), req, bucket, Some((key, &upload))).await?;
+        let access = authorize_route(
+            self.policy.as_ref(),
+            req,
+            bucket,
+            RouteTarget::Part(key, &upload),
+        )
+        .await?;
         if req.headers.contains_key("x-amz-request-payer")
             || req.headers.keys().any(|k| k.as_str().starts_with("if-"))
         {
@@ -161,6 +177,9 @@ impl S3Route for Route {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+        if let Some(input) = req.extensions.remove::<control::Input>() {
+            return control::call(&self.db, input).await;
+        }
         if let Some(DefaultStorageClass(name)) = req.extensions.remove() {
             return self.db.snapshot(move |db| {
                 bucket(&db, &name)?;
