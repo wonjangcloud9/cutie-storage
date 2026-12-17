@@ -261,6 +261,11 @@ def cli_requests(executable, root, cert, endpoint, payload):
 
 
 def verify_publisher(language, command, *, cli=None):
+    for replica in (False, True):
+        verify_append(language, command, cli, replica)
+
+
+def verify_append(language, command, cli, replica):
     from unittest.mock import patch
 
     with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
@@ -278,13 +283,16 @@ def verify_publisher(language, command, *, cli=None):
                 access_key="miyu",
                 secret_file=str(key),
                 buckets=["records"],
-                role="evidence_publisher",
+                role="replica_writer" if replica else "evidence_publisher",
                 session_tokens=True,
             )
         )
-        config["evidence_limits"] = dict(
-            max_versions=1, max_bytes=96, puts_per_minute=4, max_retention_days=7
-        )
+        if replica:
+            config["replica_max_retention_days"] = 7
+        else:
+            config["evidence_limits"] = dict(
+                max_versions=1, max_bytes=96, puts_per_minute=4, max_retention_days=7
+            )
         profile.write_text(json.dumps(config))
         audit = root / "audit"
         with (
@@ -312,16 +320,19 @@ def verify_publisher(language, command, *, cli=None):
                 return (now + timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
             first = dict(record(), ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=deadline(6))
+            if replica:
+                first["Key"] = "documents/backup.txt"
             excessive = dict(first, ObjectLockRetainUntilDate=deadline(8))
+            attempts = [(excessive, 403), (first, 200), (first, 412)]
+            if replica:
+                unconditional = first.copy()
+                del unconditional["IfNoneMatch"]
+                attempts.append((unconditional, 403))
+            else:
+                attempts.extend([(record(), 400), (record(), 503)])
             cases = [
                 dict(name="PutObject", params=params, status=status, publisher=True)
-                for params, status in (
-                    (excessive, 403),
-                    (first, 200),
-                    (first, 412),
-                    (record(), 400),
-                    (record(), 503),
-                )
+                for params, status in attempts
             ]
             access = credentials["AccessKeyId"]
             payload = dict(
@@ -347,8 +358,11 @@ def verify_publisher(language, command, *, cli=None):
                 "PutObject 403 AccessDenied",
                 f"PutObject 200 {version}",
                 "PutObject 412 PreconditionFailed",
-                "PutObject 400 InvalidRequest",
-                "PutObject 503 SlowDown",
+                *(
+                    ["PutObject 403 AccessDenied"]
+                    if replica
+                    else ["PutObject 400 InvalidRequest", "PutObject 503 SlowDown"]
+                ),
             ], lines
             pinned = dict(Bucket="records", Key=first["Key"], VersionId=version)
             assert admin.get_object(**pinned)["Body"].read() == first["Body"].encode()
@@ -367,13 +381,15 @@ def verify_publisher(language, command, *, cli=None):
         ]
         assert issued == [fingerprint]
         writes = [e for e in events if (e.get("request") or {}).get("operation") == "PutObject"]
-        assert [e["status"] for e in writes] == [403, 200, 412, 400, 503]
+        assert [e["status"] for e in writes] == [status for _, status in attempts]
         assert all(e["request"]["access_key_sha256"] == fingerprint for e in writes)
         if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
             assert all(e["tls_group"] == "X25519MLKEM768" for e in writes)
         print(
             language,
-            "STS publisher verified 403 retention cap, held COMPLIANCE version, 412 replay, 400 quota, 503 SlowDown and audit",
+            "STS replica writer verified 403 cap, held COMPLIANCE, 412 replay, 403 unconditional and audit"
+            if replica
+            else "STS publisher verified 403 retention cap, held COMPLIANCE version, 412 replay, 400 quota, 503 SlowDown and audit",
         )
 
 

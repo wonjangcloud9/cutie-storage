@@ -28,7 +28,11 @@ READ = set("""HeadBucket GetBucketLocation GetBucketVersioning ListObjects ListO
 WRITE = READ | set("""PutObjectAnnotation DeleteObjectAnnotation PutObjectTagging
     DeleteObjectTagging PutObject CopyObject CreateMultipartUpload UploadPart UploadPartCopy
     CompleteMultipartUpload ListParts ListMultipartUploads AbortMultipartUpload""".split())
+REPLICA = set("""GetBucketVersioning GetObjectLockConfiguration ListObjectVersions GetObject
+    GetObjectRetention GetObjectLegalHold GetObjectTagging ListObjectAnnotations""".split())
 POSSIBLE = {
+    "replica_reader": REPLICA,
+    "replica_writer": REPLICA | {"DeleteObject"},
     # Ordinary objects and unscoped requests are denied even in assigned buckets.
     "evidence_reader": set(),
     "evidence_publisher": {"GetObjectLockConfiguration"},

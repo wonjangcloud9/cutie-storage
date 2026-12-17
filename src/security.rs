@@ -71,6 +71,8 @@ pub struct Profile {
     protected_buckets: HashSet<String>,
     #[serde(default, deserialize_with = "expiry::configured")]
     pub(crate) evidence_limits: Option<EvidenceLimits>,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    replica_max_retention_days: Option<std::num::NonZeroU16>,
 }
 
 // Never accept this reduced profile on a network listener. Preserve
@@ -123,6 +125,10 @@ enum Role {
     EvidencePublisher,
     #[serde(rename = "evidence_reader")]
     EvidenceReader,
+    #[serde(rename = "replica_reader")]
+    ReplicaReader,
+    #[serde(rename = "replica_writer")]
+    ReplicaWriter,
     #[serde(rename = "event_consumer")]
     EventConsumer,
 }
@@ -135,6 +141,9 @@ pub enum Principal {
 
 #[derive(Clone)]
 pub struct EventConsumer;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Replica(pub Option<std::num::NonZeroU16>);
 
 #[derive(Clone)]
 struct EvidenceReader;
@@ -181,6 +190,7 @@ pub struct Policy {
     roles: Arc<roles::Bindings>,
     protected: HashSet<String>,
     evidence_limits: Option<EvidenceLimits>,
+    replica_max_retention_days: Option<std::num::NonZeroU16>,
 }
 
 impl Policy {
@@ -362,6 +372,7 @@ impl Profile {
             users,
             protected: self.protected_buckets,
             evidence_limits: self.evidence_limits,
+            replica_max_retention_days: self.replica_max_retention_days,
         })
     }
 }
@@ -588,6 +599,56 @@ impl S3Access for Policy {
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
             return Err(s3_error!(AccessDenied));
         };
+        if matches!(user.role, Role::ReplicaReader | Role::ReplicaWriter) {
+            match op {
+                "GetBucketVersioning"
+                | "GetObjectLockConfiguration"
+                | "ListObjectVersions"
+                | "GetObject"
+                | "GetObjectRetention"
+                | "GetObjectLegalHold"
+                | "GetObjectTagging"
+                | "ListObjectAnnotations" => (),
+                "PutObject" | "DeleteObject" if matches!(user.role, Role::ReplicaWriter) => {
+                    // Replication uses header authentication, not bearer URLs. A
+                    // write can only append to a locked, versioned destination.
+                    let headers = cx.headers();
+                    let signed = headers
+                        .get("authorization")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|h| h.strip_prefix("AWS4-HMAC-SHA256 "))
+                        .and_then(|h| {
+                            h.split(',')
+                                .find_map(|p| p.trim().strip_prefix("SignedHeaders="))
+                        })
+                        .ok_or_else(|| s3_error!(AccessDenied))?;
+                    for name in headers.keys().map(|k| k.as_str()).filter(|k| {
+                        k.starts_with("x-amz-") || matches!(*k, "if-match" | "if-none-match")
+                    }) {
+                        if headers.get_all(name).iter().count() != 1
+                            || !signed.split(';').any(|h| h == name)
+                        {
+                            return Err(s3_error!(AccessDenied));
+                        }
+                    }
+                    if op == "PutObject"
+                        && (!headers.contains_key("x-amz-checksum-sha256")
+                            || !headers.contains_key("x-amz-server-side-encryption")
+                            || headers.contains_key("if-match")
+                                == headers.contains_key("if-none-match"))
+                    {
+                        return Err(s3_error!(AccessDenied));
+                    }
+                }
+                _ => return Err(s3_error!(AccessDenied)),
+            }
+            fields.attach(cx.extensions_mut());
+            cx.extensions_mut()
+                .insert(Replica(self.replica_max_retention_days));
+            cx.extensions_mut()
+                .insert(Principal::User(user.name.clone()));
+            return Ok(());
+        }
         if matches!(user.role, Role::EvidencePublisher) {
             match op {
                 "GetObject" | "GetObjectLegalHold" => {
@@ -828,6 +889,15 @@ impl S3Access for Policy {
         self.check_copy_source(req, &req.input.copy_source)
     }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
+        if req.extensions.get::<Replica>().is_some()
+            && !matches!(
+                (&req.input.if_match, &req.input.if_none_match),
+                (Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))), None)
+                    | (None, Some(ETagCondition::Any))
+            )
+        {
+            return Err(s3_error!(AccessDenied));
+        }
         if let Some(publisher) = req.extensions.get::<EvidencePublisher>() {
             let i = &req.input;
             let explicit =
@@ -888,7 +958,10 @@ impl Policy {
         }
     }
     fn check_version(id: Option<&String>, extensions: &hyper::http::Extensions) -> S3Result<()> {
-        if id.is_some() && !matches!(extensions.get::<Principal>(), Some(Principal::Admin)) {
+        if id.is_some()
+            && extensions.get::<Replica>().is_none()
+            && !matches!(extensions.get::<Principal>(), Some(Principal::Admin))
+        {
             return Err(s3_error!(AccessDenied));
         }
         Ok(())
@@ -1373,8 +1446,11 @@ pub(crate) async fn authorize_route(
         Role::Writer | Role::Backup | Role::ObjectManager => {
             Ok(PartAccess::Writer(user.name.clone()))
         }
-        Role::EvidencePublisher | Role::EvidenceReader | Role::EventConsumer | Role::Issuer => {
-            Err(s3_error!(AccessDenied))
-        }
+        Role::ReplicaReader
+        | Role::ReplicaWriter
+        | Role::EvidencePublisher
+        | Role::EvidenceReader
+        | Role::EventConsumer
+        | Role::Issuer => Err(s3_error!(AccessDenied)),
     }
 }

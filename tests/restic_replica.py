@@ -1,0 +1,180 @@
+"""Optional restic backup, increment, prune and read-only recovery on an isolated replica."""
+
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from replicate_versions import login, profile
+
+from recovery import server
+
+
+def digest(path):
+    return {
+        str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in path.rglob("*")
+        if p.is_file()
+    }
+
+
+def account(root, role):
+    password = secrets.token_hex(32)
+    key = root / role
+    key.write_text(password)
+    key.chmod(0o600)
+    config = root / "profile.json"
+    data = json.loads(config.read_bytes())
+    data["users"].append(
+        dict(
+            name=role,
+            access_key=role,
+            role=role,
+            buckets=["archive"],
+            secret_file=str(key),
+            session_tokens=True,
+        )
+    )
+    config.write_text(json.dumps(data))
+    return password
+
+
+def variables(creds, prefix="AWS_"):
+    return {prefix + key: value for key, value in creds.items()}
+
+
+def exercise(root):
+    origin, receiver = root / "source", root / "receiver"
+    reader = profile(origin, "replica_reader")
+    writer = profile(receiver, "replica_writer")
+    backup = account(origin, "backup")
+    readonly = account(receiver, "reader")
+    auditor = account(receiver, "replica_reader")
+    folder = root / "files"
+    folder.mkdir()
+    (folder / "random.bin").write_bytes(os.urandom(12 * 1024**2))
+    (folder / "계약서.txt").write_text("original")
+    (folder / "obsolete").touch()
+    first = digest(folder)
+    journal = root / "checkpoint"
+    journal.mkdir(mode=0o700)
+    base = dict(
+        PATH=os.environ["PATH"],
+        HOME=str(root),
+        AWS_DEFAULT_REGION="us-east-1",
+        AWS_EC2_METADATA_DISABLED="true",
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        NO_PROXY="127.0.0.1,localhost",
+    )
+    password = secrets.token_hex(32)
+    subprocess.run(["restic", "version"], env=base, check=True)
+
+    def restic(client, site, token, *args):
+        repo = f"s3:{client.meta.endpoint_url}/archive/backup"
+        return subprocess.check_output(
+            ["restic", "--repo", repo, "--cacert", site / "cert", "--no-cache", "--retry-lock", "0s", *args],
+            cwd=folder,
+            text=True,
+            timeout=90,
+            env=dict(base, RESTIC_PASSWORD=password, **variables(token)),
+        )
+
+    tool = Path("tools/replicate_versions.py").resolve()
+
+    def replay(client, token, *args, source=None, creds=None):
+        env = dict(base, **variables(token, "CUTIE_REPLICA_"))
+        command = [
+            sys.executable,
+            tool,
+            "--replica-endpoint",
+            client.meta.endpoint_url,
+            "--replica-ca",
+            receiver / "cert",
+            "--replica-bucket",
+            "archive",
+            "--prefix",
+            "backup/",
+            "--state-dir",
+            journal,
+            *args,
+        ]
+        if source:
+            env.update(variables(creds))
+            command.extend(
+                ["--endpoint", source.meta.endpoint_url, "--ca", origin / "cert", "--bucket", "archive"]
+            )
+        return json.loads(subprocess.check_output(command, env=env, timeout=120))
+
+    with server(root / "target-db", security=receiver, error_log=subprocess.DEVNULL) as (target, _):
+        target.create_bucket(Bucket="archive", ObjectLockEnabledForBucket=True)
+        sink = login(target, receiver, "replica_writer", writer)
+        with server(root / "source-db", security=origin, error_log=subprocess.DEVNULL) as (source, _):
+            source.create_bucket(Bucket="archive")
+            source.put_bucket_versioning(Bucket="archive", VersioningConfiguration={"Status": "Enabled"})
+            token = login(source, origin, "backup", backup)
+            credentials = login(source, origin, "replica_reader", reader)
+
+            def copy():
+                plan = replay(target, sink, "--plan", source=source, creds=credentials)
+                report = replay(
+                    target, sink, "--plan-sha256", plan["plan_sha256"], source=source, creds=credentials
+                )
+                assert report["advanced"] == plan["pending"] > 0 and not report["remaining"]
+                print("restic replay", report["verified"], "versions including", report["markers"], "markers")
+                return report
+
+            restic(source, origin, token, "init")
+            restic(source, origin, token, "backup", ".", "--tag", "initial")
+            initial = copy()
+            (folder / "계약서.txt").write_text("changed")
+            (folder / "obsolete").unlink()
+            (folder / "new.bin").write_bytes(os.urandom(1024**2))
+            second = digest(folder)
+            restic(source, origin, token, "backup", ".", "--tag", "second")
+            updated = copy()
+            assert updated["verified"] > initial["verified"]
+            view = login(target, receiver, "reader", readonly)
+            for tag, expected in (("initial", first), ("second", second)):
+                restic(
+                    target,
+                    receiver,
+                    view,
+                    "--no-lock",
+                    "restore",
+                    "latest",
+                    "--tag",
+                    tag,
+                    "--target",
+                    root / tag,
+                )
+                assert digest(root / tag) == expected
+            snapshots = json.loads(restic(source, origin, token, "snapshots", "--json"))
+            obsolete = next(s["id"] for s in snapshots if s["tags"] == ["initial"])
+            restic(source, origin, token, "forget", obsolete, "--prune")
+            pruned = copy()
+            assert pruned["markers"] > updated["markers"]
+            assert not replay(target, sink, source=source, creds=credentials)["advanced"]
+    with server(root / "target-db", security=receiver, error_log=subprocess.DEVNULL) as (cold, _):
+        audit = login(cold, receiver, "replica_reader", auditor)
+        report = replay(cold, audit, "--replica-only", "--checkpoint-sha256", pruned["checkpoint_sha256"])
+        assert report["verified"] == pruned["verified"]
+        viewer = login(cold, receiver, "reader", readonly)
+        restic(cold, receiver, viewer, "--no-lock", "check", "--read-data")
+        snapshots = json.loads(restic(cold, receiver, viewer, "--no-lock", "snapshots", "--json"))
+        assert len(snapshots) == 1 and snapshots[0]["tags"] == ["second"]
+        restic(cold, receiver, viewer, "--no-lock", "restore", "latest", "--target", root / "cold")
+        assert digest(root / "cold") == second
+        print(
+            "restic replica passed two restores, prune markers, source offline, receiver restart, full check and read-only restore"
+        )
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
+        exercise(Path(tmp))

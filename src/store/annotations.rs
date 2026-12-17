@@ -56,7 +56,10 @@ fn validate(name: &str, prefix: bool) -> S3Result<()> {
 }
 
 fn options<T>(r: &S3Request<T>, version: Option<&str>, payer: bool) -> S3Result<()> {
-    if version.is_some() && matches!(r.extensions.get::<Principal>(), Some(Principal::User(_))) {
+    if version.is_some()
+        && r.extensions.get::<crate::security::Replica>().is_none()
+        && matches!(r.extensions.get::<Principal>(), Some(Principal::User(_)))
+    {
         return Err(s3_error!(AccessDenied));
     }
     if payer

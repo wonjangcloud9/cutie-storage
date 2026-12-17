@@ -1124,6 +1124,7 @@ impl S3 for Store {
         &self,
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let replica = r.extensions.get::<crate::security::Replica>().copied();
         let evidence = r
             .extensions
             .get::<crate::security::EvidencePublisher>()
@@ -1181,6 +1182,9 @@ impl S3 for Store {
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
+            if replica.is_some() {
+                versions::require_lock(&tx, &i.bucket)?;
+            }
             if let Some(publisher) = evidence {
                 versions::require_new_evidence(&tx, &i.bucket, &i.key)?;
                 if let Some(limits) = publisher.0 {
@@ -1238,7 +1242,14 @@ impl S3 for Store {
                 i.object_lock_legal_hold_status,
             )?;
             if let (Some(publisher), Some(lock)) = (evidence, &lock) {
-                lock.check_evidence_retention(&tx, &i.bucket, publisher)?;
+                lock.check_bounded_retention(
+                    &tx,
+                    &i.bucket,
+                    publisher.0.and_then(|limits| limits.max_retention_days),
+                )?;
+            }
+            if let (Some(replica), Some(lock)) = (replica, &lock) {
+                lock.check_bounded_retention(&tx, &i.bucket, replica.0)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
@@ -1416,7 +1427,8 @@ impl S3 for Store {
             .extensions
             .get::<crate::security::EventConsumer>()
             .is_some();
-        self.run(move |db| versions::delete(db, r.input, event_only))
+        let replica = r.extensions.get::<crate::security::Replica>().is_some();
+        self.run(move |db| versions::delete(db, r.input, event_only, replica))
             .await
             .map(S3Response::new)
     }

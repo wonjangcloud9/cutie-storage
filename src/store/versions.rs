@@ -105,19 +105,16 @@ impl Lock {
     }
     // Explicit PUT retention overrides the bucket default in S3. A vault
     // publisher must never be able to shorten or bypass that default.
-    pub(super) fn check_evidence_retention(
+    pub(super) fn check_bounded_retention(
         &self,
         db: &Connection,
         bucket: &str,
-        publisher: crate::security::EvidencePublisher,
+        days: Option<std::num::NonZeroU16>,
     ) -> S3Result<()> {
         let Some(until) = self.until else {
             return Ok(());
         };
-        let days = publisher
-            .0
-            .and_then(|limits| limits.max_retention_days)
-            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let days = days.ok_or_else(|| s3_error!(AccessDenied))?;
         let configured: bool = db.query_row(
             "SELECT mode IS NOT NULL OR days IS NOT NULL OR years IS NOT NULL FROM versioning WHERE bucket=?",
             [bucket], |row| row.get(0)
@@ -574,12 +571,22 @@ pub fn delete(
     db: &mut Connection,
     i: DeleteObjectInput,
     event_only: bool,
+    replica: bool,
 ) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
     if event_only {
         notifications::require_message(&tx, &i.bucket, &i.key)?;
     }
     bucket(&tx, &i.bucket)?;
+    if replica {
+        require_lock(&tx, &i.bucket)?;
+        match &i.if_match {
+            // A first or repeated marker may be appended only if there is no live body.
+            None => check_write(&tx, &i.bucket, &i.key, None, Some(ETagCondition::Any))?,
+            Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))) => (),
+            _ => return Err(s3_error!(AccessDenied)),
+        }
+    }
     let out = delete_one(&tx, i)?;
     tx.commit().map_err(write_error)?;
     Ok(out)

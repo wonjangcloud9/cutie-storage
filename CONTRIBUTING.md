@@ -84,7 +84,7 @@ Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesyste
 
 ### 버킷 내부 역할별 확장 검사
 
-Python 권한 검사에는 지정된 버킷 내부에서 다섯 역할이 수행할 수 없는 작업 검사가 포함됩니다. 다른 SDK는 아래 명령으로 추가 실행합니다. 각 명령은 별도의 임시 저장소와 합성 자격증명을 사용합니다. Go와 Java는 앞서 설명한 개발 도구와 의존성을 준비합니다.
+Python 권한 검사에는 지정된 버킷 내부에서 아홉 역할이 수행할 수 없는 작업 검사가 포함됩니다. 다른 SDK는 아래 명령으로 추가 실행합니다. 각 명령은 별도의 임시 저장소와 합성 자격증명을 사용합니다. Go와 Java는 앞서 설명한 개발 도구와 의존성을 준비합니다.
 
 ```sh
 CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/sdk_scope.py
@@ -116,3 +116,14 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 `./tools/check.sh`는 [여유 공간 회귀](tests/write_reserve.py)와 [SDK별 오류 전용 입력](tests/sdk_gaps.json)을 확인합니다. 오류 전용 입력은 [공통 실행기](tests/sdk_gaps.py)에서 동일한 일반 버킷 조건으로 검증합니다. Java와 Go는 각 하이브리드 검사에서 실행합니다. ListDirectoryBuckets는 Java와 Go의 해당 로컬 설정에서 서비스 오류를 확인하지 못했습니다. Java의 SelectObjectContent 이벤트 스트림과 Python 이외의 WriteGetObjectResponse도 미검증으로 남깁니다. 네 가지 구형 API는 Python에서만 검증했습니다. 신규 기능이 성공하면 해당 입력을 오류 목록에서 제거하고 본문과 상태 변화를 확인하는 성공·권한·오류 회귀를 함께 추가하세요.
 
 이전 버전에서 보존 중인 객체와 업로드를 만든 뒤 최신 빌드로 검사하려면 `CUTIE_PREVIOUS_BIN=/path/to/previous .venv/bin/python tests/write_reserve.py`를 실행합니다. 별도로 AWS CLI와 하이브리드 TLS 지원 환경에서 `.venv/bin/python tests/native_capacity.py`로 256 MiB 쓰기를 확인할 수 있습니다. 임시 디스크 5 GiB 이상을 확보하고 다른 대용량 시험과 순차 실행하세요.
+
+### 버전 이력 복사 시험
+
+`./tools/check.sh`에서 두 HTTPS 저장소의 복사, 응답 유실, 기한·권한 거부, 스냅샷 복원과 키 교체를 확인합니다. 추가 시험은 [복사 인수 기록](docs/adoption.md#서로-다른-서버의-버전-이력과-restic-복구)을 참조하세요. 실행 파일과 restic은 신뢰한 경로를 사용합니다.
+
+```sh
+export CUTIE_BIN="$PWD/target/release/cutie-storage"
+.venv/bin/python tests/replicate_versions.py --previous /opt/previous/cutie-storage
+.venv/bin/python tests/replica_limits.py
+.venv/bin/python tests/restic_replica.py
+```
