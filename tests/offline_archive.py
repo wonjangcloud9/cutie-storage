@@ -129,6 +129,12 @@ def exercise(root):
         assert result.stderr and not result.stdout
 
     assert not attempt((args, report))
+    for boundary in (1, 2):  # versions.json, then its staging directory
+        failures = [None] * (boundary - 1) + [OSError("sync failed")]
+        with patch.object(os, "fsync", side_effect=failures) as sync:
+            assert not attempt(first)
+            assert sync.call_count == boundary
+        assert not list(archive.iterdir())
     assert attempt(first) and not attempt(first)
     assert check(pin)["rows"] == 1
     assert not attempt(prepare(root, "XZ", pin))
@@ -153,6 +159,18 @@ def exercise(root):
     assert check(new, "--historical-sha256", pin, "--export-dir", export)["later_rows"] == 1
     assert list(export.iterdir()) == [export / pin]
     assert (export / pin / "versions.json").read_bytes() == first[0].archive_point.read_bytes()
+    extra = export / pin / "secret.txt"
+    extra.write_bytes(b"preserve")
+    check(new, "--historical-sha256", pin, "--export-dir", export, ok=False)
+    assert extra.read_bytes() == b"preserve"
+    assert (export / pin / "versions.json").read_bytes() == first[0].archive_point.read_bytes()
+    target = extra.rename(root / "secret.txt")
+    extra.symlink_to(target)
+    check(new, "--historical-sha256", pin, "--export-dir", export, ok=False)
+    assert extra.readlink() == target and target.read_bytes() == b"preserve"
+    assert (export / pin / "versions.json").read_bytes() == first[0].archive_point.read_bytes()
+    extra.unlink()
+    assert check(new, "--historical-sha256", pin, "--export-dir", export)["later_rows"] == 1
     check(new, "--export-dir", export, ok=False)
     sites.write_text(json.dumps(dict(SITES, prefix="")))
     check(new, ok=False)

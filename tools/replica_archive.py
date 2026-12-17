@@ -111,9 +111,20 @@ def checkpoint(raw, pin, sites):
 def write_new(directory, name, raw):
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
     with os.fdopen(fd, "wb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(fd)
+        identity = os.fstat(fd)
+        try:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(fd)
+        except OSError:
+            discard_new(directory, name, identity)
+            raise
+        return identity
+
+
+def discard_new(directory, name, identity):
+    if os.path.samestat(identity, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+        os.unlink(name, dir_fd=directory)
 
 
 def archived(root, pin):
@@ -121,6 +132,7 @@ def archived(root, pin):
     fd = os.open(pin, DIRECTORY, dir_fd=root)
     try:
         private(fd)
+        require(os.listdir(fd) == ["versions.json"])
         return read("versions.json", fd)
     finally:
         os.close(fd)
@@ -146,12 +158,19 @@ def publish(root, pin, raw, reserve_mib=0, max_points=None):
         stage = ".stage-" + secrets.token_hex(16)
         os.mkdir(stage, 0o700, dir_fd=root)
         fd = os.open(stage, DIRECTORY, dir_fd=root)
+        created = None
         try:
-            write_new(fd, "versions.json", raw)
+            created = write_new(fd, "versions.json", raw)
             os.fsync(fd)
+            os.rename(stage, pin, src_dir_fd=root, dst_dir_fd=root)
+        except OSError:
+            if os.path.samestat(os.fstat(fd), os.stat(stage, dir_fd=root, follow_symlinks=False)):
+                if created is not None:
+                    discard_new(fd, "versions.json", created)
+                os.rmdir(stage, dir_fd=root)
+            raise
         finally:
             os.close(fd)
-        os.rename(stage, pin, src_dir_fd=root, dst_dir_fd=root)
     os.fsync(root)
     require(archived(root, pin) == raw)
 
