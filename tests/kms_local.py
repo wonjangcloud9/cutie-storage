@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory() as directory, make_server(
     tool = [sys.executable, str(Path("tools/kms_key.py").resolve()), region]
     data = secrets.token_bytes(1024)
     obj = dict(Bucket="kms-local", Key="item")
+    archive = None
     for n in range(2):
         cmd = [*tool, keys[n], wrapped[n], "fixture"]
         action = [*cmd, "--generate"] if not n else [
@@ -50,8 +51,10 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         offline = root / "offline.json"
         offline.write_text(json.dumps({"db_key_command": cmd, "db_key_timeout_seconds": 8}))
         if n:
+            assert archive is not None
             Path(wrapped[0]).unlink()
             archive.extract_version(root / "item")
+            archive.check_bucket()
             archive.restore(root / "latest")
             archive.restore(root / "restored", earlier=True)
             env["CUTIE_DATA"] = str(root / "restored")
@@ -79,11 +82,13 @@ with tempfile.TemporaryDirectory() as directory, make_server(
             proc.wait(timeout=12)
         if not n:
             archive.seal_version(obj, version, data)
+            archive.seal_bucket(obj, version, 1)
             archive.advance(root / "data")
     server.shutdown()
     thread.join(timeout=5)
     server.server_close()
     archive.extract_version(root / "unavailable", refuse=True)
+    archive.check_bucket(refuse=True)
     archive.restore(root / "offline", refuse=True)
     archive.restore(root / "expired", refuse=True, earlier=True)
     failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)

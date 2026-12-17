@@ -3,6 +3,9 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from urllib.parse import quote
+
+from botocore.exceptions import ClientError
 
 from local_store import binary, start
 
@@ -50,4 +53,32 @@ with tempfile.TemporaryDirectory() as folder:
         fresh = create(client)
         page = client.list_multipart_uploads(**listing, KeyMarker=obj["Key"], UploadIdMarker=ids[-1])
         assert [item["UploadId"] for item in page["Uploads"]] == [fresh]
+        owner = client.get_bucket_acl(Bucket=obj["Bucket"])["Owner"]
+        assert page["Uploads"][0]["Owner"] == owner
+        parts = client.list_parts(**obj, UploadId=fresh)
+        assert parts["Owner"] == owner and parts["StorageClass"] == "STANDARD"
+        client.abort_multipart_upload(**obj, UploadId=fresh)
+        prefix = "backup/한글 + %/"
+        maya = dict(Bucket=obj["Bucket"], Prefix=prefix, Delimiter="/", MaxUploads=1)
+        for suffix in ("a", "a", "b/x", "b/y", "b/z", "c", "d/w"):
+            client.create_multipart_upload(Bucket=obj["Bucket"], Key=prefix + suffix)
+        pages = list(client.get_paginator("list_multipart_uploads").paginate(**maya))
+        assert len(pages) == 5
+        assert [p["Uploads"][0]["Key"] for p in pages if p.get("Uploads")] == [
+            prefix + v for v in ("a", "a", "c")]
+        assert [p["CommonPrefixes"][0]["Prefix"] for p in pages if p.get("CommonPrefixes")] == [
+            prefix + v for v in ("b/", "d/")]
+        assert pages[2]["NextKeyMarker"] == prefix + "b/"
+        assert not pages[2].get("NextUploadIdMarker") and not pages[-1]["IsTruncated"]
+        encoded = client.list_multipart_uploads(**maya, KeyMarker=prefix+"a", EncodingType="url")
+        assert encoded["EncodingType"] == "url" and encoded["Prefix"] == quote(prefix)
+        assert encoded["NextKeyMarker"] == encoded["CommonPrefixes"][0]["Prefix"] == quote(prefix+"b/")
+        assert encoded["KeyMarker"] == quote(prefix+"a")
+        assert not client.list_multipart_uploads(**dict(maya, MaxUploads=0))["IsTruncated"]
+        try:
+            client.list_multipart_uploads(**maya, EncodingType="bad")
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "InvalidArgument"
+        else:
+            raise AssertionError("invalid multipart encoding")
     print("Multipart order, cursor continuity, backup and cancellation passed")

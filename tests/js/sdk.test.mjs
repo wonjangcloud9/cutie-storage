@@ -474,6 +474,12 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
       const { UploadId } = await s3.createMultipartUpload({ Bucket, Key });
       expected.push({ Key, UploadId });
     }
+    const grouped = await s3.listMultipartUploads({ Bucket, Delimiter: "/", Prefix: "목록/" });
+    assert.deepEqual(grouped.CommonPrefixes, [{ Prefix }]);
+    const encoded = await s3.listMultipartUploads({ Bucket, EncodingType: "url", Prefix, MaxUploads: 1 });
+    assert.equal(encoded.Uploads[0].Key, encodeURIComponent(Prefix + "a").replaceAll("%2F", "/"));
+    assert.equal(encoded.NextKeyMarker, encoded.Uploads[0].Key);
+    assert.deepEqual(encoded.Uploads[0].Owner, (await s3.getBucketAcl({ Bucket })).Owner);
     // Key order first, then initiation order within each key.
     expected.push(expected.shift());
     let markers = {};
@@ -569,9 +575,16 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.putObjectLegalHold({ ...version, LegalHold: { Status: "ON" } });
     assert.equal((await s3.getObjectLegalHold(version)).LegalHold.Status, "ON");
     await assert.rejects(s3.deleteObject({ ...version, BypassGovernanceRetention: true }), { name: "AccessDenied" });
+    const owner = (await s3.getBucketAcl(bucket)).Owner;
+    assert.ok(owner.ID);
+    assert.deepEqual((await s3.listObjects(bucket)).Contents[0].Owner, owner);
+    assert.equal((await s3.listObjectsV2(bucket)).Contents[0].Owner, undefined);
+    assert.deepEqual((await s3.listObjectsV2({ ...bucket, FetchOwner: true })).Contents[0].Owner, owner);
     const deleted = await s3.deleteObject(obj);
     assert.equal(deleted.DeleteMarker, true);
     const list = await s3.listObjectVersions(bucket);
+    assert.deepEqual(list.DeleteMarkers[0].Owner, owner);
+    assert.deepEqual(list.Versions[0].Owner, owner);
     assert.equal(list.DeleteMarkers[0].VersionId, deleted.VersionId);
     assert.equal(list.Versions[0].Key, obj.Key);
     assert.equal(list.Versions[0].VersionId, version.VersionId);

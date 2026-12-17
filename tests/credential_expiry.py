@@ -113,6 +113,9 @@ with tempfile.TemporaryDirectory() as tmp:
         fetch(metrics, 200, "second")
         assert new.get_part(**part)["Body"].read() == data
         assert not other.list_multipart_uploads(Bucket=obj["Bucket"]).get("Uploads")
+        hidden = other.list_multipart_uploads(Bucket=obj["Bucket"], Delimiter="v", MaxUploads=1)
+        assert not hidden.get("CommonPrefixes") and not hidden["IsTruncated"] and not hidden.get("NextKeyMarker")
+        assert not hidden.get("Uploads")
         new.complete_multipart_upload(**session, MultipartUpload={"Parts": [
             dict(PartNumber=1, ETag=receipt["ETag"], ChecksumCRC32=receipt["ChecksumCRC32"])]})
         assert new.get_object(**obj)["Body"].read() == data

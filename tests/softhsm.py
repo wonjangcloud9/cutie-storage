@@ -77,6 +77,7 @@ with tempfile.TemporaryDirectory() as directory:
                                                CUTIE_RECOVERY_RESERVE_MIB="1"))
         client.put_object(**target, Body=b"after checkpoint")
     archive.seal_version(target, version, b"sealed")
+    archive.seal_bucket(target, version, 2)
     archive.advance(source)
     damaged = root / "damaged"
     damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
@@ -114,11 +115,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert status["verified"] and receipt["bytes"] == (rekeyed / "cutie.db").stat().st_size
     configure(command("wrapping", damaged))
     archive.extract_version(root / "bad-version", refuse=True)
+    archive.check_bucket(refuse=True)
     archive.restore(root / "bad-archive", refuse=True)
     archive.restore(root / "bad-point", refuse=True, earlier=True)
     configure(new_cmd)
     wrapped.rename(root / "offline-wrapped")
     archive.extract_version(root / "version")
+    archive.check_bucket()
     archive.restore(root / "tip")
     archive.restore(copy, earlier=True)
     (root / "offline-wrapped").rename(wrapped)

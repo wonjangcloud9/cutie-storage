@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 from local_store import test_certificate
@@ -94,6 +95,64 @@ def interrupt(dest, config, point, args):
         timeout=120,
     )
     assert result.returncode == 86, (result.stdout, result.stderr)
+
+
+def bucket_versions(root, args, master, new, selector, size, scale):
+    _, source, digest, archive = args
+    dest = root / "bucket-set"
+    request = {"bucket": selector["bucket"]}
+    plan = ("--plan-bucket-versions", source, digest)
+    seal = ("--seal-bucket-versions", source, digest, archive)
+    for bad in (selector, {"bucket": "absent"}, {"bucket": "ordinary"}):
+        call(dest, master, *seal, selection=bad, fail=True)
+    if scale:
+        call(dest, archive, *plan, selection=request, fail=True)
+        call(dest, master, *seal, selection=request, fail=True)
+        assert not dest.exists()
+        return
+    call(dest, archive, *seal, selection=request, fail=True)
+    call(dest, master, *seal, selection=request, reserve=HIGH, fail=True)
+    report = call(dest, archive, *plan, selection=request)
+    assert report["versions"] == 3 and report["bytes"] == size + len(b"replacement")
+    assert not dest.exists()
+    result = call(dest, master, *seal, selection=request)
+    assert result["versions"] == 3 and result["bytes"] == report["bytes"]
+    folder = dest / "versions"
+    check = ("--check-bucket-versions", source, digest, archive)
+    pins = (folder, result["manifest_sha256"])
+    receipt = call(None, master, *check, *pins, selection=request)
+    assert receipt["body_versions"] == 3 and receipt["bytes"] == report["bytes"]
+    call(None, new, *check, *pins, selection=request, fail=True)
+    call(None, master, *check, *pins, selection={"bucket": "another"}, fail=True)
+    call(None, master, *check, folder, "0" * 64, selection=request, fail=True)
+    rotated = root / "bucket-rotated"
+    swap = call(rotated, new, "--rekey-version-set", *pins, master)
+    swapped = (rotated / "versions", swap["manifest_sha256"])
+    assert call(None, new, *check, *swapped, selection=request)["verified"]
+    call(None, master, *check, *swapped, selection=request, fail=True)
+    recover = ("--recover-from-set", *swapped)
+    blocked = root / "set-blocked"
+    call(blocked, master, *recover, selection=selector, fail=True)
+    call(blocked, new, *recover, selection=dict(selector, key="absent"), fail=True)
+    call(blocked, new, *recover, selection=selector, reserve=HIGH, fail=True)
+    call(blocked, new, *recover, "bytes=9-1", selection=selector, fail=True)
+    out = root / "from-set"
+    segment = call(out, new, *recover, "bytes=0-4", selection=selector)
+    assert segment["legal_hold"] and segment["retention_mode"] == "COMPLIANCE"
+    assert (out / "range").read_bytes() == b"known"
+    # Corrupt a different file after the requested version in manifest order.
+    last = json.loads((swapped[0] / "manifest.json").read_bytes())[-1]
+    (swapped[0] / last["file"]).write_bytes(b"damaged")
+    call(blocked, new, *recover, selection=selector, fail=True)
+    assert not blocked.exists()
+    # A perfectly valid, newly pinned subset is still incomplete.
+    manifest = folder / "manifest.json"
+    records = json.loads(manifest.read_bytes())
+    (folder / records.pop()["file"]).unlink()
+    manifest.write_bytes(json.dumps(records).encode())
+    subset = (folder, sha256(manifest.read_bytes()).hexdigest())
+    assert call(None, master, "--check-version-set", *subset)["verified"]
+    call(None, master, *check, *subset, selection=request, fail=True)
 
 
 def batch(root, args, master, new, selection, meta):
@@ -243,6 +302,10 @@ def many_versions(root, versions, source, digest, archive, master, new):
     )["verified"]
     pins = json.loads((dest / "versions" / "manifest.json").read_bytes())
     assert len({p["file"] for p in pins}) == 1000
+    restored = root / "scale-by-id"
+    check_one = call(restored, new, "--recover-from-set", dest / "versions",
+                     result["manifest_sha256"], selection=requested[499])
+    assert check_one["legal_hold"] and (restored / "body").read_bytes() == (499).to_bytes(4, "big") * 1024
     for n in [0, 499, 999]:
         item = dest / "versions" / pins[n]["file"]
         body = root / f"body-{n}"
@@ -528,6 +591,10 @@ def main(root, large, scale):
         server(live, security=old.parent, error_log=subprocess.DEVNULL) as (s3, _),
     ):
         s3.create_bucket(Bucket=OBJ["Bucket"], ObjectLockEnabledForBucket=True)
+        s3.create_bucket(Bucket="ordinary")
+        s3.create_bucket(Bucket="another", ObjectLockEnabledForBucket=True)
+        for _ in range(3):
+            s3.put_object(Bucket="another", Key=OBJ["Key"], Body=b"same")
         if scale:
             versions = [
                 s3.put_object(
@@ -556,6 +623,20 @@ def main(root, large, scale):
         held = s3.complete_multipart_upload(**upload, MultipartUpload={"Parts": parts})
         s3.put_object(**OBJ, Body=b"replacement")
         marker = s3.delete_object(**OBJ)["VersionId"]
+        if previous == Path(release).resolve() and not scale:
+            page = s3.list_object_versions(Bucket=OBJ["Bucket"], EncodingType="url", MaxKeys=1)
+            latest = page["DeleteMarkers"][0]
+            assert latest["IsLatest"] and latest["VersionId"] == marker
+            assert latest["Key"] == page["NextKeyMarker"] == quote(OBJ["Key"])
+            older = s3.list_object_versions(
+                Bucket=OBJ["Bucket"], EncodingType="url", KeyMarker=OBJ["Key"],
+                VersionIdMarker=page["NextVersionIdMarker"]
+            )
+            assert len(older["Versions"]) == 3
+            assert all(
+                item["Key"] == latest["Key"] and item["Owner"] == latest["Owner"] and not item["IsLatest"]
+                for item in older["Versions"]
+            )
         expected = {}
         boundary = len(chunks[0])
         for bounds in (
@@ -582,6 +663,8 @@ def main(root, large, scale):
         "version_id": held["VersionId"],
     }
     args = ("--seal-version", source, packet["snapshot_sha256"], archive)
+    if not large:
+        bucket_versions(root, args, master, new, selector, sum(map(len, chunks)), scale)
     denied = root / "refused"
     for bad in (
         dict(selector, version_id=marker),

@@ -57,6 +57,9 @@ class Hybrid {
             require("NoSuchBucketPolicy".equals(e.awsErrorDetails().errorCode()), "deleted policy");
         }
         var page = s3.listParts(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
+        var grouped = s3.listMultipartUploads(b -> b.bucket(bucket).prefix("checksum").delimiter("-"));
+        require("checksum-".equals(grouped.commonPrefixes().getFirst().prefix()) && grouped.uploads().isEmpty(), "multipart prefix");
+        require(page.owner().equals(s3.getBucketAcl(b -> b.bucket(bucket)).owner()), "multipart owner");
         require(page.parts().size() == 1 && "rosUhgp5mIg=".equals(page.parts().getFirst().checksumCRC64NVME()),
                 "list checksums");
         s3.abortMultipartUpload(b -> b.bucket(bucket).key(dest).uploadId(upload.uploadId()));
@@ -207,6 +210,10 @@ class Hybrid {
         require(current.size() == 1 && key.equals(current.get(0).key()) && current.get(0).size() == 7, "objects");
         var versions = s3.listObjectVersions(b -> b.bucket(bucket)).versions();
         require(versions.size() == 1 && version.equals(versions.get(0).versionId()) && versions.get(0).isLatest(), "versions");
+        var owner = s3.getBucketAcl(b -> b.bucket(bucket)).owner();
+        require(owner.id() != null && owner.equals(current.get(0).owner()) && owner.equals(versions.get(0).owner()), "list owner");
+        require(s3.listObjectsV2(b -> b.bucket(bucket)).contents().get(0).owner() == null, "default V2 owner");
+        require(owner.equals(s3.listObjectsV2(b -> b.bucket(bucket).fetchOwner(true)).contents().get(0).owner()), "V2 owner");
         var get = GetObjectRetentionRequest.builder().bucket(bucket).key(key).versionId(version).build();
         require("COMPLIANCE".equals(s3.getObjectRetention(get).retention().modeAsString()), "inherited retention");
         var until = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusSeconds(172800);

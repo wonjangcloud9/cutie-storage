@@ -91,13 +91,19 @@ pub(super) fn manifest(folder: &Path, digest: &str, suffix: &str) -> Result<Vec<
     Ok(pins)
 }
 
-fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u64), Error> {
+fn validate(
+    folder: &Path,
+    digest: &str,
+    master: &DbKey,
+    mut visit: impl FnMut(&Pin, Connection, &Record),
+) -> Result<(Vec<Pin>, u64), Error> {
     let pins = manifest(folder, digest, ".cv1")?;
     let mut selections = HashSet::new();
     let mut snapshots = HashSet::new();
     let mut bytes = 0u64;
     for pin in &pins {
-        let (_, record) = verified(&folder.join(&pin.file), &pin.sealed_sha256, master)?;
+        let (db, record) = verified(&folder.join(&pin.file), &pin.sealed_sha256, master)?;
+        visit(pin, db, &record);
         bytes = bytes
             .checked_add(record.bytes)
             .ok_or("version set too large")?;
@@ -109,8 +115,28 @@ fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u6
     Ok((pins, bytes))
 }
 
+pub(super) fn recover(
+    folder: &Path,
+    digest: &str,
+    master: &DbKey,
+    target: &Selection,
+    range: Option<&OsString>,
+    dest: &Path,
+) -> Result<(), Error> {
+    // Retain the selected read transaction. Publish no plaintext until the
+    // whole set has passed integrity, uniqueness and provenance checks.
+    let mut selected = None;
+    validate(folder, digest, master, |pin, db, record| {
+        if &record.selection == target {
+            selected = Some((db, record.clone(), pin.sealed_sha256.clone()));
+        }
+    })?;
+    let (db, record, pin) = selected.ok_or("missing version in set")?;
+    recovery::run(&db, &record, &pin, range, Some(dest))
+}
+
 pub(super) fn verify(folder: &Path, digest: &str, master: &DbKey) -> Result<(), Error> {
-    let (pins, bytes) = validate(folder, digest, master)?;
+    let (pins, bytes) = validate(folder, digest, master, |_, _, _| {})?;
     println!(
         "{}",
         serde_json::json!({"verified":true,"versions":pins.len(),"bytes":bytes,"manifest_sha256":digest})
@@ -125,7 +151,7 @@ pub(super) async fn rotate(
     dest: &Path,
     profile: OsString,
 ) -> Result<(), Error> {
-    let (pins, bytes) = validate(source, digest, old)?;
+    let (pins, bytes) = validate(source, digest, old, |_, _, _| {})?;
     recovery_space::version_set(dest, bytes, pins.len() as u64, false)?;
     let next = replacement(profile, old).await?;
     publish(dest, bytes, "versions", |stage| {

@@ -617,6 +617,8 @@ pub(super) fn delete_one(
 pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectVersionsOutput> {
     bucket(db, &i.bucket)?;
     let b = &i.bucket;
+    let encode = list_encoder(i.encoding_type.as_ref())?;
+    let owner = controls::private_acl(db)?.0;
     let max = i.max_keys.unwrap_or(1000).min(1000);
     if max < 0 || (i.key_marker.is_none() && i.version_id_marker.is_some()) {
         return Err(s3_error!(InvalidArgument));
@@ -626,13 +628,6 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
     }
     let prefix = i.prefix.as_deref().unwrap_or("");
     let marker = i.key_marker.as_deref().unwrap_or("");
-    let encode = |key: &str| {
-        if i.encoding_type.is_some() {
-            percent_encoding::utf8_percent_encode(key, URL_SET).to_string()
-        } else {
-            key.to_owned()
-        }
-    };
     let versioned = enabled(db, b)?;
     let boundary = match i.version_id_marker.as_deref() {
         None => 0,
@@ -698,6 +693,7 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
                 key,
                 version_id: last_id.clone(),
                 last_modified,
+                owner: Some(owner.clone()),
                 is_latest,
                 e_tag: Some(ETag::Strong(tag)),
                 size: row.get(4).map_err(internal)?,
@@ -709,15 +705,15 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
                 key,
                 version_id: last_id.clone(),
                 last_modified,
+                owner: Some(owner.clone()),
                 is_latest,
-                ..Default::default()
             });
         }
     }
     Ok(ListObjectVersionsOutput {
         name: Some(i.bucket),
         prefix: Some(encode(prefix)),
-        encoding_type: i.encoding_type.clone(),
+        encoding_type: i.encoding_type,
         delimiter: i.delimiter.as_deref().map(encode),
         max_keys: Some(max),
         key_marker: i.key_marker.as_deref().map(encode),

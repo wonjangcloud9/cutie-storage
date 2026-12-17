@@ -58,6 +58,12 @@ with tempfile.TemporaryDirectory() as folder:
         assert not plan["inventory"]["versioned"]
         assert "Status" not in s3.get_bucket_versioning(**bucket)
         assert s3.list_object_versions(**bucket)["Versions"][0]["VersionId"] == "null"
+        owner = s3.get_bucket_acl(**bucket)["Owner"]
+        assert owner["ID"] and s3.list_objects(**bucket)["Contents"][0]["Owner"] == owner
+        assert "Owner" not in s3.list_objects_v2(**bucket, FetchOwner=False)["Contents"][0]
+        assert s3.list_objects_v2(**bucket, FetchOwner=True)["Contents"][0]["Owner"] == owner
+        for op in (s3.list_objects, s3.list_objects_v2, s3.list_object_versions):
+            reject(400, op, **bucket, EncodingType="unsupported")
         for _ in range(2):
             s3.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
         assert s3.get_bucket_versioning(**bucket)["Status"] == "Enabled"
@@ -91,6 +97,8 @@ with tempfile.TemporaryDirectory() as folder:
         pages = list(s3.get_paginator("list_object_versions").paginate(
             **bucket, Prefix="docs/", PaginationConfig={"PageSize": 1}))
         assert len(pages) == 3, pages
+        assert pages[0]["DeleteMarkers"][0]["Owner"] == owner
+        assert all(page["Versions"][0]["Owner"] == owner for page in pages[1:])
         assert pages[0]["DeleteMarkers"][0]["IsLatest"]
         assert pages[0]["DeleteMarkers"][0]["LastModified"].replace(microsecond=0) == modified
         assert [page["Versions"][0]["VersionId"] for page in pages[1:]] == [second, "null"]

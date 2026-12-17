@@ -1303,6 +1303,7 @@ impl S3 for Store {
                     delimiter: i.delimiter,
                     encoding_type: i.encoding_type,
                     start_after: i.marker,
+                    fetch_owner: Some(true),
                     ..Default::default()
                 },
                 false,
@@ -1345,6 +1346,7 @@ impl Store {
         i: ListObjectsV2Input,
         event_only: bool,
     ) -> S3Result<(ListObjectsV2Output, Option<String>)> {
+        let encode = list_encoder(i.encoding_type.as_ref())?;
         let max = i.max_keys.unwrap_or(1000).min(1000);
         if max < 0 {
             return Err(s3_error!(InvalidArgument));
@@ -1360,14 +1362,12 @@ impl Store {
         };
         self.snapshot(move |db| {
             bucket(&db, &i.bucket)?;
-            let p = i.prefix.as_deref().unwrap_or("");
-            let encode = |v: &str| {
-                if i.encoding_type.is_some() {
-                    percent_encoding::utf8_percent_encode(v, URL_SET).to_string()
-                } else {
-                    v.to_owned()
-                }
+            let owner = if i.fetch_owner.unwrap_or(false) {
+                Some(controls::private_acl(&db)?.0)
+            } else {
+                None
             };
+            let p = i.prefix.as_deref().unwrap_or("");
             let sql = if event_only {
                 if !db.table_exists(None, "notification_messages").map_err(internal)? {
                     return Err(s3_error!(AccessDenied));
@@ -1408,6 +1408,7 @@ impl Store {
                     })
                 } else {
                     contents.push(Object {
+                        owner: owner.clone(),
                         storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
                         key: Some(encode(&k)),
                         last_modified: Some(time(row.get(1).map_err(internal)?)),
@@ -1562,6 +1563,15 @@ fn verify_configuration<T>(
         return Err(s3_error!(BadDigest));
     }
     Ok(algorithm)
+}
+
+// Compare and paginate raw keys. Encode only fields returned to the client.
+fn list_encoder(value: Option<&EncodingType>) -> S3Result<fn(&str) -> String> {
+    match value.map(EncodingType::as_str) {
+        None => Ok(str::to_owned),
+        Some("url") => Ok(|key| percent_encoding::utf8_percent_encode(key, URL_SET).to_string()),
+        _ => Err(s3_error!(InvalidArgument)),
+    }
 }
 
 const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC

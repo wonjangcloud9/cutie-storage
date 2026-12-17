@@ -1360,3 +1360,19 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 별도 장치의 본문 파일 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
 
 [검증 결과와 이전 버전 주의사항](adoption.md#서명-url과-암호화-변환)을 참고한다. 다음은 운영 본문의 키 수명, 복사 대상과 원본의 키 분리, 이전 버전 읽기와 미완료 파트 복원이다. SSE 옵션의 명시적 거부는 지원으로 집계하지 않는다.
+
+## 2026-12-17 · 112차 버킷 보존 이력 대조와 목록 호환성
+
+2026-12-17에 [AWS 버전 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html), [삭제 마커 관리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManagingDelMarkers.html), [객체 목록 V2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html), [진행 중인 업로드 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html), [파트 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html)을 확인했다. [rclone S3 운영 문서](https://rclone.org/s3/)와 [공개 이슈 9948](https://github.com/rclone/rclone/issues/9948)에서 URL 인코딩과 삭제 마커를 함께 처리할 때 삭제된 파일이 살아 있는 것으로 표시된 사례를 검토했다. 이 사례를 바탕으로 인코딩된 키의 마커와 이력을 서로 다른 페이지에서 확인하고, 오프라인 복구는 고정한 사본의 이력과 직접 대조했다. 해당 클라이언트의 결함을 이 서버에서 재현했다는 의미는 아니다.
+
+분기당 평가 팀 10곳, 영향도 최대 3, 노력은 인주로 가정한 RICE 추정이다. 실측은 [도입 시험](adoption.md#버킷-보존-이력과-목록-호환성)에 구분해 기록한다.
+
+| 작업 | 도달 | 영향 | 확신 | 노력 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 버킷 본문 누락 탐지와 교체 키 복구 | 7 | 3 | 0.90 | 1.5 | 12.60 |
+| 미완료 업로드 그룹 권한과 페이지 경계 | 8 | 2 | 0.90 | 1.25 | 11.52 |
+| 소유자와 인코딩 응답 일관성 | 6 | 1 | 0.90 | 0.5 | 10.80 |
+| 운영 본문 키 분리와 복사·업그레이드 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 1,000건을 넘는 버킷의 다중 묶음 대조 | 5 | 2 | 0.65 | 3 | 2.17 |
+
+다음 보안 과제는 운영 경로에서 키가 다른 파트의 검증과 완료, 이전 사본 복원, 복사 대상의 독립 키 발급이다. 별도 백업 파일의 키 분리는 S3 서버 측 암호화 지원 수에 더하지 않는다.

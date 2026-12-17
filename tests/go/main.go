@@ -240,6 +240,9 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 	require(len(listed.Parts) == 1 && aws.ToString(listed.Parts[0].ChecksumCRC64NVME) == "rosUhgp5mIg=", "list checksums")
 	query := &s3.ListMultipartUploadsInput{Bucket: bucket, Prefix: dest}
 	pending := must(client.ListMultipartUploads(ctx, query)).Uploads
+	require(aws.ToString(listed.Owner.ID) != "" && *listed.Owner.ID == *pending[0].Owner.ID, "multipart canonical owner")
+	grouped := must(client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: bucket, Prefix: dest, Delimiter: aws.String("/")}))
+	require(len(grouped.Uploads) == 1 && len(grouped.CommonPrefixes) == 0, "exact prefix with delimiter")
 	require(len(pending) == 1 && aws.ToString(pending[0].Key) == *dest && aws.ToString(pending[0].UploadId) == *stage.UploadId, "pending copy")
 	must(client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: bucket, Key: dest, UploadId: stage.UploadId}))
 	require(len(must(client.ListMultipartUploads(ctx, query)).Uploads) == 0, "aborted upload still listed")

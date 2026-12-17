@@ -66,6 +66,44 @@ CUTIE_DATA=/work/group2 CUTIE_SECURITY_FILE=/secure/next.json \
 
 검증은 누락, 추가 파일, 이름이나 해시 변경, 버전 중복, 다른 사본의 혼입을 거부한다. 교체 후에는 새 매니페스트 해시와 키를 사용한다. `versions.partial` 아래의 개별 파일이 열리더라도 전체 작업은 미완료 상태다. 최종 디렉터리 이름 변경 직후에도 동기화나 영수증 기록 전에 중단될 수 있다. 영수증이 없으면 작업을 다시 수행한다.
 
+## 버킷의 모든 본문 버전 대조
+
+보관 목록을 수작업으로 만들 때 삭제 마커 아래의 과거 버전이 빠질 수 있다. 버전 관리가 켜진 버킷에서 본문이 있는 이력을 키 오름차순, 같은 키는 최신 순으로 선택한다. 0바이트 버전과 과거 null 버전도 포함한다. **본문 버전이 0건이거나 1,000건을 넘으면 작업 전체를 거부한다.** 더 큰 버킷은 전체 스냅샷을 유지한다. 삭제 마커 자체, 미완료 파트, ACL, 태그와 기타 설정은 이 묶음으로 복구할 수 없다. 최신 상태를 재구성하거나 삭제된 객체를 자동으로 다시 공개하지 않는다.
+
+`bucket.json`에는 `{"bucket":"records"}`만 둔다. 사본 키와 전달용 마스터 키는 서로 달라야 한다. 원본 스냅샷과 해시를 먼저 확인하고 새 경로를 지정한다.
+
+```sh
+db=/archive/cutie.db
+export CUTIE_DATA=/work/records
+CUTIE_SECURITY_FILE=/secure/archive.json \
+  ./cutie-storage --plan-bucket-versions "$db" "$SNAPSHOT_SHA256" < bucket.json
+CUTIE_SECURITY_FILE=/secure/delivery.json \
+  ./cutie-storage --seal-bucket-versions "$db" "$SNAPSHOT_SHA256" /secure/archive.json < bucket.json
+```
+
+발행 영수증의 `manifest_sha256`을 별도 보호한 뒤 `MANIFEST_SHA256`으로 지정한다. 발행자 측에서 아래 대조를 실행한다. 기존 `--seal-versions`로 만든 묶음이나 `--rekey-version-set`으로 키를 교체한 묶음도 대조할 수 있다. 교체 후에는 새 전달 키와 새 매니페스트 해시를 사용한다.
+
+```sh
+CUTIE_SECURITY_FILE=/secure/delivery.json \
+  ./cutie-storage --check-bucket-versions "$db" "$SNAPSHOT_SHA256" /secure/archive.json \
+  /work/records/versions "$MANIFEST_SHA256" < bucket.json
+```
+
+`--check-version-set`은 전달받은 묶음 자체를 검사한다. `--check-bucket-versions`는 별도로 고정한 스냅샷을 읽어 버전별 키와 ID, 원본 해시, 수정 시각, ETag, 보존 상태, 길이와 본문 SHA256을 순서와 무관하게 대조한다. 성공하면 `body_versions`와 `bytes`를 기록한다. 다른 버킷의 같은 건수나 새로 해시를 계산한 부분 목록은 거부한다.
+
+## 묶음에서 지정 버전 복구
+
+수신자는 원본 DB와 사본 키 없이 전달 키, 매니페스트 해시와 [단일 선택 파일](#한-버전-내보내기)을 사용한다. 묶음 전체를 검증한 후 일치하는 버전 하나를 고정 경로에 복구한다. 입력한 키 이름은 파일 경로로 사용하지 않는다. 다른 버전이 손상된 경우에도 출력 발행을 중지한다.
+
+```sh
+CUTIE_DATA=/private/one CUTIE_SECURITY_FILE=/secure/delivery.json \
+  ./cutie-storage --recover-from-set /work/records/versions "$MANIFEST_SHA256" < one.json
+CUTIE_DATA=/private/part CUTIE_SECURITY_FILE=/secure/delivery.json \
+  ./cutie-storage --recover-from-set /work/records/versions "$MANIFEST_SHA256" bytes=0-4 < one.json
+```
+
+전체는 `body`, 구간은 `range`에 평문으로 기록한다. [재개 조건](#중단한-복구-이어가기)은 단일 파일과 같다. 전달 키와 전체 묶음을 받은 사람은 모든 버전을 열 수 있다. 한 구간에만 접근을 허용하려면 [구간 전용 파일](#암호화된-구간만-전달하기)을 발급한다.
+
 ## 평문이 필요한 경우
 
 암호화된 전용 작업 볼륨을 사용한다. 원래 객체 키를 파일 경로로 사용하지 않는다. 아래 명령은 처음 내보낸 한 버전을 새 디렉터리의 고정 이름 `body`로 복구한다.

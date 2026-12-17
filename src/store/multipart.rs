@@ -494,6 +494,8 @@ pub(super) async fn list_parts(
             let more = max > 0 && parts.len() > max as usize;
             parts.truncate(max as usize);
             Ok(ListPartsOutput {
+                owner: Some(controls::private_acl(db)?.0),
+                storage_class: Some(StorageClass::from_static("STANDARD")),
                 bucket: Some(i.bucket),
                 key: Some(i.key),
                 upload_id: Some(i.upload_id),
@@ -516,9 +518,7 @@ pub(super) async fn list_multipart_uploads(
 ) -> S3Result<ListMultipartUploadsOutput> {
     let owner = principal(store, &r)?;
     let i = r.input;
-    if i.delimiter.is_some() || i.encoding_type.is_some() {
-        return Err(s3_error!(NotImplemented));
-    }
+    let encode = list_encoder(i.encoding_type.as_ref())?;
     let max = i.max_uploads.unwrap_or(1000).min(1000);
     if max < 0 {
         return Err(s3_error!(InvalidArgument));
@@ -533,44 +533,63 @@ pub(super) async fn list_multipart_uploads(
                 Some(marker) if marker >= prefix => (marker, i.upload_id_marker.as_deref()),
                 _ => (prefix, Some("")),
             };
-            let mut query = db
-                .prepare(
-                    "SELECT key,id,created,algorithm FROM uploads
-                     WHERE bucket=?1 AND (key,id)>(?2,?3)
-                     AND (?5 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?5))
-                     ORDER BY key,id LIMIT ?4",
-                )
-                .map_err(internal)?;
-            let mut rows = query
-                .query(params![i.bucket, key, id, max + 1, owner])
-                .map_err(internal)?;
+            let canonical = controls::private_acl(&db)?.0;
+            // Scope rows before grouping. A hidden upload must not leak through
+            // a prefix, a continuation marker or the truncation flag.
+            let mut query = db.prepare(
+                "SELECT key,id,created,algorithm FROM uploads
+                 WHERE bucket=?1 AND (key,id)>(?2,?3)
+                 AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))
+                 ORDER BY key,id",
+            ).map_err(internal)?;
+            let mut rows = query.query(params![i.bucket, key, id, owner]).map_err(internal)?;
             let mut items = Vec::new();
-            while let Some(row) = rows.next().map_err(internal)? {
-                let key: String = row.get(0).map_err(internal)?;
-                // Binary ordering makes every literal prefix a contiguous range.
-                if !key.starts_with(prefix) {
+            let mut groups = Vec::new();
+            let mut last = String::new();
+            let mut last_id = None;
+            let mut more = false;
+            while max > 0 && let Some(row) = rows.next().map_err(internal)? {
+                let name: String = row.get(0).map_err(internal)?;
+                let Some(tail) = name.strip_prefix(prefix) else { break; };
+                let group = i.delimiter.as_deref().filter(|d| !d.is_empty())
+                    .and_then(|d| tail.find(d).map(|n| &name[..prefix.len() + n + d.len()]));
+                if group.is_some_and(|g| g == last || g <= i.key_marker.as_deref().unwrap_or("")) {
+                    continue;
+                }
+                if items.len() + groups.len() == max as usize {
+                    more = true;
                     break;
                 }
-                let mode:Option<Mode>=row.get(3).map_err(internal)?;
+                if let Some(g) = group {
+                    last = g.to_owned();
+                    last_id = None;
+                    groups.push(CommonPrefix { prefix: Some(encode(g)) });
+                    continue;
+                }
+                let mode: Option<Mode> = row.get(3).map_err(internal)?;
+                last = name;
+                last_id = Some(row.get::<_, String>(1).map_err(internal)?);
                 items.push(MultipartUpload {
-                    key: Some(key),
-                    upload_id: Some(row.get(1).map_err(internal)?),
+                    key: Some(encode(&last)),
+                    upload_id: last_id.clone(),
+                    owner: Some(canonical.clone()),
+                    storage_class: Some(StorageClass::from_static("STANDARD")),
                     initiated: Some(time(row.get(2).map_err(internal)?)),
-                    checksum_type:mode.map(Mode::kind),
-                    checksum_algorithm:mode.map(|m|ChecksumAlgorithm::from_static(m.algorithm())),
+                    checksum_type: mode.map(Mode::kind),
+                    checksum_algorithm: mode.map(|m| ChecksumAlgorithm::from_static(m.algorithm())),
                     ..Default::default()
                 });
             }
-            let more = max > 0 && items.len() > max as usize;
-            items.truncate(max as usize);
-            let last = items.last().filter(|_| more);
             Ok(ListMultipartUploadsOutput {
                 bucket: Some(i.bucket),
-                prefix: i.prefix,
-                key_marker: i.key_marker,
+                prefix: i.prefix.as_deref().map(encode),
+                delimiter: i.delimiter.as_deref().map(encode),
+                key_marker: i.key_marker.as_deref().map(encode),
                 upload_id_marker: i.upload_id_marker,
-                next_key_marker: last.and_then(|u| u.key.clone()),
-                next_upload_id_marker: last.and_then(|u| u.upload_id.clone()),
+                next_key_marker: more.then(|| encode(&last)),
+                next_upload_id_marker: if more { last_id } else { None },
+                common_prefixes: Some(groups),
+                encoding_type: i.encoding_type,
                 max_uploads: Some(max),
                 is_truncated: Some(more),
                 uploads: Some(items),

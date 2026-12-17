@@ -50,6 +50,12 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	require(len(current) == 1 && aws.ToString(current[0].Key) == *key && aws.ToInt64(current[0].Size) == 7, "object listing")
 	history := must(client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: bucket})).Versions
 	require(len(history) == 1 && aws.ToString(history[0].VersionId) == *v && aws.ToBool(history[0].IsLatest), "version listing")
+	owner := must(client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: bucket})).Owner
+	require(aws.ToString(owner.ID) != "" && *current[0].Owner.ID == *owner.ID && *history[0].Owner.ID == *owner.ID, "list owner")
+	page := must(client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket}))
+	require(page.Contents[0].Owner == nil, "default V2 owner")
+	page = must(client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: bucket, FetchOwner: aws.Bool(true)}))
+	require(*page.Contents[0].Owner.ID == *owner.ID, "V2 owner")
 	get := &s3.GetObjectRetentionInput{Bucket: bucket, Key: key, VersionId: v}
 	require(must(client.GetObjectRetention(ctx, get)).Retention.Mode == "COMPLIANCE", "inherited retention")
 	until := time.Now().UTC().Truncate(time.Second).Add(48 * time.Hour)

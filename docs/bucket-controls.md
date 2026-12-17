@@ -324,3 +324,9 @@ scrape_configs:
 ```
 
 `.venv/bin/python tests/prometheus_scrape.py /path/to/prometheus`는 임시 TLS 인증서와 DB를 만들고 루프백에서 실제 수집기를 실행한다. 2026-12-17에 macOS ARM64 Prometheus 3.17.0에서 X25519MLKEM768 연결과 PromQL 조회를 확인했다. 서버와 수집기 양쪽이 하이브리드 키 교환을 지원해야 이 시험이 통과한다.
+
+## 목록의 소유자와 미완료 업로드
+
+ListObjects와 ListObjectVersions는 객체, 버전과 삭제 마커에 GetBucketAcl과 같은 설치 단위 소유자 ID를 반환한다. ListObjectsV2는 `FetchOwner=true`일 때만 포함한다. ListMultipartUploads의 업로드와 ListParts 응답에도 소유자 ID와 STANDARD 등급을 반환한다. 이 ID는 사용자 액세스 키 및 12자리 계정 번호와 별개다. 개별 사용자 이름이나 Initiator는 반환하지 않는다.
+
+미완료 업로드는 요청자가 볼 수 있는 행에 한해서만 접두사로 묶는다. `Delimiter`로 묶은 CommonPrefixes 한 건은 MaxUploads 한 칸을 사용한다. 마지막 결과가 그룹이면 다음 요청에 NextKeyMarker만 사용한다. 개별 업로드이면 NextUploadIdMarker도 함께 사용한다. URL 인코딩을 직접 지정하면 키와 접두사, 키 마커를 UTF-8 기준으로 인코딩한다. 다음 요청의 KeyMarker에는 한 번만 디코딩한 키를 사용한다. 업로드 ID는 바꾸지 않는다. 객체·버전·미완료 업로드 목록에서 url 이외의 EncodingType은 400으로 거부한다.

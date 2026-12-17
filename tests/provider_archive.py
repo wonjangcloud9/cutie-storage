@@ -60,6 +60,43 @@ class ProviderArchive:
         self.version = (folder / receipt["file"], receipt["sealed_sha256"])
         self.expected = data
 
+    def seal_bucket(self, obj, version, count):
+        root = self.archive.parent
+        delivery = root / "delivery.key"
+        delivery.write_bytes(secrets.token_bytes(32))
+        delivery.chmod(0o600)
+        profile = root / "delivery.json"
+        profile.write_text(json.dumps({"db_key_file": str(delivery)}))
+        folder = root / "bucket-set"
+        self.delivery_env = dict(self.env, CUTIE_SECURITY_FILE=str(profile))
+        self.delivery_env.pop("CUTIE_DATA", None)
+        self.bucket_input = json.dumps({"bucket": obj["Bucket"]}).encode()
+        self.bucket_source = [self.archive / "0000000000000001" / "cutie.db",
+                              self.first, self.env["CUTIE_SECURITY_FILE"]]
+        response = subprocess.check_output(
+            [binary, "--seal-bucket-versions", *self.bucket_source],
+            env=dict(self.delivery_env, CUTIE_DATA=str(folder)), input=self.bucket_input, timeout=40)
+        receipt = json.loads(response)
+        assert receipt["versions"] == count
+        self.bundle = [folder / "versions", receipt["manifest_sha256"]]
+        self.selector = dict(bucket=obj["Bucket"], key=obj["Key"], version_id=version)
+
+    def check_bucket(self, *, refuse=False):
+        result = subprocess.run(
+            [binary, "--check-bucket-versions", *self.bucket_source, *self.bundle],
+            env=self.delivery_env, input=self.bucket_input, capture_output=True, timeout=40)
+        if refuse:
+            assert result.returncode and not result.stdout
+            return
+        assert result.returncode == 0 and json.loads(result.stdout)["verified"]
+        output = self.archive.parent / "verified-body"
+        reply = subprocess.check_output(
+            [binary, "--recover-from-set", *self.bundle],
+            input=json.dumps(self.selector).encode(), timeout=40,
+            env=dict(self.delivery_env, CUTIE_DATA=str(output)))
+        assert json.loads(reply)["legal_hold"] and (output / "body").read_bytes() == self.expected
+        print("Provider-backed bucket comparison and isolated held body recovery passed")
+
     def extract_version(self, dest, *, refuse=False):
         result = subprocess.run(
             [binary, "--extract-version", *self.version],

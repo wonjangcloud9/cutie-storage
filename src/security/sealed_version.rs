@@ -151,6 +151,7 @@ fn read_record(db: &Connection) -> Result<Record, Error> {
 }
 
 mod batch;
+mod bucket;
 mod recovery;
 mod segments;
 
@@ -391,11 +392,15 @@ pub(crate) enum Action {
     Plan,
     Seal,
     SealMany,
+    PlanBucket,
+    SealBucket,
+    CheckBucket,
     CheckSet,
     Check,
     Inspect,
     Extract,
     Recover,
+    RecoverSet,
     CheckRange,
     SealRange,
     Split,
@@ -409,12 +414,16 @@ impl Action {
     pub(crate) fn parse(value: &OsStr) -> Option<Self> {
         Some(match value.to_str()? {
             "--plan-versions" => Self::Plan,
+            "--plan-bucket-versions" => Self::PlanBucket,
+            "--seal-bucket-versions" => Self::SealBucket,
+            "--check-bucket-versions" => Self::CheckBucket,
             "--seal-version" => Self::Seal,
             "--seal-versions" => Self::SealMany,
             "--check-version-set" => Self::CheckSet,
             "--check-sealed-version" => Self::Check,
             "--inspect-sealed-version" => Self::Inspect,
             "--extract-version" => Self::Extract,
+            "--recover-from-set" => Self::RecoverSet,
             "--recover-version" => Self::Recover,
             "--check-version-range" => Self::CheckRange,
             "--seal-version-range" => Self::SealRange,
@@ -433,11 +442,19 @@ impl Action {
         // text or a chunk size as a key-provider configuration path.
         let separate = matches!(
             self,
-            Seal | SealMany | Rekey | RekeySet | SealRange | Split | Join
+            Seal | SealMany
+                | SealBucket
+                | CheckBucket
+                | Rekey
+                | RekeySet
+                | SealRange
+                | Split
+                | Join
         );
         let lengths = match self {
+            CheckBucket => 5..=5,
             SealRange | Split => 4..=4,
-            Recover => 2..=3,
+            Recover | RecoverSet => 2..=3,
             CheckRange => 3..=3,
             _ if separate => 3..=3,
             _ => 2..=2,
@@ -451,8 +468,10 @@ impl Action {
             .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("invalid SHA256")?
             .to_ascii_lowercase();
-        if !matches!(self, Check | CheckSet | CheckRange | CheckParts | Inspect)
-            && env::var_os("CUTIE_DATA").is_none()
+        if !matches!(
+            self,
+            Check | CheckSet | CheckBucket | CheckRange | CheckParts | Inspect
+        ) && env::var_os("CUTIE_DATA").is_none()
         {
             return Err("set CUTIE_DATA to a private recovery directory".into());
         }
@@ -468,29 +487,62 @@ impl Action {
             )
             .await;
         }
+        if self == RecoverSet {
+            let requested = read_selection(false)?;
+            return batch::recover(
+                source,
+                &digest,
+                &source_key,
+                &requested[0],
+                args.get(2),
+                dest,
+            );
+        }
         if self == RekeySet {
             return batch::rotate(source, &digest, &source_key, dest, profile).await;
         }
         if self == CheckSet {
             return batch::verify(source, &digest, &source_key);
         }
-        if matches!(self, Seal | SealMany | Plan) {
-            let planning = self == Plan;
+        if matches!(
+            self,
+            Seal | SealMany | Plan | PlanBucket | SealBucket | CheckBucket
+        ) {
+            let planning = matches!(self, Plan | PlanBucket);
             let many = self != Seal;
-            let requested = read_selection(many)?;
+
             snapshot::validate_archive(source, &source_key, &digest)?;
             let db = open(source, &source_key, false)?;
+            let requested = if matches!(self, PlanBucket | SealBucket | CheckBucket) {
+                bucket::inventory(&db)?
+            } else {
+                read_selection(many)?
+            };
             if many {
                 let entries = requested
                     .iter()
                     .map(|sel| select(&db, sel, &digest))
                     .collect::<Result<Vec<_>, _>>()?;
+                if self == CheckBucket {
+                    let master = replacement(profile, &source_key).await?;
+                    return bucket::compare(
+                        &db,
+                        entries,
+                        Path::new(&args[3]),
+                        args[4].to_str().ok_or("invalid manifest digest")?,
+                        &master,
+                    );
+                }
                 let bytes = entries.iter().map(|(_, rec)| rec.bytes).sum::<u64>();
                 recovery_space::version_set(dest, bytes, entries.len() as u64, planning)?;
                 if planning {
                     return Ok(());
                 }
-                let master = offline_key(profile.into()).await?;
+                let master = if self == SealBucket {
+                    replacement(profile, &source_key).await?
+                } else {
+                    offline_key(profile.into()).await?
+                };
                 return batch::create(dest, &master, &db, entries, bytes);
             }
             let (seq, record) = select(&db, &requested[0], &digest)?;
