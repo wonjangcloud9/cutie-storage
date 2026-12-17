@@ -57,6 +57,8 @@ target_args=(--replica-endpoint https://standby.example.org:9000 --replica-bucke
 
 수신 보안 프로필 최상위에 `"replica_multipart": true`를 추가하고 서버를 재시작한다. 수신 서버의 `CUTIE_MULTIPART_MIB`(기본 512, 최대 768) 이하로 `--multipart-mib`를 정한다. 단일 PUT 한도보다 큰 버전만 8 MiB 파트로 나눈다. 원본과 수신 서버의 임시 키를 갱신할 때는 같은 사용자 이름을 유지한다.
 
+큰 암호화 버전은 모든 파트가 전송된 뒤에도 조립과 저장에 시간이 걸린다. `--multipart-mib`를 지정하면 수신 클라이언트의 읽기 제한을 30초에서 120초로 늘린다. 연결 제한은 5초이며 SDK는 요청을 자동 재시도하지 않는다. 응답 시간이 초과돼도 수신 서버에서 완료했을 수 있다. 즉시 취소하거나 새 ID를 만들지 말고 기존 기록으로 계획을 다시 확인한다. 도구 업그레이드 시 같은 묶음의 `evidence_vault.py`도 함께 교체한다.
+
 ```bash
 batch=("${tool[@]}" "${source_args[@]}" "${target_args[@]}" --multipart-mib 512 --part-limit 16)
 "${batch[@]}" --plan

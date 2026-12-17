@@ -726,7 +726,11 @@ def main():
         )
         with (
             exclusive(args.state_dir) as fd,
-            closing(connect(replica, prefix="CUTIE_REPLICA_")) as target,
+            # Large encrypted completions can take longer than a normal read.
+            # Keep one attempt and reconcile the journal on a lost response.
+            closing(
+                connect(replica, prefix="CUTIE_REPLICA_", read_timeout=120 if args.multipart_mib else 30)
+            ) as target,
         ):
             if cancelling:
                 report = cancel(args, fd, target)

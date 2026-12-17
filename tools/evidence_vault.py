@@ -84,7 +84,7 @@ def verify(args, body, root):
     return not grants or any(report[k] for k in ("missing", "multiple", "unpaired_receipt_sha256"))
 
 
-def connect(args, *, prefix="AWS_"):
+def connect(args, *, prefix="AWS_", read_timeout=30):
     import boto3
     from botocore.config import Config
 
@@ -110,7 +110,7 @@ def connect(args, *, prefix="AWS_"):
         retries={"total_max_attempts": 1},
         s3={"addressing_style": "path"},
         connect_timeout=5,
-        read_timeout=30,
+        read_timeout=read_timeout,
     )
     client = boto3.client(
         "s3",

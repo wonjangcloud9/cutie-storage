@@ -242,7 +242,7 @@ def exercise(root, mib, previous, cli):
                     *opts,
                 ]
             )
-            result = subprocess.run(args, env=env, capture_output=True, check=False, timeout=180)
+            result = subprocess.run(args, env=env, capture_output=True, check=False, timeout=360)
             assert result.returncode == (71 if crash else code), (result.stderr, result.stdout)
             for value in (reader, writer, env["CUTIE_REPLICA_SESSION_TOKEN"], "private.bin"):
                 assert value.encode() not in result.stderr + result.stdout
@@ -273,7 +273,7 @@ def exercise(root, mib, previous, cli):
             parts.append(dict(PartNumber=index + 1, ETag=result["ETag"]))
         source.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
         invoke(code=1)
-        flags = ["--multipart-mib", "512"]
+        flags = ["--multipart-mib", str(max(mib, 512))]
         if mib == 33:
             invoke(*flags, crash="CreateMultipartUpload")
             invoke(*flags, code=1)
@@ -470,12 +470,14 @@ if __name__ == "__main__":
     parser.add_argument("--aws-cli", type=Path)
     args = parser.parse_args()
     size = args.mib
-    if not 33 <= size <= 512:
-        parser.error("expected 33 to 512 MiB")
+    if not 33 <= size <= 768:
+        parser.error("expected 33 to 768 MiB")
     with (
         tempfile.TemporaryDirectory() as tmp,
         patch.dict(os.environ, CUTIE_SEAL_BODIES="1", CUTIE_SEAL_PARTS="1"),
     ):
+        if size > 512:
+            os.environ["CUTIE_MULTIPART_MIB"] = str(size)
         if size == 33:
             policy_restart(Path(tmp))
         exercise(Path(tmp), size, args.previous_tool, args.aws_cli)
