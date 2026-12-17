@@ -114,10 +114,13 @@ with tempfile.TemporaryDirectory() as directory:
         assert s3.get_bucket_default_storage_class(**bucket)["DefaultStorageClassConfiguration"] == standard
         reject("AccessDenied", s3.get_bucket_default_storage_class, **bucket, ExpectedBucketOwner="012345678901")
         reject("NoSuchBucket", s3.get_bucket_default_storage_class, Bucket="missing-class")
-        reject("NotImplemented", s3.put_bucket_default_storage_class, Bucket="missing-class",
+        s3.put_bucket_default_storage_class(**bucket, DefaultStorageClassConfiguration=standard)
+        reject("BadDigest", s3.put_bucket_default_storage_class, **bucket, ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==",
+               DefaultStorageClassConfiguration=standard)
+        reject("NotImplemented", s3.put_bucket_default_storage_class, **bucket,
                DefaultStorageClassConfiguration={"DefaultStorageClass": "INTELLIGENT_TIERING"})
         reject("NoSuchBucket", s3.get_bucket_default_storage_class, Bucket="missing-class")
-        s3.put_object(**other, Body=b"standard", StorageClass="STANDARD")
+        s3.put_object(**other, Body=b"standard")
         for call, args in ((s3.put_object, dict(Body=b"unsupported")),
                            (s3.copy_object, dict(CopySource=obj)), (s3.create_multipart_upload, {})):
             reject("NotImplemented", call, **other, **args, StorageClass="INTELLIGENT_TIERING")
@@ -129,6 +132,17 @@ with tempfile.TemporaryDirectory() as directory:
         s3.delete_object(**other)
         assert "LoggingEnabled" not in s3.get_bucket_logging(**bucket)
         assert "Status" not in s3.get_bucket_accelerate_configuration(**bucket)
+        s3.put_bucket_accelerate_configuration(**bucket, AccelerateConfiguration={"Status":"Suspended"})
+        reject("NotImplemented", s3.put_bucket_accelerate_configuration, **bucket,
+               AccelerateConfiguration={"Status":"Enabled"})
+        reject("InvalidArgument", s3.put_bucket_accelerate_configuration, **bucket,
+               AccelerateConfiguration={"Status":"Unknown"})
+        s3.put_bucket_request_payment(**bucket, RequestPaymentConfiguration={"Payer":"BucketOwner"})
+        reject("NotImplemented", s3.put_bucket_request_payment, **bucket,
+               RequestPaymentConfiguration={"Payer":"Requester"})
+        reject("BadDigest", s3.put_bucket_request_payment, **bucket, ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==",
+               RequestPaymentConfiguration={"Payer":"BucketOwner"})
+        assert s3.get_bucket_request_payment(**bucket)["Payer"] == "BucketOwner"
         assert set(s3.get_bucket_notification_configuration(**bucket)) == {"ResponseMetadata"}
         assert set(s3.get_bucket_notification(**bucket)) == {"ResponseMetadata"}
         reject("NoSuchBucket", s3.get_bucket_logging, Bucket="missing")
@@ -144,6 +158,7 @@ with tempfile.TemporaryDirectory() as directory:
             reject("MalformedPolicy", s3.put_bucket_policy, **bucket,
                    Policy=json.dumps(dict(policy, Statement=[dict(statement, **change)])))
     with start(root) as (s3, _, _):
+        assert s3.get_bucket_accelerate_configuration(**bucket)["Status"] == "Suspended"
         assert s3.get_bucket_acl(**bucket)["Owner"]["ID"] == canonical
         assert s3.get_bucket_tagging(**bucket)["TagSet"] == tags["TagSet"]
         assert s3.get_public_access_block(**bucket)["PublicAccessBlockConfiguration"] == public

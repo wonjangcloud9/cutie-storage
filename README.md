@@ -108,7 +108,8 @@ curl -fsS http://127.0.0.1:9000/_health
 
 | 구분 | 지원 범위 |
 | --- | --- |
-| 버킷 | CreateBucket, HeadBucket, GetBucketLocation, GetBucketDefaultStorageClass(STANDARD), ListBuckets, DeleteBucket |
+| 버킷 | CreateBucket, HeadBucket, GetBucketLocation, Get/PutBucketDefaultStorageClass(STANDARD), ListBuckets, DeleteBucket |
+| [분석과 문서 조회](docs/bucket-controls.md#버킷-분석과-비공개-인덱스) | 일별 객체 수·용량과 연령별 CSV, 비공개 인덱스 설정 및 서명된 문서 조회 |
 | [버킷 관리](docs/bucket-controls.md) | [요청 지표](docs/bucket-controls.md#요청-지표), [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), [버킷 태그 기반 접근 제한](docs/bucket-controls.md#버킷-태그로-객체-접근-제한), 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, [객체 태그 조건과 작업별 거부 정책](docs/bucket-controls.md#객체-태그로-읽기-제한), 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |

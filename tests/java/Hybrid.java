@@ -118,6 +118,44 @@ class Hybrid {
         }
     }
 
+    static void bucketSettings(S3Client s3, String bucket) {
+        s3.putBucketAccelerateConfiguration(b -> b.bucket(bucket).accelerateConfiguration(c -> c.status("Suspended")));
+        require("Suspended".equals(s3.getBucketAccelerateConfiguration(b -> b.bucket(bucket)).statusAsString()),
+                "suspended acceleration");
+        s3.putBucketRequestPayment(b -> b.bucket(bucket).requestPaymentConfiguration(c -> c.payer("BucketOwner")));
+        require("BucketOwner".equals(s3.getBucketRequestPayment(b -> b.bucket(bucket)).payerAsString()), "owner payment");
+        s3.putBucketDefaultStorageClass(b -> b.bucket(bucket)
+                .defaultStorageClassConfiguration(c -> c.defaultStorageClass("STANDARD")));
+        require("STANDARD".equals(s3.getBucketDefaultStorageClass(b -> b.bucket(bucket))
+                .defaultStorageClassConfiguration().defaultStorageClassAsString()), "default storage class");
+
+        s3.putBucketWebsite(b -> b.bucket(bucket).websiteConfiguration(c -> c.indexDocument(i -> i.suffix("index.html"))));
+        require("index.html".equals(s3.getBucketWebsite(b -> b.bucket(bucket)).indexDocument().suffix()), "website index");
+        s3.deleteBucketWebsite(b -> b.bucket(bucket));
+        try {
+            s3.getBucketWebsite(b -> b.bucket(bucket));
+            throw new AssertionError("website survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchWebsiteConfiguration".equals(e.awsErrorDetails().errorCode()), "website delete");
+        }
+
+        var id = "check";
+        var rule = AnalyticsConfiguration.builder().id(id).filter(f -> f.prefix("private/"))
+                .storageClassAnalysis(StorageClassAnalysis.builder().build()).build();
+        s3.putBucketAnalyticsConfiguration(b -> b.bucket(bucket).id(id).analyticsConfiguration(rule));
+        var saved = s3.getBucketAnalyticsConfiguration(b -> b.bucket(bucket).id(id)).analyticsConfiguration();
+        require(rule.equals(saved), "analytics configuration");
+        var page = s3.listBucketAnalyticsConfigurations(b -> b.bucket(bucket)).analyticsConfigurationList();
+        require(page.size() == 1 && rule.equals(page.getFirst()), "analytics list");
+        s3.deleteBucketAnalyticsConfiguration(b -> b.bucket(bucket).id(id));
+        try {
+            s3.getBucketAnalyticsConfiguration(b -> b.bucket(bucket).id(id));
+            throw new AssertionError("analytics survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchConfiguration".equals(e.awsErrorDetails().errorCode()), "analytics delete");
+        }
+    }
+
     static void inventory(S3Client s3, String bucket) throws Exception {
         var dest = "reports";
         var id = "check";
@@ -288,6 +326,7 @@ class Hybrid {
             if (virtual) {
                 s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString("123456789"));
                 checkCopies(s3, bucket, key);
+                bucketSettings(s3, bucket);
                 inventory(s3, bucket);
                 return;
             }

@@ -266,6 +266,31 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CUTIE_INVEN
     with server(secure, security=root, error_log=subprocess.DEVNULL) as (s3, _):
         assert keys(s3) == delivered
         assert s3.get_bucket_inventory_configuration(**ident)["InventoryConfiguration"] == active
+        # Both schedulers can use the same ID and protected destination.
+        analysis = dict(
+            Id=ident["Id"],
+            StorageClassAnalysis={"DataExport": {"OutputSchemaVersion": "V_1", "Destination": {
+                "S3BucketDestination": {"Bucket": "arn:aws:s3:::reports", "Format": "CSV"}
+            }}},
+        )
+        s3.put_bucket_analytics_configuration(**ident, AnalyticsConfiguration=analysis)
+        deadline = time.monotonic() + 15
+        while not (new := set(keys(s3)) - set(delivered)):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        (report,) = new
+        assert report.startswith("warehouse/audit/analytics/")
+        head = s3.head_object(**target, Key=report)
+        assert head["ObjectLockMode"] == "COMPLIANCE"
+        reject("AccessDenied", s3.delete_object, **target, Key=report, VersionId=head["VersionId"])
+        content = read(s3, report)
+        s3.delete_bucket_analytics_configuration(**ident)
+        assert s3.get_bucket_inventory_configuration(**ident)["InventoryConfiguration"] == active
+    assert json.loads(command(secure, "--check-all", profile=profile))["verified"]
+    with server(secure, security=root, error_log=subprocess.DEVNULL) as (s3, _):
+        assert read(s3, report) == content
+        assert set(keys(s3)) == set(delivered) | {report}
+    print("Encrypted analytics and inventory with matching IDs retained separate COMPLIANCE reports")
     (root / "password").write_text(os.urandom(32).hex())
     settings["users"] = [
         dict(

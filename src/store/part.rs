@@ -115,7 +115,7 @@ impl S3Route for Route {
                 }
             }
             authorize_route(self.policy.as_ref(), req, bucket, RouteTarget::StorageClass).await?;
-            if req.method != Method::GET || req.headers.contains_key("x-amz-request-payer") {
+            if req.headers.contains_key("x-amz-request-payer") {
                 return Err(s3_error!(NotImplemented));
             }
             req.extensions
@@ -181,6 +181,34 @@ impl S3Route for Route {
             return control::call(&self.db, input).await;
         }
         if let Some(DefaultStorageClass(name)) = req.extensions.remove() {
+            if req.method == Method::PUT {
+                config_xml::verify(&req, "DefaultStorageClassConfiguration")?;
+                // The custom route has no generated DTO. Only the single leaf
+                // accepted by the structural validator may supply its value.
+                let xml = &req
+                    .extensions
+                    .get::<XmlBody>()
+                    .ok_or_else(|| s3_error!(InvalidRequest))?
+                    .0;
+                let mut reader = quick_xml::Reader::from_reader(xml.as_ref());
+                let mut standard = false;
+                loop {
+                    match reader.read_event().map_err(|_| s3_error!(MalformedXML))? {
+                        quick_xml::events::Event::Text(t) if !t.as_ref().trim().is_empty() => {
+                            match t.as_ref() {
+                                "STANDARD" if !standard => standard = true,
+                                "INTELLIGENT_TIERING" => return Err(s3_error!(NotImplemented)),
+                                _ => return Err(s3_error!(InvalidArgument)),
+                            }
+                        }
+                        quick_xml::events::Event::Eof if standard => break,
+                        quick_xml::events::Event::Eof => return Err(s3_error!(MalformedXML)),
+                        _ => (),
+                    }
+                }
+                self.db.existing(name).await?;
+                return Ok(S3Response::new(Body::empty()));
+            }
             return self.db.snapshot(move |db| {
                 bucket(&db, &name)?;
                 let mut out = S3Response::new(Body::from(concat!(

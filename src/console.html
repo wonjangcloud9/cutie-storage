@@ -35,6 +35,7 @@ header i:hover {{
 <p>Available on the data volume · <b>{free}</b> · Write reserve <b>{reserve_mib} MiB</b><br>Versioning estimates include the reserve, history and WAL growth for one bucket at a time. Recheck before enabling.</p>
 <div><table><tr><th>Name</th><th>Objects</th><th>Size</th><th>Versioning</th></tr>{buckets}</table></div>
 {retention}
+{analytics}
 <h2>Incomplete uploads</h2>
 <p><b>Total: {pending_count} · {pending_size} in stored parts</b><br>Up to 50 shown, least recent activity first. Check with the uploader before cancelling.</p>
 <div><table class="pending"><tr><th>Bucket / Key</th><th>Parts</th><th>Stored</th><th>Age</th><th>Last part (UTC)</th></tr>{pending_rows}</table></div>

@@ -47,38 +47,17 @@
       }
     },
     "CreateSession": {},
-    "DeleteBucketAnalyticsConfiguration": {},
     "DeleteBucketIntelligentTieringConfiguration": {},
     "DeleteBucketMetadataConfiguration": {},
     "DeleteBucketMetadataTableConfiguration": {},
-    "DeleteBucketWebsite": {},
-    "GetBucketAnalyticsConfiguration": {},
     "GetBucketIntelligentTieringConfiguration": {},
     "GetBucketMetadataConfiguration": {},
     "GetBucketMetadataTableConfiguration": {},
-    "GetBucketWebsite": {},
     "GetObjectTorrent": {},
-    "ListBucketAnalyticsConfigurations": {},
     "ListBucketIntelligentTieringConfigurations": {},
     "ListDirectoryBuckets": {},
-    "PutBucketAccelerateConfiguration": {
-      "AccelerateConfiguration": {
-        "Status": "Enabled"
-      }
-    },
     "PutBucketAcl": {
       "ACL": "private"
-    },
-    "PutBucketAnalyticsConfiguration": {
-      "AnalyticsConfiguration": {
-        "Id": "report",
-        "StorageClassAnalysis": {}
-      }
-    },
-    "PutBucketDefaultStorageClass": {
-      "DefaultStorageClassConfiguration": {
-        "DefaultStorageClass": "INTELLIGENT_TIERING"
-      }
     },
     "PutBucketIntelligentTieringConfiguration": {
       "IntelligentTieringConfiguration": {
@@ -90,18 +69,6 @@
             "AccessTier": "ARCHIVE_ACCESS"
           }
         ]
-      }
-    },
-    "PutBucketRequestPayment": {
-      "RequestPaymentConfiguration": {
-        "Payer": "Requester"
-      }
-    },
-    "PutBucketWebsite": {
-      "WebsiteConfiguration": {
-        "IndexDocument": {
-          "Suffix": "index.html"
-        }
       }
     },
     "PutObjectAcl": {

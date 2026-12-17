@@ -1846,3 +1846,16 @@ AWS [객체 메타데이터](https://docs.aws.amazon.com/AmazonS3/latest/usergui
 | 서로 다른 실제 서버에서 쓰기 차단과 복원 후 승격 확인 | 6 | 3 | 0.6 | 5 | 2.16 |
 
 점수는 가상 도입 팀 기준 도달 × 영향 × 확신 ÷ 노력이다. 데이터 보존과 권한 회귀는 점수와 무관하게 우선한다. 앞의 두 항목은 [작업자 이력 유실 시험](adoption.md#작업자-이력-유실과-승인된-재처리)에서 확인했다. 동기화 경계별 강제 종료로 실제 디스크 내구성이나 정전 복구 시간을 추정하지 않는다.
+
+## 2026-12-18 · 로컬 사용량 보고와 비공개 문서 설정
+
+[AWS의 분석 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketAnalyticsConfiguration.html)과 [웹사이트 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketWebsite.html)의 요청 구조를 기준으로 테스트를 구성했다. [기본 등급](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketDefaultStorageClass.html), [비용 부담](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketRequestPayment.html), [전송 가속](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketAccelerateConfiguration.html)은 설치에서 실제 적용할 수 있는 값으로 한정한다.
+
+| 분기 가정 | 도달 / 10팀 | 영향 | 확신 | 노력 인주 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 자동 설치에서 기본 설정을 반복 적용하고 위험한 변경 거부 | 6 | 2 | 0.7 | 1 | 8.4 |
+| 접두사별 일일 용량 보고와 보호된 CSV 전달 | 7 | 2 | 0.7 | 2 | 4.9 |
+| 비공개 안내 문서의 인덱스 조회 | 3 | 1 | 0.6 | 1 | 1.8 |
+| 별도 호스트에 메타데이터 테이블을 발행하고 커밋 중단 후 복원 | 4 | 2 | 0.5 | 5 | 0.8 |
+
+도달 × 영향 × 확신 ÷ 노력으로 계산한 계획용 추정치다. 앞 세 항목의 [지원 범위](adoption.md#버킷-분석과-설정-검증)를 기록했다. 메타데이터 테이블은 실제 조회 가능한 데이터와 실패 후 재처리까지 확인한 뒤 성공 목록에 추가한다.

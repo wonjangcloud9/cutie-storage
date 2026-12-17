@@ -17,6 +17,9 @@
   "DeleteBucket": [
     "409"
   ],
+  "DeleteBucketAnalyticsConfiguration": [
+    "404"
+  ],
   "DeleteBucketInventoryConfiguration": [
     "404"
   ],
@@ -37,6 +40,9 @@
   ],
   "DeleteObjects": [
     "400"
+  ],
+  "GetBucketAnalyticsConfiguration": [
+    "404"
   ],
   "GetBucketCors": [
     "404"
@@ -71,6 +77,9 @@
   "GetBucketTagging": [
     "404"
   ],
+  "GetBucketWebsite": [
+    "404"
+  ],
   "GetObject": [
     "404",
     "405",
@@ -101,6 +110,9 @@
     "412",
     "416"
   ],
+  "ListBucketAnalyticsConfigurations": [
+    "400"
+  ],
   "ListBucketInventoryConfigurations": [
     "400"
   ],
@@ -116,7 +128,16 @@
   "PutBucketAbac": [
     "400"
   ],
+  "PutBucketAccelerateConfiguration": [
+    "400"
+  ],
+  "PutBucketAnalyticsConfiguration": [
+    "400"
+  ],
   "PutBucketCors": [
+    "400"
+  ],
+  "PutBucketDefaultStorageClass": [
     "400"
   ],
   "PutBucketEncryption": [
@@ -143,7 +164,13 @@
   "PutBucketReplication": [
     "400"
   ],
+  "PutBucketRequestPayment": [
+    "400"
+  ],
   "PutBucketTagging": [
+    "400"
+  ],
+  "PutBucketWebsite": [
     "400"
   ],
   "PutObject": [

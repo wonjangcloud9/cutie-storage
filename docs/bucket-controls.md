@@ -28,14 +28,14 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
 - PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다. PutBucketAcl과 PutObjectAcl은 미지원이다.
 - 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
-- 전송 가속·요청자 지불은 기본 상태 조회만 가능하다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
+- 전송 가속 설정은 `Suspended`만 허용하며 재시작 후에도 유지한다. 최초 설정 전 조회에서는 상태를 생략한다. 요청 비용 부담은 `BucketOwner`로 고정된다. 같은 값을 다시 적용할 수 있다. 가속 활성화와 요청자 과금은 501로 거부한다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
 - s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
 - [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
 
 ### 기본 스토리지 클래스
 
-관리자는 GetBucketDefaultStorageClass로 `STANDARD`를 조회할 수 있다. 목록 V1·V2, 버전 목록, 객체 속성과 인벤토리에도 같은 값이 표시된다. PutObject, CopyObject, CreateMultipartUpload에서 다른 클래스를 지정하면 501로 거부한다. 서버가 다른 저장 계층으로 옮기지 않으므로 PutBucketDefaultStorageClass는 지원하지 않는다.
+관리자는 GetBucketDefaultStorageClass로 `STANDARD`를 조회할 수 있다. 목록 V1·V2, 버전 목록, 객체 속성과 인벤토리에도 같은 값이 표시된다. PutObject, CopyObject, CreateMultipartUpload에서 다른 클래스를 지정하면 501로 거부한다. PutBucketDefaultStorageClass로 `STANDARD`를 다시 적용할 수 있다. `INTELLIGENT_TIERING`은 501로 거부한다. 기존 객체의 등급은 바뀌지 않는다.
 
 ### 객체 태그로 읽기 제한
 
@@ -254,6 +254,36 @@ python3 tools/receive_events.py delivery inbox --ca ca.pem --limit 100
 ```
 
 도구는 기본적으로 첫 페이지를 저장하고 큐에 남긴다. 검증 후 같은 명령에 `--ack`을 추가하면 각 파일의 SHA256, 파일 내용과 디스크 동기화를 확인한 뒤 해당 ETag의 메시지만 삭제한다. 기존 파일의 내용이 다르거나 심볼릭 링크면 덮어쓰지 않고 중단한다. 중단 전 처리한 항목은 이미 삭제됐을 수 있다. `more`가 참이면 다음 페이지를 받기 위해 확인 모드로 다시 실행한다. 한 디렉터리에 한 수신 프로세스를 사용하고, 파일 이름으로 중복 처리를 막는다. 버전 관리 대상은 삭제 마커와 과거 버전이 남으므로 별도 보존 계획이 필요하다. 이 도구는 로컬 저장까지 확인하며 이후 업무 처리의 성공을 보장하지 않는다.
+
+## 버킷 분석과 비공개 인덱스
+
+관리자는 현재 STANDARD 객체의 개수와 논리 용량을 접두사별로 확인할 수 있다. 과거 버전과 미완료 파트, DB 여유 공간은 집계에서 제외한다. 첫 집계 후 24시간마다 갱신하며 콘솔은 최근 집계 50개를 표시한다. 버킷당 최대 1,000개 규칙, 목록은 페이지당 100개다. 필터는 생략하거나 단일 Prefix를 사용한다.
+
+```python
+job = dict(Bucket="warehouse", Id="daily")
+s3.put_bucket_analytics_configuration(
+    **job, AnalyticsConfiguration=dict(
+        Id="daily", Filter={"Prefix": "docs/"}, StorageClassAnalysis={}
+    )
+)
+print(s3.get_bucket_analytics_configuration(**job)["AnalyticsConfiguration"])
+```
+
+CSV가 필요하면 [실행 예제](../tests/bucket_analytics.py)처럼 `StorageClassAnalysis.DataExport`에 V_1, CSV와 로컬 대상 ARN을 지정한다. 인벤토리와 같은 `CUTIE_INVENTORY_BUCKET`으로 운영자가 승인한 별도 버킷에만 쓴다. 접두사 아래 `<원본 버킷>/<규칙 ID>/analytics/<임의 ID>.csv`에 저장한다. ALL에는 작은 객체도 포함하며 연령별 12개 구간은 128 KiB 이상만 포함한다. Storage_MB는 1,048,576바이트 단위다. 필터 문자열, 전송량, 조회 빈도와 계층 전환 추천 열은 비워 둔다. 보고서를 읽을 수 있는 사용자는 용량과 규칙 ID를 알 수 있으므로 대상 권한을 제한한다.
+
+인벤토리와 함께 5초마다 기한이 된 작업 하나를 처리한다. 대상 정책이 쓰기를 거부하면 결과를 발행하지 않고 재시도한다. `AnalyticsDelivery` 감사 이벤트에서 결과를 확인한다. 설정 교체나 삭제로 진행 중인 집계가 무효가 되면 409를 기록한다. 설정 삭제 후에도 이미 저장된 CSV는 남는다.
+
+### 비공개 문서의 인덱스
+
+PutBucketWebsite, GetBucketWebsite, DeleteBucketWebsite는 IndexDocument.Suffix만 지원한다. [인덱스 조회 도구](../tools/website_index.py)는 설정을 읽고 최종 키로 별도의 서명된 GetObject를 수행한다. 관리자 권한이 필요하다. 공개 웹 서버, 오류 페이지와 리디렉션은 제공하지 않는다. 설정을 지워도 문서는 유지된다.
+
+```python
+from tools.website_index import get_index
+
+s3.put_bucket_website(Bucket="manuals", WebsiteConfiguration={"IndexDocument": {"Suffix": "index.html"}})
+with get_index(s3, "manuals", "guide/")["Body"] as body:
+    page = body.read()
+```
 
 ## 객체 인벤토리
 

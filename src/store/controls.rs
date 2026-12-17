@@ -127,6 +127,7 @@ impl Store {
             bucket(&db, &b)?;
             get(&db, &b, kind)?.ok_or_else(|| match kind {
                 "tags" => s3_error!(NoSuchTagSet),
+                "website" => s3_error!(NoSuchWebsiteConfiguration),
                 "ownership" => s3_error!(OwnershipControlsNotFoundError),
                 "policy" => s3_error!(NoSuchBucketPolicy),
                 "lifecycle" => s3_error!(NoSuchLifecycleConfiguration),

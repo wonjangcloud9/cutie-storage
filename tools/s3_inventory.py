@@ -14,7 +14,7 @@ from botocore import xform_name
 model = botocore.session.get_session().get_service_model("s3")
 scripts = ("tests/smoke.py", "tests/versions.py", "tests/copy_object.py", "tests/part_copy.py",
            "tests/delete_objects.py", "tests/attachments.py", "tests/cors.py", "tests/tags.py",
-           "tests/bucket_controls.py", "tests/annotations.py", "tests/access_logging.py",
+           "tests/bucket_controls.py", "tests/bucket_website.py", "tests/bucket_analytics.py", "tests/annotations.py", "tests/access_logging.py",
            "tests/notifications.py", "tests/crc64.py", "tests/crc_modes.py", "tests/get_part.py", "tests/inventory.py", "tests/metrics.py", "tests/replication.py", "tests/sse.py")
 tree = ast.parse("\n".join(Path(p).read_text() for p in scripts))
 calls = {node.func.attr for node in ast.walk(tree)
@@ -87,6 +87,8 @@ print("CI는 네 SDK에서 ✓로 표시한 각 작업의 성공 응답(2xx, 일
       "기본 오류는 버킷·업로드 부재(404), CreateBucket 중복(409), ListBuckets 토큰 오류(400)입니다. "
       "이전 수명주기와 알림 API 네 개는 서버에서 신형 작업과 같은 경로를 사용합니다. "
       "비활성 설정 조회도 포함하므로 성공 응답만으로 기능 완성을 판단할 수 없습니다.\n")
+print("[버킷 분석과 비공개 인덱스](bucket-controls.md#버킷-분석과-비공개-인덱스)는 STANDARD 사용량 집계와 서명된 문서 조회 범위입니다. "
+      "PutBucketDefaultStorageClass·PutBucketRequestPayment·PutBucketAccelerateConfiguration은 각각 STANDARD·BucketOwner·Suspended만 지원합니다.\n")
 print("PutBucketReplication·GetBucketReplication·DeleteBucketReplication은 [단일 접두사 복제](replication.md#s3-복제-규칙으로-전송-제어하기) 범위에서 검증합니다. 실제 전송에는 별도 작업자와 명시적인 역할·대상 고정이 필요합니다. AWS IAM 역할 인수와 다중 대상은 미지원입니다.\n")
 print("GetBucketEncryption·PutBucketEncryption·DeleteBucketEncryption은 [본문별 암호화](security.md#버킷의-기본-암호화와-쓰기-정책)를 켠 DB의 AES256 규칙에 한정합니다. 명시적 설정은 쓰기 트랜잭션에서 본문을 다시 읽어 인증하며 삭제 후에도 AES256을 유지합니다. 기존 모드에서는 501을 반환합니다.\n")
 print(f"추가 4xx 열은 [개별 시험](../tests/sdk_errors.json)에서 별도로 관측한 403 이외의 상태를 {len(expected)}개 작업에 대해 고정합니다. "

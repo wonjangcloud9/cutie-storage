@@ -107,6 +107,13 @@ def exercise(names, runner, method, role=None):
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
             values = dict(**session, PartNumber=1, Id="audit",
                 MetricsConfiguration=dict(Id="audit"),
+                AnalyticsConfiguration=dict(Id="audit",
+                    StorageClassAnalysis={"DataExport":{"OutputSchemaVersion":"V_1","Destination":{
+                        "S3BucketDestination":{"Format":"CSV","Bucket":"arn:aws:s3:::reports","Prefix":"analytics/"}}}}),
+                WebsiteConfiguration={"IndexDocument":{"Suffix":"index.html"}},
+                AccelerateConfiguration={"Status":"Suspended"},
+                DefaultStorageClassConfiguration={"DefaultStorageClass":"STANDARD"},
+                RequestPaymentConfiguration={"Payer":"BucketOwner"},
                 ReplicationConfiguration=dict(Role="arn:aws:iam::123456789012:role/Copy",
                     Rules=[dict(ID="archive",Prefix="docs/",Status="Enabled",
                                 Destination=dict(Bucket="arn:aws:s3:::backup-documents"))]),

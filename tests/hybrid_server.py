@@ -46,6 +46,11 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
         ):
             yield client.meta.endpoint_url.replace("127.0.0.1", domain or "127.0.0.1"), cert
         events = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
+        # Deleting a fast, local-only rule can race the background snapshot.
+        analysis = [e for e in events if (e.get("request") or {}).get("operation") == "AnalyticsDelivery"]
+        assert all(e["peer"] is None and e["request"]["actor"] == "analytics"
+                   and e["status"] in (200, 409) for e in analysis)
+        events = [e for e in events if e not in analysis]
         jobs = [e for e in events if e["request"]["operation"] == "InventoryDelivery"]
         if domain:
             assert len(jobs) == 1 and jobs[0]["status"] == 200 and jobs[0]["peer"] is None
@@ -68,7 +73,8 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
 @contextmanager
 def virtual_server(runtime, successes=None):
     with hybrid_server(
-        runtime + " virtual", expected_errors=[403, 404, 404, 404, 404], partial_reads=0, domain="s3.cutie.test", successes=successes
+        runtime + " virtual", expected_errors=[403] + [404] * 6, partial_reads=0,
+        domain="s3.cutie.test", successes=successes
     ) as (endpoint, cert):
         yield endpoint, cert
         rows = [
@@ -77,13 +83,16 @@ def virtual_server(runtime, successes=None):
             if line.startswith("{")
         ]
         assert [r["status"] for r in rows if r["request"]["operation"] == "GetPart"] == [200, 403, 404, 206]
-        assert [
-            (r["request"]["operation"], r["status"]) for r in rows
-            if "MetricsConfiguration" in r["request"]["operation"]
-        ] == [
-            ("PutBucketMetricsConfiguration", 200),
-            ("GetBucketMetricsConfiguration", 200),
-            ("ListBucketMetricsConfigurations", 200),
-            ("DeleteBucketMetricsConfiguration", 204),
-            ("GetBucketMetricsConfiguration", 404),
-        ]
+        for kind in ("MetricsConfiguration", "AnalyticsConfiguration", "Website"):
+            sequence = [
+                (r["request"]["operation"], r["status"]) for r in rows
+                if "Bucket" + kind in r["request"]["operation"]
+            ]
+            listing = [] if kind == "Website" else [(f"ListBucket{kind}s", 200)]
+            assert sequence == [
+                (f"PutBucket{kind}", 200),
+                (f"GetBucket{kind}", 200),
+                *listing,
+                (f"DeleteBucket{kind}", 204),
+                (f"GetBucket{kind}", 404),
+            ], sequence

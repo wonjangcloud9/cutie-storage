@@ -24,6 +24,16 @@ struct Plan {
 }
 
 const FIELDS: [&str; 4] = ["Size", "LastModifiedDate", "ETag", "StorageClass"];
+pub(super) fn invalid_prefixes(prefix: Option<&str>, filter: Option<&str>) -> bool {
+    prefix.is_some_and(|s| {
+        s.len() > 512
+            || s.starts_with('/')
+            || s.split('/').any(|v| matches!(v, "." | ".."))
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
+    }) || filter.is_some_and(|v| v.len() > 1024 || v.contains('\0'))
+}
 impl Plan {
     fn validate(&self) -> S3Result<()> {
         if !matches!(self.frequency.as_str(), "Daily" | "Weekly")
@@ -34,18 +44,7 @@ impl Plan {
                         .enumerate()
                         .any(|(n, f)| !FIELDS.contains(&f.as_str()) || v[..n].contains(f))
             })
-            || self.prefix.as_ref().is_some_and(|s| {
-                s.len() > 512
-                    || s.starts_with('/')
-                    || s.split('/').any(|v| matches!(v, "." | ".."))
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
-            })
-            || self
-                .filter
-                .as_ref()
-                .is_some_and(|v| v.len() > 1024 || v.contains('\0'))
+            || invalid_prefixes(self.prefix.as_deref(), self.filter.as_deref())
         {
             return Err(s3_error!(NotImplemented));
         }

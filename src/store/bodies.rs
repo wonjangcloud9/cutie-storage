@@ -310,6 +310,7 @@ fn inspect(
         && policies_valid(db, Some(name))?
         && bindings_valid(db, Some(name))?
         && inventory::valid(db, name)?
+        && analytics::valid(db, name)?
         && metrics::verified(db, name)?
         && annotations::valid(db, name)?
         && notifications::valid(db, name)?

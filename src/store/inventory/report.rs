@@ -7,6 +7,7 @@ use std::io::Write;
 
 #[derive(Clone)]
 struct Job {
+    analytics: bool,
     source: String,
     id: String,
     target: String,
@@ -21,6 +22,7 @@ struct File {
     data: Vec<u8>,
 }
 struct Report {
+    summary: Option<(i64, i64)>,
     files: Vec<File>,
     interval: i64,
 }
@@ -125,14 +127,81 @@ fn csv(db: &Connection, source: &str, plan: &Plan) -> S3Result<(Vec<u8>, String)
     Ok((data, fields.join(", ")))
 }
 
+fn analysis(db: &Connection, job: &Job) -> S3Result<Report> {
+    let plan: analytics::Plan = serde_json::from_str(&job.config).map_err(internal)?;
+    plan.validate((!job.target.is_empty()).then_some(job.target.as_str()))?;
+    let now = OffsetDateTime::now_utc();
+    let mut stmt = db
+        .prepare("SELECT length(data),updated FROM objects WHERE bucket=? AND instr(key,?)=1")
+        .map_err(internal)?;
+    let mut rows = stmt
+        .query(params![job.source, plan.filter.as_deref().unwrap_or("")])
+        .map_err(internal)?;
+    let mut objects = 0i64;
+    let mut bytes = 0i64;
+    let upper = [15, 30, 45, 60, 75, 90, 120, 150, 180, 365, 730];
+    let mut sizes = [0i64; 12];
+    while let Some(row) = rows.next().map_err(internal)? {
+        let size: i64 = row.get(0).map_err(internal)?;
+        objects += 1;
+        bytes += size;
+        if size >= 128 * 1024 {
+            let age = now
+                .unix_timestamp()
+                .saturating_sub(row.get(1).map_err(internal)?)
+                / 86400;
+            sizes[upper.partition_point(|&day| day <= age)] += size;
+        }
+    }
+    let mut files = Vec::new();
+    if !job.target.is_empty() {
+        // Leave unmeasured transfer and recommendation columns empty.
+        let mut csv = String::from(
+            "Date,ConfigId,Filter,StorageClass,ObjectAge,ObjectCount,DataUploaded_MB,Storage_MB,DataRetrieved_MB,GetRequestCount,CumulativeAccessRatio,ObjectAgeForSIATransition,RecommendedObjectAgeForSIATransition\n",
+        );
+        let (year, month, day) = now.to_calendar_date();
+        let row = format!("{:02}-{day:02}-{year:04},{},,STANDARD", month as u8, job.id);
+        let labels = [
+            "0-14", "15-29", "30-44", "45-59", "60-74", "75-89", "90-119", "120-149", "150-179",
+            "180-364", "365-729", "730+",
+        ];
+        for (label, size) in labels.into_iter().zip(sizes) {
+            csv += &format!("{row},{label},,,{:.9},,,,,\n", size as f64 / 1048576.);
+        }
+        csv += &format!("{row},ALL,{objects},,{:.9},,,,,\n", bytes as f64 / 1048576.);
+        let mut prefix = plan.prefix.unwrap_or_default();
+        if !prefix.is_empty() && !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let nonce: String = db
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+            .map_err(internal)?;
+        files.push(File {
+            key: format!("{prefix}{}/{}/analytics/{nonce}.csv", job.source, job.id),
+            mime: "text/csv",
+            data: csv.into_bytes(),
+        });
+    }
+    Ok(Report {
+        files,
+        interval: 86400,
+        summary: Some((objects, bytes)),
+    })
+}
+
 fn build(db: &Connection, job: &Job) -> S3Result<Report> {
-    let plan: Plan = serde_json::from_str(&job.config).map_err(internal)?;
-    plan.validate()?;
-    if !plan.enabled
-        || !controls::valid_config_id(&job.id)
+    if !controls::valid_config_id(&job.id)
         || job.source == job.target
         || !s3s::path::check_bucket_name(&job.source)
     {
+        return Err(s3_error!(InvalidRequest));
+    }
+    if job.analytics {
+        return analysis(db, job);
+    }
+    let plan: Plan = serde_json::from_str(&job.config).map_err(internal)?;
+    plan.validate()?;
+    if !plan.enabled {
         return Err(s3_error!(InvalidRequest));
     }
     let nonce: String = db
@@ -158,6 +227,7 @@ fn build(db: &Connection, job: &Job) -> S3Result<Report> {
     let sum = format!("{:x}", Md5::digest(&manifest)).into_bytes();
     let link = format!("s3://{}/{key}\n", job.target).into_bytes();
     Ok(Report {
+        summary: None,
         interval: if plan.frequency == "Daily" {
             86400
         } else {
@@ -224,17 +294,22 @@ fn finish(
     let tx = versions::begin(db)?;
     let interval = report.as_ref().map_or(300, |r| r.interval);
     // Compare the exact generation before publishing. Deletes and replacements
-    // during the scan invalidate all four outputs together.
-    let sql = "UPDATE inventory_jobs SET due=unixepoch()+? WHERE source=? AND id=?
-        AND target=? AND ticket=? AND config=? AND due=?";
-    let changed = tx
-        .execute(
-            sql,
-            params![
-                interval, job.source, job.id, job.target, job.ticket, job.config, job.due
-            ],
-        )
-        .map_err(write_error)?;
+    // during the scan invalidate the summary and every file together.
+    let changed = if job.analytics {
+        let totals = report.as_ref().and_then(|r| r.summary);
+        tx.execute("UPDATE analytics_jobs SET due=unixepoch()+?1,
+        observed=CASE WHEN ?8 IS NULL THEN observed ELSE unixepoch() END,
+        objects=coalesce(?8,objects),bytes=coalesce(?9,bytes)
+        WHERE source=?2 AND id=?3 AND coalesce(target,'')=?4 AND ticket=?5 AND config=?6 AND due=?7",
+        params![
+            interval, job.source, job.id, job.target, job.ticket, job.config, job.due,
+            totals.map(|v| v.0), totals.map(|v| v.1)
+        ])
+    } else {
+        tx.execute("UPDATE inventory_jobs SET due=unixepoch()+? WHERE source=? AND id=?
+        AND target=? AND ticket=? AND config=? AND due=?",
+        params![interval,job.source,job.id,job.target,job.ticket,job.config,job.due])
+    }.map_err(write_error)?;
     if changed == 0 {
         return Ok(false);
     }
@@ -243,7 +318,9 @@ fn finish(
             .files
             .iter()
             .fold(0u64, |sum, file| sum.saturating_add(file.data.len() as u64));
-        reserve.body(&tx, Some(&job.target), total)?;
+        if !report.files.is_empty() {
+            reserve.body(&tx, Some(&job.target), total)?;
+        }
         for file in report.files {
             publish(&tx, &job.target, file)?;
         }
@@ -254,21 +331,22 @@ fn finish(
 
 impl Store {
     pub(crate) async fn inventory_tick(&self, sink: &Sink) -> S3Result<()> {
-        let Some(target) = self.inventory_target.clone() else {
-            return Ok(());
-        };
+        let target = self.inventory_target.clone();
         let next = self
             .snapshot(move |db| {
-                let sql = "SELECT source,id,config,ticket,due FROM inventory_jobs WHERE target=?
-                AND due<=unixepoch() ORDER BY due,source,id LIMIT 1";
-                db.query_row(sql, [target.as_ref()], |r| {
+                let sql = "SELECT source,id,config,ticket,due,target,0 AS analytics FROM inventory_jobs WHERE target=?1 AND due<=unixepoch()
+                UNION ALL SELECT source,id,config,ticket,due,coalesce(target,''),1 FROM analytics_jobs
+                WHERE (target IS NULL OR target=?1) AND due<=unixepoch()
+                ORDER BY due,source,id,analytics LIMIT 1";
+                db.query_row(sql, [target.as_deref()], |r| {
                     Ok(Job {
                         source: r.get(0)?,
                         id: r.get(1)?,
                         config: r.get(2)?,
                         ticket: r.get(3)?,
                         due: r.get(4)?,
-                        target: target.to_string(),
+                        target: r.get(5)?,
+                        analytics: r.get(6)?,
                     })
                 })
                 .optional()
@@ -277,8 +355,13 @@ impl Store {
             .await?;
         let Some(job) = next else { return Ok(()) };
         let event = Context::new(sink.clone(), None, None);
+        let (actor, operation) = if job.analytics {
+            ("analytics", "AnalyticsDelivery")
+        } else {
+            ("inventory", "InventoryDelivery")
+        };
         let request = serde_json::json!({
-            "actor":"inventory","operation":"InventoryDelivery","bucket":job.source,
+            "actor":actor,"operation":operation,"bucket":job.source,
             "target_bucket":job.target,
             "configuration_sha256":format!("{:x}",Sha256::digest(job.config.as_bytes())),
             "id_sha256":format!("{:x}",Sha256::digest(job.id.as_bytes()))
@@ -327,6 +410,7 @@ fn replacement_invalidates_in_flight_report() {
     )
     .unwrap();
     let job = Job {
+        analytics: false,
         source: "archive".into(),
         target: "reports".into(),
         id: "daily".into(),
@@ -335,6 +419,7 @@ fn replacement_invalidates_in_flight_report() {
         due: 1,
     };
     let report = Report {
+        summary: None,
         interval: 86400,
         files: vec![File {
             key: "never".into(),
@@ -349,4 +434,51 @@ fn replacement_invalidates_in_flight_report() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn analytics_replacement_rejects_stale_counts_and_retry() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE buckets(name TEXT PRIMARY KEY);
+         INSERT INTO buckets VALUES ('archive');",
+    )
+    .unwrap();
+    db.execute_batch(analytics::SCHEMA).unwrap();
+    db.execute(
+        "INSERT INTO analytics_jobs(source,id,config,ticket,due)
+         VALUES('archive','daily','{}','replacement',1)",
+        [],
+    )
+    .unwrap();
+    let mut job = Job {
+        analytics: true,
+        source: "archive".into(),
+        target: String::new(),
+        id: "daily".into(),
+        config: "{}".into(),
+        ticket: "previous".into(),
+        due: 1,
+    };
+    let snapshot = || {
+        Some(Report {
+            summary: Some((3, 4096)),
+            interval: 86400,
+            files: Vec::new(),
+        })
+    };
+    let reserve = capacity::Reserve::default();
+    assert!(!finish(&mut db, &job, snapshot(), &reserve).unwrap());
+    assert!(!finish(&mut db, &job, None, &reserve).unwrap());
+    let state = |db: &Connection| {
+        db.query_row("SELECT objects,bytes FROM analytics_jobs", [], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+        })
+        .unwrap()
+    };
+    assert_eq!(state(&db), (None, None));
+    job.ticket = "replacement".into();
+    assert!(finish(&mut db, &job, snapshot(), &reserve).unwrap());
+    assert_eq!(state(&db), (Some(3), Some(4096)));
+    assert!(!finish(&mut db, &job, snapshot(), &reserve).unwrap());
 }

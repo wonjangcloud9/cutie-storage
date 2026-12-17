@@ -515,8 +515,8 @@ async fn run(
         loop {
             tokio::select! {
                 _=&mut stopping=>break,
-                _=inventory.tick(),if worker_db.inventory_target.is_some()=>if let Err(e)=worker_db.inventory_tick(&worker_audit).await{
-                    eprintln!("inventory delivery failed: {}",e.code().as_str());
+                _=inventory.tick()=>if let Err(e)=worker_db.inventory_tick(&worker_audit).await{
+                    eprintln!("scheduled report failed: {}",e.code().as_str());
                 },
                 _=tick.tick()=>if let Err(e)=worker_db.sweep(&worker_audit).await{
                     eprintln!("multipart lifecycle sweep failed: {e}");
@@ -682,10 +682,15 @@ async fn run(
                                 || has_query("legal-hold")
                                 || has_query("retention")
                                 || ([
+                                    "website",
                                     "abac",
                                     "encryption",
                                     "cors",
+                                    "accelerate",
+                                    "requestPayment",
+                                    "default-storage-class",
                                     "inventory",
+                                    "analytics",
                                     "metrics",
                                     "replication",
                                     "object-lock",

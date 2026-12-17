@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) mod access_log;
+mod analytics;
 mod annotations;
 mod attributes;
 mod batch;
@@ -119,6 +120,7 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(inventory::SCHEMA)?;
+        db.execute_batch(analytics::SCHEMA)?;
         db.execute_batch(cors::SCHEMA)?;
         sealed_parts::register(&db)?;
         db.execute_batch(controls::SCHEMA)?;
@@ -303,6 +305,37 @@ impl S3 for Store {
         r: S3Request<DeleteBucketMetricsConfigurationInput>,
     ) -> S3Result<S3Response<DeleteBucketMetricsConfigurationOutput>> {
         metrics::delete(self, r.input).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn put_bucket_analytics_configuration(
+        &self,
+        r: S3Request<PutBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketAnalyticsConfigurationOutput>> {
+        analytics::put(self, r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_analytics_configuration(
+        &self,
+        r: S3Request<GetBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketAnalyticsConfigurationOutput>> {
+        self.snapshot(move |db| analytics::get(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn list_bucket_analytics_configurations(
+        &self,
+        r: S3Request<ListBucketAnalyticsConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketAnalyticsConfigurationsOutput>> {
+        self.snapshot(move |db| analytics::list(&db, r.input))
+            .await
+            .map(S3Response::new)
+    }
+    async fn delete_bucket_analytics_configuration(
+        &self,
+        r: S3Request<DeleteBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketAnalyticsConfigurationOutput>> {
+        self.run(move |db| analytics::delete(db, r.input)).await?;
         Ok(S3Response::new(Default::default()))
     }
 
@@ -730,6 +763,18 @@ impl S3 for Store {
         access_log::configure(self, r).await?;
         Ok(S3Response::new(Default::default()))
     }
+    async fn put_bucket_request_payment(
+        &self,
+        r: S3Request<PutBucketRequestPaymentInput>,
+    ) -> S3Result<S3Response<PutBucketRequestPaymentOutput>> {
+        config_xml::verify(&r, "RequestPaymentConfiguration")?;
+        match r.input.request_payment_configuration.payer.as_str() {
+            "BucketOwner" => self.existing(r.input.bucket).await?,
+            "Requester" => return Err(s3_error!(NotImplemented)),
+            _ => return Err(s3_error!(InvalidArgument)),
+        }
+        Ok(S3Response::new(Default::default()))
+    }
     async fn get_bucket_request_payment(
         &self,
         r: S3Request<GetBucketRequestPaymentInput>,
@@ -743,7 +788,39 @@ impl S3 for Store {
         &self,
         r: S3Request<GetBucketAccelerateConfigurationInput>,
     ) -> S3Result<S3Response<GetBucketAccelerateConfigurationOutput>> {
-        self.existing(r.input.bucket).await?;
+        let name = r.input.bucket;
+        let suspended = self
+            .snapshot(move |db| {
+                bucket(&db, &name)?;
+                controls::get::<bool>(&db, &name, "accelerate_suspended")
+            })
+            .await?;
+        Ok(S3Response::new(GetBucketAccelerateConfigurationOutput {
+            status: suspended
+                .filter(|v| *v)
+                .map(|_| BucketAccelerateStatus::from_static("Suspended")),
+            ..Default::default()
+        }))
+    }
+    async fn put_bucket_accelerate_configuration(
+        &self,
+        r: S3Request<PutBucketAccelerateConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketAccelerateConfigurationOutput>> {
+        config_xml::verify(&r, "AccelerateConfiguration")?;
+        match r
+            .input
+            .accelerate_configuration
+            .status
+            .as_ref()
+            .map(|v| v.as_str())
+        {
+            Some("Suspended") => {
+                self.set_setting(r.input.bucket, "accelerate_suspended", true)
+                    .await?
+            }
+            Some("Enabled") => return Err(s3_error!(NotImplemented)),
+            _ => return Err(s3_error!(InvalidArgument)),
+        }
         Ok(S3Response::new(Default::default()))
     }
     async fn get_bucket_notification_configuration(
@@ -802,6 +879,45 @@ impl S3 for Store {
                 })),
             }),
         }))
+    }
+    async fn put_bucket_website(
+        &self,
+        r: S3Request<PutBucketWebsiteInput>,
+    ) -> S3Result<S3Response<PutBucketWebsiteOutput>> {
+        config_xml::verify(&r, "WebsiteConfiguration")?;
+        let index = r
+            .input
+            .website_configuration
+            .index_document
+            .ok_or_else(|| s3_error!(InvalidArgument))?;
+        let suffix = index.suffix;
+        if suffix.is_empty()
+            || suffix.len() > 1024
+            || matches!(suffix.as_str(), "." | "..")
+            || suffix.contains(['/', '\\'])
+            || suffix.chars().any(char::is_control)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.set_setting(r.input.bucket, "website", suffix).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_website(
+        &self,
+        r: S3Request<GetBucketWebsiteInput>,
+    ) -> S3Result<S3Response<GetBucketWebsiteOutput>> {
+        let suffix = self.setting(r.input.bucket, "website").await?;
+        Ok(S3Response::new(GetBucketWebsiteOutput {
+            index_document: Some(IndexDocument { suffix }),
+            ..Default::default()
+        }))
+    }
+    async fn delete_bucket_website(
+        &self,
+        r: S3Request<DeleteBucketWebsiteInput>,
+    ) -> S3Result<S3Response<DeleteBucketWebsiteOutput>> {
+        self.clear_setting(r.input.bucket, "website").await?;
+        Ok(S3Response::new(Default::default()))
     }
     async fn get_bucket_acl(
         &self,
@@ -967,7 +1083,7 @@ impl S3 for Store {
                 .execute(
                     "DELETE
  FROM buckets
- WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM inventory_jobs WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
+ WHERE name=?1 AND NOT EXISTS(SELECT 1 FROM analytics_jobs WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM inventory_jobs WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM notification_routes WHERE target=?1) AND NOT EXISTS(SELECT 1 FROM bucket_logs WHERE target=?1) AND NOT EXISTS(SELECT 1
  FROM objects
  WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM history WHERE bucket=?1) AND NOT EXISTS(SELECT 1 FROM uploads WHERE bucket=?1)",
                     [&b],

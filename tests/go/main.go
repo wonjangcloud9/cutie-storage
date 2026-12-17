@@ -261,6 +261,45 @@ func verifyChecksumCopies(ctx context.Context, client *s3.Client, bucket, key *s
 	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: dest}))
 }
 
+func bucketSettings(ctx context.Context, client *s3.Client, bucket *string) {
+	must(client.PutBucketAccelerateConfiguration(ctx, &s3.PutBucketAccelerateConfigurationInput{
+		Bucket: bucket, AccelerateConfiguration: &types.AccelerateConfiguration{Status: "Suspended"}}))
+	acceleration := must(client.GetBucketAccelerateConfiguration(ctx, &s3.GetBucketAccelerateConfigurationInput{Bucket: bucket}))
+	require(acceleration.Status == "Suspended", "suspended acceleration")
+	must(client.PutBucketRequestPayment(ctx, &s3.PutBucketRequestPaymentInput{
+		Bucket: bucket, RequestPaymentConfiguration: &types.RequestPaymentConfiguration{Payer: "BucketOwner"}}))
+	payment := must(client.GetBucketRequestPayment(ctx, &s3.GetBucketRequestPaymentInput{Bucket: bucket}))
+	require(payment.Payer == "BucketOwner", "owner payment")
+	must(client.PutBucketDefaultStorageClass(ctx, &s3.PutBucketDefaultStorageClassInput{
+		Bucket: bucket, DefaultStorageClassConfiguration: &types.DefaultStorageClassConfiguration{DefaultStorageClass: "STANDARD"}}))
+	storage := must(client.GetBucketDefaultStorageClass(ctx, &s3.GetBucketDefaultStorageClassInput{Bucket: bucket}))
+	require(storage.DefaultStorageClassConfiguration.DefaultStorageClass == "STANDARD", "default storage class")
+
+	index := &types.IndexDocument{Suffix: aws.String("index.html")}
+	must(client.PutBucketWebsite(ctx, &s3.PutBucketWebsiteInput{
+		Bucket: bucket, WebsiteConfiguration: &types.WebsiteConfiguration{IndexDocument: index}}))
+	website := &s3.GetBucketWebsiteInput{Bucket: bucket}
+	require(aws.ToString(must(client.GetBucketWebsite(ctx, website)).IndexDocument.Suffix) == "index.html", "website index")
+	must(client.DeleteBucketWebsite(ctx, &s3.DeleteBucketWebsiteInput{Bucket: bucket}))
+	_, missing := client.GetBucketWebsite(ctx, website)
+	var problem smithy.APIError
+	require(errors.As(missing, &problem) && problem.ErrorCode() == "NoSuchWebsiteConfiguration", "website delete")
+
+	id := aws.String("check")
+	rule := types.AnalyticsConfiguration{Id: id, Filter: &types.AnalyticsFilterMemberPrefix{Value: "private/"},
+		StorageClassAnalysis: &types.StorageClassAnalysis{}}
+	must(client.PutBucketAnalyticsConfiguration(ctx, &s3.PutBucketAnalyticsConfigurationInput{
+		Bucket: bucket, Id: id, AnalyticsConfiguration: &rule}))
+	query := &s3.GetBucketAnalyticsConfigurationInput{Bucket: bucket, Id: id}
+	saved := must(client.GetBucketAnalyticsConfiguration(ctx, query)).AnalyticsConfiguration
+	require(saved.StorageClassAnalysis != nil && saved.Filter.(*types.AnalyticsFilterMemberPrefix).Value == "private/", "analytics filter")
+	page := must(client.ListBucketAnalyticsConfigurations(ctx, &s3.ListBucketAnalyticsConfigurationsInput{Bucket: bucket}))
+	require(len(page.AnalyticsConfigurationList) == 1 && *page.AnalyticsConfigurationList[0].Id == *id, "analytics list")
+	must(client.DeleteBucketAnalyticsConfiguration(ctx, &s3.DeleteBucketAnalyticsConfigurationInput{Bucket: bucket, Id: id}))
+	_, missing = client.GetBucketAnalyticsConfiguration(ctx, query)
+	require(errors.As(missing, &problem) && problem.ErrorCode() == "NoSuchConfiguration", "analytics delete")
+}
+
 func inventory(ctx context.Context, client *s3.Client, bucket *string) {
 	dest, id := aws.String("reports"), aws.String("check")
 	rule := types.MetricsConfiguration{Id: id, Filter: &types.MetricsFilterMemberPrefix{Value: "private/"}}
@@ -350,6 +389,7 @@ func main() {
 		must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
 		must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader([]byte("123456789"))}))
 		verifyChecksumCopies(ctx, client, bucket, key)
+		bucketSettings(ctx, client, bucket)
 		inventory(ctx, client, bucket)
 		require(resolved.Load(), "expected virtual-host routing")
 		return

@@ -165,6 +165,7 @@ pub async fn render(
                 free = free,
                 reserve_mib = reserve.bytes / (1024 * 1024),
                 retention = retention.html(),
+                analytics = analytics(&db).map_err(s3s::S3Error::internal_error)?,
                 wal_size = wal_size,
                 n = n,
                 count = count,
@@ -181,6 +182,34 @@ pub async fn render(
         Ok(html) => builder.body(html.into()).unwrap(),
         Err(_) => builder.status(500).body(Body::empty()).unwrap(),
     }
+}
+fn analytics(db: &rusqlite::Connection) -> rusqlite::Result<String> {
+    if !db.table_exists(None, "analytics_jobs")? {
+        return Ok(String::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT source,id,objects,bytes,datetime(observed,'unixepoch')
+         FROM analytics_jobs WHERE observed IS NOT NULL ORDER BY observed DESC,source,id LIMIT 50",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut html = String::new();
+    while let Some(row) = rows.next()? {
+        if html.is_empty() {
+            html.push_str("<h2>Storage class analysis</h2><p>Latest daily snapshots · Up to 50 configurations · Current STANDARD objects</p><div><table><tr><th>Bucket / Configuration</th><th>Objects</th><th>Size</th><th>Updated (UTC)</th></tr>");
+        }
+        html += &format!(
+            "<tr><td>{}/{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape(&row.get::<_, String>(0)?),
+            escape(&row.get::<_, String>(1)?),
+            row.get::<_, i64>(2)?,
+            units(row.get(3)?),
+            escape(&row.get::<_, String>(4)?)
+        );
+    }
+    if !html.is_empty() {
+        html.push_str("</table></div>");
+    }
+    Ok(html)
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")

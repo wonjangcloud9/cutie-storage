@@ -187,6 +187,11 @@ with (
         result = virtual.delete_objects(**bucket, Delete={"Objects": [{"Key": obj["Key"]}]})
         assert result["Deleted"][0]["Key"] == obj["Key"]
     events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
+    # Deleting a fast, local-only rule can race the background snapshot.
+    analysis = [e for e in events if (e.get("request") or {}).get("operation") == "AnalyticsDelivery"]
+    assert all(e["peer"] is None and e["request"]["actor"] == "analytics"
+               and e["status"] in (200, 409) for e in analysis)
+    events = [e for e in events if e not in analysis]
     jobs = [e for e in events if (e.get("request") or {}).get("operation") == "InventoryDelivery"]
     assert len(jobs) == 1 and jobs[0]["status"] == 200 and jobs[0]["peer"] is None
     events = [e for e in events if e not in jobs]
