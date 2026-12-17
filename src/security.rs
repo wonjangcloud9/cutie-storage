@@ -117,6 +117,8 @@ enum Role {
     Backup,
     #[serde(rename = "object_manager")]
     ObjectManager,
+    #[serde(rename = "evidence_reader")]
+    EvidenceReader,
     #[serde(rename = "event_consumer")]
     EventConsumer,
 }
@@ -129,6 +131,24 @@ pub enum Principal {
 
 #[derive(Clone)]
 pub struct EventConsumer;
+
+#[derive(Clone)]
+struct EvidenceReader;
+
+fn evidence_version(key: &str, version: Option<&str>) -> S3Result<()> {
+    let hash = key
+        .strip_prefix("cutie-evidence/v1/")
+        .and_then(|v| v.strip_suffix(".json"));
+    if !hash.is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }) || !version.is_some_and(|v| !v.is_empty() && v != "null")
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Policy {
@@ -553,6 +573,16 @@ impl S3Access for Policy {
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
             return Err(s3_error!(AccessDenied));
         };
+        if matches!(user.role, Role::EvidenceReader) {
+            if !matches!(op, "GetObject" | "GetObjectLegalHold") {
+                return Err(s3_error!(AccessDenied));
+            }
+            fields.attach(cx.extensions_mut());
+            cx.extensions_mut().insert(EvidenceReader);
+            cx.extensions_mut()
+                .insert(Principal::User(user.name.clone()));
+            return Ok(());
+        }
         if matches!(user.role, Role::EventConsumer) {
             if !matches!(
                 op,
@@ -665,7 +695,19 @@ impl S3Access for Policy {
     ) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
     }
+    async fn get_object_legal_hold(
+        &self,
+        req: &mut S3Request<s3s::dto::GetObjectLegalHoldInput>,
+    ) -> S3Result<()> {
+        if req.extensions.get::<EvidenceReader>().is_some() {
+            return evidence_version(&req.input.key, req.input.version_id.as_deref());
+        }
+        Ok(())
+    }
     async fn get_object(&self, req: &mut S3Request<s3s::dto::GetObjectInput>) -> S3Result<()> {
+        if req.extensions.get::<EvidenceReader>().is_some() {
+            return evidence_version(&req.input.key, req.input.version_id.as_deref());
+        }
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
     }
     async fn head_object(&self, req: &mut S3Request<s3s::dto::HeadObjectInput>) -> S3Result<()> {
@@ -1204,6 +1246,6 @@ pub(crate) async fn authorize_route(
         Role::Writer | Role::Backup | Role::ObjectManager => {
             Ok(PartAccess::Writer(user.name.clone()))
         }
-        Role::EventConsumer | Role::Issuer => Err(s3_error!(AccessDenied)),
+        Role::EvidenceReader | Role::EventConsumer | Role::Issuer => Err(s3_error!(AccessDenied)),
     }
 }

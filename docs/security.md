@@ -132,6 +132,7 @@ aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --c
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
+| evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject와 GetObjectLegalHold만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
 | event_consumer | 지정 버킷에서 서버가 발행한 현재 알림만 ListObjectsV2, GET, HEAD로 조회하고 정확한 ETag를 지정해 단건 삭제. [수신 도구](bucket-controls.md#객체-알림) 사용 시 별도 키를 발급한다. |
 | reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging, GetObjectAnnotation, ListObjectAnnotations |
 | writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging과 PutObjectAnnotation·DeleteObjectAnnotation, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
@@ -799,6 +800,7 @@ PutObjectLegalHold, PutObjectRetention, PutObjectLockConfiguration, PutBucketVer
 | writer | 52 | 48 |
 | backup | 51 | 47 |
 | object_manager | 50 | 46 |
+| evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject와 GetObjectLegalHold만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
 | event_consumer | 73 | 69 |
 
 [확장 검사](../CONTRIBUTING.md#임시-자격-증명-확장-검사)에서는 이 표의 1,104건과 미할당 버킷 등 범위 밖 요청 304건을 장기 키, GetSessionToken 키, AssumeRole 키로 각각 대조했다. 관리자 비교 요청은 장기 키만 사용한다. 임시 키 발급 시 감사 응답에 기록한 지문으로 실제 403 응답을 대조하고 발급용 키로 잘못 거부된 요청이 없음을 확인한다.
@@ -1066,3 +1068,7 @@ HTTPS의 헤더 방식 SigV4로 요청한 PutObject와 UploadPart에 한해 HTTP
 [검사 기록 일괄 감사](standby.md#검사-기록-일괄-감사와-복구)에는 두 공개 키와 별도 경로에서 확인한 원장 헤드를 사용한다. 두 원장과 검사 파일, 목록 해시를 동일한 관리자 한 명이 모두 덮어쓸 수 없도록 권한을 분리한다. 검사 파일의 복사본에 자동 보존 기한이나 삭제 차단이 설정되지는 않는다. 보존 기간은 별도 매체에서 적용한다. 미연결 기록과 재시도 기록도 조사 전까지 보존한다. 검사 키가 바뀌면 교체 전 원장과 검사 파일을 이전 공개 키로 검증할 수 있게 구간별로 보관한다. [검사 키 교체](standby.md#검사-키-교체) 시 사본 번호별 공개 키 목록을 별도 매체에서 관리한다. 과거 검사 키는 이전 사본에만 사용한다. 교체 기준보다 오래된 사본으로 새 전환을 시도할 때는 이전 키가 계속 유효하므로 운영자가 허용할 최소 사본 번호와 해시를 따로 고정한다.
 
 검사 키 교체는 유출된 키의 과거 서명을 소급해서 판별하지 못한다. 키 유출이 의심되면 전환을 중지하고 사고 이전에 따로 고정한 원장 헤드와 파일 목록을 확인한다. 검사 키와 승인 키, DB 암호화 키는 수명과 복구 방법이 다르다. 이 옵션은 승인 키를 교체하거나 이미 저장된 데이터를 다시 암호화하지 않는다.
+
+### 전환 기록 보관 계정
+
+[보관 절차](standby.md#전환-기록을-별도-s3에-보관하고-복구하기)에서 등록과 복구에 서로 다른 계정을 사용한다. `evidence_reader`는 버킷을 포함한 경로와 버전 ID를 알고 있어야 한다. 키 형식은 접근 범위를 제한한다. 내용과 파일명의 해시 일치는 복구 도구가 검사하므로 외부 쓰기 주체에게 해당 경로를 열지 않는다. 전환 서명 자료를 열람할 수 있는 사용자에게만 발급한다. 기존 reader 역할은 과거 버전 접근이 계속 차단된다. 이전 서버는 새 역할이 포함된 설정을 읽지 못하므로 서버를 먼저 업그레이드한다.

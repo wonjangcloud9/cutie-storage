@@ -181,6 +181,192 @@ def retained_evidence(root, profile, sources):
     return restored
 
 
+def check_auditor(client, profile, credentials, target, version):
+    from contextlib import closing
+
+    import boto3
+    from botocore.exceptions import ClientError
+
+    with closing(
+        boto3.client(
+            "s3",
+            endpoint_url=client.meta.endpoint_url,
+            verify=str(profile.parent / "cert"),
+            region_name="us-east-1",
+            aws_access_key_id=credentials["AWS_ACCESS_KEY_ID"],
+            aws_secret_access_key=credentials["AWS_SECRET_ACCESS_KEY"],
+        )
+    ) as user:
+        ref = dict(target, VersionId=version)
+        for call, options in (
+            (user.list_object_versions, {"Bucket": target["Bucket"]}),
+            (user.get_object, target),
+            (user.get_object_legal_hold, target),
+            (user.get_object, dict(ref, Bucket="no-lock")),
+            (user.get_object, dict(ref, Key="receipts/source.json")),
+            (user.get_object_legal_hold, dict(ref, Key="cutie-evidence/v1/invalid.json")),
+            (user.get_object, dict(ref, VersionId="null")),
+            (user.put_object, dict(target, Body=b"forbidden")),
+            (user.delete_object, ref),
+            (user.put_object_legal_hold, dict(ref, LegalHold={"Status": "OFF"})),
+        ):
+            try:
+                call(**options)
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "AccessDenied", exc.response["Error"]["Code"]
+            else:
+                raise AssertionError(call.__name__)
+
+
+def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
+    from pathlib import Path
+
+    from recovery import secret
+
+    tool = Path(audit[1]).with_name("evidence_vault.py")
+    common = [
+        *audit[7:-3],
+        "--inspector-public-hex",
+        audit[-1],
+        "--from-writer-generation",
+        "2",
+        *rotation,
+        *rot_pin,
+    ]
+    source = [*audit[3:7], "--receipts", receipts]
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY=secret)
+    env.pop("AWS_SESSION_TOKEN", None)
+
+    security = root / "evidence-reader-profile"
+    security.mkdir(mode=0o700)
+    config = json.loads((profile.parent / "profile.json").read_bytes())
+    shutil.copyfile(profile.parent / "cert", security / "cert")
+    reader_secret = security / "reader-key"
+    reader_secret.write_text(secrets.token_hex(32))
+    reader_secret.chmod(0o600)
+    config["users"].append(
+        {
+            "name": "kana",
+            "access_key": "kana",
+            "secret_file": str(reader_secret),
+            "role": "reader",
+            "buckets": ["records"],
+        }
+    )
+    auditor_secret = security / "auditor-key"
+    auditor_secret.write_text(secrets.token_hex(32))
+    auditor_secret.chmod(0o600)
+    config["users"].append(
+        {
+            "name": "haruka",
+            "access_key": "haruka",
+            "secret_file": str(auditor_secret),
+            "role": "evidence_reader",
+            "buckets": ["records"],
+        }
+    )
+    auditor = dict(env, AWS_ACCESS_KEY_ID="haruka", AWS_SECRET_ACCESS_KEY=auditor_secret.read_text())
+    (security / "profile.json").write_text(json.dumps(config))
+    reader = dict(env, AWS_ACCESS_KEY_ID="kana", AWS_SECRET_ACCESS_KEY=reader_secret.read_text())
+
+    def invoke(mode, options, code=0, credentials=None):
+        command = [audit[0], tool, mode, *common, *options]
+        if code == 71:
+            command = [
+                audit[0],
+                "-c",
+                """import os,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+import evidence_vault
+sys.argv=sys.argv[1:]
+evidence_vault.fetch=lambda *a: os._exit(71)
+evidence_vault.main()
+""",
+                *command[1:],
+            ]
+        result = subprocess.run(
+            command, env=credentials or env, capture_output=True, timeout=30, check=False
+        )
+        assert reader_secret.read_bytes() not in result.stdout + result.stderr
+        assert auditor_secret.read_bytes() not in result.stdout + result.stderr
+        assert result.returncode == code, (code, result.returncode, result.stderr)
+        assert secret.encode() not in result.stdout + result.stderr
+        if code:
+            assert not result.stdout
+            return
+        return json.loads(result.stdout)
+
+    plan = invoke("plan", source)
+    assert not plan["review_required"]
+    bucket = "records"
+    target = {"Bucket": bucket, "Key": plan["key"]}
+    base = ["--bucket", bucket, "--ca", profile.parent / "cert", "--sha256", plan["sha256"]]
+    database = root / "independent-vault"
+    with server(database, security=security, error_log=subprocess.DEVNULL) as (client, _):
+        options = [*source, *base, "--endpoint", client.meta.endpoint_url]
+        invoke("publish", [*options, "--sha256", secrets.token_hex(32)], 1)
+        invoke("publish", [*options, "--endpoint", "http://localhost"], 1)
+        probe = [*base, "--endpoint", client.meta.endpoint_url, "--discover-version"]
+        invoke("check", probe, 1)
+        client.create_bucket(Bucket="no-lock")
+        invoke("publish", [*options, "--bucket", "no-lock"], 1)
+        assert not client.list_object_versions(Bucket="no-lock").get("Versions")
+        invoke("publish", options, 1, reader)
+        assert not client.list_object_versions(Bucket=bucket, Prefix=plan["key"]).get("Versions")
+        invoke("publish", options, 71)
+        invoke("check", probe, 1, reader)
+        recovered = invoke("check", probe)
+        saved = invoke("publish", options)
+        assert saved == recovered == invoke("publish", options)
+        version = saved["version_id"]
+        assert len(client.list_object_versions(Bucket=bucket, Prefix=plan["key"])["Versions"]) == 1
+        assert client.delete_object(**target)["DeleteMarker"]
+        assert saved == invoke("publish", options)
+        assert saved == invoke(
+            "restore", [*probe, "--reserve-mib", "0", "--destination", root / "discovered"]
+        )
+        other = client.put_object(
+            **target, Body=b"wrong latest", ServerSideEncryption="AES256", ObjectLockLegalHoldStatus="ON"
+        )
+        invoke("publish", options, 1)
+        invoke("check", probe, 1)
+        assert saved == invoke("check", [*probe[:-1], "--version-id", version])
+        assert len(client.list_object_versions(Bucket=bucket, Prefix=plan["key"])["Versions"]) == 2
+    restored = root / "vault-restore"
+    with server(database, security=security, error_log=subprocess.DEVNULL) as (client, _):
+        options = [
+            *base,
+            "--endpoint",
+            client.meta.endpoint_url,
+            "--version-id",
+            version,
+            "--reserve-mib",
+            "0",
+            "--destination",
+            restored,
+        ]
+        invoke("restore", [*options, "--version-id", other["VersionId"]], 1)
+        invoke("restore", [*options, "--reserve-mib", str(10**12)], 1)
+        invoke("restore", [*options, "--inventory-sha256", secrets.token_hex(32)], 1)
+        assert not restored.exists()
+        invoke("restore", options, 1, reader)
+        assert not restored.exists()
+        assert saved == invoke("restore", options, credentials=auditor)
+        check_auditor(client, profile, auditor, target, version)
+        print(
+            "Evidence reader restored a pinned version, denied listing, writes, hold changes and unrelated data"
+        )
+        invoke("restore", options, 1)
+        client.put_object_legal_hold(**target, VersionId=version, LegalHold={"Status": "OFF"})
+        invoke("restore", [*options, "--destination", root / "released"], 1)
+        assert not (root / "released").exists()
+    print(
+        "Evidence vault recovered a lost PUT response without duplicate versions, resisted markers, wrong history and released holds"
+    )
+    return restored
+
+
 def separate_verifier(root, command, raw, pin, profile):
     """Simulate a pinned remote command with its own copy of the receiver archive."""
     import shlex
@@ -543,6 +729,10 @@ def separate_verifier(root, command, raw, pin, profile):
         audit[audit.index(directory)] = restored / label
     batch(rotation + rot_pin, 0, source=restored / "receipts")
     print("Eight held evidence versions restored via HTTPS after overwrite, delete markers and restart")
+    vault = exercise_vault(root, profile, audit, restored / "receipts", rotation, rot_pin)
+    for label in paths:
+        audit[audit.index(restored / label)] = vault / label
+    batch(rotation + rot_pin, 0, source=vault / "receipts")
     audit[:] = original
     print(
         "Inspector rotation verified across two signed grants, offline copy and altered boundaries checked"

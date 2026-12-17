@@ -358,6 +358,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     db_key = secrets.token_bytes(32)
     extra = []
     if options.session:
+        auditor_secret = secrets.token_hex(32)
+        extra.append(("auditor", auditor_secret.encode()))
         issuer_secret = secrets.token_hex(32)
         delegate_secret = secrets.token_hex(32)
         extra.extend([("reader", issuer_secret.encode()), ("delegate", delegate_secret.encode())])
@@ -366,6 +368,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                                  role="reader", buckets=["archive"], session_tokens=True),
                             dict(name="delegate", access_key="delegate", secret_file="/data/delegate",
                                  role="issuer", buckets=[])]
+        profile["users"].append(dict(name="auditor", access_key="auditor", secret_file="/data/auditor",
+                                     role="evidence_reader", buckets=["evidence"]))
         profile["assume_roles"] = [dict(name="Read", role="reader", buckets=["archive"],
                                         trusted_access_keys=["delegate"])]
     if options.restore_point:
@@ -580,7 +584,24 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             item = ["--bucket", "archive", "--key", "small"]
             stream = (source / "large").read_bytes()
             aws("s3", "cp", "-", "s3://archive/stdin", "--no-progress", stdin=stream)
-            materials = [issuer_secret, delegate_secret]
+            materials = [issuer_secret, delegate_secret, auditor_secret]
+            aws("s3api", "create-bucket", "--bucket", "evidence", "--object-lock-enabled-for-bucket")
+            data = (source / "small").read_bytes()
+            path = "cutie-evidence/v1/" + hashlib.sha256(data).hexdigest() + ".json"
+            record = ["--bucket", "evidence", "--key", path]
+            saved = json.loads(aws("s3api", "put-object", *record, "--object-lock-legal-hold-status", "ON",
+                                   "--server-side-encryption", "AES256", "--body", "/client/input/small"))
+            pinned = [*record, "--version-id", saved["VersionId"]]
+            aws("s3api", "delete-object", *record)
+
+            def auditor(*args):
+                return aws(*args, credentials=dict(AWS_ACCESS_KEY_ID="auditor", AWS_SECRET_ACCESS_KEY=auditor_secret))
+
+            require_denial(auditor, ["s3api", "get-object", *record, "/client/denied-evidence"])
+            require_denial(auditor, ["s3api", "delete-object", *pinned])
+            auditor("s3api", "get-object", *pinned, "/client/evidence")
+            assert (shared / "evidence").read_bytes() == data
+            assert json.loads(auditor("s3api", "get-object-legal-hold", *pinned))["LegalHold"]["Status"] == "ON"
             for key, password, action in (("reader", issuer_secret, "get-session-token"),
                                            ("delegate", delegate_secret, "assume-role")):
                 parent = dict(AWS_ACCESS_KEY_ID=key, AWS_SECRET_ACCESS_KEY=password)
@@ -688,6 +709,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         print("Encrypted upgrade preserved the previous tag policy, held object and pending upload")
     if options.session:
         assert all(value not in line for line in lines for value in materials)
+        evidence = [(e["request"]["operation"], e["status"]) for e in events if e["request"]["actor"] == "auditor"]
+        assert evidence == [("GetObject", 403), ("DeleteObject", 403), ("GetObject", 200),
+                            ("GetObjectLegalHold", 200)], evidence
+        print("Offline evidence reader verified historical GET, hold, current denial and delete denial")
         for actor, method in (("reader", "GetSessionToken"), ("delegate", "AssumeRole")):
             role = "assumed-role/123456789012/Read/delegate" if method == "AssumeRole" else actor
             session_events = [e for e in events if e["request"]["actor"] in (actor, role)]

@@ -603,3 +603,53 @@ python3 tools/promotion_authority.py audit-sources "$@" --receipts /secure/sourc
 첫 조회는 검토용이다. 두 원장과 전환 기록, 교체 내역을 대조한 뒤 새 목록 해시를 보존한다. 현재 파일에 사용되지 않은 구간을 바꿔도 목록 해시가 달라진다. 이전 단일 키 목록은 교체 인자 없이 기존 헤드와 사본을 사용해 검증한다. 교체 인자를 지원하지 않는 구버전에 새 목록을 전달할 수 없다.
 
 보존용 S3에 별도 복사하는 경우 파일명, 버전 ID와 목록 해시를 독립적으로 보존한다. 최신 버전에 삭제 마커가 있어도 보호된 버전을 버전 ID로 가져와 원래 이름으로 복구할 수 있다. 복원한 두 원장과 검사 파일을 다시 대조한다. 이 명령은 외부 S3에 파일을 자동으로 업로드하지 않는다.
+
+### 전환 기록을 별도 S3에 보관하고 복구하기
+
+[보관 도구](../tools/evidence_vault.py)는 두 승인 원장과 검사 기록을 한 객체로 묶는다. DB와 객체 본문, 개인 키는 별도 백업한다. 승인 원장은 민감한 서명 자료다. 서비스와 장애 영역을 분리한 HTTPS 저장소에 전용 Object Lock 버킷을 미리 만든다. 버킷의 쓰기 및 삭제 권한, 키 접근과 보관 매체의 관리자 권한을 분리한다. 같은 저장소가 고장나면 그 안에 둔 복구 자료도 읽지 못한다.
+
+호스트에 [오프라인 설치](offline.md)로 Boto3를 준비하고 Ed25519를 지원하는 OpenSSL 3 실행 파일의 절대 경로를 지정한다. 검사 및 복구 중 운영체제의 임시 디렉터리에 서명 자료가 평문으로 기록된다. 전용 계정과 암호화된 임시 공간을 사용한다. 아래 명령은 Bash 예시다. 신뢰할 수 있는 위치에서 확인한 두 공개 키와 해시를 준비한다. 검사 키가 교체되었다면 `trust` 배열에 [교체 내역](#검사-키-교체)을 동일하게 추가한다.
+
+```bash
+tool=(.venv/bin/python tools/evidence_vault.py)
+trust=(--openssl /usr/bin/openssl --public-key-hex "$PUBLIC"
+       --inspector-public-hex "$INSPECTOR_PUBLIC" --from-writer-generation 2
+       --ledger-sha256 "$EXPECTED_HEAD" --inventory-sha256 "$EXPECTED_INVENTORY")
+source_dirs=(--ledger /secure/cold-witness/history --mirror /witness-backup/history
+             --receipts /secure/source-checks)
+"${tool[@]}" plan "${trust[@]}" "${source_dirs[@]}"
+```
+
+`plan`은 네트워크 연결 없이 파일을 읽고 서명, 원장과 목록을 재검증한다. 출력의 `sha256`과 `key`를 독립적으로 보존한다. 파일명은 영문자 또는 숫자로 시작하고 영숫자, 점, 밑줄, 하이픈만 허용한다. 파일당 이름은 최대 200자, 내용은 최대 2,048바이트다. 인코딩한 전체 묶음의 상한은 8 MiB다.
+
+`publish`는 관리자 권한이 필요한 작업이다. 전용 보관 환경에서만 실행한다. AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY를 해당 프로세스에 주입한다. 임시 자격증명은 AWS_SESSION_TOKEN도 필요하다. URL에는 자격증명을 넣지 않는다. 검토한 해시를 ARCHIVE_SHA256에 지정한다.
+
+```bash
+vault=(--endpoint https://vault.example.org:9000 --ca /secure/vault-ca.pem
+       --bucket handoff-archive --sha256 "$ARCHIVE_SHA256")
+"${tool[@]}" publish "${trust[@]}" "${source_dirs[@]}" "${vault[@]}"
+```
+
+도구는 Object Lock 설정과 버전 목록을 먼저 확인한다. 새 객체에만 조건부 PUT을 보내며 AES256, SHA256 체크섬과 법적 보류를 지정한다. 응답의 버전 ID로 본문과 보류를 다시 확인한다. 성공한 결과의 `version_id`를 해시와 함께 보존한다. 만료 기한이 있는 보존이나 관리자도 해제할 수 없는 COMPLIANCE 설정은 별도 운영 정책이 필요하다.
+
+응답 유실 시 동일한 입력으로 재시도하거나, 아래 조회로 버전 ID를 찾는다. `--discover-version`은 버전 목록 권한이 필요하다. 삭제 마커가 있어도 실제 버전이 하나면 검증한다. 이력이 여러 버전이거나 목록이 잘리면 추측하지 않는다. 새 버전을 추가하거나 마커를 지우기 전에 별도로 조사한다. 동시 변경과 중복 기록을 완전히 방지하려면 보관 중에는 다른 쓰기와 삭제를 차단한다.
+
+```bash
+"${tool[@]}" check "${trust[@]}" "${vault[@]}" --discover-version
+```
+
+정상적인 확인과 복원은 버전 ID를 고정하고 전용 버킷에만 허용한 [evidence_reader](security.md#권한과-보호-정책) 자격증명으로 실행한다. 복원 명령에도 버전 조회 권한이 있는 계정이라면 `--version-id` 대신 `--discover-version`을 사용할 수 있다.
+
+```bash
+"${tool[@]}" check "${trust[@]}" "${vault[@]}" --version-id "$VERSION_ID"
+"${tool[@]}" restore "${trust[@]}" "${vault[@]}" --version-id "$VERSION_ID" \
+  --destination /recovery/inspection-001 --reserve-mib 512
+```
+
+복원 대상은 운영 디렉터리에서 분리된 새 절대 경로다. 검증이 끝나면 그 아래에 `ledger`, `mirror`, `receipts`가 있다. 복원한 두 원장은 같은 사본에서 나왔으므로 독립적인 장애 증거로 계산하지 않는다. 중단된 경로는 격리하고 새 위치로 재시도한다. 복원은 쓰기 승인이나 차단 해제를 수행하지 않는다.
+
+| 종료 코드 | 해석 |
+| --- | --- |
+| 0 | 요청한 작업과 검증 완료 |
+| 3 | 서명과 해시는 일치했지만 누락, 재시도, 미연결 기록 또는 승인 부재로 검토가 필요하다. 보관·복원 결과는 유지된다. |
+| 1 | 검증 또는 실행 실패. PUT 후 응답이 유실됐을 수 있으므로 기존 버전을 먼저 확인한다. |

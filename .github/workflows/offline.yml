@@ -29,6 +29,7 @@ on:
       - 'tools/recovery_drill.py'
       - 'tools/writer_guard.py'
       - 'tools/promotion_authority.py'
+      - 'tools/evidence_vault.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
       - 'tests/offline.py'
@@ -80,6 +81,11 @@ jobs:
           grep -q "  tools/standby.py$" SHA256SUMS
           .venv/bin/python tools/standby.py --help
           grep -q "  tools/promotion_authority.py$" SHA256SUMS
+          grep -q "  tools/evidence_vault.py$" SHA256SUMS
+          .venv/bin/python tools/evidence_vault.py plan --help
+          .venv/bin/python tools/evidence_vault.py publish --help
+          .venv/bin/python tools/evidence_vault.py check --help
+          .venv/bin/python tools/evidence_vault.py restore --help
           .venv/bin/python tools/promotion_authority.py verify --help
           .venv/bin/python tools/promotion_authority.py plan-source --help
           .venv/bin/python tools/promotion_authority.py verify-source --help
