@@ -167,6 +167,7 @@ sys.exit(replay.main())
         source.put_object(Bucket="archive", Key=obj["Key"] + "/tail", Body=b"fifth")
         source.put_object(Bucket="archive", Key="outside", Body=b"excluded")
         invoke("--verify-only", code=1)
+        invoke("--check-backlog", code=1)
         plan = invoke("--plan")
         assert plan["pending"] == 5 and plan["held"] == 1 and plan["markers"] == 2
         assert plan["body_bytes"] == len(body) + 5 and plan["batch"] == 5
@@ -177,17 +178,44 @@ sys.exit(replay.main())
         invoke("--plan-sha256", plan["plan_sha256"], code=71, interrupt=True)
         invoke("--plan-sha256", plan["plan_sha256"], code=1)
         assert len(target.list_object_versions(Bucket="archive")["Versions"]) == 1
+        uncertain = invoke("--check-backlog", code=3)
+        assert uncertain["verified"] == 0 and uncertain["remaining"] == 5
+        assert uncertain["checkpoint_sha256"] is None
         resumed = invoke("--plan", "--limit", "1")
         assert resumed["plan_sha256"] != plan["plan_sha256"]
         first_report = invoke("--limit", "1", "--plan-sha256", resumed["plan_sha256"], code=3)
         print("Read-only plan and limit pin verified, stale plan refused after a lost reply")
         assert first_report["verified"] == 1 and first_report["remaining"] == 4
+        untouched = (journal / "versions.json").read_bytes()
+        lag = invoke("--check-backlog", code=3)
+        assert lag["remaining"] == 4 and lag["pending_markers"] == 2 and lag["pending_bytes"] == 5
+        assert lag["checkpoint_sha256"] is None and lag["oldest_pending_seconds"] >= 0
+        assert (
+            lag["confirmed_history_sha256"]
+            == first_report["confirmed_history_sha256"]
+            != lag["source_history_sha256"]
+        )
+        assert (journal / "versions.json").read_bytes() == untouched
+        assert len(target.list_object_versions(Bucket="archive")["Versions"]) == 1
         invoke(code=71, interrupt=True)
         invoke("--verify-only", code=1)
         report = invoke()
         assert report["verified"] == 5 and report["markers"] == 2 and report["remaining"] == 0
         assert invoke("--verify-only")["checkpoint_sha256"] == report["checkpoint_sha256"]
+        caught_up = invoke("--check-backlog")
+        assert (
+            caught_up["source_history_sha256"]
+            == lag["source_history_sha256"]
+            == caught_up["confirmed_history_sha256"]
+        )
+        assert (
+            caught_up["oldest_pending_at"] is None
+            and caught_up["checkpoint_sha256"] == report["checkpoint_sha256"]
+        )
         assert not invoke()["advanced"]
+        print(
+            "Read-only backlog verified four pending rows, two markers, stable source digest and reconciliation"
+        )
         data = json.loads((journal / "versions.json").read_bytes())["state"]
         assert [r["source"]["marker"] for r in data["rows"]] == [False, True, True, False, False]
         old = data["rows"][0]
@@ -282,6 +310,7 @@ sys.exit(replay.main())
             assert target.get_object(**ref)["Body"].read() == b"kept"
         invoke("--prefix", "outside", code=1)
         target.put_object_legal_hold(**dest, LegalHold={"Status": "OFF"})
+        invoke("--check-backlog", code=1)
         invoke(code=1)
         target.put_object_legal_hold(**dest, LegalHold={"Status": "ON"})
         invoke("--verify-only")
@@ -327,6 +356,7 @@ sys.exit(replay.main())
         invoke(code=1)
         invoke("--checkpoint-sha256", first_report["checkpoint_sha256"], code=1)
         check = invoke("--checkpoint-sha256", pin)
+        assert check["confirmed_history_sha256"] == good["confirmed_history_sha256"]
         assert check["scope"] == "replica" and check["verified"] == 7 and check["markers"] == 3
         assert cold.get_object(**dest)["Body"].read() == body
         assert cold.get_object_legal_hold(**dest)["LegalHold"]["Status"] == "ON"

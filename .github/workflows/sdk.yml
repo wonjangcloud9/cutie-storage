@@ -12,7 +12,11 @@ jobs:
     runs-on: ubuntu-26.04
     env:
       CUTIE_REQUIRE_HYBRID_PYTHON: "1"
-    timeout-minutes: 20
+      # This fresh checkout only builds each test profile once.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

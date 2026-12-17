@@ -124,6 +124,7 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 ```sh
 export CUTIE_BIN="$PWD/target/release/cutie-storage"
 .venv/bin/python tests/replicate_versions.py --previous /opt/previous/cutie-storage
+.venv/bin/python tests/replica_capacity.py --previous /opt/previous/cutie-storage
 .venv/bin/python tests/replica_multipart.py --previous-tool /opt/previous/tools/replicate_versions.py
 .venv/bin/python tests/replica_multipart.py --aws-cli /opt/aws-cli/bin/aws
 .venv/bin/python tests/replica_multipart.py --mib 300

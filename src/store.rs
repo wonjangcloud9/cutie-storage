@@ -1249,7 +1249,7 @@ impl S3 for Store {
                 )?;
             }
             if let (Some(replica), Some(lock)) = (replica, &lock) {
-                lock.check_bounded_retention(&tx, &i.bucket, replica.0)?;
+                lock.check_bounded_retention(&tx, &i.bucket, replica.retention_days)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;

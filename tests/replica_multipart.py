@@ -9,18 +9,20 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from replicate_versions import login, profile
 from sealed_parts import setup
 from sealed_version import call
 
-from recovery import server
+from recovery import release, server
 
 MIB = 1024**2
 CRASH = """import sys, os, runpy
@@ -53,6 +55,87 @@ def reject(fn, **args):
         raise AssertionError("unexpected multipart access")
 
 
+def staging_quota(root):
+    keys = root / "quota-keys"
+    password = profile(keys, "replica_writer")
+    path = keys / "profile.json"
+    config = json.loads(path.read_bytes())
+    config.update(replica_multipart=True, replica_staging_limits=dict(max_uploads=2, max_bytes=16))
+    path.write_text(json.dumps(config))
+
+    def bounded(fn, **kwargs):
+        try:
+            return fn(**kwargs)
+        except ClientError as exc:
+            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 503, exc.response
+            return None
+
+    def client(admin):
+        creds = login(admin, keys, "replica_writer", password)
+        return boto3.client(
+            "s3",
+            endpoint_url=admin.meta.endpoint_url,
+            region_name="us-east-1",
+            verify=str(keys / "cert"),
+            aws_access_key_id=creds["ACCESS_KEY_ID"],
+            aws_secret_access_key=creds["SECRET_ACCESS_KEY"],
+            aws_session_token=creds["SESSION_TOKEN"],
+            config=Config(retries={"total_max_attempts": 1}),
+        )
+
+    ref = dict(Bucket="archive", Key="pending")
+    opts = dict(**ref, ChecksumAlgorithm="SHA256", ServerSideEncryption="AES256")
+    with (
+        server(root / "quota", security=keys, error_log=subprocess.DEVNULL) as (admin, _),
+        closing(client(admin)) as writer,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
+        for bucket in ("archive", "plain"):
+            admin.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+        replies = list(pool.map(lambda _: bounded(writer.create_multipart_upload, **opts), range(6)))
+        sessions = [dict(**ref, UploadId=r["UploadId"]) for r in replies if r]
+        assert len(sessions) == 2
+
+        def part(args):
+            return bounded(
+                writer.upload_part, **args, PartNumber=1, Body=b"a" * 10, ChecksumSHA256=digest(b"a" * 10)
+            )
+
+        results = list(pool.map(part, sessions))
+        assert results.count(None) == 1
+        empty, full = sessions[results.index(None)], sessions[1 - results.index(None)]
+        writer.upload_part(**empty, PartNumber=1, Body=b"b" * 6, ChecksumSHA256=digest(b"b" * 6))
+        writer.upload_part(**full, PartNumber=1, Body=b"c" * 10, ChecksumSHA256=digest(b"c" * 10))
+        separate = writer.create_multipart_upload(**dict(opts, Bucket="plain"))
+        writer.upload_part(
+            Bucket="plain",
+            Key="pending",
+            UploadId=separate["UploadId"],
+            PartNumber=1,
+            Body=b"d" * 16,
+            ChecksumSHA256=digest(b"d" * 16),
+        )
+    with (
+        server(root / "quota", security=keys, error_log=subprocess.DEVNULL) as (admin, _),
+        closing(client(admin)) as writer,
+    ):
+        assert bounded(writer.create_multipart_upload, **opts) is None
+        assert (
+            bounded(
+                writer.upload_part, **full, PartNumber=1, Body=b"x" * 11, ChecksumSHA256=digest(b"x" * 11)
+            )
+            is None
+        )
+        assert writer.list_parts(**full)["Parts"][0]["ChecksumSHA256"] == digest(b"c" * 10)
+        writer.abort_multipart_upload(**empty)
+        writer.upload_part(**full, PartNumber=2, Body=b"e" * 6, ChecksumSHA256=digest(b"e" * 6))
+        writer.create_multipart_upload(**opts)
+        assert len(writer.list_multipart_uploads(Bucket="archive")["Uploads"]) == 2
+    print(
+        "Concurrent staging quota verified 2 of 6 sessions, 16 bytes, replacement, bucket isolation, STS restart and abort"
+    )
+
+
 def policy_restart(root):
     keys = root / "restart-keys"
     writer = profile(keys, "replica_writer")
@@ -66,17 +149,19 @@ def policy_restart(root):
         ObjectLockMode="COMPLIANCE",
         ObjectLockRetainUntilDate=datetime.now(UTC) + timedelta(days=4),
     )
-    for stage in ("default", "open", "disabled", "shortened", "restored"):
+    for stage in ("default", "open", "full", "disabled", "shortened", "restored"):
         if stage != "default":
             config["replica_multipart"] = stage != "disabled"
         config["replica_max_retention_days"] = 2 if stage == "shortened" else 14
         path.write_text(json.dumps(config))
         with (
+            patch.dict(os.environ, CUTIE_RESERVE_MIB=str(2**40) if stage == "full" else "1"),
             server(root / "policy", security=keys, error_log=subprocess.DEVNULL) as (admin, _),
             closing(
                 boto3.client(
                     "s3",
                     endpoint_url=admin.meta.endpoint_url,
+                    config=Config(retries={"total_max_attempts": 1}),
                     region_name="us-east-1",
                     verify=str(keys / "cert"),
                     aws_access_key_id="replica_writer",
@@ -106,6 +191,20 @@ def policy_restart(root):
                     MultipartUpload=dict(Parts=[receipt]),
                     ChecksumSHA256=digest(hashlib.sha256(data).digest()) + "-1",
                 )
+            elif stage == "full":
+                replacement = b"should not replace prior data"
+                for n in (1, 2):
+                    try:
+                        client.upload_part(
+                            **session, PartNumber=n, Body=replacement, ChecksumSHA256=digest(replacement)
+                        )
+                    except ClientError as exc:
+                        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+                    else:
+                        raise AssertionError("reserve did not block the relay part")
+                (item,) = client.list_parts(**session)["Parts"]
+                assert item["ETag"] == receipt["ETag"] and item["ChecksumSHA256"] == digest(data)
+                print("Storage reserve blocked replacement and growth with 503, original receipt preserved")
             elif stage == "restored":
                 ack = client.complete_multipart_upload(**request)
                 body = admin.get_object(**obj, VersionId=ack["VersionId"])
@@ -195,7 +294,20 @@ def exercise(root, mib, previous, cli):
     other.write_text(secrets.token_hex(32))
     other.chmod(0o600)
     config["users"].append(dict(config["users"][0], name="other", access_key="other", secret_file=str(other)))
+    monitor = right / "monitor"
+    monitor.write_text(secrets.token_hex(32))
+    monitor.chmod(0o600)
+    config["users"].append(
+        dict(
+            config["users"][0],
+            name="monitor",
+            role="replica_reader",
+            access_key="monitor",
+            secret_file=str(monitor),
+        )
+    )
     config["replica_multipart"] = True
+    config["replica_staging_limits"] = dict(max_uploads=1, max_bytes=mib * MIB)
     path.write_text(json.dumps(config))
     state = root / "state"
     state.mkdir(mode=0o700)
@@ -206,6 +318,29 @@ def exercise(root, mib, previous, cli):
         for site in (source, target):
             site.create_bucket(Bucket="archive", ObjectLockEnabledForBucket=True)
         env = dict(os.environ)
+
+        def capacity(plan, *, expected=True, invalid=False, **limits):
+            payload = plan if isinstance(plan, bytes) else json.dumps(plan).encode()
+            local = dict(
+                os.environ, CUTIE_DATA=str(root / "dst"), CUTIE_SECURITY_FILE=str(right / "profile.json")
+            )
+            local.update(limits)
+            output = subprocess.run(
+                [release, "--check-replay", "archive"],
+                env=local,
+                check=False,
+                input=payload,
+                capture_output=True,
+                timeout=20,
+            )
+            assert b"private.bin" not in output.stdout + output.stderr
+            if invalid:
+                assert output.returncode and not output.stdout
+                return
+            assert (output.returncode == 0) == expected, (output.stdout, output.stderr)
+            report = json.loads(output.stdout)
+            assert report["sufficient"] == expected and ("capacity_sha256" in report) == expected
+            return report
 
         def refresh():
             for prefix, site, keys, role, secret in [
@@ -298,12 +433,62 @@ def exercise(root, mib, previous, cli):
             assert target.get_object(**obj)["Body"].read() == b"prior"
         plan = invoke(*flags, "--plan", "--part-limit", "2")
         assert plan["multipart_parts"] == count and plan["saved_parts"] == 0
-        paused = invoke(*flags, "--part-limit", "2", "--plan-sha256", plan["plan_sha256"], code=3)
+        before = capacity(plan)
+        assert before["peak_uploads"] == 1 and before["peak_part_bytes"] == mib * MIB
+        assert before["batch"]["new_part_bytes"] == mib * MIB and before["batch"]["new_parts"] == count
+        assert before["staged"] == dict(uploads=0, parts=0, body_bytes=0)
+        assert before["estimated_required_bytes"] == before["space"]["pending_growth_bytes"] + before[
+            "reserve_bytes"
+        ] + mib * MIB * 15 // 2 + 4 * MIB * (count + 1)
+        refused = capacity(plan, expected=False, CUTIE_RESERVE_MIB=str(2**40))
+        assert refused["shortfall_bytes"] > 0 and refused["within_limits"]
+        assert not capacity(plan, expected=False, CUTIE_MULTIPART_MIB="32")["within_limits"]
+        if mib == 33:
+            capacity(dict(plan, capacity=dict(plan["capacity"], bucket="wrong")), invalid=True)
+            capacity(dict(plan, saved_parts=count + 1), invalid=True)
+            capacity(b" " * 65537, invalid=True)
+            smaller = capacity(dict(plan, capacity=dict(plan["capacity"], sizes=[1])))
+            invoke(
+                *flags,
+                "--part-limit",
+                "2",
+                "--plan-sha256",
+                plan["plan_sha256"],
+                "--capacity-sha256",
+                smaller["capacity_sha256"],
+                code=1,
+            )
+            invoke(*flags, "--capacity-sha256", before["capacity_sha256"], code=1)
+            assert not target.list_multipart_uploads(Bucket="archive").get("Uploads")
+            blocker = target.create_multipart_upload(Bucket="archive", Key="elsewhere")
+            busy = capacity(plan, expected=False)
+            assert busy["peak_uploads"] == 2 and not busy["staging_sufficient"]
+            target.abort_multipart_upload(Bucket="archive", Key="elsewhere", UploadId=blocker["UploadId"])
+        paused = invoke(
+            *flags,
+            "--part-limit",
+            "2",
+            "--plan-sha256",
+            plan["plan_sha256"],
+            "--capacity-sha256",
+            before["capacity_sha256"],
+            code=3,
+        )
         assert paused["sent_parts"] == 2 and paused["advanced"] == 0 and paused["remaining"] == 1
         path = state / "versions.json"
         staged = json.loads(path.read_bytes())["state"]["upload"]
         assert len(staged["receipts"]) == 2
         active = dict(**obj, UploadId=staged["id"])
+        if mib == 33:
+            monitor_keys = login(target, right, "monitor", monitor.read_text())
+            before_check = path.read_bytes()
+            with patch.dict(env, {"CUTIE_REPLICA_" + k: v for k, v in monitor_keys.items()}):
+                invoke(*flags, "--plan", code=1)
+                behind = invoke(*flags, "--check-backlog", code=3)
+                assert behind["pending_bytes"] == mib * MIB and behind["remaining"] == 1
+                assert behind["checkpoint_sha256"] is None
+            assert path.read_bytes() == before_check
+            print("Read-only STS backlog account saw pending bytes without access to staged parts")
         assert target.get_object(**obj)["Body"].read() == b"prior"
         invoke(*flags, "--verify-only", code=1)
         invoke(*flags, "--part-limit", "2", "--plan-sha256", plan["plan_sha256"], code=1)
@@ -367,13 +552,45 @@ def exercise(root, mib, previous, cli):
         refresh()
         invoke(*flags, crash="UploadPart")
         assert len(target.list_parts(**active)["Parts"]) == 3
-        assert invoke(*flags, "--plan")["saved_parts"] == 2
-        paused = invoke(*flags, "--part-limit", "2", code=3)
+        resume = invoke(*flags, "--plan", "--part-limit", "2")
+        assert resume["saved_parts"] == 2
+        after = capacity(resume)
+        assert after["peak_uploads"] == 1 and after["peak_part_bytes"] == mib * MIB
+        capacity(dict(resume, capacity=dict(resume["capacity"], active_sha256="0" * 64)), invalid=True)
+        assert after["staged"] == dict(uploads=1, parts=3, body_bytes=24 * MIB)
+        assert after["batch"]["new_part_bytes"] == (mib - 16) * MIB
+        assert after["batch"]["new_parts"] == count - 2
+        assert after["capacity_sha256"] != before["capacity_sha256"]
+        invoke(
+            *flags,
+            "--part-limit",
+            "2",
+            "--plan-sha256",
+            resume["plan_sha256"],
+            "--capacity-sha256",
+            before["capacity_sha256"],
+            code=1,
+        )
+        print(
+            "Receiver plan pinned, reserve and object limits enforced, three staged parts and two receipts reconciled"
+        )
+        paused = invoke(
+            *flags,
+            "--part-limit",
+            "2",
+            "--plan-sha256",
+            resume["plan_sha256"],
+            "--capacity-sha256",
+            after["capacity_sha256"],
+            code=3,
+        )
         assert paused["reused_parts"] == 2 and paused["sent_parts"] == 2
         assert len(target.list_parts(**active)["Parts"]) == 4
         invoke(*flags, crash="CompleteMultipartUpload")
         assert not target.list_multipart_uploads(Bucket="archive").get("Uploads")
         invoke("--abort-plan", code=1)
+        reconciled = capacity(invoke(*flags, "--plan"))
+        assert reconciled["staged"]["uploads"] == 0 and reconciled["batch"]["versions"] == 0
         recovered = invoke(*flags)
         assert recovered["verified"] == 2 and recovered["sent_parts"] == 0
         assert len(target.list_object_versions(Bucket="archive")["Versions"]) == 2
@@ -474,10 +691,11 @@ if __name__ == "__main__":
         parser.error("expected 33 to 768 MiB")
     with (
         tempfile.TemporaryDirectory() as tmp,
-        patch.dict(os.environ, CUTIE_SEAL_BODIES="1", CUTIE_SEAL_PARTS="1"),
+        patch.dict(os.environ, CUTIE_SEAL_BODIES="1", CUTIE_SEAL_PARTS="1", CUTIE_RESERVE_MIB="1"),
     ):
         if size > 512:
             os.environ["CUTIE_MULTIPART_MIB"] = str(size)
         if size == 33:
+            staging_quota(Path(tmp))
             policy_restart(Path(tmp))
         exercise(Path(tmp), size, args.previous_tool, args.aws_cli)

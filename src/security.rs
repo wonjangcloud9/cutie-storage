@@ -74,7 +74,9 @@ pub struct Profile {
     #[serde(default, deserialize_with = "expiry::configured")]
     replica_max_retention_days: Option<std::num::NonZeroU16>,
     #[serde(default)]
-    replica_multipart: bool,
+    pub(crate) replica_multipart: bool,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    pub(crate) replica_staging_limits: Option<StagingLimits>,
 }
 
 // Never accept this reduced profile on a network listener. Preserve
@@ -145,7 +147,17 @@ pub enum Principal {
 pub struct EventConsumer;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Replica(pub Option<std::num::NonZeroU16>);
+pub(crate) struct Replica {
+    pub retention_days: Option<std::num::NonZeroU16>,
+    pub staging: Option<StagingLimits>,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StagingLimits {
+    pub max_uploads: std::num::NonZeroU32,
+    pub max_bytes: std::num::NonZeroU64,
+}
 
 #[derive(Clone)]
 struct EvidenceReader;
@@ -194,6 +206,7 @@ pub struct Policy {
     evidence_limits: Option<EvidenceLimits>,
     replica_max_retention_days: Option<std::num::NonZeroU16>,
     replica_multipart: bool,
+    replica_staging_limits: Option<StagingLimits>,
 }
 
 impl Policy {
@@ -377,6 +390,7 @@ impl Profile {
             evidence_limits: self.evidence_limits,
             replica_max_retention_days: self.replica_max_retention_days,
             replica_multipart: self.replica_multipart,
+            replica_staging_limits: self.replica_staging_limits,
         })
     }
 }
@@ -668,8 +682,10 @@ impl S3Access for Policy {
                 _ => return Err(s3_error!(AccessDenied)),
             }
             fields.attach(cx.extensions_mut());
-            cx.extensions_mut()
-                .insert(Replica(self.replica_max_retention_days));
+            cx.extensions_mut().insert(Replica {
+                retention_days: self.replica_max_retention_days,
+                staging: self.replica_staging_limits,
+            });
             cx.extensions_mut()
                 .insert(Principal::User(user.name.clone()));
             return Ok(());

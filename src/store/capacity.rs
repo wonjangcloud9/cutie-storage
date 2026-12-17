@@ -1,5 +1,6 @@
 //! Estimate incremental space for body writes and the initial history copy.
 //! No credit for reusable database pages or WAL frames: neither is guaranteed.
+pub(crate) mod replay;
 use super::*;
 use std::io;
 
@@ -137,6 +138,26 @@ impl Reserve {
             active.bytes,
             active.throttled
         )
+    }
+
+    // A relay part is useful only if the staged upload can still be
+    // assembled into a live object and a locked history version.
+    pub(super) fn relay_part(
+        &self,
+        db: &Connection,
+        part: u64,
+        total: u64,
+        own: Option<&Ticket>,
+    ) -> S3Result<()> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let space = Space::read(db).map_err(internal)?;
+        let cost = space
+            .growth(part + 2 * total)
+            .saturating_add(4 * MIB)
+            .saturating_add(self.bytes);
+        self.admit_except(&space, cost, own)
     }
 
     fn admit(&self, space: &Space, needed: u64) -> S3Result<()> {

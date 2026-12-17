@@ -17,8 +17,10 @@ try {
     const sdk = publisher || status === 403 ? scoped : owner;
     try {
       const response = await sdk[method](params);
-      if (publisher && status === 200) {
-        console.log(name, response.$metadata.httpStatusCode, response.VersionId);
+      if (publisher && (status === 200 || status === 204)) {
+        const detail = response.VersionId ?? response.ETag ?? response.Parts?.length ??
+          response.Uploads?.length ?? response.UploadId ?? "-";
+        console.log(name, response.$metadata.httpStatusCode, detail);
         continue;
       }
     } catch (error) {

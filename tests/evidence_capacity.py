@@ -265,6 +265,69 @@ def verify_publisher(language, command, *, cli=None):
         verify_append(language, command, cli, replica)
 
 
+def verify_relay(args, env, admin, payload, deadline):
+    expected = []
+
+    def run(*cases):
+        requests = [
+            dict(name=name, params=params, status=status, publisher=True) for name, params, status in cases
+        ]
+        lines = subprocess.check_output(
+            args, env=env, text=True, input=json.dumps(dict(payload, cases=requests)), timeout=90
+        ).splitlines()
+        assert len(lines) == len(cases), lines
+        details = []
+        for (name, _, status), line in zip(cases, lines, strict=True):
+            operation, code, value = line.split()
+            assert (operation, int(code)) == (name, status), (name, status, line)
+            if status == 403:
+                assert value == "AccessDenied"
+            expected.append((name, status))
+            details.append(value)
+        return details
+
+    ref = dict(Bucket="records", Key="documents/relay")
+    opts = dict(
+        **ref,
+        ChecksumAlgorithm="SHA256",
+        ServerSideEncryption="AES256",
+        ObjectLockLegalHoldStatus="ON",
+        ObjectLockMode="COMPLIANCE",
+        ObjectLockRetainUntilDate=deadline(3),
+    )
+    _, upload, other, count = run(
+        ("CreateMultipartUpload", dict(opts, ObjectLockRetainUntilDate=deadline(8)), 403),
+        ("CreateMultipartUpload", opts, 200),
+        ("CreateMultipartUpload", opts, 200),
+        ("ListMultipartUploads", dict(Bucket="records"), 200),
+    )
+    assert upload != other and count == "2"
+    session = dict(**ref, UploadId=upload)
+    data = secrets.token_hex(32)
+    digest = hashlib.sha256(data.encode()).digest()
+    checksum = base64.b64encode(digest).decode()
+    _, etag, parts = run(
+        ("AbortMultipartUpload", dict(**ref, UploadId=other), 204),
+        ("UploadPart", dict(**session, PartNumber=1, Body=data, ChecksumSHA256=checksum), 200),
+        ("ListParts", session, 200),
+    )
+    assert parts == "1"
+    (ack,) = admin.list_parts(**session)["Parts"]
+    assert ack["ETag"] == etag and ack["ChecksumSHA256"] == checksum
+    composite = base64.b64encode(hashlib.sha256(digest).digest()).decode() + "-1"
+    receipt = dict(PartNumber=1, ETag=etag, ChecksumSHA256=checksum)
+    finish = dict(**session, ChecksumSHA256=composite, MultipartUpload=dict(Parts=[receipt]))
+    _, version = run(
+        ("CompleteMultipartUpload", finish, 403),
+        ("CompleteMultipartUpload", dict(**finish, IfNoneMatch="*"), 200),
+    )
+    result = admin.get_object(**ref, VersionId=version, ChecksumMode="ENABLED")
+    assert result["Body"].read() == data.encode() and result["ChecksumSHA256"] == composite
+    assert result["ObjectLockMode"] == "COMPLIANCE" and result["ObjectLockLegalHoldStatus"] == "ON"
+    assert not admin.list_multipart_uploads(Bucket="records").get("Uploads")
+    return expected
+
+
 def verify_append(language, command, cli, replica):
     from unittest.mock import patch
 
@@ -289,6 +352,7 @@ def verify_append(language, command, cli, replica):
         )
         if replica:
             config["replica_max_retention_days"] = 7
+            config["replica_multipart"] = True
         else:
             config["evidence_limits"] = dict(
                 max_versions=1, max_bytes=96, puts_per_minute=4, max_retention_days=7
@@ -372,6 +436,7 @@ def verify_append(language, command, cli, replica):
             }
             assert admin.get_object_legal_hold(**pinned)["LegalHold"]["Status"] == "ON"
 
+            relay = verify_relay(args, env, admin, payload, deadline) if replica and command else []
         events = [json.loads(line) for line in audit.read_text().splitlines() if line.startswith("{")]
         fingerprint = hashlib.sha256(access.encode()).hexdigest()
         issued = [
@@ -379,6 +444,20 @@ def verify_append(language, command, cli, replica):
             for e in events
             if (e.get("request") or {}).get("operation") == "GetSessionToken"
         ]
+        if relay:
+            observed = [
+                e
+                for e in events
+                if (e.get("request") or {}).get("access_key_sha256") == fingerprint
+                and e["request"]["operation"] != "PutObject"
+            ]
+            assert [(e["request"]["operation"], e["status"]) for e in observed] == relay
+            if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
+                assert all(e["tls_group"] == "X25519MLKEM768" for e in observed)
+            print(
+                language,
+                "STS multipart relay verified both lists, SHA256, retention, abort, conditional completion and audit",
+            )
         assert issued == [fingerprint]
         writes = [e for e in events if (e.get("request") or {}).get("operation") == "PutObject"]
         assert [e["status"] for e in writes] == [status for _, status in attempts]

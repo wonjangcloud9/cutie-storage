@@ -212,6 +212,30 @@ async fn run(
                 &key,
             );
         }
+        if arg == "--check-replay" {
+            let name = args
+                .next()
+                .and_then(|n| n.into_string().ok())
+                .filter(|_| args.len() == 0)
+                .ok_or("expected --check-replay BUCKET < plan.json")?;
+            let profile = security::Profile::load(
+                env::var_os("CUTIE_SECURITY_FILE")
+                    .ok_or("security profile required")?
+                    .into(),
+            )?;
+            let key = profile.key().await?;
+            return store::capacity::replay::check(
+                &path,
+                &key,
+                &profile,
+                &name,
+                upload_bytes("CUTIE_PUT_MIB", store::LIMIT)?,
+                upload_bytes(
+                    "CUTIE_MULTIPART_MIB",
+                    store::DEFAULT_MULTIPART_MIB as usize * 1024 * 1024,
+                )?,
+            );
+        }
         if arg == "--check-write" || arg == "--check-evidence" {
             let usage = "expected --check-write or --check-evidence BUCKET BYTES";
             let name = args

@@ -14,7 +14,7 @@ import software.amazon.awssdk.protocols.jsoncore.JsonNode;
 import software.amazon.awssdk.protocols.jsoncore.JsonNodeParser;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.*;
 import software.amazon.awssdk.utils.builder.SdkBuilder;
 
 class Scope {
@@ -57,16 +57,23 @@ class Scope {
         var request = build((SdkPojo) model.getMethod("builder").invoke(null), params);
         var body = params.field("Body").or(() -> params.field("AnnotationPayload"));
         try {
-            if (body.isPresent()) {
-                var saved = S3Client.class.getMethod(method, model, RequestBody.class)
-                        .invoke(client, request, RequestBody.fromString(body.get().asString()));
-                if (test.field("publisher").isPresent() &&
-                        saved instanceof software.amazon.awssdk.services.s3.model.PutObjectResponse put) {
-                    System.out.println(name + " " + put.sdkHttpResponse().statusCode() + " " + put.versionId());
-                    return;
-                }
-            } else {
-                S3Client.class.getMethod(method, model).invoke(client, request);
+            var saved = body.isPresent()
+                    ? S3Client.class.getMethod(method, model, RequestBody.class)
+                        .invoke(client, request, RequestBody.fromString(body.get().asString()))
+                    : S3Client.class.getMethod(method, model).invoke(client, request);
+            if (test.field("publisher").isPresent() && saved instanceof S3Response response) {
+                var detail = switch (response) {
+                    case PutObjectResponse r -> r.versionId();
+                    case CreateMultipartUploadResponse r -> r.uploadId();
+                    case UploadPartResponse r -> r.eTag();
+                    case ListPartsResponse r -> Integer.toString(r.parts().size());
+                    case ListMultipartUploadsResponse r -> Integer.toString(r.uploads().size());
+                    case CompleteMultipartUploadResponse r -> r.versionId();
+                    case AbortMultipartUploadResponse r -> "-";
+                    default -> throw new AssertionError(name);
+                };
+                System.out.println(name + " " + response.sdkHttpResponse().statusCode() + " " + detail);
+                return;
             }
             throw new AssertionError("unexpected success for " + name);
         } catch (InvocationTargetException e) {

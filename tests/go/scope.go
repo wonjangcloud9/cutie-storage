@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
@@ -79,10 +80,30 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 		}
 		result := method.Call([]reflect.Value{reflect.ValueOf(ctx), request})
 		err, _ := result[1].Interface().(error)
-		if err == nil && test.Publisher && test.Status == 200 {
-			saved := result[0].Interface().(*s3.PutObjectOutput)
-			raw := middleware.GetRawResponse(saved.ResultMetadata).(*smithyhttp.Response)
-			fmt.Println(test.Name, raw.StatusCode, aws.ToString(saved.VersionId))
+		if err == nil && test.Publisher && (test.Status == 200 || test.Status == 204) {
+			saved := result[0].Elem()
+			meta := saved.FieldByName("ResultMetadata").Interface().(smithymiddleware.Metadata)
+			raw := middleware.GetRawResponse(meta).(*smithyhttp.Response)
+			var detail any
+			switch v := result[0].Interface().(type) {
+			case *s3.PutObjectOutput:
+				detail = aws.ToString(v.VersionId)
+			case *s3.CreateMultipartUploadOutput:
+				detail = aws.ToString(v.UploadId)
+			case *s3.UploadPartOutput:
+				detail = aws.ToString(v.ETag)
+			case *s3.CompleteMultipartUploadOutput:
+				detail = aws.ToString(v.VersionId)
+			case *s3.AbortMultipartUploadOutput:
+				detail = "-"
+			case *s3.ListMultipartUploadsOutput:
+				detail = len(v.Uploads)
+			case *s3.ListPartsOutput:
+				detail = len(v.Parts)
+			default:
+				panic(test.Name)
+			}
+			fmt.Println(test.Name, raw.StatusCode, detail)
 			continue
 		}
 		var response *smithyhttp.ResponseError

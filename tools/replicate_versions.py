@@ -88,7 +88,7 @@ def locked(client, bucket, *, target=False):
     return True
 
 
-def page(client, bucket, prefix, cursor):
+def page(client, bucket, prefix, cursor, modified=None):
     # Boto3 exposes markers and data in separate arrays. One row per page
     # preserves interleaving even when multiple updates share a timestamp.
     result = client.list_object_versions(Bucket=bucket, Prefix=prefix, MaxKeys=1, **cursor)
@@ -101,6 +101,12 @@ def page(client, bucket, prefix, cursor):
         return None, {}
     item, marker = rows[0]
     key, version = item["Key"], item["VersionId"]
+    if modified is not None:
+        when = item.get("LastModified")
+        require(
+            isinstance(when, datetime) and when.utcoffset() is not None, "missing source modification time"
+        )
+        modified[key, version] = when.astimezone(UTC)
     require(item.get("IsLatest") is (key != cursor.get("KeyMarker")), "ambiguous version order")
     require(key.startswith(prefix) and version and version != "null", "unversioned history")
     after = {}
@@ -116,10 +122,10 @@ def page(client, bucket, prefix, cursor):
     ), after
 
 
-def history(client, bucket, prefix):
+def history(client, bucket, prefix, modified=None):
     cursor, seen, groups = {}, set(), {}
     while True:
-        row, cursor = page(client, bucket, prefix, cursor)
+        row, cursor = page(client, bucket, prefix, cursor, modified)
         if row:
             identity = row["key"], row["version"]
             require(identity not in seen and len(seen) < MAX_ROWS, "repeated version or excessive history")
@@ -425,6 +431,42 @@ def compare(client, bucket, row, has_lock, expected, composite=None):
     )
 
 
+def history_digest(scope, entries):
+    # Keys can be appended in different batches. Preserve only the ordering
+    # that S3 exposes: per-key version order, including consecutive markers.
+    groups = {}
+    for entry in entries:
+        row = entry["source"]
+        groups.setdefault(row["key"], []).append([row, entry["source_hash"]])
+    return sha(wire(["cutie-source-history-v1", scope["source"], scope["bucket"], scope["prefix"], groups]))
+
+
+def backlog(state, plans, modified, started):
+    observed = datetime.now(UTC)
+    times = [modified[p["source"]["key"], p["source"]["version"]] for p in plans]
+    skew = observed < started or any(t > observed for t in times)
+    oldest = min(times, default=None)
+    confirmed = state["rows"]
+    ready = bool(state.get("complete") and not plans)
+    return dict(
+        scope="backlog",
+        verified=len(confirmed),
+        remaining=len(plans),
+        advanced=0,
+        requires_reconciliation=not ready,
+        pending_bytes=sum(p["source"]["size"] for p in plans),
+        pending_markers=sum(p["source"]["marker"] for p in plans),
+        started_at=started.isoformat(),
+        observed_at=observed.isoformat(),
+        oldest_pending_at=oldest.isoformat() if oldest else None,
+        clock_skew_detected=skew,
+        oldest_pending_seconds=None if skew or not oldest else int((observed - oldest).total_seconds()),
+        confirmed_history_sha256=history_digest(state["scope"], confirmed),
+        source_history_sha256=history_digest(state["scope"], confirmed + plans),
+        checkpoint_sha256=sha(wire(state)) if ready else None,
+    )
+
+
 def verify_replica(args, fd, target):
     # A restored copy may live at a new endpoint. Its bucket and prefix must
     # still match the independently pinned, fully reconciled journal.
@@ -456,6 +498,7 @@ def verify_replica(args, fd, target):
     require(history(target, args.replica_bucket, args.prefix) == rows, "restored inventory changed")
     return dict(
         scope="replica",
+        confirmed_history_sha256=history_digest(scope, state["rows"]),
         verified=len(state["rows"]),
         remaining=0,
         advanced=0,
@@ -476,9 +519,11 @@ def reconcile(args, fd, source, target):
         replica_bucket=args.replica_bucket,
         source_lock=has_lock,
     )
-    state = load(fd, scope, args.verify_only)
+    state = load(fd, scope, args.verify_only or args.check_backlog)
     require(not state.get("aborting"), "finish approved abort before replay")
-    src = history(source, args.bucket, args.prefix)
+    started = datetime.now(UTC)
+    modified = {} if args.check_backlog else None
+    src = history(source, args.bucket, args.prefix, modified)
     dst = history(target, args.replica_bucket, args.prefix)
     processed, prior = {}, {}
     for entry in state["rows"]:
@@ -538,7 +583,11 @@ def reconcile(args, fd, source, target):
             )
         )
         if checksums:
-            if not (pending and pending["source"]["key"] == row["key"] and state.get("upload")):
+            # Backlog monitoring uses read-only identities and never inspects
+            # another principal's staging area. Pending rows remain unconfirmed.
+            if not args.check_backlog and not (
+                pending and pending["source"]["key"] == row["key"] and state.get("upload")
+            ):
                 check_idle(target, dict(Bucket=args.replica_bucket, Key=row["key"]))
             plans[-1]["checksums"] = checksums
             digest = checksum(b"".join(base64.b64decode(v, validate=True) for v in checksums))
@@ -550,7 +599,8 @@ def reconcile(args, fd, source, target):
         key = pending["source"]["key"]
         if len(dst.get(key, [])) > processed.get(key, 0):
             if "checksums" in pending:
-                check_idle(target, dict(Bucket=args.replica_bucket, Key=key))
+                if not args.check_backlog:
+                    check_idle(target, dict(Bucket=args.replica_bucket, Key=key))
                 require(
                     len(state.get("upload", {}).get("receipts", [])) == len(pending["checksums"]),
                     "unexpected completed upload",
@@ -565,8 +615,15 @@ def reconcile(args, fd, source, target):
                 pending["target_hash"],
                 pending.get("composite_sha256"),
             )
-        elif state.get("upload"):
+        elif state.get("upload") and not args.check_backlog:
             staged(target, dict(Bucket=args.replica_bucket, Key=key), state["upload"], pending)
+    if args.check_backlog:
+        require(
+            history(source, args.bucket, args.prefix) == src
+            and history(target, args.replica_bucket, args.prefix) == dst,
+            "inventory changed during backlog check",
+        )
+        return backlog(state, plans, modified, started)
     if args.plan or args.plan_sha256:
         # Bind the approved changes to both sites, the journal and the limit.
         plan_hash = sha(
@@ -588,8 +645,27 @@ def reconcile(args, fd, source, target):
             and history(target, args.replica_bucket, args.prefix) == dst,
             "inventory changed before approval",
         )
+        # Budget the full selected batch through completion even if part-limit
+        # pauses it. Only durable part receipts reduce the new staging cost.
+        reconciled = bool(
+            pending
+            and len(dst.get(pending["source"]["key"], [])) > processed.get(pending["source"]["key"], 0)
+        )
+        selected = plans[int(reconciled) : args.limit]
+        active = None if reconciled else state.get("upload")
+        active_sha256 = sha(active["id"].encode()) if active else None
+        saved = len(active["receipts"]) if active else 0
+        sizes = [None if p["source"]["marker"] else p["source"]["size"] for p in selected]
+        capacity = dict(
+            bucket=args.replica_bucket,
+            put_mib=args.put_mib,
+            sizes=sizes,
+            active_sha256=active_sha256,
+            reconciled=reconciled,
+        )
         if args.plan:
             return dict(
+                capacity=capacity,
                 scope="plan",
                 plan_sha256=plan_hash,
                 existing=len(state["rows"]),
@@ -599,9 +675,25 @@ def reconcile(args, fd, source, target):
                 held=held,
                 batch=min(len(plans), args.limit),
                 multipart_parts=sum(len(p.get("checksums", [])) for p in plans),
-                saved_parts=len(state.get("upload", {}).get("receipts", [])),
+                saved_parts=saved,
             )
         require(args.plan_sha256 == plan_hash, "approved plan changed")
+        if args.capacity_sha256 is not None:
+            digest = sha(
+                wire(
+                    [
+                        "cutie-replay-space-v1",
+                        args.replica_bucket,
+                        plan_hash,
+                        args.put_mib,
+                        saved,
+                        sizes,
+                        active_sha256,
+                        reconciled,
+                    ]
+                )
+            )
+            require(args.capacity_sha256 == digest, "receiver capacity plan changed")
     stats = dict(sent_parts=0, reused_parts=0)
     changed = 0
     for plan in plans[: args.limit]:
@@ -651,6 +743,7 @@ def reconcile(args, fd, source, target):
     require(not args.verify_only or state.get("complete"), "unconfirmed checkpoint")
     return dict(
         scope="both",
+        confirmed_history_sha256=history_digest(scope, state["rows"]),
         **stats,
         verified=len(state["rows"]),
         advanced=changed,
@@ -682,7 +775,15 @@ def main():
     modes.add_argument("--abort-plan", action="store_true", help="inspect a recorded incomplete session")
     modes.add_argument("--abort-sha256", help="cancel only the approved recorded incomplete session")
     modes.add_argument("--plan", action="store_true", help="read the proposed batch without writing")
+    parser.add_argument(
+        "--capacity-sha256", help="match the receiver --check-replay result to the approved plan"
+    )
     parser.add_argument("--plan-sha256", help="only apply the previously approved plan")
+    modes.add_argument(
+        "--check-backlog",
+        action="store_true",
+        help="verify both inventories without writes and exit 3 if reconciliation is needed",
+    )
     modes.add_argument("--verify-only", action="store_true", help="compare both sites without writes")
     modes.add_argument(
         "--replica-only", action="store_true", help="verify a restored copy against a trusted checkpoint"
@@ -701,9 +802,15 @@ def main():
         cancelling = args.abort_plan or args.abort_sha256 is not None
         if cancelling:
             require(args.plan_sha256 is None and args.checkpoint_sha256 is None, "conflicting approvals")
+        if args.capacity_sha256 is not None:
+            require(
+                args.plan_sha256 is not None and len(args.capacity_sha256) == 64,
+                "expected plan and capacity approval",
+            )
         if args.plan_sha256 is not None:
             require(
-                len(args.plan_sha256) == 64 and not (args.plan or args.verify_only or args.replica_only),
+                len(args.plan_sha256) == 64
+                and not (args.plan or args.verify_only or args.replica_only or args.check_backlog),
                 "invalid plan approval",
             )
         if args.replica_only:
@@ -740,7 +847,7 @@ def main():
                 with closing(connect(args)) as source:
                     report = reconcile(args, fd, source, target)
         print(json.dumps(report, sort_keys=True))
-        return 3 if report.get("remaining") else 0
+        return 3 if report.get("remaining") or report.get("requires_reconciliation") else 0
     except ClientError as error:
         status = int(error.response["ResponseMetadata"]["HTTPStatusCode"])
         code = error.response["Error"]["Code"]

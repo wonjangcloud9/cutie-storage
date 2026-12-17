@@ -174,9 +174,12 @@ pub(super) async fn create_multipart_upload(
                 i.object_lock_legal_hold_status,
             )? {
                 if let Some(scope) = replica {
-                    lock.check_bounded_retention(&tx, &i.bucket, scope.0)?;
+                    lock.check_bounded_retention(&tx, &i.bucket, scope.retention_days)?;
                 }
                 lock.stage(&tx, &i.bucket, &id)?;
+            }
+            if let Some(limits) = replica.and_then(|r| r.staging) {
+                capacity::replay::admit_upload(&tx, &i.bucket, limits)?;
             }
             tx.commit().map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
@@ -200,6 +203,7 @@ pub(super) async fn upload_part(
     let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
+    let replay = r.extensions.get::<crate::security::Replica>().copied();
     let number = r.input.part_number;
     if !(1..=10000).contains(&number) {
         return Err(s3_error!(InvalidArgument));
@@ -285,8 +289,22 @@ pub(super) async fn upload_part(
             if algorithm.is_some() && algorithm != supplied {
                 return Err(s3_error!(InvalidRequest));
             }
-            check_capacity(&tx, &id, number, data.len(), limit)?;
-            reserve.publish(&tx, None, data.len() as u64, permit.as_ref())?;
+            let total = check_capacity(&tx, &id, number, data.len(), limit)?;
+            if let Some(scope) = replay {
+                if let Some(limits) = scope.staging {
+                    capacity::replay::admit_part(
+                        &tx,
+                        &i.bucket,
+                        &id,
+                        number,
+                        data.len() as u64,
+                        limits,
+                    )?;
+                }
+                reserve.relay_part(&tx, data.len() as u64, total, permit.as_ref())?;
+            } else {
+                reserve.publish(&tx, None, data.len() as u64, permit.as_ref())?;
+            }
             save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), data)?;
             let row = tx.last_insert_rowid();
             sealed_parts::seal(&tx, row).map_err(write_error)?;
@@ -307,7 +325,13 @@ pub(super) async fn upload_part(
         .await
 }
 
-fn check_capacity(tx: &Connection, id: &str, number: i32, size: usize, limit: i64) -> S3Result<()> {
+fn check_capacity(
+    tx: &Connection,
+    id: &str,
+    number: i32,
+    size: usize,
+    limit: i64,
+) -> S3Result<u64> {
     let held: i64 = tx
         .query_row(
             "SELECT coalesce(sum(length(data)),0) FROM upload_parts
@@ -319,7 +343,7 @@ fn check_capacity(tx: &Connection, id: &str, number: i32, size: usize, limit: i6
     if held + size as i64 > limit {
         return Err(s3_error!(EntityTooLarge));
     }
-    Ok(())
+    Ok(held as u64 + size as u64)
 }
 
 fn save_part(
@@ -728,7 +752,7 @@ pub(super) async fn complete_multipart_upload(
                     return Err(s3_error!(AccessDenied));
                 }
                 if let Some(value) = &lock {
-                    value.check_bounded_retention(&tx, &i.bucket, scope.0)?;
+                    value.check_bounded_retention(&tx, &i.bucket, scope.retention_days)?;
                 }
             }
             if let Some(staged) = &lock {
