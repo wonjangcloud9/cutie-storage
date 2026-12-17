@@ -44,6 +44,7 @@ pub const LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
+    sealed_bodies: bool,
     pub(crate) reserve: capacity::Reserve,
     pub(crate) copy_part_limit: usize,
     pub(crate) part_limit: usize,
@@ -84,6 +85,15 @@ fn bucket(db: &Connection, name: &str) -> S3Result<()> {
     Ok(())
 }
 impl Store {
+    fn sse(&self) -> Option<ServerSideEncryption> {
+        self.sealed_bodies
+            .then(|| ServerSideEncryption::from_static("AES256"))
+    }
+
+    fn unsupported_sse(&self, requested: Option<&ServerSideEncryption>) -> bool {
+        requested.is_some_and(|s| !self.sealed_bodies || s.as_str() != "AES256")
+    }
+
     pub fn open(
         path: std::path::PathBuf,
         key: Option<crate::security::DbKey>,
@@ -144,6 +154,7 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
             copy_part_limit: LIMIT,
@@ -168,6 +179,10 @@ impl Store {
         crate::security::unlock(&db, Some(&key))?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        sealed_parts::check(&db, true)?;
+        if sealed_parts::bodies::requested()? && !sealed_parts::bodies::enabled(&db)? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         if mode != "delete"
             || !bodies::locks_valid(&db, None)?
             || !bodies::policies_valid(&db, None)?
@@ -176,6 +191,7 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
+            sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
             copy_part_limit: LIMIT,
@@ -819,6 +835,25 @@ impl S3 for Store {
         self.delete_cors(r.input.bucket).await?;
         Ok(S3Response::new(Default::default()))
     }
+    async fn get_bucket_encryption(
+        &self,
+        r: S3Request<GetBucketEncryptionInput>,
+    ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
+        let algorithm = self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
+        self.run(move |db| bucket(db, &r.input.bucket)).await?;
+        Ok(S3Response::new(GetBucketEncryptionOutput {
+            server_side_encryption_configuration: Some(ServerSideEncryptionConfiguration {
+                rules: vec![ServerSideEncryptionRule {
+                    apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
+                        kms_master_key_id: None,
+                        sse_algorithm: algorithm,
+                    }),
+                    ..Default::default()
+                }],
+            }),
+        }))
+    }
+
     async fn get_bucket_location(
         &self,
         r: S3Request<GetBucketLocationInput>,
@@ -1032,6 +1067,7 @@ impl S3 for Store {
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         crate::security::fields::Fields::put(&mut r)?;
+        let server_side_encryption = self.sse();
         let preconditions =
             policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref());
         let tags = tags::parse(r.input.tagging.as_deref())?;
@@ -1122,6 +1158,7 @@ impl S3 for Store {
             )?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
+                server_side_encryption,
                 version_id,
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
@@ -1231,6 +1268,7 @@ impl S3 for Store {
             o.expires
         };
         Ok(S3Response::new(HeadObjectOutput {
+            server_side_encryption: self.sse(),
             tag_count: o.tag_count,
             version_id: o.version_id,
             object_lock_legal_hold_status: o.object_lock_legal_hold_status,
@@ -1755,7 +1793,7 @@ async fn bounded_body(
     {
         return Err(s3_error!(InvalidRequest));
     }
-    if i.server_side_encryption.is_some()
+    if store.unsupported_sse(i.server_side_encryption.as_ref())
         || i.sse_customer_algorithm.is_some()
         || i.acl
             .as_ref()

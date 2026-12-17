@@ -42,7 +42,7 @@ impl Fields {
                 | "x-amz-security-token" => continue,
                 "x-amz-content-sha256" if value == "UNSIGNED-PAYLOAD" => continue,
                 "x-amz-expected-bucket-owner" => (),
-                "x-amz-acl" | "x-amz-storage-class" if object => (),
+                "x-amz-acl" | "x-amz-storage-class" | "x-amz-server-side-encryption" if object => {}
                 "x-amz-checksum-mode" if matches!(op, "GetObject" | "HeadObject") => (),
                 "x-amz-sdk-checksum-algorithm"
                 | "x-amz-checksum-crc32"
@@ -149,6 +149,9 @@ impl Fields {
             return Ok(());
         };
         let i = &mut r.input;
+        if fields.0.contains_key("x-amz-server-side-encryption") {
+            i.server_side_encryption = Some(ServerSideEncryption::from_static("AES256"));
+        }
         fields.object(
             &mut i.metadata,
             &mut i.tagging,
@@ -179,6 +182,9 @@ impl Fields {
             return Ok(());
         };
         let i = &mut r.input;
+        if fields.0.contains_key("x-amz-server-side-encryption") {
+            i.server_side_encryption = Some(ServerSideEncryption::from_static("AES256"));
+        }
         fields.object(
             &mut i.metadata,
             &mut i.tagging,

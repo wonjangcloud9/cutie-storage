@@ -134,9 +134,7 @@ impl Source {
         } else {
             "objects"
         };
-        let input = db
-            .blob_open("main", table, "data", self.row, true)
-            .map_err(internal)?;
+        let input = sealed_parts::Reader::open(db, table, self.row).map_err(internal)?;
         let mut output = db
             .blob_open("main", "upload_parts", "data", row, false)
             .map_err(write_error)?;
@@ -285,7 +283,7 @@ pub(super) fn execute(
         || i.sse_customer_key_md5.is_some()
         || i.ssekms_encryption_context.is_some()
         || i.ssekms_key_id.is_some()
-        || i.server_side_encryption.is_some()
+        || store.unsupported_sse(i.server_side_encryption.as_ref())
         || i.request_payer.is_some()
         || i.website_redirect_location.is_some()
         || i.storage_class.is_some_and(|v| v.as_str() != "STANDARD")
@@ -374,7 +372,9 @@ pub(super) fn execute(
     )?;
     store.reserve.body(&tx, Some(&i.bucket), size as u64)?;
     // A versioned source lives in history even when the two names coincide.
-    let in_place = same && seq.is_none();
+    let sealed_self =
+        same && seq.is_none() && sealed_parts::bodies::enabled(&tx).map_err(internal)?;
+    let in_place = same && seq.is_none() && !sealed_self;
     let sizes = tag
         .split_once('-')
         .map(|(_, count)| download::copy_parts(&tx, &source, &key, seq, size, count))
@@ -383,7 +383,7 @@ pub(super) fn execute(
     // Writes to another row in objects can invalidate the source BLOB's
     // overflow-page cache. Read that table through an independent WAL snapshot
     // under the existing IMMEDIATE writer lock. History has a separate tree.
-    let reader = if !in_place && seq.is_none() && size > download::CHUNK {
+    let reader = if !in_place && seq.is_none() && (sealed_self || size > download::CHUNK) {
         Some(live_reader(store, &tx, &source, &key, row, size, &tag)?)
     } else {
         None
@@ -392,16 +392,30 @@ pub(super) fn execute(
     // Publishing the final ETag via UPDATE would rewrite the entire BLOB.
     // A multipart source needs a whole-body MD5 rather than its composite tag.
     let destination_tag = if !in_place && sizes.is_some() {
-        let mut blob = input
-            .blob_open("main", table, "data", row, true)
-            .map_err(internal)?;
+        let blob = sealed_parts::Reader::open(input, table, row).map_err(internal)?;
         let mut hash = Md5::new();
-        std::io::copy(&mut blob, &mut hash).map_err(internal)?;
+        let mut buf = vec![0; download::CHUNK];
+        for start in (0..size).step_by(download::CHUNK) {
+            let n = download::CHUNK.min(size - start);
+            blob.read_at_exact(&mut buf[..n], start).map_err(internal)?;
+            hash.update(&buf[..n]);
+        }
         format!("{:x}", hash.finalize())
     } else {
         tag.clone()
     };
     let dest = if in_place {
+        row
+    } else if sealed_self {
+        // The WAL reader retains the old key and ciphertext. Preserve the
+        // parent row so ON DELETE does not discard annotations on self-copy.
+        tx.execute(
+            "DELETE FROM sealed_live_v1 WHERE bucket=? AND key=?",
+            params![i.bucket, i.key],
+        )
+        .map_err(write_error)?;
+        tx.execute("UPDATE objects SET updated=unixepoch(),etag=?,mime=?,metadata=?,data=zeroblob(?) WHERE rowid=?",
+            params![destination_tag,mime,metadata,size as i64,row]).map_err(write_error)?;
         row
     } else {
         tx.execute(
@@ -436,7 +450,7 @@ pub(super) fn execute(
         nvme,
         sha: full_sha,
     } = full;
-    if in_place {
+    if in_place || sealed_self {
         tx.execute(
             "DELETE FROM object_parts WHERE bucket=? AND key=?",
             params![i.bucket, i.key],
@@ -495,6 +509,7 @@ pub(super) fn execute(
     )?;
     tx.commit().map_err(write_error)?;
     Ok(S3Response::new(CopyObjectOutput {
+        server_side_encryption: store.sse(),
         copy_source_version_id: version.map(|v| v.id),
         version_id: destination_version,
         copy_object_result: Some(CopyObjectResult {

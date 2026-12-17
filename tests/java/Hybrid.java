@@ -177,6 +177,8 @@ class Hybrid {
         s3.headBucket(b -> b.bucket(bucket));
         var buckets = s3.listBuckets(b -> b.prefix(bucket)).buckets();
         require(buckets.size() == 1 && bucket.equals(buckets.get(0).name()), "bucket listing");
+        var enc = s3.getBucketEncryption(b -> b.bucket(bucket)).serverSideEncryptionConfiguration();
+        require(enc.rules().size() == 1 && "AES256".equals(enc.rules().get(0).applyServerSideEncryptionByDefault().sseAlgorithmAsString()), "default encryption");
         var region = s3.getBucketLocation(b -> b.bucket(bucket)).locationConstraintAsString();
         require(region == null || region.isEmpty(), "default location");
         require("Disabled".equals(s3.getBucketAbac(b -> b.bucket(bucket)).abacStatus().statusAsString()), "ABAC");
@@ -204,7 +206,10 @@ class Hybrid {
                 .rule(r -> r.defaultRetention(d -> d.mode("COMPLIANCE").days(1))).build();
         s3.putObjectLockConfiguration(b -> b.bucket(bucket).objectLockConfiguration(lock));
         require(lock.equals(s3.getObjectLockConfiguration(b -> b.bucket(bucket)).objectLockConfiguration()), "lock");
-        var version = s3.putObject(b -> b.bucket(bucket).key(key).checksumAlgorithm("SHA256"), RequestBody.fromString("receipt")).versionId();
+        var saved = s3.putObject(b -> b.bucket(bucket).key(key).serverSideEncryption("AES256")
+                .checksumAlgorithm("SHA256"), RequestBody.fromString("receipt"));
+        require("AES256".equals(saved.serverSideEncryptionAsString()), "encrypted PUT");
+        var version = saved.versionId();
         require(version != null && !version.isEmpty(), "version");
         var current = s3.listObjects(b -> b.bucket(bucket)).contents();
         require(current.size() == 1 && key.equals(current.get(0).key()) && current.get(0).size() == 7, "objects");

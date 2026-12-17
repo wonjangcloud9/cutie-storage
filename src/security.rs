@@ -366,12 +366,21 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     {
         return Err(s3_error!(AccessControlListNotSupported));
     }
-    // Whole-database encryption cannot honor per-object SSE or customer keys.
-    // Reject even partial headers, including requests whose DTO omits them.
+    // Only these signed writes can request AES256. The store must also
+    // have per-body encryption active. Reject even partial customer/KMS fields.
+    const SSE: &str = "x-amz-server-side-encryption";
+    if headers.get_all(SSE).iter().count() > 1 {
+        return Err(s3_error!(InvalidRequest));
+    }
     if headers.keys().any(|h| {
         let name = h.as_str();
-        name.starts_with("x-amz-server-side-encryption")
-            || name.starts_with("x-amz-copy-source-server-side-encryption")
+        if name == SSE
+            && matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload")
+            && headers.get(SSE).is_some_and(|v| v == "AES256")
+        {
+            return false;
+        }
+        name.starts_with(SSE) || name.starts_with("x-amz-copy-source-server-side-encryption")
     }) {
         return Err(s3_error!(NotImplemented));
     }
@@ -822,7 +831,8 @@ fn distinct_source(source_key: Option<DbKey>, key: &DbKey) -> Result<DbKey, Erro
     Ok(old)
 }
 
-pub fn verify_part_rotation(
+pub fn verify_key_rotation(
+    bodies: bool,
     source: &std::path::Path,
     old: Option<DbKey>,
     dest: &std::path::Path,
@@ -835,13 +845,26 @@ pub fn verify_part_rotation(
         Some(&old),
         dest,
         Some(&key),
-        compare::Mode::PartKeys,
+        if bodies {
+            compare::Mode::BodyKeys
+        } else {
+            compare::Mode::PartKeys
+        },
     )?;
     println!(
         "{}",
-        serde_json::json!({"verified":true,"part_key_rotation":true})
+        serde_json::json!({"verified":true,(if bodies {"body_key_rotation"} else {"part_key_rotation"}):true})
     );
     Ok(())
+}
+
+pub fn rotate_body_keys(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    rotate_copy(source, source_key, dest, key, Export::BodyKeys)
 }
 
 pub fn rotate_part_keys(
@@ -883,6 +906,7 @@ pub fn repack_copy(
 
 enum Export<'a> {
     PartKeys,
+    BodyKeys,
     Rotate,
     Legacy,
     Repack,
@@ -983,13 +1007,16 @@ fn export(
             },
         )?;
     }
-    if matches!(mode, Export::PartKeys) {
+    if matches!(mode, Export::PartKeys | Export::BodyKeys) {
         crate::store::bodies::validate_all(&staging, Some(key), false)?;
         let copy = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         unlock(&copy, Some(key))?;
         copy.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL")?;
         snapshot::watch_export(None, &staging, &copy, || {
             crate::store::sealed_parts::rotate(&copy)?;
+            if matches!(mode, Export::BodyKeys) {
+                crate::store::sealed_parts::bodies::rotate(&copy)?;
+            }
             Ok(())
         })?;
         drop(copy);
@@ -998,10 +1025,14 @@ fn export(
             source_key,
             &staging,
             Some(key),
-            compare::Mode::PartKeys,
+            if matches!(mode, Export::BodyKeys) {
+                compare::Mode::BodyKeys
+            } else {
+                compare::Mode::PartKeys
+            },
         )?;
     }
-    if online || matches!(mode, Export::Rotate | Export::PartKeys) {
+    if online || matches!(mode, Export::Rotate | Export::PartKeys | Export::BodyKeys) {
         snapshot::finish(&staging, dest, key, None)
     } else {
         crate::store::bodies::validate_copy(

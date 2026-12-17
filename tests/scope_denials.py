@@ -1,6 +1,7 @@
 """Exercise each covered SDK operation with two real signing identities on an isolated endpoint."""
 from collections import Counter
 from contextlib import closing
+from unittest.mock import patch
 import hashlib
 import json
 import os
@@ -64,7 +65,7 @@ def exercise(names, runner, method, role=None):
             private_key=str(root / "private"), db_key_file=str(root / "key"),
             **workload_sessions.bindings([identity], assume=method == "AssumeRole"),
             hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1", protected_buckets=[])))
-        with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (admin, _):
+        with patch.dict(os.environ, CUTIE_SEAL_BODIES="1"), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (admin, _):
             access, token = "manager", ""
             if method:
                 with closing(boto3.client("sts", endpoint_url=admin.meta.endpoint_url, region_name="us-east-1",

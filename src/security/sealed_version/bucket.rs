@@ -69,7 +69,7 @@ pub(super) fn compare(
         let (seq, mut expected) = required
             .remove(&actual.selection)
             .ok_or("unexpected or duplicate bucket version")?;
-        let blob = db.blob_open("main", "history", "data", seq, true)?;
+        let blob = crate::store::sealed_parts::Reader::open(db, "history", seq)?;
         expected.sha256 = transfer(blob, std::io::sink(), None)?;
         if actual != expected {
             return Err("bucket version evidence mismatch".into());

@@ -1,6 +1,7 @@
-//! Optional second encryption layer for pending parts in a SQLCipher database.
+//! Optional second encryption layer for S3 bodies in a SQLCipher database.
 //! Keep ciphertext lengths stable. Keys and detached tags live inside the same
-//! encrypted transaction and are removed by the part's cascading foreign key.
+//! encrypted transaction and are removed by cascading foreign keys.
+pub(crate) mod bodies;
 use super::*;
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -16,6 +17,12 @@ const TABLE: &str = "sealed_parts_v1";
 
 pub(crate) fn register(db: &Connection) -> Result<()> {
     db.create_scalar_function(
+        "cutie_body_writer",
+        0,
+        FunctionFlags::SQLITE_INNOCUOUS,
+        |_| Ok(1),
+    )?;
+    db.create_scalar_function(
         "cutie_part_writer",
         0,
         FunctionFlags::SQLITE_INNOCUOUS,
@@ -28,6 +35,7 @@ pub(crate) fn enabled(db: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn check(db: &Connection, encrypted: bool) -> Result<()> {
+    bodies::check(db, encrypted)?;
     let installed = enabled(db)?;
     let mut stmt = db.prepare(
         "SELECT sql FROM sqlite_schema WHERE name IN
@@ -67,7 +75,8 @@ pub(super) fn configure(db: &Connection, encrypted: bool) -> Result<()> {
     };
     let tx = db.unchecked_transaction()?;
     check(&tx, encrypted)?;
-    if activate && !enabled(&tx)? {
+    let full = bodies::requested()?;
+    if (activate || full) && !enabled(&tx)? {
         if !encrypted
             || tx
                 .prepare("SELECT 1 FROM upload_parts LIMIT 1")?
@@ -77,6 +86,13 @@ pub(super) fn configure(db: &Connection, encrypted: bool) -> Result<()> {
             return Err(Error::InvalidQuery);
         }
         install(&tx)?;
+    }
+    if full && !bodies::enabled(&tx)? {
+        if tx.prepare("SELECT 1 FROM objects UNION ALL SELECT 1 FROM history UNION ALL SELECT 1 FROM uploads LIMIT 1")?.exists([])? {
+            eprintln!("migrate an existing database with --rotate-body-keys");
+            return Err(Error::InvalidQuery);
+        }
+        bodies::install(&tx)?;
     }
     if enabled(&tx)? {
         tx.execute_batch("PRAGMA secure_delete=ON")?;
@@ -125,7 +141,10 @@ fn nonce(frame: usize) -> Nonce {
 }
 
 // rowid may change during export or compaction. Bind the logical identity.
-fn binding(db: &Connection, row: i64) -> Result<Vec<u8>> {
+fn binding(db: &Connection, table: &str, row: i64) -> Result<Vec<u8>> {
+    if table != "upload_parts" {
+        return bodies::binding(db, table, row);
+    }
     db.query_row(
         "SELECT u.bucket,u.key,p.upload,p.number,p.etag,length(p.data),typeof(p.crc32)||hex(p.crc32),p.sha256,
                 u.algorithm,u.mime,u.metadata,o.principal,t.tags,l.hold,l.mode,l.until_ms
@@ -170,18 +189,18 @@ pub(super) fn seal(db: &Connection, row: i64) -> Result<()> {
     if !enabled(db)? {
         return Ok(());
     }
-    encrypt(db, row, None)
+    encrypt(db, "upload_parts", row, None)
 }
 
-fn encrypt(db: &Connection, row: i64, previous: Option<Frames>) -> Result<()> {
+fn encrypt(db: &Connection, table: &str, row: i64, previous: Option<Frames>) -> Result<()> {
     if db.is_autocommit() {
         return Err(Error::InvalidQuery);
     }
     let mut raw = Zeroizing::new([0; 32]);
     rand::fill(raw.as_mut()).map_err(|_| Error::InvalidQuery)?;
     let cipher = key(raw.as_ref())?;
-    let aad = binding(db, row)?;
-    let mut body = db.blob_open("main", "upload_parts", "data", row, false)?;
+    let aad = binding(db, table, row)?;
+    let mut body = db.blob_open("main", table, "data", row, false)?;
     let mut tags = Vec::new();
     let mut buf = Zeroizing::new(vec![0; FRAME.min(body.len())]);
     for frame in 0..body.len().div_ceil(FRAME).max(1) {
@@ -202,6 +221,19 @@ fn encrypt(db: &Connection, row: i64, previous: Option<Frames>) -> Result<()> {
         }
     }
     body.close()?;
+    let encoded = Zeroizing::new(STANDARD.encode(raw.as_ref()));
+    if table != "upload_parts" {
+        #[cfg(test)]
+        crate::recovery::interrupt("body-before-key");
+        return bodies::save(
+            db,
+            table,
+            row,
+            encoded.as_str(),
+            STANDARD.encode(tags),
+            previous.is_some(),
+        );
+    }
     #[cfg(test)]
     crate::recovery::interrupt("part-before-key");
     if previous.is_some() {
@@ -211,7 +243,7 @@ fn encrypt(db: &Connection, row: i64, previous: Option<Frames>) -> Result<()> {
             [row],
         )?;
     }
-    let encoded = Zeroizing::new(STANDARD.encode(raw.as_ref()));
+
     if db.execute(
         "INSERT INTO sealed_parts_v1 SELECT upload,number,?,? FROM upload_parts WHERE rowid=?",
         params![encoded.as_str(), STANDARD.encode(tags), row],
@@ -242,6 +274,7 @@ impl Frames {
 pub(crate) struct Reader<'a> {
     body: Blob<'a>,
     frames: Option<Frames>,
+    cursor: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -249,18 +282,31 @@ impl<'a> Reader<'a> {
         Ok(Self {
             body: db.blob_open(schema, table, "data", row, true)?,
             frames: None,
+            cursor: 0,
         })
     }
 
     pub(crate) fn open(db: &'a Connection, table: &str, row: i64) -> Result<Self> {
         let mut reader = Self::raw(db, "main", table, row)?;
-        if table == "upload_parts" && enabled(db)? {
-            let (material, encoded) = db.query_row(
-                "SELECT material,tags FROM sealed_parts_v1 s JOIN upload_parts p USING(upload,number)
-                 WHERE p.rowid=?",
-                [row],
-                |r| Ok((Zeroizing::new(r.get::<_, String>(0)?), r.get::<_, String>(1)?)),
-            )?;
+        let sql = match table {
+            "upload_parts" if enabled(db)? => {
+                "SELECT material,tags FROM sealed_parts_v1 s JOIN upload_parts p USING(upload,number) WHERE p.rowid=?"
+            }
+            "objects" if bodies::enabled(db)? => {
+                "SELECT material,tags FROM sealed_live_v1 JOIN objects o USING(bucket,key) WHERE o.rowid=?"
+            }
+            "history" if bodies::enabled(db)? => {
+                "SELECT material,tags FROM sealed_history_v1 WHERE seq=?"
+            }
+            _ => return Ok(reader),
+        };
+        {
+            let (material, encoded) = db.query_row(sql, [row], |r| {
+                Ok((
+                    Zeroizing::new(r.get::<_, String>(0)?),
+                    r.get::<_, String>(1)?,
+                ))
+            })?;
             let raw = Zeroizing::new(
                 STANDARD
                     .decode(material.as_bytes())
@@ -273,7 +319,7 @@ impl<'a> Reader<'a> {
             let frames = Frames {
                 identity: sha2::Sha256::digest(raw.as_slice()).into(),
                 cipher: key(&raw)?,
-                aad: binding(db, row)?,
+                aad: binding(db, table, row)?,
                 tags,
             };
             if reader.len() == 0 {
@@ -332,6 +378,16 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl std::io::Read for Reader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = out.len().min(self.len() - self.cursor);
+        self.read_at_exact(&mut out[..n], self.cursor)
+            .map_err(std::io::Error::other)?;
+        self.cursor += n;
+        Ok(n)
+    }
+}
+
 // Only called on an independently verified, private SQLCipher export.
 // Never commit a plaintext intermediate or mutate the original database.
 pub(crate) fn rotate(db: &Connection) -> Result<()> {
@@ -352,7 +408,7 @@ pub(crate) fn rotate(db: &Connection) -> Result<()> {
             } else {
                 None
             };
-            encrypt(&tx, id, old)?;
+            encrypt(&tx, "upload_parts", id, old)?;
             #[cfg(test)]
             crate::recovery::interrupt("part-keys");
         }

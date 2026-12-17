@@ -9,6 +9,7 @@ import ssl
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -97,6 +98,7 @@ with tempfile.TemporaryDirectory() as folder:
     }
     sensitive = secrets.token_hex(16)
     with (
+        patch.dict(os.environ, CUTIE_SEAL_BODIES="1"),
         (root / "audit").open("wb") as log,
         server(root / "db", security=root, error_log=log) as (s3, _),
     ):
@@ -146,22 +148,28 @@ with tempfile.TemporaryDirectory() as folder:
         s3.delete_bucket_policy(Bucket="reports")
         assert s3.get_object(**obj)["Body"].read() == b"original"
         assert len(s3.list_object_versions(Bucket="reports")["Versions"]) == 1
+        aes = {"x-amz-server-side-encryption": "AES256"}
+        send(sign(aes, headers=aes), 400, headers=aes)
+        send(sign(aes).replace("AES256", "AES128"), 403)
         private = {
+            **aes,
             "x-amz-acl": "bucket-owner-full-control",
             "x-amz-storage-class": "STANDARD",
             "x-amz-expected-bucket-owner": "123456789012",
         }
-        send(sign({**fields, **checksum, **private}, principal="writer"), 200)
+        saved = send(sign({**fields, **checksum, **private}, principal="writer"), 200)
+        assert saved["x-amz-server-side-encryption"] == "AES256"
         response = send(sign({**fields, **checksum, **lock}), 200)
         held = {**obj, "VersionId": response["x-amz-version-id"]}
         denied_delete(held)
         # Multipart fields must survive the upload session and a restart.
         init = sign(
-            {"uploads": "", **lock, **fields, "x-amz-checksum-algorithm": "SHA256"},
+            {"uploads": "", **aes, **lock, **fields, "x-amz-checksum-algorithm": "SHA256"},
             method="POST",
             key="assembled",
         )
-        send(init, 200, method="POST", data=b"")
+        opened = send(init, 200, method="POST", data=b"")
+        assert opened["x-amz-server-side-encryption"] == "AES256"
         uploads = s3.list_multipart_uploads(Bucket="reports")["Uploads"]
         assert len(uploads) == 1
         pending = {

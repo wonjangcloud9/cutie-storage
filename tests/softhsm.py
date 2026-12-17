@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as directory:
     target = dict(Bucket="hsm-fixture", Key="sample")
     configure(old_cmd)
     with (
-        patch.dict(os.environ, CUTIE_SEAL_PARTS="1"),
+        patch.dict(os.environ, CUTIE_SEAL_BODIES="1"),
         (root / "audit").open("wb") as log,
         server(source, security=root, error_log=log) as (client, _),
     ):
@@ -130,11 +130,14 @@ with tempfile.TemporaryDirectory() as directory:
     status, receipt = map(json.loads, result.stdout.splitlines())
     assert status["verified"] and receipt["bytes"] == (rekeyed / "cutie.db").stat().st_size
     renewed = root / "part-keys"
-    subprocess.run([binary, "--rotate-part-keys", source / "cutie.db", original],
-                   env=dict(rotation_env, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
+    for action in ("--rotate-body-keys", "--verify-body-rotation"):
+        subprocess.run([binary, action, source / "cutie.db", original],
+                       env=dict(rotation_env, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
     with server(renewed, security=root, error_log=subprocess.DEVNULL) as (client, _):
+        history = client.get_object(**held)
+        assert history["ServerSideEncryption"] == "AES256" and history["Body"].read() == b"sealed"
         assert client.get_part(**session, PartNumber=1)["Body"].read() == b"pending"
-    print("SoftHSM pending part key rotation and GetPart passed")
+    print("SoftHSM body key rotation and GetPart passed")
     configure(command("wrapping", damaged))
     archive.extract_version(root / "bad-version", refuse=True)
     archive.check_bucket(refuse=True)

@@ -454,7 +454,7 @@ pub(super) fn valid(db: &Connection, bucket: &str) -> Result<bool, Box<dyn std::
         Ok(None) => (),
     }
     let mut stmt = db.prepare(
-        "SELECT m.key,length(o.data),o.mime,c.sha256,o.data
+        "SELECT m.key,length(o.data),o.mime,c.sha256,o.rowid
          FROM notification_messages m LEFT JOIN objects o USING(bucket,key)
          LEFT JOIN object_checksums c USING(bucket,key) WHERE m.bucket=?",
     )?;
@@ -481,7 +481,9 @@ pub(super) fn valid(db: &Connection, bucket: &str) -> Result<bool, Box<dyn std::
         {
             return Ok(false);
         }
-        let bytes: Vec<u8> = row.get(4)?;
+        let reader = sealed_parts::Reader::open(db, "objects", row.get(4)?)?;
+        let mut bytes = vec![0; reader.len()];
+        reader.read_at_exact(&mut bytes, 0)?;
         let Ok(message) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             return Ok(false);
         };

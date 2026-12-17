@@ -11,6 +11,7 @@ pub(super) enum Mode {
     Exact,
     AllowHistoryRepack,
     PartKeys,
+    BodyKeys,
 }
 fn open(path: &Path, key: Option<&DbKey>) -> Result<Connection, Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -138,11 +139,14 @@ fn compare_table(
             ValueRef::Text(b"blob") => (),
             _ => return Err("invalid body type".into()),
         }
-        let (first, second) = if mode == Mode::PartKeys && table == "upload_parts" {
+        let (first, second) = if (matches!(mode, Mode::PartKeys | Mode::BodyKeys)
+            && table == "upload_parts")
+            || (mode == Mode::BodyKeys && matches!(table, "objects" | "history"))
+        {
             let first = sealed_parts::Reader::open(a.db, table, x.get(0)?)?;
             let second = sealed_parts::Reader::open(b.db, table, y.get(0)?)?;
             if !second.key_changed(&first) {
-                return Err("pending part key was not rotated".into());
+                return Err("body key was not rotated".into());
             }
             (first, second)
         } else {
@@ -200,13 +204,20 @@ pub(super) fn attached(db: &Connection) -> Result<(), Error> {
 fn views(a: View<'_>, b: View<'_>, mode: Mode) -> Result<(), Error> {
     let mut tables = schema(a)?;
     let mut target = schema(b)?;
-    if mode == Mode::PartKeys {
-        // Compare the pending ciphertext through its authenticated plaintext.
-        // Only the exact v1 metadata table and guards may differ by design.
+    if matches!(mode, Mode::PartKeys | Mode::BodyKeys) {
+        // Compare rotated bodies through their authenticated plaintext.
+        // Only the relevant v1 metadata tables and guards may differ.
         sealed_parts::check(a.db, true)?;
         sealed_parts::check(b.db, true)?;
         if !sealed_parts::enabled(b.db)? {
             return Err("target has no sealed part support".into());
+        }
+        if mode == Mode::BodyKeys {
+            if !sealed_parts::bodies::enabled(b.db)? {
+                return Err("target has no sealed bodies".into());
+            }
+            tables.retain(|(_, _, sql)| !sealed_parts::bodies::is_definition(sql));
+            target.retain(|(_, _, sql)| !sealed_parts::bodies::is_definition(sql));
         }
         tables.retain(|(_, _, sql)| !sealed_parts::is_definition(sql));
         target.retain(|(_, _, sql)| !sealed_parts::is_definition(sql));

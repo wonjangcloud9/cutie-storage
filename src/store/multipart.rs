@@ -50,6 +50,7 @@ pub(super) async fn create_multipart_upload(
     store: &Store,
     mut r: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<CreateMultipartUploadOutput> {
+    let server_side_encryption = store.sse();
     let owner = principal(store, &r)?;
     crate::security::fields::Fields::initiate(&mut r)?;
     let i = r.input;
@@ -58,7 +59,7 @@ pub(super) async fn create_multipart_upload(
     if i.acl
         .as_ref()
         .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
-        || i.server_side_encryption.is_some()
+        || store.unsupported_sse(i.server_side_encryption.as_ref())
         || i.sse_customer_algorithm.is_some()
         || i.content_encoding.is_some()
         || i.storage_class
@@ -66,11 +67,9 @@ pub(super) async fn create_multipart_upload(
             .is_some_and(|c| c.as_str() != "STANDARD")
         || i.content_language.is_some()
         || i.expires.is_some()
-        || r.headers.keys().any(|k| {
-            ["x-amz-grant-", "x-amz-server-side-encryption"]
-                .iter()
-                .any(|p| k.as_str().starts_with(p))
-        })
+        || r.headers
+            .keys()
+            .any(|k| k.as_str().starts_with("x-amz-grant-"))
     {
         return Err(s3_error!(NotImplemented));
     }
@@ -142,6 +141,7 @@ pub(super) async fn create_multipart_upload(
             }
             tx.commit().map_err(write_error)?;
             Ok(CreateMultipartUploadOutput {
+                server_side_encryption,
                 bucket: Some(i.bucket),
                 key: Some(i.key),
                 upload_id: Some(id),
@@ -157,6 +157,7 @@ pub(super) async fn upload_part(
     store: &Store,
     r: S3Request<UploadPartInput>,
 ) -> S3Result<UploadPartOutput> {
+    let server_side_encryption = store.sse();
     let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
@@ -251,6 +252,7 @@ pub(super) async fn upload_part(
             sealed_parts::seal(&tx, tx.last_insert_rowid()).map_err(write_error)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
+                server_side_encryption,
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_crc32: i.checksum_crc32,
                 checksum_crc64nvme: i.checksum_crc64nvme,
@@ -334,6 +336,7 @@ pub(super) async fn upload_part_copy(
     store: &Store,
     r: S3Request<UploadPartCopyInput>,
 ) -> S3Result<UploadPartCopyOutput> {
+    let server_side_encryption = store.sse();
     let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
@@ -414,6 +417,7 @@ pub(super) async fn upload_part_copy(
             tx.commit().map_err(write_error)?;
             let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
             Ok(UploadPartCopyOutput {
+                server_side_encryption,
                 copy_source_version_id: source.version.map(|v| v.id),
                 copy_part_result: Some(CopyPartResult {
                     e_tag: Some(ETag::Strong(tag)),
@@ -619,6 +623,7 @@ pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<CompleteMultipartUploadOutput> {
+    let server_side_encryption = store.sse();
     let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
     let owner = principal(store, &r)?;
@@ -956,7 +961,8 @@ pub(super) async fn complete_multipart_upload(
             });
             Ok((
                 CompleteMultipartUploadOutput {
-                    version_id,
+                server_side_encryption,
+                version_id,
                     bucket: Some(i.bucket),
                     key: Some(i.key),
                     e_tag: Some(ETag::Strong(tag)),

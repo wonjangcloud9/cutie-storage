@@ -20,7 +20,7 @@ cp "$src"/init.sh "$src"/LICENSE "$src"/THIRD_PARTY.txt "$src"/README.md "$src"/
 cp "$src/compose.secure.yaml" "$dir/"
 cp "$src"/docs/*.json "$src"/docs/*.md "$dir/docs/"
 cp "$src/tests/offline.py" "$src/tests/offline_cli.py" "$src/tests/cli_capacity.py" "$src/tests/local_store.py" "$src/tests/provider_archive.py" "$src/tests/recovery.py" "$dir/tests/"
-cp "$src/tests/offline_sets.py" "$src/tests/sealed_parts.py" "$src/tests/sealed_version.py" "$src/tests/crc_reference.py" "$dir/tests/"
+cp "$src/tests/offline_body_keys.py" "$src/tests/offline_sets.py" "$src/tests/sealed_parts.py" "$src/tests/sealed_version.py" "$src/tests/crc_reference.py" "$dir/tests/"
 cp "$src/tools/check_tls.mjs" "$src/tools/audit_log.py" "$src/tools/pkcs11_key.py" "$src/tools/kms_key.py" "$src/tools/pending_uploads.py" "$src/tools/session_credentials.py" "$src/tools/standby.py" "$src/tools/writer_guard.py" "$src/tools/verified_download.py" "$src/tools/receive_events.py" "$dir/tools/"
 cp "$src/tools/import_image.sh" "$dir/"
 printf '%s\n' "$revision" > "$dir/REVISION"

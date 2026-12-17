@@ -563,7 +563,7 @@ impl Action {
             let (seq, record) = select(&db, &requested[0], &digest)?;
             recovery_space::check_version(dest, record.bytes, false)?;
             let master = offline_key(profile.into()).await?;
-            let blob = db.blob_open("main", "history", "data", seq, true)?;
+            let blob = crate::store::sealed_parts::Reader::open(&db, "history", seq)?;
             return seal(dest, &master, record, blob);
         }
         let (db, record) = verified(source, &digest, &source_key)?;

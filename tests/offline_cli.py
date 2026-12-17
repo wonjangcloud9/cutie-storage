@@ -21,6 +21,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("server")
 parser.add_argument("cli")
 parser.add_argument("--classic", action="store_true")
+parser.add_argument("--sealed", action="store_true", help="test AES256 on a fresh encrypted store")
 capacity = parser.add_mutually_exclusive_group()
 capacity.add_argument("--session", action="store_true", help="issue and use local STS reader credentials")
 capacity.add_argument("--disk-full", action="store_true", help="exercise rollback on an isolated 384 MiB tmpfs")
@@ -30,6 +31,8 @@ capacity.add_argument("--upgrade-from", metavar="IMAGE", help="seed an encrypted
 capacity.add_argument("--restore-point", action="store_true", help="recover a native host snapshot inside Linux")
 parser.add_argument("--parallel", action="store_true", help="also transfer four 64 MiB parts with --large-put --classic")
 options = parser.parse_args()
+if options.sealed and (options.restore_point or options.upgrade_from):
+    parser.error("--sealed requires a fresh store")
 if options.parallel and not (options.large_put and options.classic):
     parser.error("--parallel requires --large-put and --classic")
 
@@ -400,7 +403,9 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         if options.parallel:
             storage.extend(["-e", "CUTIE_LARGE_WRITES=4", "-e", "CUTIE_PART_MIB=64"])
 
-    if options.copy_part or options.disk_full:
+    if options.sealed:
+        storage.extend(["-e", "CUTIE_SEAL_BODIES=1"])
+    elif options.copy_part or options.disk_full:
         storage.extend(["-e", "CUTIE_SEAL_PARTS=1"])
 
     def launch(image):
@@ -529,6 +534,18 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         aws("s3", "sync", "/client/input", "s3://archive/")
         aws("s3", "cp", "s3://archive/large", "s3://archive/copy")
         aws("s3", "sync", "s3://archive/", "/client/output")
+        if options.sealed:
+            bucket = ["--bucket", "archive"]
+            config = json.loads(aws("s3api", "get-bucket-encryption", *bucket))
+            rules = config["ServerSideEncryptionConfiguration"]["Rules"]
+            assert rules[0]["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"] == "AES256"
+            assert json.loads(aws("s3api", "head-object", *bucket, "--key", "copy"))["ServerSideEncryption"] == "AES256"
+            aws("s3", "cp", "/client/input/small", "s3://archive/explicit", "--sse", "AES256")
+            aws("s3", "cp", "s3://archive/explicit", "s3://archive/second", "--sse", "AES256")
+            obj = [*bucket, "--key", "second"]
+            assert json.loads(aws("s3api", "get-object", *obj, "/client/aes"))["ServerSideEncryption"] == "AES256"
+            assert (shared / "aes").read_bytes() == b"123456789"
+            print("Offline AES256 default, explicit upload, copy and download passed")
         if options.session:
             item = ["--bucket", "archive", "--key", "small"]
             materials = [issuer_secret, delegate_secret]

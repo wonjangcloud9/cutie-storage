@@ -42,7 +42,7 @@ pub(super) fn create(
     publish(dest, bytes, "versions", |stage| {
         let mut pins = Vec::with_capacity(entries.len());
         for (seq, mut record) in entries {
-            let blob = db.blob_open("main", "history", "data", seq, true)?;
+            let blob = crate::store::sealed_parts::Reader::open(db, "history", seq)?;
             pins.push(write_version(stage, master, &mut record, blob)?);
         }
         Ok(pins)

@@ -107,7 +107,7 @@ with (
     bucket = dict(Bucket="archive")
     obj = dict(**bucket, Key="private/자료 +%?#")
     other = dict(Bucket="private", Key=obj["Key"])
-    with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (local, _):
+    with patch.dict(os.environ, CUTIE_SEAL_BODIES="1"), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (local, _):
         port = urlsplit(local.meta.endpoint_url).port
         virtual, path, writer = api("virtual"), api("path"), api("virtual", "writer")
         base = f"{domain}:{port}"

@@ -16,6 +16,8 @@ import (
 func checkRetention(ctx context.Context, client *s3.Client) {
 	bucket, key := aws.String("retention-sdk"), aws.String("records/receipt")
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket, ObjectLockEnabledForBucket: aws.Bool(true)}))
+	enc := must(client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: bucket})).ServerSideEncryptionConfiguration
+	require(len(enc.Rules) == 1 && enc.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm == "AES256", "default encryption")
 	must(client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: bucket}))
 	buckets := must(client.ListBuckets(ctx, &s3.ListBucketsInput{Prefix: bucket}))
 	require(len(buckets.Buckets) == 1 && aws.ToString(buckets.Buckets[0].Name) == *bucket, "bucket listing")
@@ -44,7 +46,9 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	must(client.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{Bucket: bucket, ObjectLockConfiguration: cfg}))
 	lock := must(client.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: bucket})).ObjectLockConfiguration
 	require(lock.ObjectLockEnabled == "Enabled" && aws.ToInt32(lock.Rule.DefaultRetention.Days) == 1, "lock")
-	v := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c, Body: bytes.NewReader([]byte("receipt"))})).VersionId
+	saved := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ServerSideEncryption: types.ServerSideEncryptionAes256, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c, Body: bytes.NewReader([]byte("receipt"))}))
+	require(saved.ServerSideEncryption == "AES256", "encrypted PUT")
+	v := saved.VersionId
 	require(aws.ToString(v) != "", "version")
 	current := must(client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: bucket})).Contents
 	require(len(current) == 1 && aws.ToString(current[0].Key) == *key && aws.ToInt64(current[0].Size) == 7, "object listing")

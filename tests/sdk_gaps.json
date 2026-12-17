@@ -55,7 +55,6 @@
     "DeleteBucketReplication": {},
     "DeleteBucketWebsite": {},
     "GetBucketAnalyticsConfiguration": {},
-    "GetBucketEncryption": {},
     "GetBucketIntelligentTieringConfiguration": {},
     "GetBucketMetadataConfiguration": {},
     "GetBucketMetadataTableConfiguration": {},

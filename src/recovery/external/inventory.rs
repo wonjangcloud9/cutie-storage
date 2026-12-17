@@ -26,7 +26,7 @@ pub(super) fn valid(id: &str) -> bool {
 // Checking a file against its own reference alone would accept two intact
 // references accidentally transposed between versions of the same length.
 fn matches_history(db: &Connection, seq: i64, hash: &[u8]) -> Result<bool, Error> {
-    let mut blob = db.blob_open("main", "history", "data", seq, true)?;
+    let mut blob = crate::store::sealed_parts::Reader::open(db, "history", seq)?;
     let mut sha = Sha256::new();
     std::io::copy(&mut blob, &mut sha)?;
     Ok(&sha.finalize()[..] == hash)

@@ -418,6 +418,18 @@ pub(crate) fn validate_copy(
         if sealed_parts::enabled(&db)? {
             summary["sealed_parts_v1"] = pending_parts.into();
         }
+        if sealed_parts::bodies::enabled(&db)? {
+            summary["sealed_live_v1"] = db
+                .query_row("SELECT count(*) FROM sealed_live_v1", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .into();
+            summary["sealed_history_v1"] = db
+                .query_row("SELECT count(*) FROM sealed_history_v1", [], |r| {
+                    r.get::<_, i64>(0)
+                })?
+                .into();
+        }
         println!("{summary}");
     }
     if !verified {

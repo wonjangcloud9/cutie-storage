@@ -48,6 +48,10 @@ async function inventory() {
     Destination: { S3BucketDestination: { Bucket: "arn:aws:s3:::reports", Format: "CSV" } },
     Schedule: { Frequency: "Daily" } };
   try {
+    const savedObject = await s3.putObject({ Bucket, Key: "aes", Body: "encrypted", ServerSideEncryption: "AES256" });
+    assert.equal(savedObject.ServerSideEncryption, "AES256");
+    const encryption = await s3.getBucketEncryption({ Bucket });
+    assert.equal(encryption.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm, "AES256");
     assert.equal((await s3.getBucketDefaultStorageClass({ Bucket })).DefaultStorageClassConfiguration.DefaultStorageClass, "STANDARD");
     const rule = { Id, Filter: { Prefix: "private/" } };
     await s3.putBucketMetricsConfiguration({ Bucket, Id, MetricsConfiguration: rule });

@@ -1,6 +1,7 @@
 services:
   cutie:
     environment:
+      CUTIE_SEAL_BODIES:
       CUTIE_SECURITY_FILE: /run/cutie/profile.json
     volumes:
       - type: bind

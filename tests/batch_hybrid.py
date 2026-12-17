@@ -1,5 +1,7 @@
 """Shared preconditions and independent restore checks for Go and Java."""
 import json
+import os
+from unittest.mock import patch
 import shutil
 
 from recovery import server
@@ -14,7 +16,7 @@ def prepare_batch(root):
     config = json.loads(profile.read_text())
     config["protected_buckets"] = ["protected"]
     profile.write_text(json.dumps(config))
-    with (root / "setup").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
+    with patch.dict(os.environ, CUTIE_SEAL_BODIES="1"), (root / "setup").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
         s3.create_bucket(Bucket="protected")
         s3.put_object(Bucket="protected", Key="keep", Body=b"protected", IfNoneMatch="*")
         s3.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)

@@ -209,20 +209,25 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
         .map_err(write_error)?
         != 0
     {
+        // Before activation the live projection is already encrypted. Decode
+        // every size, including empty objects, before sealing its null version.
+        let threshold = if sealed_parts::bodies::enabled(db).map_err(internal)? {
+            -1
+        } else {
+            download::CHUNK as i64
+        };
         db.execute(
             "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256)
         SELECT bucket,key,'null',updated,etag,mime,metadata,data,crc32,sha256
         FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND length(data)<=?",
-            params![b,download::CHUNK as i64],
+            params![b,threshold],
         )
         .map_err(write_error)?;
         // Only history changes while this cursor traverses the live table.
         let mut large = db
             .prepare("SELECT rowid,key,length(data) FROM objects WHERE bucket=? AND length(data)>?")
             .map_err(internal)?;
-        let mut rows = large
-            .query(params![b, download::CHUNK as i64])
-            .map_err(internal)?;
+        let mut rows = large.query(params![b, threshold]).map_err(internal)?;
         while let Some(item) = rows.next().map_err(internal)? {
             let row: i64 = item.get(0).map_err(internal)?;
             let key: String = item.get(1).map_err(internal)?;
@@ -294,7 +299,10 @@ fn store_large_version(
     let id: String = db
         .query_row("SELECT id FROM history WHERE seq=?", [seq], |r| r.get(0))
         .map_err(internal)?;
-    copy_body(db, (db, "objects", row), ("history", seq), size)?;
+    copy_body(db, (db, "objects", row), ("history", seq), size, initial)?;
+    if initial && sealed_parts::bodies::enabled(db).map_err(internal)? {
+        sealed_parts::bodies::seal(db, "history", seq).map_err(write_error)?;
+    }
     Ok(id)
 }
 
@@ -303,11 +311,16 @@ fn copy_body(
     source: (&Connection, &str, i64),
     dest: (&str, i64),
     size: usize,
+    decode: bool,
 ) -> S3Result<()> {
-    let input = source
-        .0
-        .blob_open("main", source.1, "data", source.2, true)
-        .map_err(internal)?;
+    // A fresh PUT has not been sealed yet. A lock change copies unchanged
+    // ciphertext within one identity. All other sources need authentication.
+    let input = if decode {
+        sealed_parts::Reader::open(source.0, source.1, source.2)
+    } else {
+        sealed_parts::Reader::raw(source.0, "main", source.1, source.2)
+    }
+    .map_err(internal)?;
     let mut output = db
         .blob_open("main", dest.0, "data", dest.1, false)
         .map_err(write_error)?;
@@ -353,12 +366,51 @@ fn reveal(tx: &rusqlite::Transaction<'_>, b: &str, k: &str) -> S3Result<()> {
         )
         .map_err(write_error)?;
         let live = size_object(tx, size as usize)?;
-        copy_body(tx, (tx, "history", seq), ("objects", live), size as usize)?;
+        copy_body(
+            tx,
+            (tx, "history", seq),
+            ("objects", live),
+            size as usize,
+            true,
+        )?;
+        if sealed_parts::bodies::enabled(tx).map_err(internal)? {
+            sealed_parts::bodies::seal(tx, "objects", live).map_err(write_error)?;
+        }
     }
     Ok(())
 }
 
 pub fn record(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    explicit: Option<Lock>,
+) -> S3Result<Option<String>> {
+    let version = record_plain(db, b, k, explicit)?;
+    if sealed_parts::bodies::enabled(db).map_err(internal)? {
+        let row = db
+            .query_row(
+                "SELECT rowid FROM objects WHERE bucket=? AND key=?",
+                params![b, k],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        sealed_parts::bodies::seal(db, "objects", row).map_err(write_error)?;
+        if let Some(id) = &version {
+            let seq = db
+                .query_row(
+                    "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
+                    params![b, k, id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            sealed_parts::bodies::seal(db, "history", seq).map_err(write_error)?;
+        }
+    }
+    Ok(version)
+}
+
+fn record_plain(
     db: &Connection,
     b: &str,
     k: &str,
@@ -901,6 +953,15 @@ pub fn hold(
 // Pin the old version under BEGIN IMMEDIATE and verify every byte against the
 // writer before replacing the record. A failed copy rolls back the lock too.
 fn write_lock(tx: &rusqlite::Transaction<'_>, store: &Store, seq: i64, lock: Lock) -> S3Result<()> {
+    sealed_parts::bodies::update_lock(tx, seq, || replace_lock(tx, store, seq, lock))
+}
+
+fn replace_lock(
+    tx: &rusqlite::Transaction<'_>,
+    store: &Store,
+    seq: i64,
+    lock: Lock,
+) -> S3Result<()> {
     let size: u32 = tx
         .query_row("SELECT length(data) FROM history WHERE seq=?", [seq], |r| {
             r.get(0)
@@ -951,5 +1012,5 @@ fn write_lock(tx: &rusqlite::Transaction<'_>, store: &Store, seq: i64, lock: Loc
     {
         return Err(s3_error!(InternalError));
     }
-    copy_body(tx, (&reader, "history", seq), ("history", seq), size)
+    copy_body(tx, (&reader, "history", seq), ("history", seq), size, false)
 }

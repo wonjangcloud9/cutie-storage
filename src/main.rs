@@ -243,14 +243,15 @@ async fn run(
             }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }
-        let verify_parts = arg == "--verify-part-rotation";
-        let part_keys = arg == "--rotate-part-keys" || verify_parts;
-        if (part_keys || arg == "--rotate-key") && args.len() != 2 {
+        let bodies = arg == "--verify-body-rotation" || arg == "--rotate-body-keys";
+        let verify_rotation = arg == "--verify-part-rotation" || arg == "--verify-body-rotation";
+        let rotate_material = bodies || arg == "--rotate-part-keys" || verify_rotation;
+        if (rotate_material || arg == "--rotate-key") && args.len() != 2 {
             return Err(
-                "expected --rotate-key, --rotate-part-keys or --verify-part-rotation SOURCE_DB SOURCE_PROFILE".into(),
+                "expected --rotate-key, --rotate-part-keys, --verify-part-rotation, --rotate-body-keys or --verify-body-rotation SOURCE_DB SOURCE_PROFILE".into(),
             );
         }
-        if (!part_keys
+        if (!rotate_material
             && arg != "--rotate-key"
             && arg != "--repack-copy"
             && arg != "--encrypt-copy"
@@ -263,8 +264,8 @@ async fn run(
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
-        if !verify_parts && arg != "--verify-copy" {
-            let operation = if part_keys || arg == "--repack-copy" {
+        if !verify_rotation && arg != "--verify-copy" {
+            let operation = if rotate_material || arg == "--repack-copy" {
                 "repack"
             } else {
                 "encrypt"
@@ -276,8 +277,8 @@ async fn run(
             Some(p) => Some(security::offline_key(p.into()).await?),
             None => None,
         };
-        if verify_parts {
-            return security::verify_part_rotation(&source, previous, &path, db_key);
+        if verify_rotation {
+            return security::verify_key_rotation(bodies, &source, previous, &path, db_key);
         }
         if arg == "--verify-copy" {
             return security::verify_copy(&source, previous.as_ref(), &path, db_key.as_ref());
@@ -286,7 +287,9 @@ async fn run(
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         let _lock = lock_directory(&dir)?;
-        let copy = if part_keys {
+        let copy = if bodies {
+            security::rotate_body_keys
+        } else if rotate_material {
             security::rotate_part_keys
         } else if arg == "--rotate-key" {
             security::rotate_key

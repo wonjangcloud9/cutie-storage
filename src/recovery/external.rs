@@ -132,7 +132,7 @@ pub(crate) fn mirror(
         params![bucket, object, version],
         |r| r.get(0),
     )?;
-    let input = tx.blob_open("main", "history", "data", seq, true)?;
+    let input = crate::store::sealed_parts::Reader::open(tx, "history", seq)?;
     let sealed = seal(&root, key, input)?;
     let Sealed { id, len, hash } = &sealed;
     tx.execute_batch(

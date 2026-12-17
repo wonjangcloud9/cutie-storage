@@ -471,6 +471,7 @@ impl Store {
             Ok((output, payload))
         });
         let (mut output, payload) = snapshot.await?;
+        output.server_side_encryption = self.sse();
         if let Some(payload) = payload {
             output.body = Some(payload.ready().await?);
         }
@@ -517,8 +518,8 @@ pub(super) fn stream_blob(
 ) -> S3Result<PendingBody> {
     if end - start <= CHUNK {
         let mut bytes = vec![0; end - start];
+        let blob = sealed_parts::Reader::open(&db, table, row).map_err(internal)?;
         if !bytes.is_empty() {
-            let blob = sealed_parts::Reader::open(&db, table, row).map_err(internal)?;
             blob.read_at_exact(&mut bytes, start).map_err(internal)?;
         }
         return Ok(PendingBody::Complete(bytes.into()));
