@@ -127,7 +127,7 @@ def exercise_source(root, command, live, profile, scratch, vault, pin, obj, held
         reject([*command, str(ledger)])
         assert first.read_bytes() == previous
         assert list(ledger.with_suffix(".old").iterdir()) == [ledger.with_suffix(".old") / first.name]
-    separate_verifier(root, command, raw, pin)
+    separate_verifier(root, command, raw, pin, profile)
     print("Changed approval records and replaced ledger directories refused before publication")
     assert hashlib.sha256(db.read_bytes()).hexdigest() == original
     assert sorted(p.name for p in live.iterdir()) == ["cutie.db"]
@@ -136,7 +136,52 @@ def exercise_source(root, command, live, profile, scratch, vault, pin, obj, held
     )
 
 
-def separate_verifier(root, command, raw, pin):
+def retained_evidence(root, profile, sources):
+    """Recover exact historical versions of both ledgers and inspector receipts over HTTPS."""
+    from botocore.exceptions import ClientError
+
+    database = root / "independent-vault"
+    database.mkdir(mode=0o700)
+    restored = root / "restored-evidence"
+    restored.mkdir(mode=0o700)
+    bucket = "records"
+    versions = {}
+    with server(database, security=profile.parent, error_log=subprocess.DEVNULL) as (client, _):
+        client.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+        for label, directory in sources.items():
+            (restored / label).mkdir(mode=0o700)
+            for path in directory.iterdir():
+                key = label + "/" + path.name
+                ref = dict(Bucket=bucket, Key=key)
+                saved = client.put_object(
+                    **ref,
+                    Body=path.read_bytes(),
+                    ServerSideEncryption="AES256",
+                    ObjectLockLegalHoldStatus="ON",
+                )
+                versions[key] = saved["VersionId"]
+                client.put_object(**ref, Body=b"wrong latest", ServerSideEncryption="AES256")
+                assert client.delete_object(**ref)["DeleteMarker"]
+    with server(database, security=profile.parent, error_log=subprocess.DEVNULL) as (client, _):
+        for key, version in versions.items():
+            ref = dict(Bucket=bucket, Key=key, VersionId=version)
+            try:
+                client.delete_object(**ref)
+            except ClientError as error:
+                assert error.response["Error"]["Code"] == "AccessDenied"
+            else:
+                raise AssertionError("held evidence deleted")
+            item = client.get_object(**ref)
+            assert item["VersionId"] == version and item["ServerSideEncryption"] == "AES256"
+            assert client.get_object_legal_hold(**ref)["LegalHold"]["Status"] == "ON"
+            path = restored / key
+            path.write_bytes(item["Body"].read())
+            path.chmod(0o600)
+    assert len(versions) == 8
+    return restored
+
+
+def separate_verifier(root, command, raw, pin, profile):
     """Simulate a pinned remote command with its own copy of the receiver archive."""
     import shlex
     from pathlib import Path
@@ -262,7 +307,14 @@ def separate_verifier(root, command, raw, pin):
     alternate = dict(json.loads(raw), nonce=secrets.token_hex(32))
     unpaired = interrupt((json.dumps(alternate, sort_keys=True, separators=(",", ":")) + "\n").encode())
     repeated = interrupt(raw)
-    proof = exchange(delegated, raw, True)
+    rotated_command = delegated.copy()
+    boundary = rotated_command.index("--fence-check")
+    rotated_command[boundary:boundary] = ["--rotate-inspector", "2", secrets.token_hex(32)]
+    exchange(rotated_command, raw, False)
+    assert not receipt.exists()
+    rotated_command[rotated_command.index(inspector)] = secrets.token_hex(32)
+    rotated_command[boundary + 2] = inspector
+    proof = exchange(rotated_command, raw, True)
     assert proof != signed
     exchange(delegated, raw, False)
     for flag in ("--ledger", "--mirror"):
@@ -336,6 +388,11 @@ def separate_verifier(root, command, raw, pin):
         report = json.loads(r.stdout)
         assert report["review_required"] == (code == 3)
         assert report["copy_verified"] == bool(output)
+        prior = os.getenv("CUTIE_PRE_INSPECTOR_TOOL")
+        if prior and code == 0 and not output and "--rotate-inspector" not in options:
+            old_report = subprocess.check_output([args[0], prior, *args[2:]], timeout=15)
+            assert json.loads(old_report) == report
+            print("Previous single-inspector inventory pin and public report matched")
         return report
 
     first = batch()
@@ -398,6 +455,97 @@ def separate_verifier(root, command, raw, pin):
     batch(pin_set)
     print(
         "Source inventory recovered after interrupted receipts, missing, repeated and unpaired evidence distinguished"
+    )
+
+    # Build a second signed grant in isolated copies. Snapshot 4 intentionally
+    # differs from writer generation 3. No live writer is advanced here.
+    def sign_record(key, fields):
+        body = (json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        message = root / "synthetic-message"
+        message.write_bytes(body)
+        signature = subprocess.check_output(
+            [openssl, "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", message]
+        )
+        return hashlib.sha256(body).hexdigest(), signature.hex()
+
+    new_private = root / "next-inspector"
+    subprocess.run([openssl, "genpkey", "-algorithm", "Ed25519", "-out", new_private], check=True)
+    next_public = public(new_private)
+    rotated = root / "rotated"
+    shutil.copytree(backup, rotated)
+    previous = json.loads(latest.read_bytes())
+    fields = dict(writer="primary", snapshot_generation=4, snapshot_sha256=secrets.token_hex(32))
+    challenge = dict(
+        previous["challenge"],
+        **fields,
+        previous_writer="standby",
+        writer_generation=3,
+        nonce=secrets.token_hex(32),
+    )
+    grant_hash, signature = sign_record(opt("--signing-key"), challenge)
+    record = dict(
+        state=dict(previous["state"], **fields, generation=3),
+        prior_sha256=head,
+        challenge=challenge,
+        proof=signature,
+    )
+    line = (json.dumps(record, sort_keys=True) + "\n").encode()
+    original = audit.copy()
+    for path in (ledger, mirror):
+        copied = root / ("rotated-" + path.name)
+        shutil.copytree(path, copied)
+        new_file = copied / "00000000000000000003.json"
+        new_file.write_bytes(line)
+        new_file.chmod(0o600)
+        audit[audit.index(path)] = copied
+    audit[audit.index(head)] = hashlib.sha256(line).hexdigest()
+    request = dict(
+        expected, grant_sha256=grant_hash, snapshot_generation=4, snapshot_sha256=fields["snapshot_sha256"]
+    )
+    _, sig = sign_record(new_private, request)
+    new_private.unlink()
+    new_receipt = rotated / "new"
+    new_receipt.write_bytes(
+        (
+            json.dumps(dict(request=request, signature=sig), sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode()
+    )
+    new_receipt.chmod(0o600)
+    rotation = ["--rotate-inspector", "4", next_public]
+    for options in (
+        [],
+        ["--inspector-public-hex", next_public],
+        ["--rotate-inspector", "5", next_public],
+        ["--rotate-inspector", "2", next_public],
+        rotation + rotation,
+        rotation + ["--rotate-inspector", "6", inspector],
+        ["--rotate-inspector", "4", witness],
+        rotation + ["--rotate-inspector", "3", secrets.token_hex(32)],
+    ):
+        batch(options, 1, source=rotated)
+    report = batch(rotation, source=rotated)
+    assert report["covered"] == [2, 3] and report["receipt_count"] == 2
+    rot_pin = ["--inventory-sha256", report["inventory_sha256"]]
+    recovered = root / "recovered-rotated"
+    batch(rotation + rot_pin, 0, recovered, rotated)
+    batch(rotation + rot_pin, 0, source=recovered)
+    # Both signatures still validate with this earlier boundary, but the
+    # independent inventory must detect the altered schedule.
+    shifted = ["--rotate-inspector", "3", next_public]
+    assert batch(shifted, source=rotated)["covered"] == [2, 3]
+    batch(shifted + rot_pin, 1, source=rotated)
+    single = [*audit[:-2], new_receipt, inspector, hashlib.sha256(new_receipt.read_bytes()).hexdigest()]
+    assert json.loads(subprocess.check_output([*single, *rotation]))["source_grant_sha256"] == grant_hash
+    assert subprocess.run(single, capture_output=True, check=False).returncode == 1
+    paths = {label: audit[audit.index("--" + label) + 1] for label in ("ledger", "mirror")}
+    restored = retained_evidence(root, profile, dict(paths, receipts=rotated))
+    for label, directory in paths.items():
+        audit[audit.index(directory)] = restored / label
+    batch(rotation + rot_pin, 0, source=restored / "receipts")
+    print("Eight held evidence versions restored via HTTPS after overwrite, delete markers and restart")
+    audit[:] = original
+    print(
+        "Inspector rotation verified across two signed grants, offline copy and altered boundaries checked"
     )
     audit[audit.index(ledger)] = root / "ledger"
     audit[audit.index(mirror)] = root / "mirror"

@@ -398,10 +398,29 @@ def source_request(args, nonce, grant):
     )
 
 
+def inspector_schedule(args, initial, authority):
+    """Snapshot numbers are signed by the inspector and bound to approved grants."""
+    schedule = [(1, initial)]
+    seen = {authority}
+    for number, public in args.rotate_inspector:
+        start = int(number)
+        require(str(start) == number and schedule[-1][0] < start < 10**16, "unordered inspector rotation")
+        schedule.append((start, public))
+    for _, public in schedule:
+        require(any(digest(public)) and public not in seen, "expected distinct inspector keys")
+        seen.add(public)
+    return schedule
+
+
+def inspector_at(schedule, generation):
+    require(type(generation) is int and 0 < generation < 10**16, "invalid source generation")
+    return next(key for first, key in reversed(schedule) if generation >= first)
+
+
 def recorded_source(args):
     """Only associate a separately pinned proof with a fully verified grant chain."""
     path, public, pin = args.source_receipt
-    require(public != args.public_key_hex, "expected separate inspector")
+    schedule = inspector_schedule(args, public, args.public_key_hex)
     with private_file(path) as handle:
         raw = handle.read(2049)
         require(
@@ -410,10 +429,10 @@ def recorded_source(args):
             and hashlib.sha256(raw).digest() == digest(pin),
             "unexpected receipt file",
         )
-    return parse_source(raw, args.openssl, public)
+    return parse_source(raw, args.openssl, schedule)
 
 
-def parse_source(raw, openssl, public):
+def parse_source(raw, openssl, schedule):
     record = json.loads(raw)
     request, signature = record["request"], record["signature"]
     require(raw == wire({"request": request, "signature": signature}), "invalid source receipt")
@@ -422,7 +441,7 @@ def parse_source(raw, openssl, public):
         generation=request["snapshot_generation"],
         sha256=request["snapshot_sha256"],
     )
-    require(type(scope.generation) is int and 0 < scope.generation < 10**16, "invalid source generation")
+    public = inspector_at(schedule, scope.generation)
     expected = source_request(scope, request["nonce"], request["grant_sha256"])
     require(
         expected == wire(request) and len(signature) == 128 and bytes.fromhex(signature).hex() == signature,
@@ -434,7 +453,7 @@ def parse_source(raw, openssl, public):
 
 def inventory(args, fd, grants, tip):
     public = args.inspector_public_hex
-    require(any(digest(public)) and public != args.public_key_hex, "expected separate inspector")
+    schedule = inspector_schedule(args, public, args.public_key_hex)
     start = args.from_writer_generation
     generations = {item["generation"] for item in grants.values()}
     require(
@@ -449,7 +468,7 @@ def inventory(args, fd, grants, tip):
         sha = hashlib.sha256(raw).hexdigest()
         require(len(raw) <= 2048 and sha not in seen, "invalid or duplicated receipt")
         seen.add(sha)
-        request = parse_source(raw, args.openssl, public)
+        request = parse_source(raw, args.openssl, schedule)
         require(request["stream"] == tip["stream"], "foreign receipt")
         digest(request["snapshot_sha256"])
         files[filename] = sha
@@ -474,6 +493,9 @@ def inventory(args, fd, grants, tip):
         "from_writer_generation": start,
         "files": files,
     }
+    if args.rotate_inspector:
+        manifest["protocol"] = "cutie-source-inventory-v2"
+        manifest["rotations"] = schedule[1:]
     return {
         "inventory_sha256": hashlib.sha256(wire(manifest)).hexdigest(),
         "receipt_count": len(files),
@@ -593,10 +615,12 @@ def authorize(args, fd, mirror, old, head):
     )
     transition(old, new)
     if args.require_source_proof:
-        command, public = args.require_source_proof
+        command, initial = args.require_source_proof
+        schedule = inspector_schedule(args, initial, new["public"])
+        public = inspector_at(schedule, args.generation)
         require(args.require_drill and args.require_stopped_source is None, "expected one planned check")
         require(
-            Path(command).is_absolute() and any(digest(public)) and public != new["public"],
+            Path(command).is_absolute(),
             "independent source verifier required",
         )
     expected = challenge(old, new, json.loads(raw)["nonce"])
@@ -620,7 +644,6 @@ def authorize(args, fd, mirror, old, head):
         if args.require_source_proof:
             # Generate this nonce only after the site confirms persistent fencing.
             # Even a replay of the identical writer request needs a fresh source check.
-            command, public = args.require_source_proof
             request = source_request(args, secrets.token_hex(32), hashlib.sha256(raw).hexdigest())
             answer = execute([command], request, timeout=240)
             require(len(answer) == 64, "invalid source proof")
@@ -724,12 +747,25 @@ def main():
         metavar=("EXECUTABLE", "SOURCE_PUBLIC_KEY_HEX"),
         help="confirm a separate stopped-source signature after fencing",
     )
+    for mode in (issue, verify, audit, backup):
+        mode.add_argument(
+            "--rotate-inspector",
+            nargs=2,
+            action="append",
+            default=[],
+            metavar=("FIRST_SNAPSHOT", "PUBLIC_HEX"),
+            help="select a new inspector from this snapshot onward, repeat in increasing order",
+        )
     issue.add_argument("--save-source-receipt", type=Path, help="new file for separate source evidence")
     verify.add_argument(
         "--source-receipt", nargs=3, metavar=("FILE", "INSPECTOR_PUBLIC_HEX", "FILE_SHA256")
     )
     issue.add_argument("--fence-check", nargs=argparse.REMAINDER, required=True)
     args = parser.parse_args()
+    if args.action == "authorize" and args.rotate_inspector:
+        require(args.require_source_proof, "inspector rotation requires source proof")
+    if args.action == "verify" and args.rotate_inspector:
+        require(args.source_receipt, "inspector rotation requires source receipt")
     if args.action == "plan-source":
         result = scratch_plan(args.source, args.scratch, args.reserve_mib)
         print(json.dumps(result))
