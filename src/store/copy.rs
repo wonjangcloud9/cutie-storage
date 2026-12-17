@@ -206,6 +206,18 @@ fn live_reader(
     size: usize,
     tag: &str,
 ) -> S3Result<Connection> {
+    let reader = pinned_reader(store, writer)?;
+    let matches: bool = reader.query_row(
+        "SELECT EXISTS(SELECT 1 FROM objects WHERE rowid=? AND bucket=? AND key=? AND length(data)=? AND etag=?)",
+        params![row, bucket, key, size as i64, tag], |r| r.get(0)
+    ).map_err(internal)?;
+    if !matches {
+        return Err(s3_error!(InternalError));
+    }
+    Ok(reader)
+}
+
+pub(super) fn pinned_reader(store: &Store, writer: &Connection) -> S3Result<Connection> {
     let dir = store
         .path
         .parent()
@@ -228,11 +240,13 @@ fn live_reader(
             r.get(0)
         })
         .map_err(internal)?;
-    let matches: bool = reader.query_row(
-        "SELECT EXISTS(SELECT 1 FROM owner_identity WHERE singleton=1 AND id=?) AND
-         EXISTS(SELECT 1 FROM objects WHERE rowid=? AND bucket=? AND key=? AND length(data)=? AND etag=?)",
-        params![owner, row, bucket, key, size as i64, tag], |r| r.get(0)
-    ).map_err(internal)?;
+    let matches: bool = reader
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM owner_identity WHERE singleton=1 AND id=?)",
+            [owner],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     if !matches {
         return Err(s3_error!(InternalError));
     }

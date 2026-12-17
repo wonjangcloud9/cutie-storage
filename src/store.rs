@@ -343,7 +343,8 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutObjectRetentionOutput>> {
         config_xml::verify(&r, "Retention")?;
         let i = r.input;
-        self.run(move |db| versions::retain(db, i))
+        let store = self.clone();
+        self.run(move |db| versions::retain(db, i, &store))
             .await
             .map(S3Response::new)
     }
@@ -353,7 +354,8 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutObjectLegalHoldOutput>> {
         config_xml::verify(&r, "LegalHold")?;
         let i = r.input;
-        self.run(move |db| versions::hold(db, i))
+        let store = self.clone();
+        self.run(move |db| versions::hold(db, i, &store))
             .await
             .map(S3Response::new)
     }

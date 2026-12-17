@@ -294,13 +294,19 @@ fn store_large_version(
     let id: String = db
         .query_row("SELECT id FROM history WHERE seq=?", [seq], |r| r.get(0))
         .map_err(internal)?;
-    copy_body(db, ("objects", row), ("history", seq), size)?;
+    copy_body(db, (db, "objects", row), ("history", seq), size)?;
     Ok(id)
 }
 
-fn copy_body(db: &Connection, source: (&str, i64), dest: (&str, i64), size: usize) -> S3Result<()> {
-    let input = db
-        .blob_open("main", source.0, "data", source.1, true)
+fn copy_body(
+    db: &Connection,
+    source: (&Connection, &str, i64),
+    dest: (&str, i64),
+    size: usize,
+) -> S3Result<()> {
+    let input = source
+        .0
+        .blob_open("main", source.1, "data", source.2, true)
         .map_err(internal)?;
     let mut output = db
         .blob_open("main", dest.0, "data", dest.1, false)
@@ -315,7 +321,9 @@ fn copy_body(db: &Connection, source: (&str, i64), dest: (&str, i64), size: usiz
         output.write_at(chunk, offset).map_err(write_error)?;
         #[cfg(test)]
         if offset + chunk.len() < size {
-            crate::recovery::interrupt(if dest.0 == "history" {
+            crate::recovery::interrupt(if source.1 == dest.0 {
+                "history-lock"
+            } else if dest.0 == "history" {
                 "history-copy"
             } else {
                 "history-reveal"
@@ -345,7 +353,7 @@ fn reveal(tx: &rusqlite::Transaction<'_>, b: &str, k: &str) -> S3Result<()> {
         )
         .map_err(write_error)?;
         let live = size_object(tx, size as usize)?;
-        copy_body(tx, ("history", seq), ("objects", live), size as usize)?;
+        copy_body(tx, (tx, "history", seq), ("objects", live), size as usize)?;
     }
     Ok(())
 }
@@ -840,6 +848,7 @@ pub fn locked(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<(
 pub fn retain(
     db: &mut Connection,
     i: PutObjectRetentionInput,
+    store: &Store,
 ) -> S3Result<PutObjectRetentionOutput> {
     let tx = begin(db)?;
     policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectRetention")?;
@@ -860,26 +869,95 @@ pub fn retain(
     {
         return Err(s3_error!(AccessDenied));
     }
-    tx.execute(
-        "UPDATE history SET mode=?,until_ms=? WHERE seq=?",
-        params![m, t, seq],
-    )
-    .map_err(write_error)?;
+    if m != old.mode || t != old.until {
+        write_lock(
+            &tx,
+            store,
+            seq,
+            Lock {
+                hold: old.hold,
+                mode: m,
+                until: t,
+            },
+        )?;
+    }
     tx.commit().map_err(write_error)?;
     Ok(Default::default())
 }
-pub fn hold(db: &mut Connection, i: PutObjectLegalHoldInput) -> S3Result<PutObjectLegalHoldOutput> {
+pub fn hold(
+    db: &mut Connection,
+    i: PutObjectLegalHoldInput,
+    store: &Store,
+) -> S3Result<PutObjectLegalHoldOutput> {
     let tx = begin(db)?;
     policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectLegalHold")?;
-    let (seq, _) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let hold = status(
         i.legal_hold
             .and_then(|l| l.status)
             .ok_or_else(|| s3_error!(InvalidRequest))?
             .as_str(),
     )?;
-    tx.execute("UPDATE history SET hold=? WHERE seq=?", params![hold, seq])
-        .map_err(write_error)?;
+    if hold != old.hold {
+        write_lock(&tx, store, seq, Lock { hold, ..old })?;
+    }
     tx.commit().map_err(write_error)?;
     Ok(Default::default())
+}
+
+// A regular UPDATE materializes the old and new records, including the BLOB.
+// Pin the old version under BEGIN IMMEDIATE and verify every byte against the
+// writer before replacing the record. A failed copy rolls back the lock too.
+fn write_lock(tx: &rusqlite::Transaction<'_>, store: &Store, seq: i64, lock: Lock) -> S3Result<()> {
+    let size: u32 = tx
+        .query_row("SELECT length(data) FROM history WHERE seq=?", [seq], |r| {
+            r.get(0)
+        })
+        .map_err(internal)?;
+    let size = size as usize;
+    if size <= download::CHUNK {
+        tx.execute(
+            "UPDATE history SET hold=?,mode=?,until_ms=? WHERE seq=?",
+            params![lock.hold, lock.mode, lock.until, seq],
+        )
+        .map_err(write_error)?;
+        return Ok(());
+    }
+    let reader = copy::pinned_reader(store, tx)?;
+    {
+        let original = tx
+            .blob_open("main", "history", "data", seq, true)
+            .map_err(internal)?;
+        let pinned = reader
+            .blob_open("main", "history", "data", seq, true)
+            .map_err(internal)?;
+        if original.len() != size || pinned.len() != size {
+            return Err(s3_error!(InternalError));
+        }
+        let mut left = vec![0; download::CHUNK];
+        let mut right = vec![0; download::CHUNK];
+        for offset in (0..size).step_by(download::CHUNK) {
+            let n = download::CHUNK.min(size - offset);
+            original
+                .read_at_exact(&mut left[..n], offset)
+                .map_err(internal)?;
+            pinned
+                .read_at_exact(&mut right[..n], offset)
+                .map_err(internal)?;
+            if left[..n] != right[..n] {
+                return Err(s3_error!(InternalError));
+            }
+        }
+    }
+    if tx
+        .execute(
+            "UPDATE history SET hold=?,mode=?,until_ms=?,data=zeroblob(?) WHERE seq=?",
+            params![lock.hold, lock.mode, lock.until, size as i64, seq],
+        )
+        .map_err(write_error)?
+        != 1
+    {
+        return Err(s3_error!(InternalError));
+    }
+    copy_body(tx, (&reader, "history", seq), ("history", seq), size)
 }

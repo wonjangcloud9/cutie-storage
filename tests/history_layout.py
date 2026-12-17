@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -130,6 +131,12 @@ with tempfile.TemporaryDirectory() as tmp:
         s3.delete_object(**obj, VersionId=extra)
     with server(plain) as (s3, _):
         check_marker(s3)
+        held = dict(**obj, VersionId=version)
+        until = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
+        retention = {"Mode": "COMPLIANCE", "RetainUntilDate": until}
+        s3.put_object_retention(**held, Retention=retention)
+        check_marker(s3)
+        assert s3.get_object_retention(**held)["Retention"] == retention
         for n in (262143, 262144, 262145, 0):
             payload = os.urandom(n)
             s3.put_object(**obj, Body=payload)
@@ -190,6 +197,17 @@ with tempfile.TemporaryDirectory() as tmp:
         server(repacked, security=two.parent) as (s3, _),
     ):
         check_marker(s3)
+    with server(repacked, fault="history-lock", security=two.parent) as (s3, proc):
+        # Idempotent, authenticated requests must not enter the BLOB rewrite.
+        s3.put_object_retention(**held, Retention=retention)
+        s3.put_object_legal_hold(**held, LegalHold={"Status": "ON"})
+        try:
+            s3.put_object_legal_hold(**held, LegalHold={"Status": "OFF"})
+        except ConnectionClosedError:
+            assert proc.wait(timeout=5) == 86
+        else:
+            raise AssertionError("lock update fault missed")
+    command(repacked, two, "--verify-copy", prior, one)
     with server(repacked, fault="history-reveal", security=two.parent) as (s3, proc):
         try:
             s3.delete_object(**obj, VersionId=marker)
@@ -206,6 +224,20 @@ with tempfile.TemporaryDirectory() as tmp:
         s3.delete_object(**obj, VersionId=marker)
         assert read(s3) == b"".join(blocks)
         assert read(s3, PartNumber=2) == blocks[-1]
+        extended = {"Mode": "COMPLIANCE", "RetainUntilDate": until + timedelta(days=1)}
+        s3.put_object_retention(**held, Retention=extended)
+        s3.put_object_legal_hold(**held, LegalHold={"Status": "OFF"})
+        assert s3.get_object_legal_hold(**held)["LegalHold"]["Status"] == "OFF"
+        assert s3.get_object_retention(**held)["Retention"] == extended
+        try:
+            s3.put_object_retention(**held, Retention=retention)
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "AccessDenied"
+        else:
+            raise AssertionError("retention shortened")
+        s3.put_object_legal_hold(**held, LegalHold={"Status": "ON"})
+        assert read(s3, VersionId=version) == b"".join(blocks)
+        assert read(s3, VersionId=version, PartNumber=2) == blocks[-1]
         assert s3.head_object(**obj)["Metadata"] == {"batch": "retained"}
         assert s3.get_object_tagging(**obj)["TagSet"] == [
             {"Key": "team", "Value": "ops"}

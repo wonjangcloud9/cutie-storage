@@ -9,6 +9,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from botocore.exceptions import ReadTimeoutError
@@ -33,11 +36,29 @@ if args.extended:
     os.environ["CUTIE_MULTIPART_MIB"] = str(mib)
 
 
-def watch(proc, stop, usage):
-    while not stop.wait(.25):
-        output = subprocess.run(["ps", "-p", str(proc.pid), "-o", "rss="], check=False, capture_output=True)
-        if output.returncode == 0:
-            usage.append(int(output.stdout.strip()) // 1024)
+@contextmanager
+def monitor(proc, phase):
+    if not args.rss:
+        yield
+        return
+    stop = threading.Event()
+
+    def sample():
+        peak = 0
+        while True:
+            out = subprocess.check_output(["ps", "-p", str(proc.pid), "-o", "rss="], timeout=5)
+            peak = max(peak, int(out))
+            if stop.wait(0.25):
+                return peak / 1024
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sampler = pool.submit(sample)
+        try:
+            yield
+        finally:
+            stop.set()
+            peaks.append(sampler.result())
+            print(f"{phase} peak sampled server RSS (MiB) {peaks[-1]:.1f}")
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -63,29 +84,20 @@ with tempfile.TemporaryDirectory() as folder:
         def attempt_started(**kwargs):
             calls.append(time.monotonic())
         s3.meta.events.register("before-call.s3.CompleteMultipartUpload", attempt_started)
-        if args.rss:
-            stop, usage = threading.Event(), []
-            sampler = threading.Thread(target=watch, args=(proc, stop, usage), daemon=True)
-            sampler.start()
-        try:
-            s3.upload_file(str(root / "report"), **obj, ExtraArgs={
-                "CacheControl": "private", "ContentDisposition": 'attachment; filename="report.bin"',
-                "Metadata": {"attempt": attempt}, "ObjectLockLegalHoldStatus": "ON"})
-        except ReadTimeoutError:
-            # Preserve the original failure even when the write is later visible.
-            timed_out = True
-            deadline = time.monotonic() + 30
-            while not s3.list_object_versions(Bucket=obj["Bucket"], Prefix=obj["Key"]).get("Versions"):
-                if time.monotonic() >= deadline:
-                    print("No version observed within 30 seconds after SDK timeout")
-                    raise
-                time.sleep(0.25)
-        finally:
-            if args.rss:
-                stop.set()
-                sampler.join()
-                peaks.append(max(usage))
-                print("Upload peak sampled server RSS (MiB)", peaks[-1])
+        with monitor(proc, "Upload"):
+            try:
+                s3.upload_file(str(root / "report"), **obj, ExtraArgs={
+                    "CacheControl": "private", "ContentDisposition": 'attachment; filename="report.bin"',
+                    "Metadata": {"attempt": attempt}, "ObjectLockLegalHoldStatus": "ON"})
+            except ReadTimeoutError:
+                # Preserve the original failure even when the write is later visible.
+                timed_out = True
+                deadline = time.monotonic() + 30
+                while not s3.list_object_versions(Bucket=obj["Bucket"], Prefix=obj["Key"]).get("Versions"):
+                    if time.monotonic() >= deadline:
+                        print("No version observed within 30 seconds after SDK timeout")
+                        raise
+                    time.sleep(0.25)
         assert len(calls)==1
         print(f"Client completion {time.monotonic()-calls[0]:.3f}s, timeout={timed_out}")
         head = s3.head_object(**obj)
@@ -121,24 +133,19 @@ with tempfile.TemporaryDirectory() as folder:
         for block in old["Body"].iter_chunks(1024 * 1024):
             actual.update(block)
         assert actual.digest() == expected.digest()
-        if args.rss:
-            stop, usage = threading.Event(), []
-            sampler = threading.Thread(target=watch, args=(proc, stop, usage), daemon=True)
-            sampler.start()
-        try:
+        with monitor(proc, "Retention update"):
+            retained = {"Mode": "COMPLIANCE", "RetainUntilDate": datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)}
+            s3.put_object_retention(**obj, VersionId=version, Retention=retained)
+            assert s3.get_object_retention(**obj, VersionId=version)["Retention"] == retained
+        with monitor(proc, "Reveal and GET"):
             s3.delete_object(**obj, VersionId=replacement)
             current = s3.get_object(**obj)
+            assert current["ObjectLockMode"] == "COMPLIANCE"
             assert current["VersionId"] == version and current["ObjectLockLegalHoldStatus"] == "ON"
             actual = hashlib.sha256()
             for block in current["Body"].iter_chunks(1024 * 1024):
                 actual.update(block)
             assert actual.digest() == expected.digest()
-        finally:
-            if args.rss:
-                stop.set()
-                sampler.join()
-                peaks.append(max(usage))
-                print("Reveal and GET peak sampled server RSS (MiB)", peaks[-1])
     summary = json.loads(subprocess.check_output([binary, "--check-all"], env=env, timeout=180))
     assert summary["verified"] and summary["verified_bytes"] == 2 * mib * 1024**2
     if args.max_rss_mib is not None:
