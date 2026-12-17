@@ -29,6 +29,9 @@ WRITE = READ | set("""PutObjectAnnotation DeleteObjectAnnotation PutObjectTaggin
     DeleteObjectTagging PutObject CopyObject CreateMultipartUpload UploadPart UploadPartCopy
     CompleteMultipartUpload ListParts ListMultipartUploads AbortMultipartUpload""".split())
 POSSIBLE = {
+    # Ordinary objects and unscoped requests are denied even in assigned buckets.
+    "evidence_reader": set(),
+    "evidence_publisher": {"GetObjectLockConfiguration"},
     "reader": READ,
     "writer": WRITE,
     "backup": WRITE | {"DeleteObject"},
@@ -78,10 +81,16 @@ def exercise(names, runner, method, role=None):
                 verify=str(root / "cert"), aws_access_key_id=access, aws_secret_access_key=password,
                 aws_session_token=token or None,
                 config=Config(signature_version="s3v4", retries={"max_attempts":0}, s3={"addressing_style":"path"}))
-            admin.create_bucket(Bucket="allowed")
+            evidence = role in ("evidence_reader","evidence_publisher")
+            admin.create_bucket(Bucket="allowed", **({"ObjectLockEnabledForBucket":True} if evidence else {}))
             permitted = dict(Bucket="allowed", Key="source")
             (admin if role else client).put_object(**permitted, Body=b"allowed")
-            if role == "event_consumer":
+            if evidence:
+                key = "cutie-evidence/v1/" + hashlib.sha256(b"allowed").hexdigest() + ".json"
+                item = dict(Bucket="allowed", Key=key)
+                held = admin.put_object(**item, Body=b"allowed", ObjectLockLegalHoldStatus="ON")
+                assert client.get_object(**item, VersionId=held["VersionId"])["Body"].read() == b"allowed"
+            elif role == "event_consumer":
                 assert client.list_objects_v2(Bucket="allowed")["KeyCount"] == 0
             else:
                 assert client.get_object(**permitted)["Body"].read() == b"allowed"

@@ -338,10 +338,14 @@ impl S3 for Store {
         &self,
         r: S3Request<ListObjectVersionsInput>,
     ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+        let exact = r
+            .extensions
+            .get::<crate::security::EvidencePublisher>()
+            .is_some();
         let i = r.input;
         self.snapshot(move |db| {
             let db = &db;
-            versions::list(db, i)
+            versions::list(db, i, exact)
         })
         .await
         .map(S3Response::new)
@@ -1119,6 +1123,10 @@ impl S3 for Store {
         &self,
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let evidence = r
+            .extensions
+            .get::<crate::security::EvidencePublisher>()
+            .is_some();
         crate::security::fields::Fields::put(&mut r)?;
         representation::unique(&r.headers)?;
         let encoding = representation::encoding(
@@ -1165,6 +1173,9 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
+            if evidence {
+                versions::require_new_evidence(&tx, &i.bucket, &i.key)?;
+            }
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
@@ -1905,6 +1916,13 @@ async fn bounded_body(
     }
     let md5 = hashes.md5.finalize();
     let sha = hashes.sha.finalize();
+    if r.extensions
+        .get::<crate::security::EvidencePublisher>()
+        .is_some()
+        && i.key != format!("cutie-evidence/v1/{sha:x}.json")
+    {
+        return Err(s3_error!(BadDigest));
+    }
     let (crc32, crc32c, nvme) = Crc::fields(hashes.crc.map(crc::Stream::finish));
     if i.content_md5
         .as_ref()

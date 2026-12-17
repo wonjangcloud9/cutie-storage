@@ -673,7 +673,28 @@ pub(super) fn delete_one(
     Ok(out)
 }
 
-pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectVersionsOutput> {
+// Called inside the immediate write transaction. A delete marker must not
+// turn an already archived digest into an available destination.
+pub(super) fn require_new_evidence(db: &Connection, b: &str, key: &str) -> S3Result<()> {
+    require_lock(db, b)?;
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE bucket=? AND key=?)",
+            params![b, key],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(internal)?
+    {
+        return Err(s3_error!(PreconditionFailed));
+    }
+    Ok(())
+}
+
+pub fn list(
+    db: &Connection,
+    i: ListObjectVersionsInput,
+    exact: bool,
+) -> S3Result<ListObjectVersionsOutput> {
     bucket(db, &i.bucket)?;
     let b = &i.bucket;
     let encode = list_encoder(i.encoding_type.as_ref())?;
@@ -717,6 +738,9 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
         && let Some(row) = rows.next().map_err(internal)?
     {
         let key: String = row.get(0).map_err(internal)?;
+        if exact && key != prefix {
+            break;
+        }
         let Some(tail) = key.strip_prefix(prefix) else {
             break;
         };

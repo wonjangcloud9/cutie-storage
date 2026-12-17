@@ -622,7 +622,22 @@ source_dirs=(--ledger /secure/cold-witness/history --mirror /witness-backup/hist
 
 `plan`은 네트워크 연결 없이 파일을 읽고 서명, 원장과 목록을 재검증한다. 출력의 `sha256`과 `key`를 독립적으로 보존한다. 파일명은 영문자 또는 숫자로 시작하고 영숫자, 점, 밑줄, 하이픈만 허용한다. 파일당 이름은 최대 200자, 내용은 최대 2,048바이트다. 인코딩한 전체 묶음의 상한은 8 MiB다.
 
-`publish`는 관리자 권한이 필요한 작업이다. 전용 보관 환경에서만 실행한다. AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY를 해당 프로세스에 주입한다. 임시 자격증명은 AWS_SESSION_TOKEN도 필요하다. URL에는 자격증명을 넣지 않는다. 검토한 해시를 ARCHIVE_SHA256에 지정한다.
+관리자가 사전에 Object Lock 버킷을 만들고 AES256을 지원하는 암호화 저장소를 준비한다. `publish`에는 전용 `evidence_publisher` 계정을 사용한다. 아래 예시는 HTTPS 보안 프로필의 `users` 배열에 추가할 항목이다. 기존 서버는 이 역할을 해석하지 못하므로 서버를 먼저 업그레이드한다.
+
+```json
+{
+  "name": "archive-publisher",
+  "access_key": "archive-publisher",
+  "secret_file": "/secure/publisher.secret",
+  "role": "evidence_publisher",
+  "buckets": ["handoff-archive"],
+  "session_tokens": true
+}
+```
+
+이 계정은 본문 SHA256의 소문자 64자리와 일치하는 `cutie-evidence/v1/<sha256>.json` 키에 1바이트부터 8 MiB까지 등록할 수 있다. 새 기록은 길이를 명시하고 SigV4 Authorization 헤더로 서명한다. 서명 대상에는 `If-None-Match: *`, SHA256 체크섬, AES256 및 법적 보류 ON 헤더가 모두 필요하다. 태그, 사용자 메타데이터, 별도 보존 기간 지정, 멀티파트, 복사 및 삭제는 허용하지 않는다. 이 역할로 기록한 자료의 내용이 실제 원장인지는 서버가 판단하지 않는다. 키를 탈취하면 임의의 새 자료로 공간을 소모할 수 있으므로 용량과 등록 건수를 감시한다.
+
+AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY를 해당 프로세스에 주입한다. 임시 자격증명은 AWS_SESSION_TOKEN도 필요하다. URL에는 자격증명을 넣지 않는다. 검토한 해시를 ARCHIVE_SHA256에 지정한다.
 
 ```bash
 vault=(--endpoint https://vault.example.org:9000 --ca /secure/vault-ca.pem
@@ -631,6 +646,8 @@ vault=(--endpoint https://vault.example.org:9000 --ca /secure/vault-ca.pem
 ```
 
 도구는 Object Lock 설정과 버전 목록을 먼저 확인한다. 새 객체에만 조건부 PUT을 보내며 AES256, SHA256 체크섬과 법적 보류를 지정한다. 응답의 버전 ID로 본문과 보류를 다시 확인한다. 성공한 결과의 `version_id`를 해시와 함께 보존한다. 만료 기한이 있는 보존이나 관리자도 해제할 수 없는 COMPLIANCE 설정은 별도 운영 정책이 필요하다.
+
+보관 전용 계정은 키 전체를 prefix로 지정한 버전 목록만 읽는다. 이름 뒤에 문자가 더 붙은 다른 키도 결과에서 제외한다. 일반 조건부 PUT과 달리 이 계정은 삭제 마커만 남았더라도 해당 키의 이력이 하나라도 존재하면 새 버전을 만들 수 없다. 경합으로 HTTP 412 PreconditionFailed가 발생하면 도구는 쓰기를 반복하지 않고 버전 목록을 다시 조회한다. 유일한 실제 데이터 버전의 바이트와 보류 상태가 일치해야 성공으로 처리한다.
 
 응답 유실 시 동일한 입력으로 재시도하거나, 아래 조회로 버전 ID를 찾는다. `--discover-version`은 버전 목록 권한이 필요하다. 삭제 마커가 있어도 실제 버전이 하나면 검증한다. 이력이 여러 버전이거나 목록이 잘리면 추측하지 않는다. 새 버전을 추가하거나 마커를 지우기 전에 별도로 조사한다. 동시 변경과 중복 기록을 완전히 방지하려면 보관 중에는 다른 쓰기와 삭제를 차단한다.
 

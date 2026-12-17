@@ -117,6 +117,8 @@ enum Role {
     Backup,
     #[serde(rename = "object_manager")]
     ObjectManager,
+    #[serde(rename = "evidence_publisher")]
+    EvidencePublisher,
     #[serde(rename = "evidence_reader")]
     EvidenceReader,
     #[serde(rename = "event_consumer")]
@@ -135,16 +137,22 @@ pub struct EventConsumer;
 #[derive(Clone)]
 struct EvidenceReader;
 
-fn evidence_version(key: &str, version: Option<&str>) -> S3Result<()> {
+#[derive(Clone)]
+pub(crate) struct EvidencePublisher;
+
+fn evidence_key(key: &str) -> bool {
     let hash = key
         .strip_prefix("cutie-evidence/v1/")
         .and_then(|v| v.strip_suffix(".json"));
-    if !hash.is_some_and(|s| {
+    hash.is_some_and(|s| {
         s.len() == 64
             && s.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    }) || !version.is_some_and(|v| !v.is_empty() && v != "null")
-    {
+    })
+}
+
+fn evidence_version(key: &str, version: Option<&str>) -> S3Result<()> {
+    if !evidence_key(key) || !version.is_some_and(|v| !v.is_empty() && v != "null") {
         return Err(s3_error!(AccessDenied));
     }
     Ok(())
@@ -562,6 +570,48 @@ impl S3Access for Policy {
             cx.extensions_mut().insert(Principal::Admin);
             return Ok(());
         }
+        let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
+            return Err(s3_error!(AccessDenied));
+        };
+        if matches!(user.role, Role::EvidencePublisher) {
+            match op {
+                "GetObject" | "GetObjectLegalHold" => {
+                    cx.extensions_mut().insert(EvidenceReader);
+                }
+                "ListObjectVersions" | "GetObjectLockConfiguration" => (),
+                "PutObject" => {
+                    // Never accept a presigned URL with injected hold or conditional headers.
+                    let headers = cx.headers();
+                    let signed = headers
+                        .get("authorization")
+                        .and_then(|h| h.to_str().ok())
+                        .and_then(|h| h.strip_prefix("AWS4-HMAC-SHA256 "))
+                        .and_then(|h| {
+                            h.split(',')
+                                .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
+                        })
+                        .ok_or_else(|| s3_error!(AccessDenied))?;
+                    for name in [
+                        "if-none-match",
+                        "x-amz-checksum-sha256",
+                        "x-amz-object-lock-legal-hold",
+                        "x-amz-server-side-encryption",
+                    ] {
+                        if headers.get_all(name).iter().count() != 1
+                            || !signed.split(';').any(|v| v == name)
+                        {
+                            return Err(s3_error!(AccessDenied));
+                        }
+                    }
+                }
+                _ => return Err(s3_error!(AccessDenied)),
+            }
+            fields.attach(cx.extensions_mut());
+            cx.extensions_mut().insert(EvidencePublisher);
+            cx.extensions_mut()
+                .insert(Principal::User(user.name.clone()));
+            return Ok(());
+        }
         if fields.has_lock()
             || cx
                 .headers()
@@ -570,9 +620,6 @@ impl S3Access for Policy {
         {
             return Err(s3_error!(AccessDenied));
         }
-        let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
-            return Err(s3_error!(AccessDenied));
-        };
         if matches!(user.role, Role::EvidenceReader) {
             if !matches!(op, "GetObject" | "GetObjectLegalHold") {
                 return Err(s3_error!(AccessDenied));
@@ -695,6 +742,21 @@ impl S3Access for Policy {
     ) -> S3Result<()> {
         Self::check_version(req.input.version_id.as_ref(), &req.extensions)
     }
+    async fn list_object_versions(
+        &self,
+        req: &mut S3Request<s3s::dto::ListObjectVersionsInput>,
+    ) -> S3Result<()> {
+        let i = &req.input;
+        if req.extensions.get::<EvidencePublisher>().is_some()
+            && (!i.prefix.as_deref().is_some_and(evidence_key)
+                || i.key_marker.is_some()
+                || i.version_id_marker.is_some()
+                || i.delimiter.is_some())
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
     async fn get_object_legal_hold(
         &self,
         req: &mut S3Request<s3s::dto::GetObjectLegalHoldInput>,
@@ -722,6 +784,23 @@ impl S3Access for Policy {
         self.check_copy_source(req, &req.input.copy_source)
     }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
+        if req.extensions.get::<EvidencePublisher>().is_some() {
+            let i = &req.input;
+            if !evidence_key(&i.key)
+                || !matches!(i.if_none_match, Some(ETagCondition::Any))
+                || i.if_match.is_some()
+                || !matches!(i.content_length, Some(1..=8388608))
+                || i.tagging.is_some()
+                || i.metadata.is_some()
+                || i.object_lock_mode.is_some()
+                || i.object_lock_retain_until_date.is_some()
+                || i.object_lock_legal_hold_status.as_ref().map(|v| v.as_str()) != Some("ON")
+                || i.server_side_encryption.as_ref().map(|v| v.as_str()) != Some("AES256")
+                || i.checksum_sha256.is_none()
+            {
+                return Err(s3_error!(AccessDenied));
+            }
+        }
         self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
     }
     async fn complete_multipart_upload(
@@ -1246,6 +1325,8 @@ pub(crate) async fn authorize_route(
         Role::Writer | Role::Backup | Role::ObjectManager => {
             Ok(PartAccess::Writer(user.name.clone()))
         }
-        Role::EvidenceReader | Role::EventConsumer | Role::Issuer => Err(s3_error!(AccessDenied)),
+        Role::EvidencePublisher | Role::EvidenceReader | Role::EventConsumer | Role::Issuer => {
+            Err(s3_error!(AccessDenied))
+        }
     }
 }

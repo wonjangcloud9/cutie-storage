@@ -358,6 +358,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     db_key = secrets.token_bytes(32)
     extra = []
     if options.session:
+        publisher_secret = secrets.token_hex(32)
+        extra.append(("publisher", publisher_secret.encode()))
         auditor_secret = secrets.token_hex(32)
         extra.append(("auditor", auditor_secret.encode()))
         issuer_secret = secrets.token_hex(32)
@@ -368,6 +370,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                                  role="reader", buckets=["archive"], session_tokens=True),
                             dict(name="delegate", access_key="delegate", secret_file="/data/delegate",
                                  role="issuer", buckets=[])]
+        profile["users"].append(dict(name="publisher", access_key="publisher", secret_file="/data/publisher",
+                                     role="evidence_publisher", buckets=["evidence"], session_tokens=True))
         profile["users"].append(dict(name="auditor", access_key="auditor", secret_file="/data/auditor",
                                      role="evidence_reader", buckets=["evidence"]))
         profile["assume_roles"] = [dict(name="Read", role="reader", buckets=["archive"],
@@ -584,13 +588,31 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             item = ["--bucket", "archive", "--key", "small"]
             stream = (source / "large").read_bytes()
             aws("s3", "cp", "-", "s3://archive/stdin", "--no-progress", stdin=stream)
-            materials = [issuer_secret, delegate_secret, auditor_secret]
+            materials = [issuer_secret, delegate_secret, auditor_secret, publisher_secret]
             aws("s3api", "create-bucket", "--bucket", "evidence", "--object-lock-enabled-for-bucket")
             data = (source / "small").read_bytes()
             path = "cutie-evidence/v1/" + hashlib.sha256(data).hexdigest() + ".json"
             record = ["--bucket", "evidence", "--key", path]
-            saved = json.loads(aws("s3api", "put-object", *record, "--object-lock-legal-hold-status", "ON",
-                                   "--server-side-encryption", "AES256", "--body", "/client/input/small"))
+            parent = dict(AWS_ACCESS_KEY_ID="publisher", AWS_SECRET_ACCESS_KEY=publisher_secret)
+            session = json.loads(aws("sts", "get-session-token", "--duration-seconds", "900",
+                                     credentials=parent))["Credentials"]
+            publishing = dict(AWS_ACCESS_KEY_ID=session["AccessKeyId"],
+                              AWS_SECRET_ACCESS_KEY=session["SecretAccessKey"],
+                              AWS_SESSION_TOKEN=session["SessionToken"])
+            materials.extend(publishing.values())
+
+            def publisher(*args):
+                return aws(*args, credentials=publishing)
+
+            command = ["s3api", "put-object", *record, "--object-lock-legal-hold-status", "ON",
+                       "--server-side-encryption", "AES256", "--body", "/client/input/small",
+                       "--checksum-sha256", base64.b64encode(hashlib.sha256(data).digest()).decode()]
+            require_denial(publisher, command)
+            saved = json.loads(publisher(*command, "--if-none-match", "*"))
+            require_denial(publisher, ["s3api", "list-object-versions", "--bucket", "evidence"])
+            scoped = json.loads(publisher("s3api", "list-object-versions", "--bucket", "evidence", "--prefix", path))
+            assert [v["VersionId"] for v in scoped["Versions"]] == [saved["VersionId"]]
+            require_denial(publisher, ["s3api", "delete-object", *record])
             pinned = [*record, "--version-id", saved["VersionId"]]
             aws("s3api", "delete-object", *record)
 
@@ -709,6 +731,15 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         print("Encrypted upgrade preserved the previous tag policy, held object and pending upload")
     if options.session:
         assert all(value not in line for line in lines for value in materials)
+        publications = [e for e in events if e["request"]["actor"] == "publisher"]
+        issue = publications.pop(0)
+        assert issue["request"]["operation"] == "GetSessionToken" and issue["status"] == 200
+        assert all(e["request"]["access_key_sha256"] == issue["result"]["issued_access_key_sha256"]
+                   for e in publications)
+        writes = [(e["request"]["operation"], e["status"]) for e in publications]
+        assert writes == [("PutObject", 403), ("PutObject", 200), ("ListObjectVersions", 403),
+                          ("ListObjectVersions", 200), ("DeleteObject", 403)], writes
+        print("Offline evidence publisher verified conditional PUT, scoped version list, delete denial and session audit")
         evidence = [(e["request"]["operation"], e["status"]) for e in events if e["request"]["actor"] == "auditor"]
         assert evidence == [("GetObject", 403), ("DeleteObject", 403), ("GetObject", 200),
                             ("GetObjectLegalHold", 200)], evidence

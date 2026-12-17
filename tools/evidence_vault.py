@@ -156,19 +156,31 @@ def fetch(client, ref, version, expected):
 
 
 def publish(client, ref, body, sha):
+    from botocore.exceptions import ClientError
+
     lock = client.get_object_lock_configuration(Bucket=ref["Bucket"])
     require(lock["ObjectLockConfiguration"]["ObjectLockEnabled"] == "Enabled", "object lock required")
     version = existing(client, ref)
     if version is None:
-        result = client.put_object(
-            **ref,
-            Body=body,
-            IfNoneMatch="*",
-            ObjectLockLegalHoldStatus="ON",
-            ServerSideEncryption="AES256",
-            ChecksumSHA256=base64.b64encode(digest(sha)).decode("ascii"),
-        )
-        version = result["VersionId"]
+        try:
+            result = client.put_object(
+                **ref,
+                Body=body,
+                IfNoneMatch="*",
+                ObjectLockLegalHoldStatus="ON",
+                ServerSideEncryption="AES256",
+                ChecksumSHA256=base64.b64encode(digest(sha)).decode("ascii"),
+            )
+            version = result["VersionId"]
+        except ClientError as exc:
+            # A concurrent publisher may have won between listing and PUT.
+            # Never issue a second write or assume the winning body is ours.
+            if (
+                exc.response["Error"]["Code"] != "PreconditionFailed"
+                or exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412
+            ):
+                raise
+            version = existing(client, ref)
     require(fetch(client, ref, version, sha) == body, "archive mismatch")
     require(existing(client, ref) == version, "version changed during verification")
     return version

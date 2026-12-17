@@ -218,6 +218,93 @@ def check_auditor(client, profile, credentials, target, version):
                 raise AssertionError(call.__name__)
 
 
+def check_publisher(client, profile, credentials, bucket):
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    import boto3
+    from botocore.exceptions import ClientError
+
+    body = secrets.token_bytes(96)
+    sha = hashlib.sha256(body)
+    key = f"cutie-evidence/v1/{sha.hexdigest()}.json"
+    ref = {"Bucket": bucket, "Key": key}
+    params = dict(
+        ref,
+        Body=body,
+        ChecksumSHA256=base64.b64encode(sha.digest()).decode(),
+        ObjectLockLegalHoldStatus="ON",
+        ServerSideEncryption="AES256",
+        IfNoneMatch="*",
+    )
+
+    def attempt(call, **options):
+        try:
+            return call(**options)
+        except ClientError as error:
+            return error.response["Error"]["Code"]
+
+    with closing(
+        boto3.client(
+            "s3",
+            endpoint_url=client.meta.endpoint_url,
+            verify=str(profile.parent / "cert"),
+            region_name="us-east-1",
+            aws_access_key_id=credentials["AWS_ACCESS_KEY_ID"],
+            aws_secret_access_key=credentials["AWS_SECRET_ACCESS_KEY"],
+        )
+    ) as user:
+        for field in ("ChecksumSHA256", "ServerSideEncryption", "IfNoneMatch", "ObjectLockLegalHoldStatus"):
+            stripped = params.copy()
+            del stripped[field]
+            assert attempt(user.put_object, **stripped) == "AccessDenied", field
+        for changes in (
+            {"Key": "other"},
+            {"Bucket": "no-lock"},
+            {"ObjectLockLegalHoldStatus": "OFF"},
+            {"Metadata": {"label": "untrusted"}},
+            {"Tagging": "label=value"},
+        ):
+            assert attempt(user.put_object, **dict(params, **changes)) == "AccessDenied"
+        assert (
+            attempt(user.put_object, **dict(params, Key=f"cutie-evidence/v1/{secrets.token_hex(32)}.json"))
+            == "BadDigest"
+        )
+        assert attempt(user.put_object, **dict(params, Body=b"changed")) == "BadDigest"
+        assert not client.list_object_versions(Bucket=bucket, Prefix=key).get("Versions")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: attempt(user.put_object, **params), range(2)))
+        assert results.count("PreconditionFailed") == 1, results
+        version = next(r["VersionId"] for r in results if isinstance(r, dict))
+        pinned = dict(ref, VersionId=version)
+        client.put_object(Bucket=bucket, Key=key + ".other", Body=b"private")
+        assert client.delete_object(**ref)["DeleteMarker"]
+        assert attempt(user.put_object, **params) == "PreconditionFailed"
+        scoped = user.list_object_versions(Bucket=bucket, Prefix=key)
+        assert [v["VersionId"] for v in scoped["Versions"]] == [version]
+        assert len(scoped["DeleteMarkers"]) == 1 and not scoped["IsTruncated"]
+        for call, options in (
+            (user.get_object, ref),
+            (user.list_object_versions, {"Bucket": bucket}),
+            (user.list_object_versions, {"Bucket": bucket, "Prefix": "cutie-evidence/v1/"}),
+            (user.list_object_versions, {"Bucket": bucket, "Prefix": key, "KeyMarker": "other"}),
+            (user.get_object, dict(pinned, Key="other")),
+            (user.delete_object, ref),
+            (user.delete_object, pinned),
+            (user.put_object_legal_hold, dict(pinned, LegalHold={"Status": "OFF"})),
+            (user.put_object_tagging, dict(pinned, Tagging={"TagSet": [{"Key": "a", "Value": "b"}]})),
+            (user.create_multipart_upload, ref),
+            (user.copy_object, dict(ref, CopySource=pinned)),
+        ):
+            assert attempt(call, **options) == "AccessDenied", call.__name__
+        assert user.get_object(**pinned)["Body"].read() == body
+        assert user.get_object_legal_hold(**pinned)["LegalHold"]["Status"] == "ON"
+    print(
+        "Evidence publisher admitted one concurrent PUT, denied changed digest, marker reuse, broad listing and mutations"
+    )
+
+
 def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
     from pathlib import Path
 
@@ -266,11 +353,44 @@ def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
         }
     )
     auditor = dict(env, AWS_ACCESS_KEY_ID="haruka", AWS_SECRET_ACCESS_KEY=auditor_secret.read_text())
+    publisher_secret = security / "publisher-key"
+    publisher_secret.write_text(secrets.token_hex(32))
+    publisher_secret.chmod(0o600)
+    config["users"].append(
+        {
+            "name": "emiri",
+            "access_key": "emiri",
+            "secret_file": str(publisher_secret),
+            "role": "evidence_publisher",
+            "buckets": ["records"],
+        }
+    )
+    publisher = dict(env, AWS_ACCESS_KEY_ID="emiri", AWS_SECRET_ACCESS_KEY=publisher_secret.read_text())
     (security / "profile.json").write_text(json.dumps(config))
     reader = dict(env, AWS_ACCESS_KEY_ID="kana", AWS_SECRET_ACCESS_KEY=reader_secret.read_text())
 
-    def invoke(mode, options, code=0, credentials=None):
+    def invoke(mode, options, code=0, credentials=None, *, stale=False):
         command = [audit[0], tool, mode, *common, *options]
+        if stale:
+            # Simulate an empty first listing. All writes and subsequent reads
+            # go to the real server, including the conditional 412 response.
+            command = [
+                audit[0],
+                "-c",
+                """import sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+import evidence_vault
+sys.argv=sys.argv[1:]
+original=evidence_vault.existing
+def once(*args):
+    evidence_vault.existing=original
+    return None
+evidence_vault.existing=once
+sys.exit(evidence_vault.main())
+""",
+                *command[1:],
+            ]
         if code == 71:
             command = [
                 audit[0],
@@ -285,9 +405,12 @@ evidence_vault.main()
 """,
                 *command[1:],
             ]
+        if credentials is None and mode in ("publish", "check"):
+            credentials = publisher
         result = subprocess.run(
             command, env=credentials or env, capture_output=True, timeout=30, check=False
         )
+        assert publisher_secret.read_bytes() not in result.stdout + result.stderr
         assert reader_secret.read_bytes() not in result.stdout + result.stderr
         assert auditor_secret.read_bytes() not in result.stdout + result.stderr
         assert result.returncode == code, (code, result.returncode, result.stderr)
@@ -312,6 +435,7 @@ evidence_vault.main()
         client.create_bucket(Bucket="no-lock")
         invoke("publish", [*options, "--bucket", "no-lock"], 1)
         assert not client.list_object_versions(Bucket="no-lock").get("Versions")
+        check_publisher(client, profile, publisher, bucket)
         invoke("publish", options, 1, reader)
         assert not client.list_object_versions(Bucket=bucket, Prefix=plan["key"]).get("Versions")
         invoke("publish", options, 71)
@@ -319,6 +443,7 @@ evidence_vault.main()
         recovered = invoke("check", probe)
         saved = invoke("publish", options)
         assert saved == recovered == invoke("publish", options)
+        assert saved == invoke("publish", options, stale=True)
         version = saved["version_id"]
         assert len(client.list_object_versions(Bucket=bucket, Prefix=plan["key"])["Versions"]) == 1
         assert client.delete_object(**target)["DeleteMarker"]
@@ -330,6 +455,10 @@ evidence_vault.main()
             **target, Body=b"wrong latest", ServerSideEncryption="AES256", ObjectLockLegalHoldStatus="ON"
         )
         invoke("publish", options, 1)
+        invoke("publish", options, 1, stale=True)
+        print(
+            "Stale publisher listing reconciled one held version after HTTP 412 and rejected ambiguous history"
+        )
         invoke("check", probe, 1)
         assert saved == invoke("check", [*probe[:-1], "--version-id", version])
         assert len(client.list_object_versions(Bucket=bucket, Prefix=plan["key"])["Versions"]) == 2
