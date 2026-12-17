@@ -341,7 +341,8 @@ pub(super) fn execute(
         &i.bucket,
         &i.key,
         &tags,
-        policy::Preconditions::new(i.if_match.as_ref(), i.if_none_match.as_ref()),
+        policy::Preconditions::new(i.if_match.as_ref(), i.if_none_match.as_ref())
+            .encryption(i.server_side_encryption.is_some()),
     )?;
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     tags::check_new(&tx, &i.bucket, &i.key, &tags)?;

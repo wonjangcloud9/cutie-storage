@@ -21,11 +21,11 @@ def aes(response):
     return response
 
 
-def denied(api, **kwargs):
+def denied(api, *, expected="NotImplemented", **kwargs):
     try:
         api(**kwargs)
     except ClientError as error:
-        assert error.response["Error"]["Code"] == "NotImplemented", error
+        assert error.response["Error"]["Code"] == expected, error
     else:
         raise AssertionError("unsupported encryption request accepted")
 
@@ -39,10 +39,20 @@ with tempfile.TemporaryDirectory() as folder:
     copy = dict(bucket, Key="copy")
     dest = dict(bucket, Key="combined")
     explicit = {"ServerSideEncryption": "AES256"}
+    rules = {
+        "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+    }
+    config = dict(bucket, ServerSideEncryptionConfiguration=rules)
+    baseline = dict(
+        rules["Rules"][0], BlockedEncryptionTypes={"EncryptionType": ["SSE-C"]}
+    )
+    selected = {"Rules": [dict(baseline, BucketKeyEnabled=False)]}
     legacy = root / "legacy"
     with server(legacy, security=cfg.parent, error_log=subprocess.DEVNULL) as (s3, _):
         s3.create_bucket(**bucket)
         denied(s3.get_bucket_encryption, **bucket)
+        denied(s3.put_bucket_encryption, **config)
+        denied(s3.delete_bucket_encryption, **bucket)
         denied(s3.put_object, **obj, Body=b"bad", **explicit)
         assert "ServerSideEncryption" not in s3.put_object(**obj, Body=b"keep")
     env = dict(
@@ -67,9 +77,53 @@ with tempfile.TemporaryDirectory() as folder:
         settings = s3.get_bucket_encryption(**bucket)[
             "ServerSideEncryptionConfiguration"
         ]
-        assert settings["Rules"] == [
-            {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
-        ], settings
+        assert settings["Rules"] == [baseline]
+        s3.put_bucket_encryption(**bucket, ServerSideEncryptionConfiguration=settings)
+        s3.put_bucket_encryption(**config)
+        assert (
+            s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"]
+            == selected
+        )
+        denied(
+            s3.put_bucket_encryption,
+            **config,
+            ContentMD5="AAAAAAAAAAAAAAAAAAAAAA==",
+            expected="BadDigest",
+        )
+        denied(
+            s3.put_bucket_encryption,
+            **bucket,
+            ServerSideEncryptionConfiguration={"Rules": [baseline, baseline]},
+            expected="MalformedXML",
+        )
+        denied(
+            s3.delete_bucket_encryption,
+            **bucket,
+            ExpectedBucketOwner="012345678901",
+            expected="AccessDenied",
+        )
+        for unsupported in [
+            {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms"}},
+            dict(rules["Rules"][0], BucketKeyEnabled=True),
+            dict(
+                rules["Rules"][0], BlockedEncryptionTypes={"EncryptionType": ["NONE"]}
+            ),
+            {
+                "ApplyServerSideEncryptionByDefault": {
+                    "SSEAlgorithm": "AES256",
+                    "KMSMasterKeyID": "not-a-key",
+                }
+            },
+        ]:
+            denied(
+                s3.put_bucket_encryption,
+                **bucket,
+                ServerSideEncryptionConfiguration={"Rules": [unsupported]},
+            )
+        assert (
+            s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"]
+            == selected
+        )
         aes(s3.put_object(**obj, Body=b"original", **explicit))
         aes(s3.copy_object(**copy, CopySource=obj, **explicit))
         aes(s3.put_object(**obj, Body=b"automatic"))
@@ -109,6 +163,16 @@ with tempfile.TemporaryDirectory() as folder:
         (root / "audit").open("ab") as log,
         server(data, security=cfg.parent, error_log=log) as (s3, _),
     ):
+        assert (
+            s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"]
+            == selected
+        )
+        s3.delete_bucket_encryption(**bucket)
+        s3.delete_bucket_encryption(**bucket)
+        assert s3.get_bucket_encryption(**bucket)[
+            "ServerSideEncryptionConfiguration"
+        ] == {"Rules": [baseline]}
+        aes(s3.put_object(**copy, Body=b"after-reset"))
         aes(s3.head_object(**dest))
         assert aes(s3.get_object(**dest))["Body"].read() == b"original"
         assert aes(s3.get_object(**obj, Range="bytes=0-2"))["Body"].read() == b"sig"

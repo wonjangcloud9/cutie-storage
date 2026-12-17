@@ -104,9 +104,9 @@ with tempfile.TemporaryDirectory() as folder:
     ):
         s3.create_bucket(Bucket="reports", ObjectLockEnabledForBucket=True)
         s3.put_object(**obj, Body=b"original")
+        send(sign({"X-Amz-Server-Side-Encryption-Customer-Key": sensitive}), 403)
         for field in (
             "x-amz-server-side-encryption",
-            "X-Amz-Server-Side-Encryption-Customer-Key",
             "x-amz-copy-source",
             "x-amz-bypass-governance-retention",
             "x-amz-storage-class",
@@ -151,6 +151,19 @@ with tempfile.TemporaryDirectory() as folder:
         aes = {"x-amz-server-side-encryption": "AES256"}
         send(sign(aes, headers=aes), 400, headers=aes)
         send(sign(aes).replace("AES256", "AES128"), 403)
+        rule = {
+            "Effect": "Deny",
+            "Principal": "*",
+            "Resource": "arn:aws:s3:::reports/*",
+            "Action": "s3:PutObject",
+            "Condition": {"Null": {"s3:x-amz-server-side-encryption": "true"}},
+        }
+        s3.put_bucket_policy(
+            Bucket="reports",
+            Policy=json.dumps({"Version": "2012-10-17", "Statement": [rule]}),
+        )
+        send(sign(fields, principal="writer"), 403)
+        send(sign(fields, principal="writer"), 403, headers=aes)
         private = {
             **aes,
             "x-amz-acl": "bucket-owner-full-control",
@@ -159,12 +172,18 @@ with tempfile.TemporaryDirectory() as folder:
         }
         saved = send(sign({**fields, **checksum, **private}, principal="writer"), 200)
         assert saved["x-amz-server-side-encryption"] == "AES256"
-        response = send(sign({**fields, **checksum, **lock}), 200)
+        response = send(sign({**fields, **aes, **checksum, **lock}), 200)
         held = {**obj, "VersionId": response["x-amz-version-id"]}
         denied_delete(held)
         # Multipart fields must survive the upload session and a restart.
         init = sign(
-            {"uploads": "", **aes, **lock, **fields, "x-amz-checksum-algorithm": "SHA256"},
+            {
+                "uploads": "",
+                **aes,
+                **lock,
+                **fields,
+                "x-amz-checksum-algorithm": "SHA256",
+            },
             method="POST",
             key="assembled",
         )

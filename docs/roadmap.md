@@ -1425,3 +1425,24 @@ RICE는 분기당 평가 팀 10곳과 인주 단위 노력을 가정한 우선�
 **실측**　[본문별 암호화 인수](adoption.md#본문별-암호화-인수)에서 이전 DB 변환과 복구, SDK·CLI의 실제 바이트를 확인했다. 암호화된 알림을 검증할 때 암호문을 JSON으로 해석해 백업이 거부되는 문제를 재현하고 인증된 읽기 경로로 수정했다. [119개 작업](s3.md) 중 네 SDK 공통 검증은 77개, Python은 81개다. GetBucketEncryption 한 작업이 늘었다. 나머지 공통 42개와 지원 작업의 미검증 옵션은 남아 있다.
 
 **다음**　버킷 설정을 변경해도 기존 버전과 진행 중 업로드가 계속 읽히고 보호가 약해지지 않는지 먼저 시험한다. 실제 쓰기 경로와 복원까지 검증하기 전에는 설정 변경 API를 지원으로 표시하지 않는다. 실물 공급자와 별도 호스트의 장애 전환 검증도 계속 추적한다.
+
+## 2026-12-17 · 116차 버킷 암호화와 업로드 전환
+
+**조사**　2026-12-17에 AWS [PutBucketEncryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketEncryption.html), [DeleteBucketEncryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucketEncryption.html), [SSE-C 차단](https://docs.aws.amazon.com/AmazonS3/latest/userguide/blocking-unblocking-s3-c-encryption-gpb.html), [SSE-S3 조건 키](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingServerSideEncryption.html)를 확인했다. 암호화 규칙 삭제 후에도 SSE-S3가 기본값이다. 요청에 암호화 헤더를 강제하는 정책은 자동 암호화와 별도로 평가한다.
+
+[Terraform AWS 제공자 이슈 28701](https://github.com/hashicorp/terraform-provider-aws/issues/28701)과 [운영 문서](https://github.com/hashicorp/terraform-provider-aws/blob/main/website/docs/r/s3_bucket_server_side_encryption_configuration.html.markdown)는 기본 암호화 도입이 기존 설정 관리에 미치는 영향을 보여준다. 설정을 제거한 뒤 재조회하는 SDK 시험에 반영했다. Terraform 자체와 고객 계정은 시험하지 않았다.
+
+**RICE 가정**　분기 평가팀 10곳 중 예상 도달 팀 수 × 영향 × 확신 ÷ 인주다. 115차의 설정 변경 범위를 AES256으로 한정하고, 기존 업로드의 소유권·복구·정책 검사와 표준 CLI의 전환까지 묶어 다시 추정했다. 실제 도입팀 수와 전환 비용은 측정하지 않았다.
+
+| 작업 | 도달 | 영향 | 확신 | 인주 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| P0 기존 업로드 보존과 버킷 AES256 전환 | 7 | 3 | 0.80 | 2 | 8.4 |
+| P1 대기 서버에서 암호화 정책·미완료 업로드의 전환 전후 대조 | 6 | 3 | 0.75 | 2 | 6.75 |
+| P1 독립 호스트의 쓰기 차단과 장애 전환 실증 | 7 | 3 | 0.60 | 4 | 3.15 |
+| P2 고객 KMS·HSM 장비에서의 키 교체 | 4 | 3 | 0.60 | 3 | 2.4 |
+
+**확인한 결과**　[인수 시험](adoption.md#암호화-정책-전환-시험)에서 명시적 설정을 적용한 쓰기는 커밋 전 인증 태그 손상 시 취소됐다. [119개 작업](s3.md) 중 네 SDK 공통 79개, Python 83개에서 성공·권한·오류를 확인했다. 공통 검증이 남은 40개에는 SDK별 미제공 작업도 들어간다. 설정 삭제 후에도 본문 보호를 유지한다. 기존 바이너리에서는 새 정책 조건을 사용할 수 없다.
+
+**복구 시험**　같은 회차에서 전체·증분 사본의 설정 차이를 대조했다. 별도 단일 호스트 시험에서 쓰기 권한을 두 번 이전하면서 보존 버전, 멀티파트 재개와 정책 적용을 확인했다.
+
+**다음**　호스트가 분리되면 로컬 파일 잠금을 공유할 수 없다. 외부 쓰기 차단이 확인되지 않거나 세대가 뒤처졌을 때 대기 서버의 쓰기 승격을 거부하는 시험부터 진행한다. SSE-KMS, SSE-C 사용, 실제 외부 장비와 다중 호스트 자동 전환은 미완료다.

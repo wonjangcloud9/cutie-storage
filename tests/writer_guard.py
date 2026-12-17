@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 
@@ -104,7 +105,9 @@ with tempfile.TemporaryDirectory() as directory:
     a = configure("a", "bootstrap")
     b = configure("b", grant("standby", 2, secondary))
     obj = dict(Bucket="guard-test", Key="held")
-    with server(primary, security=a, error_log=subprocess.DEVNULL) as (s3, _):
+    bucket = {"Bucket":obj["Bucket"]}
+    rule = {"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}
+    with patch.dict(os.environ,CUTIE_SEAL_BODIES="1"), server(primary, security=a, error_log=subprocess.DEVNULL) as (s3, _):
         s3.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
         s3.put_bucket_metrics_configuration(Bucket=obj["Bucket"], Id="owner", MetricsConfiguration={"Id": "owner"})
         check_monitoring(s3, a, b)
@@ -132,8 +135,12 @@ with tempfile.TemporaryDirectory() as directory:
     record.write_bytes(saved)
     switch = ("transfer", "primary", "1", "standby")
     with server(primary, security=a, error_log=subprocess.DEVNULL) as (s3, proc):
+        s3.put_bucket_encryption(**bucket, ServerSideEncryptionConfiguration={"Rules":[rule]})
+        policy = dict(Effect="Deny", Principal="*", Action="s3:PutObject", Resource="arn:aws:s3:::guard-test/*",
+                      Condition={"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}})
+        s3.put_bucket_policy(**bucket, Policy=json.dumps(dict(Version="2012-10-17", Statement=[policy])))
         upload = s3.create_multipart_upload(
-            **obj, ChecksumAlgorithm="CRC64NVME", ObjectLockLegalHoldStatus="ON"
+            **obj, ServerSideEncryption="AES256", ChecksumAlgorithm="CRC64NVME", ObjectLockLegalHoldStatus="ON"
         )
         session = dict(**obj, UploadId=upload["UploadId"])
         part = s3.upload_part(**session, PartNumber=1, Body=b"123456789", ChecksumCRC64NVME="rosUhgp5mIg=")
@@ -157,6 +164,8 @@ with tempfile.TemporaryDirectory() as directory:
     c = configure("c", grant("primary", 3, returned))
     with server(secondary, security=b, error_log=subprocess.DEVNULL) as (s3, _):
         check_monitoring(s3, b, a, c)
+        assert s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"]["Rules"][0]["BucketKeyEnabled"] is False
+        s3.delete_bucket_encryption(**bucket)
         done = s3.complete_multipart_upload(
             **session, MultipartUpload=dict(Parts=[dict(PartNumber=1, ETag=part["ETag"])])
         )
@@ -168,6 +177,15 @@ with tempfile.TemporaryDirectory() as directory:
         assert b"not authorized" in command(path, profile, refuse=True)
     with server(returned, security=c, error_log=subprocess.DEVNULL) as (s3, _):
         check_monitoring(s3, c, a, b)
+        restored = s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"]["Rules"][0]
+        assert "BucketKeyEnabled" not in restored and restored["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"]=="AES256"
+        try:
+            s3.put_object(**obj, Body=b"unapproved")
+        except ClientError as exc:
+            assert exc.response["Error"]["Code"]=="AccessDenied"
+        else:
+            raise AssertionError("encryption policy lost on failback")
+        print("Writer handoff preserved explicit initiation and enforced the policy after encryption reset")
         assert s3.get_object(**obj)["Body"].read() == b"123456789"
         assert s3.get_object(**obj, VersionId=ver)["Body"].read() == b"before"
         for version in (ver, done["VersionId"]):

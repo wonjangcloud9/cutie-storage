@@ -116,6 +116,9 @@
   "PutBucketCors": [
     "400"
   ],
+  "PutBucketEncryption": [
+    "400"
+  ],
   "PutBucketInventoryConfiguration": [
     "400"
   ],

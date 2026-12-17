@@ -264,6 +264,9 @@ pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite:
         return Ok(true);
     }
     let valid = |b: &str| {
+        if controls::explicit_aes(db, b).is_err() {
+            return false;
+        }
         let Ok(tags) = controls::abac_tags(db, b) else {
             return false;
         };
@@ -277,8 +280,9 @@ pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite:
     if let Some(b) = bucket {
         return Ok(valid(b));
     }
-    let mut stmt =
-        db.prepare("SELECT DISTINCT bucket FROM bucket_settings WHERE kind IN ('abac','policy')")?;
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT bucket FROM bucket_settings WHERE kind IN ('abac','policy','encryption')",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         if !valid(&row.get::<_, String>(0)?) {
@@ -333,6 +337,52 @@ fn snapshot(
     crate::security::unlock(&db, key)?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN DEFERRED")?;
     Ok(db)
+}
+
+// A bucket-wide header requirement can strand uploads that were initiated
+// without an explicit algorithm. Inspect the same snapshot as the body scan.
+// Return aggregate counts only, including sessions with no uploaded parts.
+pub(crate) fn encryption(
+    path: &std::path::Path,
+    key: Option<&crate::security::DbKey>,
+    name: &str,
+    require: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let db = snapshot(path, key)?;
+    bucket(&db, name)?;
+    sealed_parts::check(&db, key.is_some())?;
+    if !sealed_parts::bodies::enabled(&db)? {
+        return Err("per-body encryption is not enabled".into());
+    }
+    let state = inspect(&db, name, false)?;
+    if !state.verified {
+        return Err("body verification incomplete or inconsistent".into());
+    }
+    let mut ids = db.prepare("SELECT id FROM uploads WHERE bucket=?")?;
+    let mut rows = ids.query([name])?;
+    let mut missing = 0_i64;
+    while let Some(row) = rows.next()? {
+        missing += i64::from(!multipart::explicit_upload(&row.get::<_, String>(0)?));
+    }
+    let result = serde_json::json!({
+        "algorithm":"AES256",
+        "authenticated_readback":controls::explicit_aes(&db, name)?,
+        "live_bodies":state.live.bodies,
+        "historical_bodies":state.history.bodies,
+        "pending_parts":state.pending.parts,
+        "pending_uploads":state.pending.uploads,
+        "uploads_without_explicit_aes256":missing,
+        "verified_bytes":state.live.verified_bytes + state.history.verified_bytes + state.pending.verified_bytes,
+        "verified":true
+    });
+    if require && missing != 0 {
+        return Err(format!(
+            "{missing} pending uploads lack proof of explicit AES256 at initiation"
+        )
+        .into());
+    }
+    println!("{result}");
+    Ok(())
 }
 
 pub(crate) fn report(
@@ -419,6 +469,14 @@ pub(crate) fn validate_copy(
             summary["sealed_parts_v1"] = pending_parts.into();
         }
         if sealed_parts::bodies::enabled(&db)? {
+            let explicit: i64 = db.query_row(
+                "SELECT count(*) FROM bucket_settings WHERE kind='encryption'",
+                [],
+                |row| row.get(0),
+            )?;
+            if explicit > 0 {
+                summary["explicit_aes256_buckets"] = explicit.into();
+            }
             summary["sealed_live_v1"] = db
                 .query_row("SELECT count(*) FROM sealed_live_v1", [], |r| {
                     r.get::<_, i64>(0)

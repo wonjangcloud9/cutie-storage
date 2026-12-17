@@ -18,6 +18,9 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket, ObjectLockEnabledForBucket: aws.Bool(true)}))
 	enc := must(client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: bucket})).ServerSideEncryptionConfiguration
 	require(len(enc.Rules) == 1 && enc.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm == "AES256", "default encryption")
+	must(client.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{Bucket: bucket, ServerSideEncryptionConfiguration: enc}))
+	active := must(client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: bucket})).ServerSideEncryptionConfiguration.Rules[0]
+	require(active.BucketKeyEnabled != nil && !*active.BucketKeyEnabled, "explicit encryption")
 	must(client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: bucket}))
 	buckets := must(client.ListBuckets(ctx, &s3.ListBucketsInput{Prefix: bucket}))
 	require(len(buckets.Buckets) == 1 && aws.ToString(buckets.Buckets[0].Name) == *bucket, "bucket listing")
@@ -49,6 +52,9 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	saved := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ServerSideEncryption: types.ServerSideEncryptionAes256, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c, Body: bytes.NewReader([]byte("receipt"))}))
 	require(saved.ServerSideEncryption == "AES256", "encrypted PUT")
 	v := saved.VersionId
+	must(client.DeleteBucketEncryption(ctx, &s3.DeleteBucketEncryptionInput{Bucket: bucket}))
+	reset := must(client.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: bucket})).ServerSideEncryptionConfiguration.Rules[0]
+	require(reset.BucketKeyEnabled == nil && reset.ApplyServerSideEncryptionByDefault.SSEAlgorithm == "AES256", "encryption reset")
 	require(aws.ToString(v) != "", "version")
 	current := must(client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: bucket})).Contents
 	require(len(current) == 1 && aws.ToString(current[0].Key) == *key && aws.ToInt64(current[0].Size) == 7, "object listing")

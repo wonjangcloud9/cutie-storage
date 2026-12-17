@@ -104,11 +104,13 @@ def exercise(root, kms, hybrid):
         server(source, security=root, error_log=log) as (client, _),
     ):
         client.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
+        client.put_bucket_encryption(Bucket=obj["Bucket"], ServerSideEncryptionConfiguration={
+            "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]})
         version = client.put_object(**obj, Body=payload)["VersionId"]
         held = dict(**obj, VersionId=version)
         client.put_object_legal_hold(**held, LegalHold={"Status": "ON"})
         client.put_object(**obj, Body=b"latest")
-        upload = client.create_multipart_upload(**obj, ChecksumAlgorithm="SHA256")
+        upload = client.create_multipart_upload(**obj, ServerSideEncryption="AES256", ChecksumAlgorithm="SHA256")
         session = dict(**obj, UploadId=upload["UploadId"])
         part = client.upload_part(**session, PartNumber=1, Body=payload, ChecksumAlgorithm="SHA256")
 
@@ -150,6 +152,11 @@ def exercise(root, kms, hybrid):
     for action in ("--rotate-body-keys", "--verify-body-rotation"):
         subprocess.run([release, action, source / "cutie.db", original_profile],
                        env=dict(offline, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
+    report = subprocess.check_output([release, "--check-encryption", obj["Bucket"], "--require-explicit-uploads"],
+                                     env=dict(offline, CUTIE_DATA=str(renewed)), timeout=30)
+    inspection = json.loads(report)
+    assert inspection["authenticated_readback"] and inspection["pending_parts"] == 1
+    print("Provider recovered explicit bucket rule and authenticated multipart initiation")
     kms.enabled = set()
     isolated = root / "local"
     isolated.mkdir()
@@ -198,7 +205,7 @@ def exercise(root, kms, hybrid):
     scan = subprocess.run([release, "--check-all"], env=verify_env, capture_output=True, timeout=15)
     assert scan.returncode == 0
     assert json.loads(scan.stdout) == dict(verified=True, buckets=1, failed_buckets=0,
-                                           pending_uploads=1, sealed_live_v1=1, sealed_history_v1=2,
+                                           pending_uploads=1, sealed_live_v1=1, sealed_history_v1=2, explicit_aes256_buckets=1,
                                            sealed_parts_v1=1, verified_bytes=2*len(payload) + 12)
     for key, path, context in [(old, first, "site-a"), (new, second, "wrong"), (new, first, "site-a")]:
         configure(key, path, context)

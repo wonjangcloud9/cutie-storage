@@ -539,13 +539,33 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             config = json.loads(aws("s3api", "get-bucket-encryption", *bucket))
             rules = config["ServerSideEncryptionConfiguration"]["Rules"]
             assert rules[0]["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"] == "AES256"
+            assert rules[0]["BlockedEncryptionTypes"]["EncryptionType"] == ["SSE-C"]
+            aws("s3api", "put-bucket-encryption", *bucket, "--server-side-encryption-configuration",
+                json.dumps(config["ServerSideEncryptionConfiguration"]))
+            active = json.loads(aws("s3api", "get-bucket-encryption", *bucket))
+            assert active["ServerSideEncryptionConfiguration"]["Rules"][0]["BucketKeyEnabled"] is False
             assert json.loads(aws("s3api", "head-object", *bucket, "--key", "copy"))["ServerSideEncryption"] == "AES256"
             aws("s3", "cp", "/client/input/small", "s3://archive/explicit", "--sse", "AES256")
             aws("s3", "cp", "s3://archive/explicit", "s3://archive/second", "--sse", "AES256")
             obj = [*bucket, "--key", "second"]
             assert json.loads(aws("s3api", "get-object", *obj, "/client/aes"))["ServerSideEncryption"] == "AES256"
             assert (shared / "aes").read_bytes() == b"123456789"
-            print("Offline AES256 default, explicit upload, copy and download passed")
+            if options.session:
+                policy = {"Version":"2012-10-17","Statement":[{
+                    "Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::archive/require-*",
+                    "Condition":{"StringNotEquals":{"s3:x-amz-server-side-encryption":"AES256"}}}]}
+                aws("s3api", "put-bucket-policy", *bucket, "--policy", json.dumps(policy))
+                require_denial(aws, ["s3api", "create-multipart-upload", *bucket, "--key", "require-large"])
+                aws("s3", "cp", "/client/input/large", "s3://archive/require-large", "--sse", "AES256")
+                result = json.loads(aws("s3api", "get-object", *bucket, "--key", "require-large", "/client/required"))
+                assert result["ServerSideEncryption"] == "AES256" and "-" in result["ETag"]
+                assert (shared / "required").read_bytes() == (shared / "input" / "large").read_bytes()
+                aws("s3api", "delete-bucket-policy", *bucket)
+                print("Multipart encryption policy rejected missing choice and preserved 17 MiB CLI bytes")
+            aws("s3api", "delete-bucket-encryption", *bucket)
+            reset = json.loads(aws("s3api", "get-bucket-encryption", *bucket))
+            assert reset["ServerSideEncryptionConfiguration"] == config["ServerSideEncryptionConfiguration"]
+            print("Offline AES256 default, explicit upload, copy, download and encryption reset passed")
         if options.session:
             item = ["--bucket", "archive", "--key", "small"]
             materials = [issuer_secret, delegate_secret]

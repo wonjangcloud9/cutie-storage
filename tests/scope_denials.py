@@ -104,6 +104,7 @@ def exercise(names, runner, method, role=None):
                 Policy=json.dumps(dict(Version="2012-10-17", Statement=[dict(Effect="Deny", Principal="*",
                     Action="s3:GetObject", Resource="arn:aws:s3:::restricted/*")])),
                 AbacStatus=dict(Status="Enabled"),
+                ServerSideEncryptionConfiguration={"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]},
                 VersioningConfiguration=dict(Status="Enabled"), Tagging={"TagSet":[dict(Key="team", Value="one")]},
                 PublicAccessBlockConfiguration=dict(BlockPublicAcls=True, IgnorePublicAcls=True,
                                                     BlockPublicPolicy=True, RestrictPublicBuckets=True))

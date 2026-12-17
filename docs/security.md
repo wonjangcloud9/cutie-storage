@@ -781,7 +781,7 @@ PutObjectLegalHold, PutObjectRetention, PutObjectLockConfiguration, PutBucketVer
 - [용량 설정](adoption.md#단일-put-용량과-rclone-복구)은 시작할 때 읽는다. 32 MiB를 초과하는 PutObject·UploadPart·UploadPartCopy는 프로세스당 합쳐서 기본 한 건이다. [병렬 수신](adoption.md#대형-업로드-병렬-수신) 시 `CUTIE_LARGE_WRITES`를 2~4로 지정한다. 이 경우 Unix에서 양수인 `CUTIE_RESERVE_MIB`가 필요하다. 복사는 원본 범위를 계산한 뒤 읽기 전에 슬롯을 확보한다. 슬롯은 본문 수신 전부터 쓰기 작업 종료까지 유지한다. 슬롯이 모두 사용 중이면 503 SlowDown을 반환한다. 재시도는 지수 백오프와 임의 지연을 적용하고 응답이 끊긴 경우에는 먼저 버전과 체크섬을 조회한다.
 - 길이를 알 수 없는 입력은 최대 32 MiB다. 이 크기까지는 메모리에 수신한다. 이를 초과하는 PUT과 네트워크 파트는 정책과 버킷 또는 업로드 소유권을 확인한 후 데이터 디렉터리에 임시 파일을 만든다. Unix에서는 0600으로 배타 생성하고 쓰기 전에 이름을 지운다. 열린 파일의 공간은 마지막 핸들이 닫혀야 반환된다. 비정상 종료 시 파일 생성과 이름 제거 사이에는 내용 없는 파일이 남을 수 있다. Windows의 닫을 때 삭제 동작은 실측하지 않았다.
 - 요청별로 메모리에서 생성한 256비트 키와 AES-GCM을 사용한다. 256 KiB 단위로 오프셋을 nonce에 넣고 예상 전체 길이를 추가 인증 데이터에 넣는다. 각 구간에 인증 태그 16바이트를 추가한다. 체크섬과 선언 길이를 검증한 뒤 쓰기 트랜잭션 안에서 각 구간을 인증하고 DB에 기록한다. 인증 실패 시 트랜잭션 전체를 취소한다. 네트워크 수신 중에는 DB 쓰기 잠금을 유지하지 않는다. 중단한 한 요청의 임시 파일은 재사용할 수 없다. 성공한 멀티파트의 이전 파트는 재개할 수 있다.
-- 임시 파일 암호화는 평문 모드의 최종 DB를 보호하지 않는다. 운영에서는 SQLCipher 프로필과 TLS를 사용하고 스왑, 코어 덤프와 데이터 디렉터리 접근을 제한한다. 버킷별 SSE-S3 설정 변경은 미지원이다. DB·WAL·임시 파일이 같은 볼륨을 사용하므로 공간을 함께 계획한다. 메모리 기반 파일시스템은 프로세스 RSS 외에도 임시 파일만큼 메모리를 소비할 수 있다.
+- 임시 파일 암호화는 평문 모드의 최종 DB를 보호하지 않는다. 운영에서는 SQLCipher 프로필과 TLS를 사용하고 스왑, 코어 덤프와 데이터 디렉터리 접근을 제한한다. 버킷별 AES256 설정은 [본문별 암호화](#버킷의-기본-암호화와-쓰기-정책)를 켠 경우에만 쓸 수 있다. DB·WAL·임시 파일이 같은 볼륨을 사용하므로 공간을 함께 계획한다. 메모리 기반 파일시스템은 프로세스 RSS 외에도 임시 파일만큼 메모리를 소비할 수 있다.
 - `--check-write`의 `scratch_bytes`는 단일 네트워크 PUT의 예상 임시 파일 크기다. 32 MiB 이하면 0이다. `estimated_required_bytes`에 이 값이 포함된다. 복사나 멀티파트 완료에는 이 임시 파일이 필요 없다. 대형 수신 전 임시 공간이 부족하면 503을 반환한다. 여유 공간 설정이 양수면 게시 비용까지 먼저 검사하고, 수신 후 쓰기 직전에 임시 파일을 이미 반영한 가용량으로 다시 검사한다. 실제 공간을 따로 예약하지 않는다.
 - [회귀 시험](../tests/large_put.py)은 지연 전송 중 추가 대형 요청 거부와 소형 읽기·쓰기, 한도 초과, 잘못된 다이제스트, 조건 실패, PUT, 파트 교체 및 CopyObject 도중 강제 종료와 재시작, 보존 중인 버전의 삭제 거부를 검사한다.
 
@@ -908,7 +908,7 @@ src=/backup/stopped/cutie.db
 
 SQLCipher 프로필을 준비한 뒤 새 저장소의 첫 기동에 `CUTIE_SEAL_BODIES=1`을 지정한다. 보안 Compose 파일도 이 변수를 전달한다. 별도로 `CUTIE_SEAL_PARTS`를 설정할 필요가 없다. 평문 서버, 기존 본문·이력·진행 중 업로드가 있는 구형 DB의 즉석 변환, 1 이외의 설정값은 거부한다. 활성화 상태는 DB에 남으며 환경 변수를 지워도 유지된다.
 
-- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. PutBucketEncryption, DeleteBucketEncryption, SSE-KMS, SSE-C, 이중 암호화는 지원하지 않는다.
+- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. SSE-KMS, SSE-C, 이중 암호화는 지원하지 않는다.
 - 현재 본문, 각 보존 버전, 미완료 파트마다 별도의 난수 키로 AES-256-GCM을 적용한다. 256 KiB 단위로 인증하며 빈 본문에도 인증 태그가 있다. 본문에 버킷, 키, 길이, ETag, 수정 시각, MIME과 메타데이터를 묶고 이력에는 버전 ID와 보존 상태도 묶는다. 보존 변경은 이전 본문을 인증하고 새 키로 다시 쓰므로 큰 버전은 쓰기 시간과 WAL 여유를 확인한다.
 - 키와 인증 태그는 같은 SQLCipher DB의 별도 테이블에 보관한다. DB 키와 파일을 함께 탈취하면 본문도 읽을 수 있다. 키 공급자 명령은 DB 키를 공급한다. 객체 키별 HSM 격리나 외부 KMS 호출은 없다. 행 삭제 후에도 WAL, 기존 세대와 백업 매체에 사본이 남을 수 있다.
 
@@ -927,3 +927,56 @@ export CUTIE_SECURITY_FILE=/secure/new.json
 검증 명령은 원본과 논리 내용을 대조하고 키 교체를 검사한다. 전체 검사에서 `verified`와 `sealed_live_v1`, `sealed_history_v1`, `sealed_parts_v1` 건수를 확인한다. 삭제 마커는 암호화 본문 수에서 제외한다. 보존 버전 읽기와 진행 중 업로드 재개를 격리 사본에서 시험하고 새 전체 스냅샷을 만든 뒤 증분 전송을 시작한다.
 
 기존 `--rotate-key`는 DB 키만, `--rotate-part-keys`는 DB와 미완료 파트 키만 바꾼다. 전체 교체에는 위 명령을 다시 사용한다. 이전 바이너리로 새 DB를 열 수 없다. 전환 후 쓰기를 받기 전에 문제가 생기면 원본과 이전 키로 복귀한다. 이후에는 신규 쓰기 유실 위험이 있으므로 먼저 양쪽 세대를 보존하고 차이를 대조한다.
+
+## 버킷의 기본 암호화와 쓰기 정책
+
+[본문별 암호화](#완료-객체와-버전의-암호화)가 활성화된 SQLCipher 저장소에서 관리자가 버킷마다 AES256 규칙을 설정할 수 있다. 기존 모드에서는 세 API 모두 501을 반환한다. 관리자도 읽기 전용 대기 서버에서는 설정을 바꿀 수 없다.
+
+| 동작 | 결과 |
+| --- | --- |
+| GetBucketEncryption | AES256과 차단 대상 SSE-C를 반환한다. 명시적으로 설정한 버킷에는 `BucketKeyEnabled: false`도 표시한다. |
+| PutBucketEncryption | 단일 AES256 규칙을 적용한다. 이후 PUT·복사·멀티파트에서 새로 저장하는 현재 본문과 이력, 업로드 파트를 커밋 전에 다시 열고 모든 프레임을 인증한다. 실패하면 해당 트랜잭션을 취소한다. |
+| DeleteBucketEncryption | 명시적 규칙과 위 추가 검사를 해제한다. 기본 AES256과 SSE-C 차단은 유지한다. 이미 저장한 버전, 파트, 키와 버킷 정책은 바뀌지 않는다. |
+
+추가 검사는 쓰기 트랜잭션 안에서 암호문과 인증 태그의 연결을 검사한다. 디스크에 기록한 뒤 전원을 끊고 다시 읽는 검사는 별도로 해야 한다. `BucketKeyEnabled`는 KMS 기능이므로 true는 허용하지 않는다. `BlockedEncryptionTypes`는 생략하거나 `{"EncryptionType":["SSE-C"]}`로 지정한다. NONE, KMS 키 지정과 다른 알고리즘은 501로 거부한다. 모든 저장 모드에서 대상에 SSE-C를 지정한 업로드는 403이다. 이전에는 501을 반환했다. SSE-C 읽기와 복사 원본 지정은 계속 미지원이다.
+
+다음 예시는 검증용 버킷에만 적용한다. 신뢰할 CA 인증서와 관리자 프로필을 사용한다. 암호화 설정의 요청 본문 해시는 감사 로그의 `configuration_body_sha256`에 남는다.
+
+```sh
+aws --endpoint-url "$ENDPOINT" s3api put-bucket-encryption --bucket "$BUCKET" \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+aws --endpoint-url "$ENDPOINT" s3api get-bucket-encryption --bucket "$BUCKET"
+```
+
+### 암호화 요청을 의무화하기 전
+
+기본값으로 자동 암호화하면 기존 클라이언트는 별도 헤더를 보낼 필요가 없다. 규정상 요청에 알고리즘까지 명시해야 한다면 먼저 모든 쓰기 클라이언트를 변경한다. 예를 들어 AWS CLI의 `aws s3 cp`에는 `--sse AES256`을 추가한다. 기존 파일을 재암호화할 필요는 없다.
+
+정지한 사본과 해당 DB 키 전용 프로필로 다음 검사를 실행한다. 이 명령은 버킷 본문과 버전, 미완료 파트를 읽어 검사하며 객체 이름이나 업로드 ID를 출력하지 않는다. 검사 시간은 전체 본문 크기에 따라 달라진다.
+
+```sh
+export CUTIE_DATA=/srv/cutie-check
+export CUTIE_SECURITY_FILE=/secure/check.json
+./cutie-storage --check-encryption "$BUCKET"
+./cutie-storage --check-encryption "$BUCKET" --require-explicit-uploads
+```
+
+- `verified`는 사본의 검증 결과다. `verified_bytes`에는 현재 본문과 보존 이력의 바이트가 각각 포함된다. `authenticated_readback`은 쓰기 시 추가 검사를 적용하는지 나타낸다. `--check-all`은 명시적 규칙을 둔 버킷이 있으면 `explicit_aes256_buckets`에 그 수를 표시한다.
+- `uploads_without_explicit_aes256`은 시작할 때 AES256을 명시했다는 기록이 없는 업로드 수다. 파트가 없는 세션과 이전 바이너리에서 시작한 세션도 포함한다. 두 번째 명령은 한 건이라도 있으면 실패한다. 버킷 전체를 검사하므로 정책의 대상 접두사보다 넓을 수 있다. 기존 업로드를 소유자가 완료하거나 재시작하도록 조율하고, 전환 직전 신규 쓰기를 멈춘 상태에서 최신 사본을 다시 확인한다.
+- 다음은 `finance/inbox/`에만 적용하는 Deny 문이다. PutBucketPolicy는 문서 전체를 교체하므로 기존 문서의 Statement 목록에 병합한다. 요청에 헤더를 추가할 수 없는 로그·알림·인벤토리의 내부 전달 경로는 제외한다.
+
+```json
+{
+  "Effect": "Deny",
+  "Principal": "*",
+  "Action": "s3:PutObject",
+  "Resource": "arn:aws:s3:::finance/inbox/*",
+  "Condition": {
+    "StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}
+  }
+}
+```
+
+이 조건 키는 `s3:PutObject` 작업에 한해 StringEquals·StringNotEquals의 단일 AES256 값과 Null의 단일 문자열 true·false를 처리한다. 일반 PUT과 대상 복사는 서명된 요청 값을 검사한다. 멀티파트는 시작 시 명시 여부를 서버가 발행하는 업로드 ID에 기록한다. 이후 소유권과 ID를 대조한 뒤 파트 쓰기·복사와 완료에서 최신 정책을 다시 평가한다. 클라이언트는 ID 자체를 해석하거나 변경하면 안 된다. 정책으로 거부된 요청은 기존 파트를 삭제하지 않는다.
+
+56bf502에서 만든 암호화 DB를 그대로 읽을 수 있다. 이전 바이너리는 새 조건 키를 해석하지 못해 해당 정책이 있는 DB의 시작을 거부할 수 있으며, 버킷별 추가 인증을 수행하지 않는다. 다운그레이드 전에는 두 세대와 키를 보존하고 새 쓰기의 유실 가능성을 확인한다.

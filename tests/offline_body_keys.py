@@ -25,6 +25,11 @@ def run(root, stack, image):
         server(live, security=old.parent, error_log=subprocess.DEVNULL) as (s3, _),
     ):
         s3.create_bucket(Bucket=OBJ["Bucket"], ObjectLockEnabledForBucket=True)
+        bucket = {"Bucket": OBJ["Bucket"]}
+        rule = {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+        s3.put_bucket_encryption(
+            **bucket, ServerSideEncryptionConfiguration={"Rules": [rule]}
+        )
         held = s3.put_object(**OBJ, Body=b"old", ObjectLockLegalHoldStatus="ON")[
             "VersionId"
         ]
@@ -85,6 +90,9 @@ def run(root, stack, image):
     assert scan["sealed_live_v1"] == scan["sealed_history_v1"] == 1
     assert scan["verified"] and scan["sealed_parts_v1"] == 2
     assert json.loads(docker(*secure, "--verify-body-rotation", *args))["verified"]
+    report = json.loads(docker(*secure, "--check-encryption", OBJ["Bucket"]))
+    assert report["verified"] and report["authenticated_readback"]
+    assert report["uploads_without_explicit_aes256"] == 1
     copied = docker(*flags, "--entrypoint", "/bin/cat", image, "/data/rotated/cutie.db")
     assert hashlib.sha256(copied).hexdigest() == receipt["snapshot_sha256"]
     backup = root / "returned"
@@ -100,6 +108,10 @@ def run(root, stack, image):
             s3.get_object_legal_hold(**OBJ, VersionId=held)["LegalHold"]["Status"]
             == "ON"
         )
+        rules = s3.get_bucket_encryption(**bucket)["ServerSideEncryptionConfiguration"][
+            "Rules"
+        ]
+        assert rules[0]["BucketKeyEnabled"] is False
         staged(s3, session, 1, data)
         staged(s3, session, 2, b"last")
         v = s3.complete_multipart_upload(

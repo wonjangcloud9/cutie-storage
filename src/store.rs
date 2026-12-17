@@ -835,20 +835,71 @@ impl S3 for Store {
         self.delete_cors(r.input.bucket).await?;
         Ok(S3Response::new(Default::default()))
     }
+    async fn put_bucket_encryption(
+        &self,
+        r: S3Request<PutBucketEncryptionInput>,
+    ) -> S3Result<S3Response<PutBucketEncryptionOutput>> {
+        self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
+        config_xml::verify(&r, "ServerSideEncryptionConfiguration")?;
+        let [rule] = r
+            .input
+            .server_side_encryption_configuration
+            .rules
+            .as_slice()
+        else {
+            return Err(s3_error!(MalformedXML));
+        };
+        let default = rule
+            .apply_server_side_encryption_by_default
+            .as_ref()
+            .ok_or_else(|| s3_error!(MalformedXML))?;
+        if default.sse_algorithm.as_str() != "AES256"
+            || default.kms_master_key_id.is_some()
+            || rule.bucket_key_enabled == Some(true)
+            || rule.blocked_encryption_types.as_ref().is_some_and(|blocked| {
+                !matches!(blocked.encryption_type.as_deref(), Some([kind]) if kind.as_str() == EncryptionType::SSE_C)
+            })
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        self.set_setting(r.input.bucket, "encryption", "AES256")
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn delete_bucket_encryption(
+        &self,
+        r: S3Request<DeleteBucketEncryptionInput>,
+    ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
+        self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
+        self.clear_setting(r.input.bucket, "encryption").await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
     async fn get_bucket_encryption(
         &self,
         r: S3Request<GetBucketEncryptionInput>,
     ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
         let algorithm = self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
-        self.run(move |db| bucket(db, &r.input.bucket)).await?;
+        let explicit = self
+            .snapshot(move |db| {
+                bucket(&db, &r.input.bucket)?;
+                controls::explicit_aes(&db, &r.input.bucket)
+            })
+            .await?;
         Ok(S3Response::new(GetBucketEncryptionOutput {
             server_side_encryption_configuration: Some(ServerSideEncryptionConfiguration {
                 rules: vec![ServerSideEncryptionRule {
+                    bucket_key_enabled: explicit.then_some(false),
+                    blocked_encryption_types: Some(BlockedEncryptionTypes {
+                        encryption_type: Some(vec![EncryptionType::from_static(
+                            EncryptionType::SSE_C,
+                        )]),
+                    }),
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
                         kms_master_key_id: None,
                         sse_algorithm: algorithm,
                     }),
-                    ..Default::default()
                 }],
             }),
         }))
@@ -1069,7 +1120,13 @@ impl S3 for Store {
         crate::security::fields::Fields::put(&mut r)?;
         let server_side_encryption = self.sse();
         let preconditions =
-            policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref());
+            policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref())
+                .encryption(
+                    r.input
+                        .server_side_encryption
+                        .as_ref()
+                        .is_some_and(|s| s.as_str() == "AES256"),
+                );
         let tags = tags::parse(r.input.tagging.as_deref())?;
         let reserve = self.reserve.clone();
         let large = if let Some(n) = r

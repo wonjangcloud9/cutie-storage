@@ -29,18 +29,35 @@ fn principal<T>(store: &Store, request: &S3Request<T>) -> S3Result<Option<String
     }
 }
 
+// Preserve the signed initiation choice across requests and restarts.
+// A server-issued suffix follows the monotonic sequence and random bytes.
+// Never infer it from an unverified client input. The entire ID is bound
+// to the owner and covered by each sealed part's authentication data.
+const EXPLICIT_AES: &str = "-aes256";
+
+pub(super) fn explicit_upload(id: &str) -> bool {
+    id.strip_prefix('u')
+        .and_then(|s| s.strip_suffix(EXPLICIT_AES))
+        .is_some_and(|hex| {
+            hex.len() == 56
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
 fn session(
     db: &Connection,
     id: &str,
     b: &str,
     k: &str,
     owner: Option<&str>,
-) -> S3Result<Option<Mode>> {
+) -> S3Result<(Option<Mode>, bool)> {
     db.query_row(
-        "SELECT algorithm FROM uploads WHERE id=? AND bucket=? AND key=?
+        "SELECT algorithm,id FROM uploads WHERE id=? AND bucket=? AND key=?
          AND (?4 IS NULL OR EXISTS(SELECT 1 FROM upload_owners WHERE upload=uploads.id AND principal=?4))",
         params![id, b, k, owner],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?,explicit_upload(&r.get::<_,String>(1)?))),
     )
     .optional()
     .map_err(internal)?
@@ -82,13 +99,14 @@ pub(super) async fn create_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
+            let explicit = i.server_side_encryption.is_some();
             let tags = tags::parse(i.tagging.as_deref())?;
             policy::put_object(
                 &tx,
                 &i.bucket,
                 &i.key,
                 &tags,
-                policy::Preconditions::staging(),
+                policy::Preconditions::staging().encryption(explicit),
             )?;
             reserve.body(&tx, None, 0)?;
             let sequence: i64 = tx
@@ -102,9 +120,10 @@ pub(super) async fn create_multipart_upload(
             let id: String = tx
                 .query_row(
                     "INSERT INTO uploads
- VALUES(printf('u%016x',?) || lower(hex(randomblob(20))),?,?,unixepoch(),?,?,?) RETURNING id",
+ VALUES(printf('u%016x',?) || lower(hex(randomblob(20))) || ?,?,?,unixepoch(),?,?,?) RETURNING id",
                     params![
                         sequence,
+                        if explicit { EXPLICIT_AES } else { "" },
                         i.bucket,
                         i.key,
                         i.content_type,
@@ -203,13 +222,13 @@ pub(super) async fn upload_part(
         Some(
             store
                 .snapshot(move |db| {
-                    session(&db, &upload, &b, &k, actor.as_deref())?;
+                    let (_, explicit) = session(&db, &upload, &b, &k, actor.as_deref())?;
                     policy::put_object(
                         &db,
                         &b,
                         &k,
                         &tags::staged(&db, &upload)?,
-                        policy::Preconditions::staging(),
+                        policy::Preconditions::staging().encryption(explicit),
                     )?;
                     check_capacity(&db, &upload, number, n, limit)?;
                     space.stage(&db, None, n as u64, true)
@@ -225,14 +244,14 @@ pub(super) async fn upload_part(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let mode = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
+            let (mode, explicit) = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
             policy::put_object(
                 &tx,
                 &i.bucket,
                 &i.key,
                 &tags::staged(&tx, &id)?,
-                policy::Preconditions::staging(),
+                policy::Preconditions::staging().encryption(explicit),
             )?;
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
@@ -249,7 +268,11 @@ pub(super) async fn upload_part(
             check_capacity(&tx, &id, number, data.len(), limit)?;
             reserve.publish(&tx, None, data.len() as u64, permit.as_ref())?;
             save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), data)?;
-            sealed_parts::seal(&tx, tx.last_insert_rowid()).map_err(write_error)?;
+            let row = tx.last_insert_rowid();
+            sealed_parts::seal(&tx, row).map_err(write_error)?;
+            if server_side_encryption.is_some() && controls::explicit_aes(&tx, &i.bucket)? {
+                sealed_parts::readback(&tx, "upload_parts", row)?;
+            }
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 server_side_encryption,
@@ -373,9 +396,9 @@ pub(super) async fn upload_part_copy(
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
-            let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let (mode, explicit) = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::put_object(&tx, &i.bucket, &i.key, &tags::staged(&tx, &i.upload_id)?,policy::Preconditions::staging())?;
+            policy::put_object(&tx, &i.bucket, &i.key, &tags::staged(&tx, &i.upload_id)?,policy::Preconditions::staging().encryption(explicit))?;
             let source = copy::resolve(
                 &tx,
                 &bucket,
@@ -411,7 +434,11 @@ pub(super) async fn upload_part_copy(
                 |r| r.get::<_,i64>(0),
             ).map_err(write_error)?;
             source.fill_part(&tx,range,tx.last_insert_rowid())?;
-            sealed_parts::seal(&tx, tx.last_insert_rowid()).map_err(write_error)?;
+            let row = tx.last_insert_rowid();
+            sealed_parts::seal(&tx, row).map_err(write_error)?;
+            if server_side_encryption.is_some() && controls::explicit_aes(&tx, &i.bucket)? {
+                sealed_parts::readback(&tx, "upload_parts", row)?;
+            }
             #[cfg(test)]
             crate::recovery::interrupt("part-copy");
             tx.commit().map_err(write_error)?;
@@ -469,7 +496,7 @@ pub(super) async fn list_parts(
     }
     store
         .run(move |db| {
-            let mode = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let (mode, _) = session(db, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             policy::check(db, &i.bucket, &i.key, "s3:ListMultipartUploadParts")?;
             let algorithm = mode.map(Mode::algorithm);
             let mut query = db
@@ -663,10 +690,10 @@ pub(super) async fn complete_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let (mode, explicit) = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
             let staged_tags = tags::staged(&tx, &i.upload_id)?;
-            policy::put_object(&tx, &i.bucket, &i.key, &staged_tags,policy::Preconditions::new(i.if_match.as_ref(),i.if_none_match.as_ref()))?;
+            policy::put_object(&tx, &i.bucket, &i.key, &staged_tags,policy::Preconditions::new(i.if_match.as_ref(),i.if_none_match.as_ref()).encryption(explicit))?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
             let mut previous = 0;

@@ -48,7 +48,6 @@
     },
     "CreateSession": {},
     "DeleteBucketAnalyticsConfiguration": {},
-    "DeleteBucketEncryption": {},
     "DeleteBucketIntelligentTieringConfiguration": {},
     "DeleteBucketMetadataConfiguration": {},
     "DeleteBucketMetadataTableConfiguration": {},
@@ -81,17 +80,6 @@
     "PutBucketDefaultStorageClass": {
       "DefaultStorageClassConfiguration": {
         "DefaultStorageClass": "INTELLIGENT_TIERING"
-      }
-    },
-    "PutBucketEncryption": {
-      "ServerSideEncryptionConfiguration": {
-        "Rules": [
-          {
-            "ApplyServerSideEncryptionByDefault": {
-              "SSEAlgorithm": "AES256"
-            }
-          }
-        ]
       }
     },
     "PutBucketIntelligentTieringConfiguration": {

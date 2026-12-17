@@ -192,6 +192,23 @@ pub(super) fn seal(db: &Connection, row: i64) -> Result<()> {
     encrypt(db, "upload_parts", row, None)
 }
 
+// Reopen through the same authenticated reader used by downloads. This
+// checks the persisted frame/tag association inside the writer transaction.
+pub(super) fn readback(db: &Connection, table: &str, row: i64) -> S3Result<()> {
+    let reader = Reader::open(db, table, row).map_err(internal)?;
+    if reader.frames.is_none() {
+        return Err(s3_error!(InternalError));
+    }
+    let mut buf = Zeroizing::new(vec![0; FRAME.min(reader.len())]);
+    for start in (0..reader.len()).step_by(FRAME) {
+        let n = FRAME.min(reader.len() - start);
+        reader
+            .read_at_exact(&mut buf[..n], start)
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
 fn encrypt(db: &Connection, table: &str, row: i64, previous: Option<Frames>) -> Result<()> {
     if db.is_autocommit() {
         return Err(Error::InvalidQuery);

@@ -72,6 +72,7 @@ enum Source {
     Match,
     NoneMatch,
     Creation,
+    Encryption,
     Request,
     Existing,
     Bucket,
@@ -82,6 +83,7 @@ enum Source {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Preconditions {
     staged: bool,
+    explicit_aes: bool,
     matching: Option<bool>,
     none_matching: Option<bool>,
 }
@@ -93,10 +95,16 @@ impl Preconditions {
         let wildcard = |value: &ETagCondition| matches!(value, ETagCondition::Any);
         Self {
             staged: false,
+            explicit_aes: false,
             matching: matching.map(wildcard),
             none_matching: none_matching.map(wildcard),
         }
     }
+    pub(super) fn encryption(mut self, explicit_aes: bool) -> Self {
+        self.explicit_aes = explicit_aes;
+        self
+    }
+
     pub(super) fn staging() -> Self {
         Self {
             staged: true,
@@ -155,19 +163,27 @@ impl<'de> Deserialize<'de> for Condition {
                     "s3:if-match" => Some(Source::Match),
                     "s3:if-none-match" => Some(Source::NoneMatch),
                     "s3:ObjectCreationOperation" => Some(Source::Creation),
+                    "s3:x-amz-server-side-encryption" => Some(Source::Encryption),
                     _ => None,
                 };
                 if let Some(source) = precondition {
                     let valid = match (source, op, &values) {
                         (Source::Creation, Operator::Bool, Many::Single(v))
-                        | (Source::Match | Source::NoneMatch, Operator::Null, Many::Single(v)) => {
-                            v == "true" || v == "false"
-                        }
+                        | (
+                            Source::Match | Source::NoneMatch | Source::Encryption,
+                            Operator::Null,
+                            Many::Single(v),
+                        ) => v == "true" || v == "false",
                         (
                             Source::Match | Source::NoneMatch,
                             Operator::StringEquals | Operator::StringNotEquals,
                             Many::Single(v),
                         ) => v == "*",
+                        (
+                            Source::Encryption,
+                            Operator::StringEquals | Operator::StringNotEquals,
+                            Many::Single(v),
+                        ) => v == "AES256",
                         _ => false,
                     };
                     if !valid || result.0.iter().any(|r| r.op == op && r.source == source) {
@@ -235,7 +251,10 @@ impl Condition {
         self.0.iter().all(|r| {
             if r.source == Source::Match {
                 matches!(action, "s3:PutObject" | "s3:DeleteObject")
-            } else if matches!(r.source, Source::NoneMatch | Source::Creation) {
+            } else if matches!(
+                r.source,
+                Source::NoneMatch | Source::Creation | Source::Encryption
+            ) {
                 action == "s3:PutObject"
             } else if r.source == Source::Bucket {
                 true
@@ -253,6 +272,17 @@ impl Condition {
     fn denies(&self, object: &[Tag], bucket: &[Tag], request: Preconditions) -> bool {
         let mut deny = true;
         for rule in &self.0 {
+            if rule.source == Source::Encryption {
+                // Only a signed AES256 request can set this bit. Automatic
+                // encryption does not satisfy a header requirement.
+                deny &= match rule.op {
+                    Operator::Null => request.explicit_aes == (rule.values.items()[0] == "false"),
+                    Operator::StringEquals => request.explicit_aes,
+                    Operator::StringNotEquals => !request.explicit_aes,
+                    _ => return true,
+                };
+                continue;
+            }
             if rule.source == Source::Creation {
                 deny &= request.staged == (rule.values.items()[0] == "false");
                 continue;

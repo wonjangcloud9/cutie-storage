@@ -197,6 +197,37 @@ mod tests {
     }
 
     #[test]
+    fn bucket_readback_aborts_publication_on_tag_damage() {
+        let mut db = fixture();
+        db.execute_batch("CREATE TABLE bucket_settings(bucket TEXT, kind TEXT, value TEXT);
+            DELETE FROM history;
+            DELETE FROM versioning;
+            CREATE TRIGGER damage AFTER INSERT ON sealed_live_v1
+            BEGIN UPDATE sealed_live_v1 SET tags='AAAAAAAAAAAAAAAAAAAAAA==' WHERE key=NEW.key; END;").unwrap();
+        controls::save(&db, "a", "encryption", &"AES256").unwrap();
+        assert!(controls::explicit_aes(&db, "a").unwrap());
+        {
+            let tx = db.transaction().unwrap();
+            tx.execute(
+                "INSERT OR REPLACE INTO objects VALUES('a','x',2,'new',NULL,'{}',x'646566')",
+                [],
+            )
+            .unwrap();
+            let error = versions::record(&tx, "a", "x", None).unwrap_err();
+            assert_eq!(error.code().as_str(), "InternalError");
+        }
+        let mut out = [0; 3];
+        Reader::open(&db, "objects", 1)
+            .unwrap()
+            .read_at_exact(&mut out, 0)
+            .unwrap();
+        assert_eq!(&out, b"abc");
+        db.execute("UPDATE bucket_settings SET value='false'", [])
+            .unwrap();
+        assert!(controls::explicit_aes(&db, "a").is_err());
+    }
+
+    #[test]
     fn independent_material_for_duplicates_projections_and_rotation() {
         let db = fixture();
         let keys = || {

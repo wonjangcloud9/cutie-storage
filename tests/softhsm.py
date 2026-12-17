@@ -75,10 +75,12 @@ with tempfile.TemporaryDirectory() as directory:
         server(source, security=root, error_log=log) as (client, _),
     ):
         client.create_bucket(Bucket=target["Bucket"], ObjectLockEnabledForBucket=True)
+        client.put_bucket_encryption(Bucket=target["Bucket"], ServerSideEncryptionConfiguration={
+            "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]})
         version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
         held = dict(**target, VersionId=version)
         client.put_object(**target, Body=b"latest")
-        session = dict(**target, UploadId=client.create_multipart_upload(**target)["UploadId"])
+        session = dict(**target, UploadId=client.create_multipart_upload(**target, ServerSideEncryption="AES256")["UploadId"])
         client.upload_part(**session, PartNumber=1, Body=b"pending")
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(offline),
                                                CUTIE_RECOVERY_RESERVE_MIB="1"))
@@ -133,6 +135,11 @@ with tempfile.TemporaryDirectory() as directory:
     for action in ("--rotate-body-keys", "--verify-body-rotation"):
         subprocess.run([binary, action, source / "cutie.db", original],
                        env=dict(rotation_env, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
+    report = subprocess.check_output([binary, "--check-encryption", target["Bucket"], "--require-explicit-uploads"],
+                                     env=dict(rotation_env, CUTIE_DATA=str(renewed)), timeout=30)
+    inspection = json.loads(report)
+    assert inspection["authenticated_readback"] and inspection["pending_parts"] == 1
+    print("Provider recovered explicit bucket rule and authenticated multipart initiation")
     with server(renewed, security=root, error_log=subprocess.DEVNULL) as (client, _):
         history = client.get_object(**held)
         assert history["ServerSideEncryption"] == "AES256" and history["Body"].read() == b"sealed"

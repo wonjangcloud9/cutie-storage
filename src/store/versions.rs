@@ -396,6 +396,10 @@ pub fn record(
             )
             .map_err(internal)?;
         sealed_parts::bodies::seal(db, "objects", row).map_err(write_error)?;
+        let verify = controls::explicit_aes(db, b)?;
+        if verify {
+            sealed_parts::readback(db, "objects", row)?;
+        }
         if let Some(id) = &version {
             let seq = db
                 .query_row(
@@ -405,6 +409,9 @@ pub fn record(
                 )
                 .map_err(internal)?;
             sealed_parts::bodies::seal(db, "history", seq).map_err(write_error)?;
+            if verify {
+                sealed_parts::readback(db, "history", seq)?;
+            }
         }
     }
     Ok(version)

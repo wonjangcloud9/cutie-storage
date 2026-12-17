@@ -34,6 +34,16 @@ pub(super) fn get<T: DeserializeOwned>(
     .transpose()
 }
 
+// DELETE resets the bucket to the server-wide AES256 floor. An explicit
+// rule additionally requires authenticated readback before publishing writes.
+pub(super) fn explicit_aes(db: &Connection, b: &str) -> S3Result<bool> {
+    match get::<String>(db, b, "encryption")?.as_deref() {
+        None => Ok(false),
+        Some("AES256") if sealed_parts::bodies::enabled(db).map_err(internal)? => Ok(true),
+        _ => Err(s3_error!(InternalError)),
+    }
+}
+
 // Pin the tag set when ABAC is enabled. An older writer can change the
 // legacy tag row, but a stale binding must never silently change a decision.
 fn tag_state(db: &Connection, b: &str) -> S3Result<(TagSet, String)> {

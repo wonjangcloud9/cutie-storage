@@ -87,7 +87,7 @@ print("CI는 네 SDK에서 ✓로 표시한 각 작업의 성공 응답(2xx, 일
       "기본 오류는 버킷·업로드 부재(404), CreateBucket 중복(409), ListBuckets 토큰 오류(400)입니다. "
       "이전 수명주기와 알림 API 네 개는 서버에서 신형 작업과 같은 경로를 사용합니다. "
       "비활성 설정 조회도 포함하므로 성공 응답만으로 기능 완성을 판단할 수 없습니다.\n")
-print("GetBucketEncryption은 [본문별 암호화](security.md#완료-객체와-버전의-암호화)를 사용하는 DB에서 AES256 기본값을 확인합니다. 기본 DB에서는 501을 반환합니다. 설정 변경과 해제 API는 지원하지 않습니다.\n")
+print("GetBucketEncryption·PutBucketEncryption·DeleteBucketEncryption은 [본문별 암호화](security.md#버킷의-기본-암호화와-쓰기-정책)를 켠 DB의 AES256 규칙에 한정합니다. 명시적 설정은 쓰기 트랜잭션에서 본문을 다시 읽어 인증하며 삭제 후에도 AES256을 유지합니다. 기존 모드에서는 501을 반환합니다.\n")
 print(f"추가 4xx 열은 [개별 시험](../tests/sdk_errors.json)에서 별도로 관측한 403 이외의 상태를 {len(expected)}개 작업에 대해 고정합니다. "
       "기본 오류와 같은 상태가 나올 수 있습니다. 추가 4xx는 Python 시험 결과입니다. 빈칸은 해당 시험에서 미검증입니다.\n")
 print("[오류만 확인한 요청](../tests/sdk_gaps.py)은 성공 개수에 포함하지 않습니다. "

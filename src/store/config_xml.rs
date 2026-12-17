@@ -57,9 +57,22 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                     | ("Filter", "Prefix")
                     | ("Destination", "S3BucketDestination")
                     | ("S3BucketDestination", "Bucket" | "Format" | "Prefix")
-                    | ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule")
-                    | ("Rule", "DefaultRetention")
-                    | ("DefaultRetention", "Days" | "Years" | "Mode")
+                    | ("ObjectLockConfiguration", "ObjectLockEnabled" | "Rule") => true,
+                    ("ServerSideEncryptionConfiguration", "Rule")
+                    | (
+                        "Rule",
+                        "ApplyServerSideEncryptionByDefault"
+                        | "BucketKeyEnabled"
+                        | "BlockedEncryptionTypes",
+                    ) if root == "ServerSideEncryptionConfiguration" => true,
+                    ("ApplyServerSideEncryptionByDefault", "SSEAlgorithm" | "KMSMasterKeyID")
+                    | ("BlockedEncryptionTypes", "EncryptionType")
+                        if root == "ServerSideEncryptionConfiguration" =>
+                    {
+                        true
+                    }
+                    ("Rule", "DefaultRetention") if root == "ObjectLockConfiguration" => true,
+                    ("DefaultRetention", "Days" | "Years" | "Mode")
                     | ("LegalHold" | "AbacStatus", "Status")
                     | ("Retention", "Mode" | "RetainUntilDate")
                     | ("VersioningConfiguration", "Status" | "MfaDelete" | "MFADelete") => true,
@@ -82,7 +95,12 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                     || matches!(
                         stack.last().map(String::as_str),
                         Some(
-                            "Id" | "Bucket"
+                            "SSEAlgorithm"
+                                | "KMSMasterKeyID"
+                                | "BucketKeyEnabled"
+                                | "EncryptionType"
+                                | "Id"
+                                | "Bucket"
                                 | "Prefix"
                                 | "Format"
                                 | "Field"

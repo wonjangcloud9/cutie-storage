@@ -335,6 +335,20 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
     Ok(())
 }
 
+// Deny customer-key destinations before any upload data is accepted. A
+// customer-key copy source is an unsupported read, not a destination choice.
+fn blocked_customer_key(op: &str, name: &str) -> bool {
+    matches!(
+        op,
+        "PutObject"
+            | "CopyObject"
+            | "CreateMultipartUpload"
+            | "UploadPart"
+            | "UploadPartCopy"
+            | "CompleteMultipartUpload"
+    ) && name.starts_with("x-amz-server-side-encryption-customer-")
+}
+
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     if matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload") {
         if headers.get_all("x-amz-storage-class").iter().count() > 1 {
@@ -368,6 +382,12 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     }
     // Only these signed writes can request AES256. The store must also
     // have per-body encryption active. Reject even partial customer/KMS fields.
+    if headers
+        .keys()
+        .any(|key| blocked_customer_key(op, key.as_str()))
+    {
+        return Err(s3_error!(AccessDenied));
+    }
     const SSE: &str = "x-amz-server-side-encryption";
     if headers.get_all(SSE).iter().count() > 1 {
         return Err(s3_error!(InvalidRequest));

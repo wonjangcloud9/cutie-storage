@@ -215,13 +215,30 @@ async fn run(
             let db_key = recovery_key().await?;
             return store::bodies::all(&path, db_key.as_ref());
         }
-        if arg == "--check-versioning" || arg == "--check-parts" || arg == "--check-bodies" {
+        if arg == "--check-versioning"
+            || arg == "--check-parts"
+            || arg == "--check-bodies"
+            || arg == "--check-encryption"
+        {
             let name = args
                 .next()
                 .ok_or("expected a bucket name")?
                 .into_string()
                 .map_err(|_| "invalid bucket")?;
             let db_key = recovery_key().await?;
+            if arg == "--check-encryption" {
+                let require = match args.next() {
+                    None => false,
+                    Some(flag) if flag == "--require-explicit-uploads" && args.len() == 0 => true,
+                    _ => {
+                        return Err(
+                            "expected --check-encryption BUCKET [--require-explicit-uploads]"
+                                .into(),
+                        );
+                    }
+                };
+                return store::bodies::encryption(&path, db_key.as_ref(), &name, require);
+            }
             if arg == "--check-bodies" {
                 if args.len() != 0 {
                     return Err("expected --check-bodies BUCKET".into());
@@ -603,6 +620,7 @@ async fn run(
                                 || has_query("retention")
                                 || ([
                                     "abac",
+                                    "encryption",
                                     "cors",
                                     "inventory",
                                     "metrics",

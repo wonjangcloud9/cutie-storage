@@ -29,11 +29,11 @@ def run(folder, *args, profile=None, success=True):
     return proc.stdout
 
 
-def reject(call, **kwargs):
+def reject(call, *, status=501, **kwargs):
     try:
         call(**kwargs)
     except ClientError as e:
-        assert e.response["ResponseMetadata"]["HTTPStatusCode"] == 501, e
+        assert e.response["ResponseMetadata"]["HTTPStatusCode"] == status, e
     else:
         raise AssertionError("Unexpected success")
 
@@ -48,7 +48,7 @@ def check_headers(s3, obj, pending):
     reject(s3.get_object, **obj, SSECustomerKey=fake)
     reject(s3.head_object, **obj, SSECustomerKey=fake)
     reject(s3.get_object_attributes, **obj, ObjectAttributes=["ETag"], SSECustomerKey=fake)
-    reject(s3.upload_part, **pending, PartNumber=1, Body=b"ignored", SSECustomerKey=fake)
+    reject(s3.upload_part, status=403, **pending, PartNumber=1, Body=b"ignored", SSECustomerKey=fake)
     reject(s3.upload_part_copy, **pending, PartNumber=1, CopySource=obj, CopySourceSSECustomerKey=fake)
     reject(s3.copy_object, **obj, CopySource=obj, CopySourceSSECustomerKey=fake)
     return fake
