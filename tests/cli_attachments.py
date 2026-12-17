@@ -51,12 +51,12 @@ with tempfile.TemporaryDirectory() as folder:
         else:
             s3, _, _ = stack.enter_context(start(root / "db", secret=secret))
 
-        def cli(*args):
+        def cli(*args, stdin=None):
             if options.classic_crc32 and (args[:2] in (("s3api", "put-object"), ("s3", "cp"))
                                           or args[:3] == ("s3", "sync", str(source))):
                 args = (*args, "--checksum-algorithm", "CRC32")
             return subprocess.check_output([executable, "--endpoint-url", s3.meta.endpoint_url, *args],
-                                           timeout=90, env=env)
+                                           timeout=90, env=env, input=stdin)
 
         source = root / "documents"
         source.mkdir()
@@ -138,6 +138,13 @@ with tempfile.TemporaryDirectory() as folder:
                                 "--delete", json.dumps({"Objects": [{"Key": v["Key"]} for v in page["Contents"]]})))
         assert not result.get("Errors") and len(result["Deleted"]) == 4
         assert not s3.list_objects_v2(Bucket="archive").get("Contents")
+        for size in (262147, 11 * 1024**2 + 3):
+            stream = os.urandom(size)
+            cli("s3", "cp", "-", "s3://archive/stdin", stdin=stream)
+            assert s3.get_object(Bucket="archive", Key="stdin")["Body"].read() == stream
+            cli("s3", "rm", "s3://archive/stdin")
+        assert not s3.list_objects_v2(Bucket="archive").get("Contents")
+        print("CLI stdin without expected size passed for small and multipart-sized input")
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", "{}")
         assert s3.list_objects_v2(Bucket="archive-logs", Prefix="s3/")["KeyCount"] > 0
         print("CLI metrics, logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")

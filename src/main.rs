@@ -7,6 +7,7 @@ mod security;
 mod signed_chunks;
 mod store;
 mod tls_diagnostics;
+mod unknown_length;
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Transport for T {}
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -414,9 +415,7 @@ async fn run(
     config.enable_sig_v2 = false;
     config.sig_v4_allowed_services = vec!["s3".into()];
     config.unsigned_amz_header_allowlist.clear();
-    builder.set_config(Arc::new(s3s::config::StaticConfigProvider::new(Arc::new(
-        config,
-    ))));
+    builder.set_config(Arc::new(unknown_length::Config::new(config)));
     if let Some(d) = &domain {
         builder.set_host(d.clone());
     }
@@ -690,7 +689,8 @@ async fn run(
                         if let Some(tracker) = &probe {
                             req.extensions_mut().insert(tracker.clone());
                         }
-                        let mut response = s3.call(req).await?;
+                        let mut response =
+                            unknown_length::dispatch(&s3, req, secure, virtual_bucket).await?;
                         if response
                             .headers_mut()
                             .remove(store::CREATE_CONFLICT)

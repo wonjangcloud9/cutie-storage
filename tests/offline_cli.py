@@ -441,7 +441,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         "[default]\ns3 =\n    preferred_transfer_client = classic\n" if options.classic else ""
     )
 
-    def aws(*args, credentials=None):
+    def aws(*args, credentials=None, stdin=None):
         client_env = dict(env)
         client_env.pop("AWS_SESSION_TOKEN", None)
         if credentials:
@@ -449,6 +449,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         return docker(
             "run",
             "--rm",
+            *(["-i"] if stdin is not None else []),
             *flags,
             "--network=container:" + cid,
             "--user",
@@ -477,6 +478,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "--endpoint-url",
             "https://127.0.0.1:9000",
             *args,
+            data=stdin,
             env=client_env,
         )
 
@@ -573,6 +575,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             print("Offline AES256 default, explicit upload, copy, download and encryption reset passed")
         if options.session:
             item = ["--bucket", "archive", "--key", "small"]
+            stream = (source / "large").read_bytes()
+            aws("s3", "cp", "-", "s3://archive/stdin", "--no-progress", stdin=stream)
             materials = [issuer_secret, delegate_secret]
             for key, password, action in (("reader", issuer_secret, "get-session-token"),
                                            ("delegate", delegate_secret, "assume-role")):
@@ -598,7 +602,10 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                     assert identity["UserId"] == "reader"
                 reader("s3api", "get-object", *item, "/client/" + key)
                 assert (shared / key).read_bytes() == b"123456789"
+                assert reader("s3", "cp", "s3://archive/stdin", "-", "--no-progress") == stream
                 require_denial(reader, ["s3api", "delete-object", *item])
+            aws("s3", "rm", "s3://archive/stdin")
+            print("17 MiB offline stdin matched stdout for token and assumed role")
         for key in ("small", "large", "copy"):
             assert (shared / "output" / key).read_bytes() == (
                 source / ("large" if key == "copy" else key)
@@ -684,8 +691,15 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             if role != actor:
                 denial = session_events.pop(0)
                 assert denial["request"]["operation"] == "HeadObject" and denial["status"] == 403
-            assert [(e["request"]["operation"], e["status"]) for e in session_events] == [
-                (method, 200), ("GetCallerIdentity", 200), ("GetObject", 200), ("DeleteObject", 403)]
+            observed = [(e["request"]["operation"], e["status"]) for e in session_events]
+            assert observed[:3] == [(method, 200), ("GetCallerIdentity", 200), ("GetObject", 200)]
+            assert observed[-1] == ("DeleteObject", 403)
+            download = observed[3:-1]
+            if download[:1] == [("HeadObject", 200)]:
+                download = download[1:]
+            assert download == [("GetObject", 200)] or (
+                len(download) >= 2 and all(op == ("GetObject", 206) for op in download)
+            ), observed
             fingerprint = session_events[0]["result"]["issued_access_key_sha256"]
             assert all(e["request"]["access_key_sha256"] == fingerprint and e["request"]["actor"] == role
                        for e in session_events[1:])
