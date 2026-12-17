@@ -142,6 +142,8 @@ struct EvidenceReader;
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EvidenceLimits {
+    #[serde(default, deserialize_with = "expiry::configured")]
+    pub puts_per_minute: Option<std::num::NonZeroU32>,
     pub max_versions: std::num::NonZeroU64,
     pub max_bytes: std::num::NonZeroU64,
 }
@@ -633,7 +635,10 @@ impl S3Access for Policy {
             return Err(s3_error!(AccessDenied));
         }
         if matches!(user.role, Role::EvidenceReader) {
-            if !matches!(op, "GetObject" | "GetObjectLegalHold") {
+            if !matches!(
+                op,
+                "GetObject" | "GetObjectLegalHold" | "GetObjectRetention"
+            ) {
                 return Err(s3_error!(AccessDenied));
             }
             fields.attach(cx.extensions_mut());
@@ -766,6 +771,15 @@ impl S3Access for Policy {
                 || i.delimiter.is_some())
         {
             return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
+    async fn get_object_retention(
+        &self,
+        req: &mut S3Request<s3s::dto::GetObjectRetentionInput>,
+    ) -> S3Result<()> {
+        if req.extensions.get::<EvidenceReader>().is_some() {
+            return evidence_version(&req.input.key, req.input.version_id.as_deref());
         }
         Ok(())
     }

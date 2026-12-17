@@ -140,6 +140,7 @@ impl Store {
             "# HELP cutie_s3_requests_total Authenticated S3 responses by bucket filter and status class.\n# TYPE cutie_s3_requests_total counter\n",
         );
         result.push_str(&format!("# TYPE cutie_evidence_limit_rejections_total counter\ncutie_evidence_limit_rejections_total {}\n", self.reserve.evidence_rejections()));
+        result.push_str(&format!("# TYPE cutie_evidence_rate_rejections_total counter\ncutie_evidence_rate_rejections_total {}\n", self.reserve.rate_rejections()));
         result.push_str(&self.reserve.large_write_metrics());
         if self.reserve.bytes > 0 {
             let path = self.path.clone();

@@ -133,7 +133,7 @@ aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --c
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
 | evidence_publisher | 지정 버킷의 Object Lock 설정 조회, 해시 키 하나의 버전 목록, 고정 버전의 본문·법적 보류 조회, 새 기록의 조건부 PUT만 허용 |
-| evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject와 GetObjectLegalHold만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
+| evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject, GetObjectLegalHold, GetObjectRetention만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
 | event_consumer | 지정 버킷에서 서버가 발행한 현재 알림만 ListObjectsV2, GET, HEAD로 조회하고 정확한 ETag를 지정해 단건 삭제. [수신 도구](bucket-controls.md#객체-알림) 사용 시 별도 키를 발급한다. |
 | reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging, GetObjectAnnotation, ListObjectAnnotations |
 | writer | reader 권한과 PutObject, 현재 객체의 PutObjectTagging·DeleteObjectTagging과 PutObjectAnnotation·DeleteObjectAnnotation, 허용 버킷 사이의 CopyObject와 UploadPartCopy, 멀티파트 생성·업로드·조회·완료·취소 |
@@ -1083,13 +1083,30 @@ HTTPS의 헤더 방식 SigV4로 요청한 PutObject와 UploadPart에 한해 HTTP
 {
   "evidence_limits": {
     "max_versions": 10000,
-    "max_bytes": 1073741824
+    "max_bytes": 1073741824,
+    "puts_per_minute": 12
   }
 }
 ```
 
-- 두 값 모두 양의 정수여야 한다. 항목 전체를 생략하면 별도 등록 한도가 없다. 구버전 서버는 이 설정을 해석하지 못하므로 업그레이드 후 설정한다. DB 형식은 그대로다.
+- `max_versions`와 `max_bytes`는 필수 양의 정수다. 선택 항목 `puts_per_minute`는 1~4,294,967,295의 정수로 설정한다. `evidence_limits` 전체를 생략하면 별도 등록 한도가 없다. 구버전 서버는 이 설정을 해석하지 못하므로 업그레이드 후 설정한다. DB 형식은 그대로다.
 - 같은 한도를 각 버킷에 독립적으로 적용한다. 현재·과거 버전과 다른 사용자가 쓴 버전도 합산한다. 삭제 마커는 버전 한 개와 본문 0바이트로 센다. 미완료 파트, 키 이름, 메타데이터, 인덱스, 현재 객체의 별도 사본과 WAL은 본문 합계에서 제외한다.
 - `evidence_publisher`의 새 PUT만 제한한다. 같은 버킷에 쓰는 등록 계정은 한도를 공유한다. 관리자 등 다른 역할의 쓰기는 막지 않는다. 조직마다 독립된 Object Lock 버킷을 할당하고 일반 쓰기 권한을 분리한다.
 - 쓰기 트랜잭션에서 해당 버킷의 이력을 집계한다. 한도와 정확히 같아지는 등록은 허용한다. 초과 시 HTTP 400 `InvalidRequest`를 반환하고 인증된 지표의 `cutie_evidence_limit_rejections_total`을 올린다. 이 값은 프로세스 재시작 시 초기화된다. 한도를 낮춰도 이력과 법적 보류는 바뀌지 않는다.
-- 이력 수에 따라 집계 시간이 늘어난다. 본문 수신과 검증이 먼저 이뤄지므로 네트워크 부하와 요청 빈도는 별도로 제한한다. 실제 디스크 보호에는 [쓰기 여유 공간](#쓰기-전-여유-공간-점검)도 설정한다. [사전 점검과 복구](standby.md#보관-한도-점검과-복구)를 참고한다.
+- 이력 수에 따라 집계 시간이 늘어난다. 용량 집계 전에 본문 수신과 검증이 이뤄진다. [등록 빈도 제한](#보관-계정의-등록-빈도)을 함께 설정할 수 있다. 실제 디스크 보호에는 [쓰기 여유 공간](#쓰기-전-여유-공간-점검)도 설정한다. [사전 점검과 복구](standby.md#보관-한도-점검과-복구)를 참고한다.
+
+### 보관 계정의 등록 빈도
+
+예시의 `puts_per_minute: 12`는 각 `evidence_publisher`에 시작 시 12회분을 제공한다. 쓰기 한 번에 한 회분을 쓰고 5초마다 한 회분씩 연속적으로 충전하며 최대 12회분까지 쌓인다. 따라서 처음 12건을 연속으로 처리한 뒤 5초가 지나면 한 건을 더 받을 수 있다. 이 항목을 생략하면 기존처럼 빈도를 제한하지 않는다. 실제 업무에서 동시에 등록하는 기록 수와 재시도 패턴을 보고 값을 조정한다.
+
+- 등록 계정 이름별로 모든 할당 버킷과 장기 키, GetSessionToken 임시 키가 한도를 공유한다. AssumeRole은 계정 번호·역할·발급자 이름의 조합을 기준으로 적용한다. 세션 이름을 바꾸거나 다시 발급해도 충전되지 않는다. 다른 역할과 발급자는 별도 예산을 사용한다.
+- 접근 권한과 등록 요청 형식을 통과한 PUT을 저장소가 본문을 처리하기 전에 센다. 이후 해시 불일치, 기존 키 충돌, 버킷 용량 부족, 연결 중단으로 실패해도 차감분을 돌려주지 않는다. 잘못된 권한으로 먼저 거절한 요청은 차감하지 않는다.
+- 잔여 횟수가 부족하면 HTTP 503 `SlowDown`을 반환한다. 같은 기록의 버전 조회와 보류 검증은 계속 허용한다. [재시도 절차](standby.md#보관-요청이-지연될-때)를 따른다.
+- `cutie_evidence_rate_rejections_total`은 빈도 제한으로 거부한 PUT 시도 수다. 버킷 용량 초과 횟수인 `cutie_evidence_limit_rejections_total`과 따로 감시한다. SDK의 자동 재시도도 개별 시도다. 어느 사용자와 버킷에서 발생했는지는 감사 로그의 작업·상태·주체·키 지문으로 확인한다.
+- 빈도 제한과 지표는 프로세스 메모리에 있으며 재시작하면 초기화된다. 저장된 버전 수와 바이트는 복원한 이력에서 집계한다. 여러 프로세스 사이의 전역 할당량, 읽기·STS 요청 및 TLS 연결 자체의 제한은 제공하지 않는다. 네트워크 진입점에도 별도의 보호가 필요하다.
+
+이전 서버는 새 설정을 읽지 못한다. 서버 업그레이드 후 적용한다. 변경 전 프로필로 되돌릴 때는 등록 계정의 빈도 제한이 해제됨을 확인한다. DB, 백업과 감사 기록 형식에는 변화가 없다.
+
+### 전환 기록 복사 권한
+
+2026-12-17 변경으로 기존 `evidence_reader` 계정은 지정 버킷의 해시 경로와 실제 버전 ID를 함께 제시한 경우 보존 기간도 조회할 수 있다. 업그레이드 전에 이 계정의 담당자가 해당 정보를 열람해도 되는지 확인한다. 현재 버전 자동 선택, 다른 경로, null 버전과 보존 기간 변경은 계속 거부한다. 버킷 정책이 조회를 막거나 이전 서버가 요청을 거부하면 [두 번째 서버로의 복사](standby.md#고정한-전환-기록-한-건을-두-번째-서버로-복사하기)는 진행되지 않는다. 원본 서버를 먼저 업그레이드한다. 등록 계정에는 보존 기간 조회 권한을 추가하지 않았다.

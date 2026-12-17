@@ -17,6 +17,7 @@ mod attributes;
 mod batch;
 pub(crate) mod bodies;
 pub(crate) mod capacity;
+mod capacity_rate;
 mod checkpoint;
 mod controls;
 mod copy;
@@ -1144,6 +1145,12 @@ impl S3 for Store {
                 );
         let tags = tags::parse(r.input.tagging.as_deref())?;
         let reserve = self.reserve.clone();
+        if let Some(rate) = evidence
+            .and_then(|p| p.0)
+            .and_then(|limits| limits.puts_per_minute)
+        {
+            reserve.admit_publisher(r.extensions.get::<crate::security::Principal>(), rate)?;
+        }
         let large = if let Some(n) = r
             .input
             .content_length

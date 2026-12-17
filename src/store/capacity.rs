@@ -58,6 +58,7 @@ pub(crate) struct Reserve {
     extra_slots: usize,
     active: Arc<Mutex<Active>>,
     rejected: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) rates: Arc<Mutex<capacity_rate::Rates>>,
     evidence_rejections: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -437,6 +438,7 @@ pub fn check_write(
             "max_bytes":publisher.0.map(|l|l.max_bytes.get()),
             "remaining_versions":publisher.0.map(|l|l.max_versions.get().saturating_sub(usage.versions)),
             "remaining_bytes":publisher.0.map(|l|l.max_bytes.get().saturating_sub(usage.bytes)),
+            "puts_per_minute":publisher.0.and_then(|l|l.puts_per_minute),
             "within_limits":fits
         });
         report["sufficient"] = serde_json::json!(fits && enough);

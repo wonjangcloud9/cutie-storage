@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from sealed_parts import setup
 
@@ -28,6 +29,7 @@ def python_requests(endpoint, cert, payload):
             region_name="us-east-1",
             aws_access_key_id=payload["access"],
             aws_secret_access_key=payload["manager"],
+            config=Config(retries={"total_max_attempts": 1}),
             aws_session_token=payload["token"],
         )
     ) as client:
@@ -41,6 +43,131 @@ def python_requests(endpoint, cert, payload):
                 response = saved
                 detail = saved["VersionId"]
             yield f"PutObject {response['ResponseMetadata']['HTTPStatusCode']} {detail}"
+
+
+def record(bucket="records"):
+    body = secrets.token_hex(48)
+    sha = hashlib.sha256(body.encode())
+    return dict(
+        Bucket=bucket,
+        Key=f"cutie-evidence/v1/{sha.hexdigest()}.json",
+        Body=body,
+        ChecksumSHA256=base64.b64encode(sha.digest()).decode(),
+        ObjectLockLegalHoldStatus="ON",
+        ServerSideEncryption="AES256",
+        IfNoneMatch="*",
+    )
+
+
+def verify_sessions(root, delegated):
+    import ssl
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from urllib.request import Request, urlopen
+
+    import workload_sessions
+
+    from recovery import secret as admin_secret
+
+    security = root / "keys"
+    setup(security)
+    profile = security / "profile.json"
+    config = json.loads(profile.read_bytes())
+    buckets = ["records", "independent"]
+    users = []
+    for name in ("miyu", "risa"):
+        secret = security / name
+        secret.write_text(secrets.token_hex(32))
+        secret.chmod(0o600)
+        users.append(
+            dict(
+                name=name,
+                access_key=name,
+                role="evidence_publisher",
+                buckets=buckets,
+                secret_file=str(secret),
+                session_tokens=True,
+            )
+        )
+    config.update(workload_sessions.bindings(users, assume=delegated))
+    config["evidence_limits"] = dict(puts_per_minute=1, max_versions=20, max_bytes=20000)
+    profile.write_text(json.dumps(config))
+    data = root / "store"
+    os.environ["CUTIE_SEAL_BODIES"] = "1"
+    with server(data, security=security, error_log=subprocess.DEVNULL) as (admin, _), ExitStack() as stack:
+
+        def client(service, name, session=None, attempts=1):
+            return stack.enter_context(
+                closing(
+                    boto3.client(
+                        service,
+                        endpoint_url=admin.meta.endpoint_url,
+                        verify=str(security / "cert"),
+                        region_name="us-east-1",
+                        config=Config(retries={"mode": "standard", "total_max_attempts": attempts}),
+                        aws_access_key_id=session["AccessKeyId"] if session else name,
+                        aws_secret_access_key=session["SecretAccessKey"]
+                        if session
+                        else (security / name).read_text(),
+                        aws_session_token=session["SessionToken"] if session else None,
+                    )
+                )
+            )
+
+        def issue(name, label, attempts=1):
+            sts = client("sts", name)
+            if delegated:
+                token = sts.assume_role(
+                    RoleArn=f"arn:aws:iam::{workload_sessions.ACCOUNT}:role/work-{name}",
+                    RoleSessionName=label,
+                    DurationSeconds=900,
+                )
+            else:
+                token = sts.get_session_token(DurationSeconds=900)
+            return client("s3", name, token["Credentials"], attempts)
+
+        for bucket in buckets:
+            admin.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+        clients = [issue("miyu", "first"), issue("miyu", "second")]
+        if not delegated:
+            clients.append(client("s3", "miyu"))
+
+        def attempt(user, bucket, retries=0):
+            params = record(bucket)
+            try:
+                saved = user.put_object(**params)
+            except ClientError as error:
+                assert error.response["Error"]["Code"] == "SlowDown"
+                assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+                assert error.response["ResponseMetadata"]["RetryAttempts"] == retries
+                return None
+            return dict(Bucket=bucket, Key=params["Key"], VersionId=saved["VersionId"])
+
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+            accepted = [r for r in pool.map(attempt, clients, ["records"] * len(clients)) if r]
+        assert len(accepted) == 1
+        assert not attempt(issue("miyu", "renewed", attempts=2), "independent", retries=1)
+        assert not admin.list_object_versions(Bucket="independent").get("Versions")
+        assert clients[0].get_object_legal_hold(**accepted[0])["LegalHold"]["Status"] == "ON"
+        auth = base64.b64encode(f"test:{admin_secret}".encode()).decode()
+        req = Request(
+            admin.meta.endpoint_url + "/_cutie/metrics", headers={"Authorization": "Basic " + auth}
+        )
+        with urlopen(
+            req, context=ssl.create_default_context(cafile=str(security / "cert")), timeout=5
+        ) as response:
+            metrics = response.read().decode().splitlines()
+            assert f"cutie_evidence_rate_rejections_total {len(clients) + 1}" in metrics
+            assert "cutie_evidence_limit_rejections_total 0" in metrics
+        assert attempt(issue("risa", "other"), "records")
+        assert len(admin.list_object_versions(Bucket="records")["Versions"]) == 2
+        admin.put_object(Bucket="independent", Key="unrelated", Body=b"available")
+        assert admin.get_object(Bucket="independent", Key="unrelated")["Body"].read() == b"available"
+    print(
+        "Shared publisher admission across",
+        "AssumeRole labels" if delegated else "parent and session keys",
+        "with renewal, bounded SDK retry, concurrent PUTs, independent actor and retained reads",
+    )
 
 
 def verify_publisher(language, command):
@@ -65,7 +192,7 @@ def verify_publisher(language, command):
                 session_tokens=True,
             )
         )
-        config["evidence_limits"] = dict(max_versions=1, max_bytes=96)
+        config["evidence_limits"] = dict(max_versions=1, max_bytes=96, puts_per_minute=3)
         profile.write_text(json.dumps(config))
         audit = root / "audit"
         with (
@@ -87,23 +214,10 @@ def verify_publisher(language, command):
             ) as sts:
                 credentials = sts.get_session_token(DurationSeconds=900)["Credentials"]
 
-            def record():
-                body = secrets.token_hex(48)
-                sha = hashlib.sha256(body.encode())
-                return dict(
-                    Bucket="records",
-                    Key=f"cutie-evidence/v1/{sha.hexdigest()}.json",
-                    Body=body,
-                    ChecksumSHA256=base64.b64encode(sha.digest()).decode(),
-                    ObjectLockLegalHoldStatus="ON",
-                    ServerSideEncryption="AES256",
-                    IfNoneMatch="*",
-                )
-
             first = record()
             cases = [
                 dict(name="PutObject", params=params, status=status, publisher=True)
-                for params, status in ((first, 200), (first, 412), (record(), 400))
+                for params, status in ((first, 200), (first, 412), (record(), 400), (record(), 503))
             ]
             access = credentials["AccessKeyId"]
             payload = dict(
@@ -127,6 +241,7 @@ def verify_publisher(language, command):
                 f"PutObject 200 {version}",
                 "PutObject 412 PreconditionFailed",
                 "PutObject 400 InvalidRequest",
+                "PutObject 503 SlowDown",
             ], lines
             pinned = dict(Bucket="records", Key=first["Key"], VersionId=version)
             assert admin.get_object(**pinned)["Body"].read() == first["Body"].encode()
@@ -141,11 +256,13 @@ def verify_publisher(language, command):
         ]
         assert issued == [fingerprint]
         writes = [e for e in events if (e.get("request") or {}).get("operation") == "PutObject"]
-        assert [e["status"] for e in writes] == [200, 412, 400]
+        assert [e["status"] for e in writes] == [200, 412, 400, 503]
         assert all(e["request"]["access_key_sha256"] == fingerprint for e in writes)
         if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
             assert all(e["tls_group"] == "X25519MLKEM768" for e in writes)
-        print(language, "STS publisher verified held version, 412 replay, 400 quota and audit")
+        print(
+            language, "STS publisher verified held version, 412 replay, 400 quota, 503 SlowDown and audit"
+        )
 
 
 def trial(root):
@@ -241,5 +358,8 @@ def trial(root):
 
 if __name__ == "__main__":
     verify_publisher("Python", None)
+    for delegated in (False, True):
+        with tempfile.TemporaryDirectory() as folder:
+            verify_sessions(Path(folder), delegated)
     with tempfile.TemporaryDirectory() as tmp:
         trial(Path(tmp))

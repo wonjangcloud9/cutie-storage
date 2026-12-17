@@ -370,7 +370,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                                  role="reader", buckets=["archive"], session_tokens=True),
                             dict(name="delegate", access_key="delegate", secret_file="/data/delegate",
                                  role="issuer", buckets=[])]
-        profile["evidence_limits"] = dict(max_versions=1, max_bytes=9)
+        profile["evidence_limits"] = dict(max_versions=1, max_bytes=9, puts_per_minute=2)
         profile["users"].append(dict(name="publisher", access_key="publisher", secret_file="/data/publisher",
                                      role="evidence_publisher", buckets=["evidence"], session_tokens=True))
         profile["users"].append(dict(name="auditor", access_key="auditor", secret_file="/data/auditor",
@@ -483,7 +483,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "AWS_DEFAULT_REGION=us-east-1",
             "-e",
             "AWS_EC2_METADATA_DISABLED=true",
-            *(["-e", "AWS_MAX_ATTEMPTS=1"] if options.disk_full or options.parallel else []),
+            *(["-e", "AWS_MAX_ATTEMPTS=1"] if options.disk_full or options.parallel or options.session else []),
             "-e",
             "HOME=/tmp",
             cli,
@@ -616,13 +616,16 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             after = json.loads(docker(*preflight_command, check=False))
             assert not after["sufficient"] and not after["evidence"]["within_limits"]
             assert after["evidence"]["remaining_bytes"] == after["evidence"]["remaining_versions"] == 0
+            assert after["evidence"]["puts_per_minute"] == 2
             print("Live Linux vault preflight matched actual publication bytes and version count")
             extra_body = b"abcdefghi"
             (shared / "extra-record").write_bytes(extra_body)
             extra_path = "cutie-evidence/v1/" + hashlib.sha256(extra_body).hexdigest() + ".json"
             changes = {path: extra_path, "/client/input/small": "/client/extra-record",
                        command[-1]: base64.b64encode(hashlib.sha256(extra_body).digest()).decode()}
-            require_denial(publisher, [*(changes.get(arg, arg) for arg in command), "--if-none-match", "*"])
+            retry = [*(changes.get(arg, arg) for arg in command), "--if-none-match", "*"]
+            require_denial(publisher, retry)
+            require_denial(publisher, retry)
             require_denial(publisher, ["s3api", "list-object-versions", "--bucket", "evidence"])
             scoped = json.loads(publisher("s3api", "list-object-versions", "--bucket", "evidence", "--prefix", path))
             assert [v["VersionId"] for v in scoped["Versions"]] == [saved["VersionId"]]
@@ -637,6 +640,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             require_denial(auditor, ["s3api", "delete-object", *pinned])
             auditor("s3api", "get-object", *pinned, "/client/evidence")
             assert (shared / "evidence").read_bytes() == data
+            require_denial(auditor, ["s3api", "get-object-retention", *record])
+            assert json.loads(auditor("s3api", "get-object-retention", *pinned))["Retention"] == {}
             assert json.loads(auditor("s3api", "get-object-legal-hold", *pinned))["LegalHold"]["Status"] == "ON"
             for key, password, action in (("reader", issuer_secret, "get-session-token"),
                                            ("delegate", delegate_secret, "assume-role")):
@@ -752,11 +757,12 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                    for e in publications)
         writes = [(e["request"]["operation"], e["status"]) for e in publications]
         assert writes == [("PutObject", 403), ("PutObject", 200), ("PutObject", 400),
-                          ("ListObjectVersions", 403),
+                          ("PutObject", 503), ("ListObjectVersions", 403),
                           ("ListObjectVersions", 200), ("DeleteObject", 403)], writes
-        print("Offline evidence publisher verified conditional PUT, scoped version list, delete denial and session audit with quota refusal")
+        print("Offline evidence publisher verified conditional PUT, scoped version list, delete denial and session audit with quota and rate refusal")
         evidence = [(e["request"]["operation"], e["status"]) for e in events if e["request"]["actor"] == "auditor"]
         assert evidence == [("GetObject", 403), ("DeleteObject", 403), ("GetObject", 200),
+                            ("GetObjectRetention", 403), ("GetObjectRetention", 200),
                             ("GetObjectLegalHold", 200)], evidence
         print("Offline evidence reader verified historical GET, hold, current denial and delete denial")
         for actor, method in (("reader", "GetSessionToken"), ("delegate", "AssumeRole")):

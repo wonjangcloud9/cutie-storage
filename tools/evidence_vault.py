@@ -83,10 +83,14 @@ def verify(args, body, root):
     return not grants or any(report[k] for k in ("missing", "multiple", "unpaired_receipt_sha256"))
 
 
-def connect(args):
+def connect(args, *, prefix="AWS_"):
     import boto3
     from botocore.config import Config
 
+    require(
+        os.environ.get(prefix + "ACCESS_KEY_ID") and os.environ.get(prefix + "SECRET_ACCESS_KEY"),
+        "explicit credentials required",
+    )
     endpoint = urlsplit(args.endpoint)
     require(
         endpoint.scheme == "https"
@@ -112,9 +116,9 @@ def connect(args):
         endpoint_url=args.endpoint,
         verify=args.ca or True,
         region_name=args.region,
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
-        aws_session_token=os.getenv("AWS_SESSION_TOKEN"),
+        aws_access_key_id=os.environ[prefix + "ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ[prefix + "SECRET_ACCESS_KEY"],
+        aws_session_token=os.getenv(prefix + "SESSION_TOKEN"),
         config=config,
     )
 
@@ -135,9 +139,16 @@ def existing(client, ref):
     return versions[0] if versions else None
 
 
-def fetch(client, ref, version, expected):
+def fetch(client, ref, version, expected, *, mirror=False):
     require(version and version != "null", "expected versioned evidence")
     target = dict(ref, VersionId=version)
+    if mirror:
+        # A GET can omit retention headers when the reader lacks permission.
+        # Require an explicit successful read of the exact version instead.
+        require(
+            client.get_object_retention(**target).get("Retention") == {},
+            "explicit absence of retention required",
+        )
     result = client.get_object(**target)
     with closing(result["Body"]) as stream:
         require(
@@ -146,6 +157,11 @@ def fetch(client, ref, version, expected):
             and 0 < result["ContentLength"] <= LIMIT,
             "unexpected stored object",
         )
+        if mirror:
+            require(
+                not result.get("ObjectLockMode") and not result.get("ObjectLockRetainUntilDate"),
+                "retention settings require a separate migration",
+            )
         body = stream.read(LIMIT + 1)
         require(
             len(body) == result["ContentLength"] and hashlib.sha256(body).hexdigest() == expected,
@@ -153,6 +169,10 @@ def fetch(client, ref, version, expected):
         )
     require(client.get_object_legal_hold(**target)["LegalHold"]["Status"] == "ON", "missing hold")
     return body
+
+
+class PublicationThrottled(Exception):
+    """The operator must reconcile the pinned plan before retrying."""
 
 
 def publish(client, ref, body, sha):
@@ -173,6 +193,11 @@ def publish(client, ref, body, sha):
             )
             version = result["VersionId"]
         except ClientError as exc:
+            if (
+                exc.response["Error"]["Code"] == "SlowDown"
+                and exc.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+            ):
+                raise PublicationThrottled from None
             # A concurrent publisher may have won between listing and PUT.
             # Never issue a second write or assume the winning body is ours.
             if (
@@ -187,7 +212,8 @@ def publish(client, ref, body, sha):
 
 
 def run(args):
-    restoring = args.action in ("check", "restore")
+    mirror = args.action == "mirror"
+    restoring = args.action in ("check", "restore", "mirror")
     if not restoring:
         body = collect({k: getattr(args, k) for k in GROUPS})
         sha = hashlib.sha256(body).hexdigest()
@@ -206,7 +232,7 @@ def run(args):
         ref = {"Bucket": args.bucket, "Key": key}
         with closing(connect(args)) as client:
             version = existing(client, ref) if args.discover_version else args.version_id
-            body = fetch(client, ref, version, sha)
+            body = fetch(client, ref, version, sha, mirror=mirror)
             if args.discover_version:
                 require(existing(client, ref) == version, "history changed during discovery")
         report["version_id"] = version
@@ -220,6 +246,31 @@ def run(args):
         args.destination.mkdir(mode=0o700)
         sync_dir(args.destination.parent)
         require(verify(args, body, args.destination) == review, "restore mismatch")
+    elif mirror:
+        # Never infer the second authority or borrow the source session token.
+        source = urlsplit(args.endpoint)
+        target = urlsplit(args.replica_endpoint)
+        require(
+            (source.hostname, source.port or 443) != (target.hostname, target.port or 443),
+            "distinct replica origin required",
+        )
+        prefix = "CUTIE_REPLICA_"
+        require(
+            os.environ.get(prefix + "ACCESS_KEY_ID")
+            and os.environ.get(prefix + "SECRET_ACCESS_KEY")
+            and os.environ[prefix + "SECRET_ACCESS_KEY"] != os.environ["AWS_SECRET_ACCESS_KEY"],
+            "independent replica credentials required",
+        )
+        replica = argparse.Namespace(
+            endpoint=args.replica_endpoint,
+            bucket=args.replica_bucket,
+            ca=args.replica_ca,
+            region=args.replica_region,
+        )
+        with closing(connect(replica, prefix=prefix)) as client:
+            report["replica_version_id"] = publish(
+                client, {"Bucket": replica.bucket, "Key": key}, body, sha
+            )
     elif args.action == "publish":
         with closing(connect(args)) as client:
             report["version_id"] = publish(client, {"Bucket": args.bucket, "Key": key}, body, sha)
@@ -231,7 +282,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(required=True, dest="action")
-    for action in ("plan", "publish", "check", "restore"):
+    for action in ("plan", "publish", "check", "restore", "mirror"):
         cmd = modes.add_parser(action)
         for option in ("public-key-hex", "inspector-public-hex", "ledger-sha256", "inventory-sha256"):
             cmd.add_argument("--" + option, required=True)
@@ -241,6 +292,13 @@ def main():
         if action in ("plan", "publish"):
             for group in GROUPS:
                 cmd.add_argument("--" + group, type=Path, required=True)
+        elif action == "mirror":
+            cmd.add_argument("--version-id", required=True)
+            cmd.set_defaults(discover_version=False)
+            cmd.add_argument("--replica-endpoint", required=True)
+            cmd.add_argument("--replica-bucket", required=True)
+            cmd.add_argument("--replica-ca")
+            cmd.add_argument("--replica-region", default="us-east-1")
         else:
             if action == "restore":
                 cmd.add_argument("--destination", type=Path, required=True)
@@ -257,6 +315,9 @@ def main():
     args = parser.parse_args()
     try:
         return run(args)
+    except PublicationThrottled:
+        print("Evidence PUT throttled. Back off and retry the same pinned plan.", file=sys.stderr)
+        return 75
     except Exception as exc:  # noqa: BLE001 - redact third-party exception details at the CLI boundary
         # SDK errors can contain signed URLs, credentials, and user-controlled response text.
         sys.exit(f"Evidence operation failed ({type(exc).__name__})")
