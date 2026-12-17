@@ -41,7 +41,7 @@ pub(crate) fn check(db: &Connection, encrypted: bool) -> Result<()> {
             WHERE (etag IS NULL) != (material IS NULL) LIMIT 1")?.exists([])? {
         return Err(Error::InvalidQuery);
     }
-    Ok(())
+    kms::validate(db)
 }
 
 // A lock change reauthenticates the previous record and generates a new key.
@@ -146,6 +146,9 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 pub(crate) fn rotate(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let existing = enabled(&tx)?;
+    if existing && kms::present(&tx, None, None)? {
+        return Err(Error::InvalidQuery);
+    }
     if !existing {
         install(&tx)?;
     }

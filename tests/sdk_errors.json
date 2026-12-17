@@ -11,8 +11,14 @@
     "404",
     "412"
   ],
+  "CreateBucketMetadataConfiguration": [
+    "409"
+  ],
   "CreateMultipartUpload": [
     "400"
+  ],
+  "CreateSession": [
+    "409"
   ],
   "DeleteBucket": [
     "409"
@@ -20,7 +26,13 @@
   "DeleteBucketAnalyticsConfiguration": [
     "404"
   ],
+  "DeleteBucketIntelligentTieringConfiguration": [
+    "404"
+  ],
   "DeleteBucketInventoryConfiguration": [
+    "404"
+  ],
+  "DeleteBucketMetadataTableConfiguration": [
     "404"
   ],
   "DeleteBucketMetricsConfiguration": [
@@ -50,6 +62,9 @@
   "GetBucketDefaultStorageClass": [
     "404"
   ],
+  "GetBucketIntelligentTieringConfiguration": [
+    "404"
+  ],
   "GetBucketInventoryConfiguration": [
     "404"
   ],
@@ -60,6 +75,12 @@
     "404"
   ],
   "GetBucketLogging": [
+    "404"
+  ],
+  "GetBucketMetadataConfiguration": [
+    "404"
+  ],
+  "GetBucketMetadataTableConfiguration": [
     "404"
   ],
   "GetBucketMetricsConfiguration": [
@@ -81,6 +102,7 @@
     "404"
   ],
   "GetObject": [
+    "400",
     "404",
     "405",
     "412",
@@ -93,6 +115,9 @@
     "404"
   ],
   "GetObjectTagging": [
+    "404"
+  ],
+  "GetObjectTorrent": [
     "404"
   ],
   "GetPart": [
@@ -122,6 +147,9 @@
   "ListBuckets": [
     "400"
   ],
+  "ListDirectoryBuckets": [
+    "400"
+  ],
   "ListParts": [
     "404"
   ],
@@ -129,6 +157,9 @@
     "400"
   ],
   "PutBucketAccelerateConfiguration": [
+    "400"
+  ],
+  "PutBucketAcl": [
     "400"
   ],
   "PutBucketAnalyticsConfiguration": [
@@ -141,6 +172,9 @@
     "400"
   ],
   "PutBucketEncryption": [
+    "400"
+  ],
+  "PutBucketIntelligentTieringConfiguration": [
     "400"
   ],
   "PutBucketInventoryConfiguration": [
@@ -170,6 +204,9 @@
   "PutBucketTagging": [
     "400"
   ],
+  "PutBucketVersioning": [
+    "409"
+  ],
   "PutBucketWebsite": [
     "400"
   ],
@@ -177,6 +214,10 @@
     "400",
     "404",
     "412"
+  ],
+  "PutObjectAcl": [
+    "400",
+    "404"
   ],
   "PutObjectAnnotation": [
     "400",
@@ -189,6 +230,29 @@
   "PutObjectTagging": [
     "400"
   ],
+  "RenameObject": [
+    "400",
+    "412"
+  ],
+  "RestoreObject": [
+    "400"
+  ],
+  "SelectObjectContent": [
+    "400",
+    "404"
+  ],
+  "UpdateBucketMetadataAnnotationTableConfiguration": [
+    "400"
+  ],
+  "UpdateBucketMetadataInventoryTableConfiguration": [
+    "404"
+  ],
+  "UpdateBucketMetadataJournalTableConfiguration": [
+    "400"
+  ],
+  "UpdateObjectEncryption": [
+    "409"
+  ],
   "UploadPart": [
     "400"
   ],
@@ -196,5 +260,8 @@
     "400",
     "404",
     "412"
+  ],
+  "WriteGetObjectResponse": [
+    "404"
   ]
 }

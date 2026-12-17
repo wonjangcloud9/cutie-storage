@@ -9,10 +9,12 @@ import software.amazon.awssdk.core.SdkField;
 import software.amazon.awssdk.core.SdkPojo;
 import software.amazon.awssdk.core.protocol.MarshallingType;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.core.client.config.SdkAdvancedClientOption;
 import software.amazon.awssdk.core.traits.ListTrait;
 import software.amazon.awssdk.protocols.jsoncore.JsonNode;
 import software.amazon.awssdk.protocols.jsoncore.JsonNodeParser;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 import software.amazon.awssdk.utils.builder.SdkBuilder;
@@ -51,12 +53,36 @@ class Scope {
 
     static void probe(S3Client client, JsonNode test) throws Exception {
         var name = test.field("name").orElseThrow().asString();
-        var method = Character.toLowerCase(name.charAt(0)) + name.substring(1);
+        var operation = switch (name) {
+            case "GetBucketLifecycle", "PutBucketLifecycle", "GetBucketNotification", "PutBucketNotification" ->
+                    name + "Configuration";
+            default -> name;
+        };
+        var method = Character.toLowerCase(operation.charAt(0)) + operation.substring(1);
         var params = test.field("params").orElseThrow();
-        var model = Class.forName("software.amazon.awssdk.services.s3.model." + name + "Request");
+        var model = Class.forName("software.amazon.awssdk.services.s3.model." + operation + "Request");
         var request = build((SdkPojo) model.getMethod("builder").invoke(null), params);
         var body = params.field("Body").or(() -> params.field("AnnotationPayload"));
+        if (request instanceof WriteGetObjectResponseRequest response) {
+            S3Client s3 = client;
+            try {
+                var sent = s3.writeGetObjectResponse(response, RequestBody.fromString(body.orElseThrow().asString()));
+                System.out.println(name + " " + sent.sdkHttpResponse().statusCode() + " -");
+            } catch (S3Exception error) {
+                System.out.println(name + " " + error.statusCode() + " " + error.awsErrorDetails().errorCode());
+            }
+            return;
+        }
         try {
+            if (request instanceof SelectObjectContentRequest select) {
+                var config = client.serviceClientConfiguration();
+                try (var async = S3AsyncClient.builder().endpointOverride(config.endpointOverride().orElseThrow())
+                        .forcePathStyle(true).region(config.region()).credentialsProvider(config.credentialsProvider()).build()) {
+                    var handler = SelectObjectContentResponseHandler.builder().subscriber(event -> {}).build();
+                    async.selectObjectContent(select, handler).join();
+                    throw new AssertionError("unexpected success for " + name);
+                }
+            }
             var saved = body.isPresent()
                     ? S3Client.class.getMethod(method, model, RequestBody.class)
                         .invoke(client, request, RequestBody.fromString(body.get().asString()))
@@ -76,7 +102,7 @@ class Scope {
                 return;
             }
             throw new AssertionError("unexpected success for " + name);
-        } catch (InvocationTargetException e) {
+        } catch (InvocationTargetException | java.util.concurrent.CompletionException e) {
             if (!(e.getCause() instanceof S3Exception error)) throw e;
             System.out.println(name + " " + error.statusCode() + " " + error.awsErrorDetails().errorCode());
         }
@@ -85,7 +111,9 @@ class Scope {
     static S3Client client(String endpoint, String id, String secret, String token) {
         var credentials = token.isEmpty() ? AwsBasicCredentials.create(id, secret)
                 : AwsSessionCredentials.create(id, secret, token);
-        return S3Client.builder().endpointOverride(URI.create(endpoint)).forcePathStyle(true).region(Region.US_EAST_1)
+        return S3Client.builder().endpointOverride(URI.create(endpoint)).forcePathStyle(true)
+                .overrideConfiguration(c -> c.putAdvancedOption(SdkAdvancedClientOption.DISABLE_HOST_PREFIX_INJECTION, true))
+                .disableS3ExpressSessionAuth(true).region(Region.US_EAST_1)
                 .credentialsProvider(StaticCredentialsProvider.create(credentials)).build();
     }
 

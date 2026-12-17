@@ -18,6 +18,7 @@ from botocore.exceptions import ClientError
 from local_store import binary, test_certificate
 
 from recovery import secret, server
+from hybrid_server import prepare_archive, sealed_environment, verify_directory_session, verify_legacy_adapters
 
 domain = "s3.cutie.test"
 dns = socket.getaddrinfo
@@ -104,10 +105,11 @@ with (
             )
         )
     )
+    prepare_archive(root)
     bucket = dict(Bucket="archive")
     obj = dict(**bucket, Key="private/자료 +%?#")
     other = dict(Bucket="private", Key=obj["Key"])
-    with patch.dict(os.environ, CUTIE_SEAL_BODIES="1"), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (local, _):
+    with patch.dict(os.environ, sealed_environment(root)), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (local, _):
         port = urlsplit(local.meta.endpoint_url).port
         virtual, path, writer = api("virtual"), api("path"), api("virtual", "writer")
         base = f"{domain}:{port}"
@@ -187,6 +189,8 @@ with (
         result = virtual.delete_objects(**bucket, Delete={"Objects": [{"Key": obj["Key"]}]})
         assert result["Deleted"][0]["Key"] == obj["Key"]
     events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
+    verify_directory_session(events)
+    verify_legacy_adapters(events)
     # Deleting a fast, local-only rule can race the background snapshot.
     analysis = [e for e in events if (e.get("request") or {}).get("operation") == "AnalyticsDelivery"]
     assert all(e["peer"] is None and e["request"]["actor"] == "analytics"

@@ -2,6 +2,7 @@
 //! Keep ciphertext lengths stable. Keys and detached tags live inside the same
 //! encrypted transaction and are removed by cascading foreign keys.
 pub(crate) mod bodies;
+pub(crate) mod kms;
 use super::*;
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -324,11 +325,8 @@ impl<'a> Reader<'a> {
                     r.get::<_, String>(1)?,
                 ))
             })?;
-            let raw = Zeroizing::new(
-                STANDARD
-                    .decode(material.as_bytes())
-                    .map_err(|_| Error::InvalidQuery)?,
-            );
+            let aad = binding(db, table, row)?;
+            let raw = kms::decode(&material, &aad, table)?;
             let tags = STANDARD.decode(encoded).map_err(|_| Error::InvalidQuery)?;
             if tags.len() != TAG * reader.len().div_ceil(FRAME).max(1) {
                 return Err(Error::InvalidQuery);
@@ -336,7 +334,7 @@ impl<'a> Reader<'a> {
             let frames = Frames {
                 identity: sha2::Sha256::digest(raw.as_slice()).into(),
                 cipher: key(&raw)?,
-                aad: binding(db, table, row)?,
+                aad,
                 tags,
             };
             if reader.len() == 0 {

@@ -23,6 +23,7 @@ pub(super) fn resolve(
 ) -> S3Result<Source> {
     bucket(tx, source)?;
     policy::read(tx, source, key, version_id)?;
+    sealed_parts::kms::reject(tx, source, Some(key))?;
     let version = versions::resolve(tx, source, key, version_id)?;
     let seq = version.as_ref().map(|v| v.seq);
     let sql = if seq.is_some() {
@@ -50,6 +51,12 @@ pub(super) fn resolve(
         .map_err(internal)?
         .ok_or_else(|| s3_error!(NoSuchKey))?;
     conditions.check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
+    if let Some((generation, cold)) = tiering::state(tx, source, key)? {
+        if cold {
+            return Err(s3_error!(InvalidObjectState));
+        }
+        tiering::touch(tx, source, key, &generation)?;
+    }
     Ok(Source {
         row,
         version,
@@ -314,6 +321,7 @@ pub(super) fn execute(
         &key,
         version_id.as_deref(),
         download::Conditions {
+            directory: None,
             event_only: false,
             lock_info: false,
             if_match: i.copy_source_if_match,

@@ -118,6 +118,7 @@ fn upload_bytes(name: &str, default: usize) -> Result<usize, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    store::sealed_parts::kms::configure().await?;
     run(env::args_os().skip(1)).await
 }
 
@@ -671,44 +672,53 @@ async fn run(
                                 q.split('&').any(|arg| arg.split('=').next() == Some(key))
                             })
                         };
-                        let xml_limit = if req.headers().contains_key("x-amz-account-id")
-                            && req.uri().path().starts_with("/v20180820/")
+                        let xml_limit = if (req.headers().contains_key("x-amz-account-id")
+                            && req.uri().path().starts_with("/v20180820/"))
+                            || (req.method() == "POST"
+                                && (has_query("restore") || has_query("select")))
                         {
                             Some(64 * 1024)
                         } else if req.method() == "POST" && has_query("delete") {
                             Some(8 * 1024 * 1024)
-                        } else if req.method() == "PUT"
-                            && (has_query("tagging")
-                                || has_query("legal-hold")
-                                || has_query("retention")
-                                || ([
-                                    "website",
-                                    "abac",
-                                    "encryption",
-                                    "cors",
-                                    "accelerate",
-                                    "requestPayment",
-                                    "default-storage-class",
-                                    "inventory",
-                                    "analytics",
-                                    "metrics",
-                                    "replication",
-                                    "object-lock",
-                                    "versioning",
-                                    "ownershipControls",
-                                    "publicAccessBlock",
-                                    "policy",
-                                    "lifecycle",
-                                    "logging",
-                                    "notification",
-                                ]
-                                .iter()
-                                .any(|q| has_query(q))
-                                    && if virtual_bucket {
-                                        req.uri().path() == "/"
-                                    } else {
-                                        !req.uri().path().trim_matches('/').contains('/')
-                                    }))
+                        } else if (req.method() == "POST"
+                            && (has_query("metadataConfiguration") || has_query("metadataTable")))
+                            || (req.method() == "PUT"
+                                && (has_query("tagging")
+                                    || has_query("acl")
+                                    || has_query("legal-hold")
+                                    || has_query("retention")
+                                    || has_query("encryption")
+                                    || ([
+                                        "metadataInventoryTable",
+                                        "metadataAnnotationTable",
+                                        "metadataJournalTable",
+                                        "website",
+                                        "abac",
+                                        "cors",
+                                        "accelerate",
+                                        "requestPayment",
+                                        "default-storage-class",
+                                        "inventory",
+                                        "intelligent-tiering",
+                                        "analytics",
+                                        "metrics",
+                                        "replication",
+                                        "object-lock",
+                                        "versioning",
+                                        "ownershipControls",
+                                        "publicAccessBlock",
+                                        "policy",
+                                        "lifecycle",
+                                        "logging",
+                                        "notification",
+                                    ]
+                                    .iter()
+                                    .any(|q| has_query(q))
+                                        && if virtual_bucket {
+                                            req.uri().path() == "/"
+                                        } else {
+                                            !req.uri().path().trim_matches('/').contains('/')
+                                        })))
                         {
                             Some(64 * 1024)
                         } else {

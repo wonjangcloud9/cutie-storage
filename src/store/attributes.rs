@@ -62,7 +62,11 @@ pub(super) fn read(
         last_modified: Some(time(updated)),
         version_id: v.map(|v| v.id).or(i.version_id),
         object_size: wants("ObjectSize").then_some(size),
-        storage_class: wants("StorageClass").then(|| StorageClass::from_static("STANDARD")),
+        storage_class: if wants("StorageClass") {
+            Some(StorageClass::from_static(tiering::class(db, b, k)?))
+        } else {
+            None
+        },
         ..Default::default()
     };
     if wants("Checksum") && (crc.is_some() || sha.is_some()) {

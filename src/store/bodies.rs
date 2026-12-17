@@ -313,6 +313,7 @@ fn inspect(
         && analytics::valid(db, name)?
         && metrics::verified(db, name)?
         && annotations::valid(db, name)?
+        && metadata::valid(db, name)?
         && notifications::valid(db, name)?
         && projection_errors == 0
         && pending.mismatched == 0

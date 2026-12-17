@@ -1,5 +1,17 @@
 # 기업 온프레미스 도입과 S3 호환성
 
+## 2026-12-18 · 고정 SDK 119개 작업 검증
+
+[호환성 시험](compatibility.md)에서 공통 직접 호출이 92개에서 115개로 늘었다. Python에서 구형 수명주기와 알림 메서드 4개도 직접 확인했다. 나머지 SDK의 변환 경로를 별도 집계한다. 신규 기능은 [메타데이터 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucketMetadataConfiguration.html), [객체 이름 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html), [암호화 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UpdateObjectEncryption.html), [CSV 조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_SelectObjectContent.html)의 요청·응답 형식을 참고했다. 현장 인수에서는 로컬 구현의 제약과 실제 업무에 필요한 옵션을 대조한다.
+
+다음 우선순위는 후보 10팀을 가정한 추정치다. RICE는 도달 팀 수 × 영향 × 확신도 ÷ 소요 인주로 계산한다.
+
+| 검증 과제 | 도달 | 영향 | 확신도 | 인주 | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 실제 첨부파일 앱의 요청 옵션과 권한 재현 | 9 | 3 | 80% | 2 | 10.8 |
+| 별도 호스트에서 백업 복원 시간과 유실 구간 측정 | 8 | 3 | 80% | 3 | 6.4 |
+| 현장 키 공급자 장애와 교체 후 복구 검증 | 6 | 3 | 70% | 3 | 4.2 |
+
 ## 2026-12-16 · 첫 평가
 
 가설은 기존 SDK를 사용하는 애플리케이션을 폐쇄망에 납품하는 팀이 도입 전에 직접 호환성과 복구를 재현할 수 있으면 전환 비용이 낮아진다는 것이다. 고객 수나 구매 의향은 아직 측정하지 않았다. 성공 기준은 다음과 같다.

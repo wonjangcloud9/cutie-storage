@@ -799,21 +799,21 @@ PutObjectLegalHold, PutObjectRetention, PutObjectLockConfiguration, PutBucketVer
 
 | 역할 | Python 거부 확인 | JavaScript·Go·Java 각각 거부 확인 |
 | --- | ---: | ---: |
-| reader | 82 | 78 |
-| writer | 69 | 65 |
-| backup | 68 | 64 |
-| object_manager | 67 | 63 |
-| replica_reader | 85 | 81 |
-| replica_writer | 85 | 81 |
-| evidence_reader | 94 | 90 |
-| evidence_publisher | 93 | 89 |
-| event_consumer | 90 | 86 |
+| reader | 105 | 101 |
+| writer | 92 | 88 |
+| backup | 91 | 87 |
+| object_manager | 90 | 86 |
+| replica_reader | 108 | 104 |
+| replica_writer | 108 | 104 |
+| evidence_reader | 117 | 113 |
+| evidence_publisher | 116 | 112 |
+| event_consumer | 113 | 109 |
 
-[확장 검사](../CONTRIBUTING.md#임시-자격-증명-확장-검사)에서는 이 표의 2,824건과 미할당 버킷 등 범위 밖 요청 372건을 장기 키, GetSessionToken 키, AssumeRole 키로 각각 대조했다. 관리자 비교 요청은 장기 키만 사용한다. 임시 키 발급 시 감사 응답에 기록한 지문으로 실제 403 응답을 대조하고 발급용 키로 잘못 거부된 요청이 없음을 확인한다.
+[확장 검사](../CONTRIBUTING.md#임시-자격-증명-확장-검사)에서는 이 표의 직접 호출 3,652건과 미할당 버킷 등 범위 밖 요청 464건을 장기 키, GetSessionToken 키, AssumeRole 키로 각각 대조했다. 관리자 비교 요청은 장기 키만 사용한다. 임시 키 발급 시 감사 응답에 기록한 지문으로 실제 403 응답을 대조하고 발급용 키로 잘못 거부된 요청이 없음을 확인한다.
 
 [발급 한도 시험](../tests/session_limits.py)은 한 사용자와 서버 전체에 각각 한 자리만 남긴 뒤 8개 요청을 동시에 시작한다. 각 경쟁에서 1개만 성공했다. 추가 발급도 거부했고 최초·마지막 발급 키는 모두 기존 본문을 읽었다. 장기 운영 중의 자원 사용량은 별도 측정이 필요하다.
 
-세 가지 인증 방식의 합계는 거부 요청 9,588건이다. 관리자 비교 요청은 이 합계에서 제외했다. 이 표는 SDK 요청 수다. Python의 이전 수명주기·알림 API 네 개는 같은 서버 작업에 대응하더라도 각각 한 번으로 센다. 전환 기록용 두 역할은 허용된 버킷에서도 일반 객체와 범위가 지정되지 않은 요청을 거부했다. 허용된 해시 키와 버전 ID의 성공은 [보관 시험](adoption.md#보관-전용-계정과-조건부-쓰기)에서 별도로 확인했다. 리소스별 조건이 있는 GetPart, 특정 알림의 수신·삭제, 같은 버킷의 다른 사용자 업로드에는 개별 시험을 사용한다. 네 SDK의 모든 허용 동작과 정책 조합을 증명하지 않는다.
+세 가지 인증 방식의 합계는 직접 호출 거부 12,348건이다. JavaScript·Go·Java에서 [구형 작업 변환](compatibility.md)을 거친 360건(4개 작업 × 10개 범위 × 3개 SDK × 3가지 인증)을 더하면 12,708건이다. 관리자 비교 요청은 이 합계에서 제외했다. 이 표는 SDK 요청 수다. Python의 이전 수명주기·알림 API 네 개는 같은 서버 작업에 대응하더라도 각각 한 번으로 센다. 전환 기록용 두 역할은 허용된 버킷에서도 일반 객체와 범위가 지정되지 않은 요청을 거부했다. 허용된 해시 키와 버전 ID의 성공은 [보관 시험](adoption.md#보관-전용-계정과-조건부-쓰기)에서 별도로 확인했다. 리소스별 조건이 있는 GetPart, 특정 알림의 수신·삭제, 같은 버킷의 다른 사용자 업로드에는 개별 시험을 사용한다. 네 SDK의 모든 허용 동작과 정책 조합을 증명하지 않는다.
 
 ## 전송 키와 DB 키의 복구 검증
 
@@ -916,9 +916,9 @@ src=/backup/stopped/cutie.db
 
 SQLCipher 프로필을 준비한 뒤 새 저장소의 첫 기동에 `CUTIE_SEAL_BODIES=1`을 지정한다. 보안 Compose 파일도 이 변수를 전달한다. 별도로 `CUTIE_SEAL_PARTS`를 설정할 필요가 없다. 평문 서버, 기존 본문·이력·진행 중 업로드가 있는 구형 DB의 즉석 변환, 1 이외의 설정값은 거부한다. 활성화 상태는 DB에 남으며 환경 변수를 지워도 유지된다.
 
-- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. SSE-KMS, SSE-C, 이중 암호화는 지원하지 않는다.
+- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. 새 PUT의 SSE-KMS 설정과 SSE-C, 이중 암호화는 지원하지 않는다. 기존 객체에는 [관리자 키 변경](compatibility.md#객체-키-변경)을 별도로 적용할 수 있다.
 - 현재 본문, 각 보존 버전, 미완료 파트마다 별도의 난수 키로 AES-256-GCM을 적용한다. 256 KiB 단위로 인증하며 빈 본문에도 인증 태그가 있다. 본문에 버킷, 키, 길이, ETag, 수정 시각, MIME과 메타데이터를 묶고 이력에는 버전 ID와 보존 상태도 묶는다. 보존 변경은 이전 본문을 인증하고 새 키로 다시 쓰므로 큰 버전은 쓰기 시간과 WAL 여유를 확인한다.
-- 키와 인증 태그는 같은 SQLCipher DB의 별도 테이블에 보관한다. DB 키와 파일을 함께 탈취하면 본문도 읽을 수 있다. 키 공급자 명령은 DB 키를 공급한다. 객체 키별 HSM 격리나 외부 KMS 호출은 없다. 행 삭제 후에도 WAL, 기존 세대와 백업 매체에 사본이 남을 수 있다.
+- 키와 인증 태그는 같은 SQLCipher DB의 별도 테이블에 보관한다. 별도 공급자 키로 보호하지 않은 객체는 DB 키와 파일을 함께 탈취하면 본문도 읽을 수 있다. 키 공급자 명령은 DB 키를 공급한다. 객체 키별 HSM 격리나 외부 KMS 호출은 없다. 행 삭제 후에도 WAL, 기존 세대와 백업 매체에 사본이 남을 수 있다.
 
 ### 기존 SQLCipher DB 변환 및 재교체
 

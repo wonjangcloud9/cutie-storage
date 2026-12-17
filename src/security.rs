@@ -266,6 +266,15 @@ impl Profile {
         command: &Option<Vec<String>>,
         timeout: Option<u64>,
     ) -> Result<DbKey, Error> {
+        let bytes = Self::read_raw_key(file, command, timeout).await?;
+        sqlcipher_key(&bytes)
+    }
+
+    pub(crate) async fn read_raw_key(
+        file: &Option<PathBuf>,
+        command: &Option<Vec<String>>,
+        timeout: Option<u64>,
+    ) -> Result<Zeroizing<[u8; 32]>, Error> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         match (file, command) {
             (Some(path), None) => {
@@ -315,7 +324,7 @@ impl Profile {
             }
             _ => return Err("specify one database key file or absolute provider command".into()),
         }
-        sqlcipher_key(&bytes)
+        Ok(bytes)
     }
 
     pub fn tls(&self) -> Result<TlsAcceptor, Error> {
@@ -432,7 +441,7 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         }
         if headers
             .get("x-amz-storage-class")
-            .is_some_and(|v| v != "STANDARD")
+            .is_some_and(|v| v != "STANDARD" && !(op == "PutObject" && v == "INTELLIGENT_TIERING"))
         {
             return Err(s3_error!(NotImplemented));
         }
@@ -448,7 +457,7 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         {
             return Err(s3_error!(AccessControlListNotSupported));
         }
-    } else if op != "CreateBucket"
+    } else if !matches!(op, "CreateBucket" | "PutBucketAcl" | "PutObjectAcl")
         && (headers.contains_key("x-amz-acl")
             || headers
                 .keys()
@@ -518,10 +527,17 @@ impl S3Access for Policy {
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
-        let user = self.resolve(&creds.access_key, cx.headers(), cx.uri())?;
+        let directory = self.directory_session(&creds.access_key, cx.headers(), cx.uri())?;
+        let user = if directory.is_none() {
+            self.resolve(&creds.access_key, cx.headers(), cx.uri())?
+        } else {
+            None
+        };
         let admin = creds.access_key == self.admin;
         let fields = Fields::parse(cx.uri(), cx.headers(), op, self.bucket_owner_id.as_deref());
-        let actor = if admin {
+        let actor = if directory.is_some() {
+            Some("directory-reader")
+        } else if admin {
             Some("admin")
         } else {
             user.map(|u| u.name.as_str())
@@ -565,6 +581,15 @@ impl S3Access for Policy {
                     };
                     request[field] = format!("{:x}", Sha256::digest(&body.0)).into();
                 }
+                if op == "RenameObject"
+                    && let Some(source) = cx.headers().get("x-amz-rename-source")
+                {
+                    let key = source.as_bytes();
+                    let key =
+                        percent_encoding::percent_decode(key.strip_prefix(b"/").unwrap_or(key))
+                            .collect::<Vec<_>>();
+                    request["source_key_sha256"] = format!("{:x}", Sha256::digest(key)).into();
+                }
                 if matches!(op, "CopyObject" | "UploadPartCopy")
                     && let Some(CopySource::Bucket { bucket, key, .. }) = cx
                         .headers()
@@ -599,6 +624,8 @@ impl S3Access for Policy {
             && matches!(
                 op,
                 "DeleteObject"
+                    | "RenameObject"
+                    | "UpdateObjectEncryption"
                     | "DeleteBucket"
                     | "DeleteObjects"
                     | "PutObjectAnnotation"
@@ -609,7 +636,28 @@ impl S3Access for Policy {
         {
             return Err(s3_error!(AccessDenied));
         }
+        if let Some(scope) = directory {
+            if !matches!(op, "GetObject" | "HeadObject")
+                || bucket != Some(scope.bucket.as_str())
+                || self
+                    .directory_session(&creds.access_key, cx.headers(), cx.uri())?
+                    .is_none()
+            {
+                return Err(s3_error!(AccessDenied));
+            }
+            fields.attach(cx.extensions_mut());
+            cx.extensions_mut().insert(scope);
+            cx.extensions_mut()
+                .insert(Principal::User("directory-reader".into()));
+            return Ok(());
+        }
         if admin {
+            if op == "CreateSession" {
+                if self.archive.is_some() || !cx.headers().contains_key("authorization") {
+                    return Err(s3_error!(AccessDenied));
+                }
+                cx.extensions_mut().insert(self.clone());
+            }
             fields.attach(cx.extensions_mut());
             cx.extensions_mut().insert(Principal::Admin);
             return Ok(());
@@ -1406,6 +1454,8 @@ pub(crate) enum PartAccess {
 pub(crate) enum RouteTarget<'a> {
     Part(&'a str, &'a str),
     StorageClass,
+    Directories,
+    Response,
     Tags(&'static str, &'a str),
 }
 
@@ -1424,6 +1474,8 @@ pub(crate) async fn authorize_route(
     let access = &credentials.access_key;
     let (operation, part, account) = match target {
         RouteTarget::Part(key, id) => ("GetPart", Some((key, id)), None),
+        RouteTarget::Response => ("WriteGetObjectResponse", None, None),
+        RouteTarget::Directories => ("ListDirectoryBuckets", None, None),
         RouteTarget::StorageClass if request.method == hyper::Method::PUT => {
             ("PutBucketDefaultStorageClass", None, None)
         }
@@ -1485,6 +1537,9 @@ pub(crate) async fn authorize_route(
         operation,
         policy.bucket_owner_id.as_deref(),
     )?;
+    if operation == "WriteGetObjectResponse" && policy.archive.is_some() {
+        return Err(s3_error!(AccessDenied));
+    }
     if account.is_some()
         && (policy.bucket_owner_id.as_deref() != account
             || (policy.archive.is_some() && request.method != hyper::Method::GET))

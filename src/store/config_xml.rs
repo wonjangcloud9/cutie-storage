@@ -19,7 +19,15 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
         root,
         "InventoryConfiguration"
             | "AccelerateConfiguration"
+            | "MetadataConfiguration"
+            | "MetadataTableConfiguration"
+            | "AnnotationTableConfiguration"
+            | "JournalTableConfiguration"
+            | "InventoryTableConfiguration"
             | "MetricsConfiguration"
+            | "IntelligentTieringConfiguration"
+            | "RestoreRequest"
+            | "ObjectEncryption"
             | "AnalyticsConfiguration"
             | "AbacStatus"
             | "ReplicationConfiguration"
@@ -46,6 +54,21 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                 let parent = stack.last().map(String::as_str).unwrap_or("");
                 let valid = match (parent, name) {
                     ("", n) => n == root && seen.is_empty(),
+                    _ if root == "AccessControlPolicy" => matches!(
+                        (parent, name),
+                        ("AccessControlPolicy", "Owner" | "AccessControlList")
+                            | ("Owner" | "Grantee", "ID")
+                            | ("AccessControlList", "Grant")
+                            | ("Grant", "Grantee" | "Permission")
+                    ),
+                    _ if root == "RestoreRequest" => false,
+                    _ if root == "IntelligentTieringConfiguration" => matches!(
+                        (parent, name),
+                        (
+                            "IntelligentTieringConfiguration",
+                            "Id" | "Status" | "Tiering"
+                        ) | ("Tiering", "Days" | "AccessTier")
+                    ),
                     _ if root == "WebsiteConfiguration" => matches!(
                         (parent, name),
                         ("WebsiteConfiguration", "IndexDocument") | ("IndexDocument", "Suffix")
@@ -80,8 +103,24 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                     | ("RequestPaymentConfiguration", "Payer")
                     | ("DefaultStorageClassConfiguration", "DefaultStorageClass")
                     | ("AnalyticsConfiguration", "Id" | "Filter" | "StorageClassAnalysis")
+                    | ("ObjectEncryption", "SSE-KMS")
+                    | ("SSE-KMS", "KMSKeyArn" | "BucketKeyEnabled")
                     | ("StorageClassAnalysis", "DataExport")
                     | ("DataExport", "Destination" | "OutputSchemaVersion")
+                    | (
+                        "MetadataConfiguration",
+                        "JournalTableConfiguration"
+                        | "InventoryTableConfiguration"
+                        | "AnnotationTableConfiguration",
+                    )
+                    | ("JournalTableConfiguration", "RecordExpiration")
+                    | ("RecordExpiration", "Expiration" | "Days")
+                    | (
+                        "InventoryTableConfiguration" | "AnnotationTableConfiguration",
+                        "ConfigurationState",
+                    )
+                    | ("MetadataTableConfiguration", "S3TablesDestination")
+                    | ("S3TablesDestination", "TableBucketArn" | "TableName")
                     | ("MetricsConfiguration", "Id" | "Filter")
                     | ("Schedule", "Frequency")
                     | ("OptionalFields", "Field")
@@ -127,9 +166,12 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                         stack.last().map(String::as_str),
                         Some(
                             "SSEAlgorithm"
+                                | "AccessTier"
+                                | "Permission"
                                 | "Suffix"
                                 | "Payer"
                                 | "DefaultStorageClass"
+                                | "KMSKeyArn"
                                 | "KMSMasterKeyID"
                                 | "BucketKeyEnabled"
                                 | "EncryptionType"
@@ -144,6 +186,10 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                                 | "IsEnabled"
                                 | "Frequency"
                                 | "OutputSchemaVersion"
+                                | "TableBucketArn"
+                                | "TableName"
+                                | "Expiration"
+                                | "ConfigurationState"
                                 | "IncludedObjectVersions"
                                 | "Status"
                                 | "ObjectLockEnabled"

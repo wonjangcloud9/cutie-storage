@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 pub(super) const CHUNK: usize = 256 * 1024;
 
 pub(super) struct Conditions {
+    pub directory: Option<crate::security::sts::Directory>,
     pub event_only: bool,
     pub lock_info: bool,
     pub part_number: Option<i32>,
@@ -332,9 +333,15 @@ impl Store {
         range: Option<Range>,
         checksum_mode: bool,
         conditions: Conditions,
-    ) -> S3Result<GetObjectOutput> {
+    ) -> S3Result<(GetObjectOutput, bool)> {
         let snapshot = self.snapshot(move |db| {
             bucket(&db, &b)?;
+            if let Some(scope) = &conditions.directory
+                && (scope.bucket != b
+                    || directory::identity(&db, &b).ok().as_deref() != Some(&scope.generation))
+            {
+                return Err(s3_error!(AccessDenied));
+            }
             if conditions.event_only {
                 notifications::require_message(&db, &b, &k)?;
             }
@@ -419,6 +426,18 @@ impl Store {
             } else {
                 tags::load(&db, &b, &k, seq)?.len()
             };
+            let tier = tiering::state(&db, &b, &k)?;
+            let archived = tier.as_ref().is_some_and(|(_, cold)| *cold);
+            if body && archived {
+                return Err(s3_error!(InvalidObjectState));
+            }
+            let storage_class = tier
+                .as_ref()
+                .map(|_| StorageClass::from_static(tiering::CLASS));
+            let ssekms_key_id = sealed_parts::kms::identifier(&db, &b, &k, rowid)?;
+            let access = tier
+                .filter(|_| body)
+                .map(|(generation, _)| (b, k, generation));
             let payload = if body {
                 Some(stream_blob(
                     db,
@@ -446,6 +465,8 @@ impl Store {
             let StoredMetadata(metadata, cache_control, content_disposition, extra) =
                 decode(&metadata)?;
             let output = GetObjectOutput {
+                ssekms_key_id,
+                storage_class,
                 tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
                 object_lock_legal_hold_status: hold.map(versions::Lock::legal),
@@ -472,14 +493,22 @@ impl Store {
                 expires: extra.expires,
                 ..Default::default()
             };
-            Ok((output, payload))
+            Ok((output, payload, archived, access))
         });
-        let (mut output, payload) = snapshot.await?;
-        output.server_side_encryption = self.sse();
+        let (mut output, payload, archived, access) = snapshot.await?;
+        output.server_side_encryption = if output.ssekms_key_id.is_some() {
+            Some(ServerSideEncryption::from_static("aws:kms"))
+        } else {
+            self.sse()
+        };
         if let Some(payload) = payload {
             output.body = Some(payload.ready().await?);
         }
-        Ok(output)
+        if let Some((b, k, generation)) = access {
+            self.run(move |db| tiering::touch(db, &b, &k, &generation))
+                .await?;
+        }
+        Ok((output, archived))
     }
 }
 

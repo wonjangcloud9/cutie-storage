@@ -23,6 +23,8 @@ mod checkpoint;
 mod controls;
 mod copy;
 mod crc;
+mod derived;
+mod directory;
 use crc::Crc;
 mod config_xml;
 pub(crate) mod cors;
@@ -30,15 +32,19 @@ pub(crate) mod download;
 mod ingest;
 mod inventory;
 mod lifecycle;
+mod metadata;
 mod metrics;
 mod multipart;
 mod notifications;
 pub(crate) mod part;
 mod policy;
+mod private_acl;
+mod rename;
 mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
 mod tags;
+mod tiering;
 mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
@@ -120,6 +126,8 @@ impl Store {
             FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE
         );")?;
         db.execute_batch(inventory::SCHEMA)?;
+        db.execute_batch(rename::SCHEMA)?;
+        db.execute_batch(tiering::SCHEMA)?;
         db.execute_batch(analytics::SCHEMA)?;
         db.execute_batch(cors::SCHEMA)?;
         sealed_parts::register(&db)?;
@@ -149,6 +157,7 @@ impl Store {
         }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
+        metadata::initialize(&db)?;
         sealed_parts::configure(&db, key.is_some())?;
         db.create_scalar_function(
             "cutie_history_writer",
@@ -253,6 +262,73 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn put_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<PutBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketIntelligentTieringConfigurationOutput>> {
+        config_xml::verify(&r, "IntelligentTieringConfiguration")?;
+        let i = r.input;
+        self.run(move |db| {
+            tiering::configure(
+                db,
+                i.bucket,
+                i.id,
+                Some(i.intelligent_tiering_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<GetBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketIntelligentTieringConfigurationOutput>> {
+        let i = r.input;
+        let config = self
+            .snapshot(move |db| tiering::lookup(&db, &i.bucket, Some(&i.id)))
+            .await?;
+        Ok(S3Response::new(
+            GetBucketIntelligentTieringConfigurationOutput {
+                intelligent_tiering_configuration: config,
+            },
+        ))
+    }
+    async fn list_bucket_intelligent_tiering_configurations(
+        &self,
+        r: S3Request<ListBucketIntelligentTieringConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketIntelligentTieringConfigurationsOutput>> {
+        let i = r.input;
+        if i.continuation_token.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let config = self
+            .snapshot(move |db| tiering::lookup(&db, &i.bucket, None))
+            .await?;
+        Ok(S3Response::new(
+            ListBucketIntelligentTieringConfigurationsOutput {
+                intelligent_tiering_configuration_list: config.map(|v| vec![v]),
+                is_truncated: Some(false),
+                ..Default::default()
+            },
+        ))
+    }
+    async fn delete_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<DeleteBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketIntelligentTieringConfigurationOutput>> {
+        let i = r.input;
+        self.run(move |db| tiering::configure(db, i.bucket, i.id, None))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn restore_object(
+        &self,
+        r: S3Request<RestoreObjectInput>,
+    ) -> S3Result<S3Response<RestoreObjectOutput>> {
+        config_xml::verify(&r, "RestoreRequest")?;
+        self.run(move |db| tiering::restore(db, r.input)).await?;
+        Ok(S3Response::new(Default::default()))
+    }
     async fn put_bucket_replication(
         &self,
         r: S3Request<PutBucketReplicationInput>,
@@ -339,6 +415,125 @@ impl S3 for Store {
         Ok(S3Response::new(Default::default()))
     }
 
+    async fn create_bucket_metadata_configuration(
+        &self,
+        r: S3Request<CreateBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<CreateBucketMetadataConfigurationOutput>> {
+        config_xml::verify(&r, "MetadataConfiguration")?;
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Create(r.input.metadata_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn create_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<CreateBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<CreateBucketMetadataTableConfigurationOutput>> {
+        config_xml::verify(&r, "MetadataTableConfiguration")?;
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Legacy(r.input.metadata_table_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_metadata_configuration(
+        &self,
+        r: S3Request<GetBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetadataConfigurationOutput>> {
+        self.snapshot(move |db| metadata::get(&db, &r.input.bucket))
+            .await
+            .map(S3Response::new)
+    }
+    async fn get_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<GetBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetadataTableConfigurationOutput>> {
+        self.snapshot(move |db| metadata::legacy(&db, &r.input.bucket))
+            .await
+            .map(S3Response::new)
+    }
+    async fn delete_bucket_metadata_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetadataConfigurationOutput>> {
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Delete { legacy: false },
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetadataTableConfigurationOutput>> {
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Delete { legacy: true },
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_inventory_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataInventoryTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataInventoryTableConfigurationOutput>> {
+        config_xml::verify(&r, "InventoryTableConfiguration")?;
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Inventory(r.input.inventory_table_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_annotation_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataAnnotationTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataAnnotationTableConfigurationOutput>> {
+        config_xml::verify(&r, "AnnotationTableConfiguration")?;
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Annotation(r.input.annotation_table_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_journal_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataJournalTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataJournalTableConfigurationOutput>> {
+        config_xml::verify(&r, "JournalTableConfiguration")?;
+        self.run(move |db| {
+            metadata::change(
+                db,
+                &r.input.bucket,
+                metadata::Change::Journal(r.input.journal_table_configuration),
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
     async fn put_bucket_inventory_configuration(
         &self,
         r: S3Request<PutBucketInventoryConfigurationInput>,
@@ -544,11 +739,49 @@ impl S3 for Store {
             .await
             .map(S3Response::new)
     }
+    async fn create_session(
+        &self,
+        r: S3Request<CreateSessionInput>,
+    ) -> S3Result<S3Response<CreateSessionOutput>> {
+        let issuer = r
+            .extensions
+            .get::<crate::security::Policy>()
+            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let i = r.input;
+        let name = i.bucket;
+        let bucket = name.clone();
+        let generation = self
+            .snapshot(move |db| directory::identity(&db, &name))
+            .await?;
+        if i.session_mode.as_ref().map(|v| v.as_str()) != Some("ReadOnly")
+            || i.bucket_key_enabled.is_some()
+            || i.ssekms_encryption_context.is_some()
+            || i.ssekms_key_id.is_some()
+            || i.server_side_encryption.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let credentials =
+            issuer.issue_directory(crate::security::sts::Directory { bucket, generation })?;
+        let mut out = S3Response::new(CreateSessionOutput {
+            credentials,
+            bucket_key_enabled: None,
+            ssekms_encryption_context: None,
+            ssekms_key_id: None,
+            server_side_encryption: None,
+        });
+        out.headers.insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
+        Ok(out)
+    }
     async fn create_bucket(
         &self,
         r: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
         let reserve = self.reserve.clone();
+        let directory = directory::requested(&r.input)?;
         // Never acknowledge protection or grants the store cannot enforce.
         if r.input.acl.is_some()
             || r.headers
@@ -566,6 +799,9 @@ impl S3 for Store {
                 == 0
             {
                 return Err(s3_error!(BucketAlreadyOwnedByYou));
+            }
+            if directory {
+                directory::register(&tx, &b)?;
             }
             if let Some(mode) = r.input.object_ownership {
                 controls::save(&tx, &b, "ownership", &controls::ownership(mode)?)?;
@@ -919,6 +1155,42 @@ impl S3 for Store {
         self.clear_setting(r.input.bucket, "website").await?;
         Ok(S3Response::new(Default::default()))
     }
+    async fn put_bucket_acl(
+        &self,
+        r: S3Request<PutBucketAclInput>,
+    ) -> S3Result<S3Response<PutBucketAclOutput>> {
+        private_acl::verify(&r)?;
+        let i = r.input;
+        self.run(move |db| {
+            private_acl::write(
+                db,
+                &i.bucket,
+                None,
+                i.acl.as_ref().map(|v| v.as_str()),
+                i.access_control_policy,
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn put_object_acl(
+        &self,
+        r: S3Request<PutObjectAclInput>,
+    ) -> S3Result<S3Response<PutObjectAclOutput>> {
+        private_acl::verify(&r)?;
+        let i = r.input;
+        self.run(move |db| {
+            private_acl::write(
+                db,
+                &i.bucket,
+                Some((&i.key, i.version_id.as_deref())),
+                i.acl.as_ref().map(|v| v.as_str()),
+                i.access_control_policy,
+            )
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
     async fn get_bucket_acl(
         &self,
         r: S3Request<GetBucketAclInput>,
@@ -926,7 +1198,7 @@ impl S3 for Store {
         let (owner, grants) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
-                controls::private_acl(&db)
+                private_acl::read(&db, &r.input.bucket)
             })
             .await?;
         Ok(S3Response::new(GetBucketAclOutput {
@@ -942,7 +1214,7 @@ impl S3 for Store {
         let (owner, grants) = self
             .snapshot(move |db| {
                 tags::target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
-                controls::private_acl(&db)
+                private_acl::read(&db, &i.bucket)
             })
             .await?;
         Ok(S3Response::new(GetObjectAclOutput {
@@ -980,6 +1252,13 @@ impl S3 for Store {
         r: S3Request<DeleteBucketCorsInput>,
     ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
         self.delete_cors(r.input.bucket).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_object_encryption(
+        &self,
+        r: S3Request<UpdateObjectEncryptionInput>,
+    ) -> S3Result<S3Response<UpdateObjectEncryptionOutput>> {
+        sealed_parts::kms::update(self, r).await?;
         Ok(S3Response::new(Default::default()))
     }
     async fn put_bucket_encryption(
@@ -1143,7 +1422,9 @@ impl S3 for Store {
             let mut stmt = db
                 .prepare(
                     "SELECT name,created FROM buckets
-                WHERE name>=?1 AND name>?2 AND instr(name,?1)=1 ORDER BY name LIMIT ?3",
+                WHERE name>=?1 AND name>?2 AND instr(name,?1)=1
+                AND NOT EXISTS(SELECT 1 FROM bucket_settings WHERE bucket=buckets.name AND kind='directory')
+                ORDER BY name LIMIT ?3",
                 )
                 .map_err(internal)?;
             let mut buckets = stmt
@@ -1224,6 +1505,13 @@ impl S3 for Store {
         let i = r.input;
         let version_id = self.set_tags(i.bucket, i.key, i.version_id, None).await?;
         Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
+    }
+    async fn rename_object(
+        &self,
+        r: S3Request<RenameObjectInput>,
+    ) -> S3Result<S3Response<RenameObjectOutput>> {
+        rename::run(self, r).await?;
+        Ok(S3Response::new(Default::default()))
     }
     async fn copy_object(
         &self,
@@ -1363,6 +1651,12 @@ impl S3 for Store {
                 )
                 .map_err(write_error)?;
             }
+            if i.storage_class
+                .as_ref()
+                .is_some_and(|c| c.as_str() == tiering::CLASS)
+            {
+                tiering::enroll(&tx, &i.bucket, &i.key)?;
+            }
             // REPLACE cascades deletion of the previous object's checksum row.
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
@@ -1416,10 +1710,25 @@ impl S3 for Store {
         })
         .await
     }
+    async fn get_object_torrent(
+        &self,
+        r: S3Request<GetObjectTorrentInput>,
+    ) -> S3Result<S3Response<GetObjectTorrentOutput>> {
+        derived::torrent(self, r).await.map(S3Response::new)
+    }
+    async fn select_object_content(
+        &self,
+        r: S3Request<SelectObjectContentInput>,
+    ) -> S3Result<S3Response<SelectObjectContentOutput>> {
+        derived::select(self, r).await.map(S3Response::new)
+    }
     async fn get_object(
         &self,
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        if let Some(response) = part::response::receive(self, &r).await? {
+            return Ok(response);
+        }
         let checksums = crate::security::fields::Fields::checksums(&r);
         let i = r.input;
         let event_only = r
@@ -1434,6 +1743,10 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    directory: r
+                        .extensions
+                        .get::<crate::security::sts::Directory>()
+                        .cloned(),
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
@@ -1447,7 +1760,8 @@ impl S3 for Store {
                     if_unmodified_since: i.if_unmodified_since,
                 },
             )
-            .await?,
+            .await?
+            .0,
         );
         if event_only {
             response.headers.insert(
@@ -1463,7 +1777,7 @@ impl S3 for Store {
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let checksums = crate::security::fields::Fields::checksums(&r);
         let i = r.input;
-        let o = self
+        let (o, archived) = self
             .read(
                 i.bucket,
                 i.key,
@@ -1471,6 +1785,10 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    directory: r
+                        .extensions
+                        .get::<crate::security::sts::Directory>()
+                        .cloned(),
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
@@ -1513,7 +1831,10 @@ impl S3 for Store {
             o.expires
         };
         Ok(S3Response::new(HeadObjectOutput {
-            server_side_encryption: self.sse(),
+            server_side_encryption: o.server_side_encryption,
+            ssekms_key_id: o.ssekms_key_id,
+            storage_class: o.storage_class,
+            archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,
             version_id: o.version_id,
             object_lock_legal_hold_status: o.object_lock_legal_hold_status,
@@ -1700,7 +2021,7 @@ impl Store {
                     contents.push(Object {
                         checksum_algorithm, checksum_type,
                         owner: owner.clone(),
-                        storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
+                        storage_class: Some(ObjectStorageClass::from_static(tiering::class(&db,&i.bucket,&k)?)),
                         key: Some(encode(&k)),
                         last_modified: Some(time(row.get(1).map_err(internal)?)),
                         e_tag: Some(ETag::Strong(row.get(2).map_err(internal)?)),

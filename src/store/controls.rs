@@ -181,7 +181,9 @@ impl Store {
 }
 
 pub(super) fn ownership(mode: ObjectOwnership) -> S3Result<String> {
-    if mode.as_str() != "BucketOwnerEnforced" {
+    if mode.as_str() != "BucketOwnerEnforced"
+        && !(mode.as_str() == "BucketOwnerPreferred" && private_acl::enabled())
+    {
         return Err(s3_error!(NotImplemented));
     }
     Ok(mode.as_str().to_owned())

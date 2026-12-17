@@ -49,7 +49,7 @@ def tls_workers(stack, admin, root, count):
 
 
 @contextmanager
-def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None, snapshot=None, read_timeout=15, port=0):
+def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None, snapshot=None, read_timeout=15, port=0, inject_host_prefix=True):
     env = dict(os.environ, CUTIE_BIND=f"127.0.0.1:{port}", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
@@ -77,7 +77,7 @@ def server(folder, fault=None, *, capture_errors=False, security=None, error_log
         client = boto3.client("s3", endpoint_url=scheme + "://" + address[1], verify=verify,
                               region_name="us-east-1", aws_access_key_id="test",
                               aws_secret_access_key=secret,
-                              config=Config(signature_version="s3v4", read_timeout=read_timeout,
+                              config=Config(signature_version="s3v4", inject_host_prefix=inject_host_prefix, read_timeout=read_timeout,
                                             retries={"max_attempts": 0}))
         yield client, proc
     finally:

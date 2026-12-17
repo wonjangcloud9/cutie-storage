@@ -449,6 +449,7 @@ pub(super) async fn upload_part_copy(
                 &key,
                 version_id.as_deref(),
                 download::Conditions {
+                    directory:None,
                     event_only: false,
                     lock_info: false,
                     if_match: i.copy_source_if_match,

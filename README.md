@@ -104,12 +104,15 @@ curl -fsS http://127.0.0.1:9000/_health
 
 ## 호환 범위
 
+[SDK 작업별 시험](docs/s3.md)은 botocore 1.45.0의 119개 작업을 기준으로 합니다. Python은 119개를 직접 호출합니다. JavaScript·Java·Go는 각 115개를 직접 호출하고 이전 수명주기·알림 작업 4개는 테스트용 어댑터로 확인합니다. [적용 조건과 제한](docs/compatibility.md)을 확인하세요.
+
 [DuckDB와 PyIceberg 시험](docs/adoption.md#duckdb와-pyiceberg) · [restic 백업과 복원 시험](docs/adoption.md#restic-백업과-복원) · [SDK 작업별 검증 목록](docs/s3.md) · [기업 도입 우선순위와 근거](docs/roadmap.md)
 
 | 구분 | 지원 범위 |
 | --- | --- |
 | 버킷 | CreateBucket, HeadBucket, GetBucketLocation, Get/PutBucketDefaultStorageClass(STANDARD), ListBuckets, DeleteBucket |
 | [분석과 문서 조회](docs/bucket-controls.md#버킷-분석과-비공개-인덱스) | 일별 객체 수·용량과 연령별 CSV, 비공개 인덱스 설정 및 서명된 문서 조회 |
+| [로컬 기능](docs/compatibility.md) | 메타데이터 테이블, 논리 아카이브와 복원, 디렉터리 세션과 이름 변경, CSV 조회, 토렌트 메타데이터, 기존 객체 키 변경, 변환 응답 |
 | [버킷 관리](docs/bucket-controls.md) | [요청 지표](docs/bucket-controls.md#요청-지표), [일별·주별 CSV 인벤토리](docs/bucket-controls.md#객체-인벤토리), [로컬 객체 생성·삭제 알림](docs/bucket-controls.md#객체-알림), [접근 로그](docs/bucket-controls.md#버킷-접근-로그), [버킷 태그 기반 접근 제한](docs/bucket-controls.md#버킷-태그로-객체-접근-제한), 소유자 전용 ACL 조회, 공개 차단 설정, 소유권 강제, [객체 태그 조건과 작업별 거부 정책](docs/bucket-controls.md#객체-태그로-읽기-제한), 미완료 업로드 정리 |
 | 브라우저 | PutBucketCors, GetBucketCors, DeleteBucketCors, OPTIONS 사전 요청 |
 | [객체 주석](docs/versions.md#객체-주석) | PutObjectAnnotation, GetObjectAnnotation, ListObjectAnnotations, DeleteObjectAnnotation, CopyObject의 COPY·EXCLUDE |
@@ -149,7 +152,7 @@ AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확
 
 길이를 명시하고 각 청크에 SigV4 서명을 붙이는 PutObject와 UploadPart도 지원합니다. gzip 등 실제 본문 인코딩은 보존합니다. 새 헤더를 저장한 뒤 이전 서버로 돌아가려면 먼저 [DB 호환성](docs/versions.md#응답-헤더와-이전-버전-호환성)을 확인하세요.
 
-길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, SSE-KMS, SSE-C, 전체 IAM 정책 문법, S3 실시간 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
+길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, PUT 시 SSE-KMS 지정, SSE-C, 전체 IAM 정책 문법, S3 실시간 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 버전 관리가 꺼져 있으면 같은 키에 쓴 내용과 메타데이터가 이전 값을 대체합니다. 삭제한 본문은 백업에서 복구해야 합니다. 버전 관리가 켜진 버킷에서는 버전 ID 없이 삭제하면 삭제 마커가 생깁니다. [버전 목록](docs/versions.md#보존-이력과-체크섬-조회)에서 남아 있는 과거 버전을 확인하세요.
 
 ## 멀티파트 업로드

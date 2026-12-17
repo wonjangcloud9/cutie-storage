@@ -119,6 +119,7 @@ fn apply(db: &mut Connection, c: Candidate) -> S3Result<bool> {
 
 impl Store {
     pub(crate) async fn sweep(&self, sink: &Sink) -> S3Result<()> {
+        self.run(metadata::expire).await?;
         for c in self.snapshot(candidates).await? {
             let event = Context::new(sink.clone(), None, None);
             let request = serde_json::json!({"actor":"lifecycle","operation":"LifecycleAbortMultipartUpload","bucket":c.bucket,

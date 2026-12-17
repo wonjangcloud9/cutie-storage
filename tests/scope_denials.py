@@ -16,6 +16,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 from local_store import test_certificate
+from hybrid_server import sealed_environment
 import workload_sessions
 from recovery import server
 
@@ -72,7 +73,7 @@ def exercise(names, runner, method, role=None):
             private_key=str(root / "private"), db_key_file=str(root / "key"),
             **workload_sessions.bindings([identity], assume=method == "AssumeRole"),
             hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1", protected_buckets=[])))
-        with patch.dict(os.environ, CUTIE_SEAL_BODIES="1"), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (admin, _):
+        with patch.dict(os.environ, sealed_environment(root)), (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log, inject_host_prefix=False) as (admin, _):
             access, token = "manager", ""
             if method:
                 with closing(boto3.client("sts", endpoint_url=admin.meta.endpoint_url, region_name="us-east-1",
@@ -84,7 +85,7 @@ def exercise(names, runner, method, role=None):
             client = boto3.client("s3", endpoint_url=admin.meta.endpoint_url, region_name="us-east-1",
                 verify=str(root / "cert"), aws_access_key_id=access, aws_secret_access_key=password,
                 aws_session_token=token or None,
-                config=Config(signature_version="s3v4", retries={"max_attempts":0}, s3={"addressing_style":"path"}))
+                config=Config(signature_version="s3v4", inject_host_prefix=False, retries={"max_attempts":0}, s3={"addressing_style":"path"}))
             evidence = role in ("evidence_reader","evidence_publisher")
             admin.create_bucket(Bucket="allowed", **({"ObjectLockEnabledForBucket":True} if evidence else {}))
             permitted = dict(Bucket="allowed", Key="source")
@@ -106,7 +107,19 @@ def exercise(names, runner, method, role=None):
             session = dict(**obj, UploadId=admin.create_multipart_upload(**obj)["UploadId"])
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
             values = dict(**session, PartNumber=1, Id="audit",
-                MetricsConfiguration=dict(Id="audit"),
+                ObjectEncryption={"SSEKMS":{"KMSKeyArn":"arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111"}},
+                RequestRoute="restricted", RequestToken="0"*64,
+                MetricsConfiguration=dict(Id="audit"), RenameSource="source",
+                MetadataConfiguration={"JournalTableConfiguration":{"RecordExpiration":{"Expiration":"DISABLED"}}},
+                MetadataTableConfiguration={"S3TablesDestination":{
+                    "TableBucketArn":"arn:aws:s3tables:us-east-1:000000000000:bucket/local","TableName":"mytable"}},
+                AnnotationTableConfiguration={"ConfigurationState":"ENABLED"},
+                InventoryTableConfiguration={"ConfigurationState":"ENABLED"},
+                JournalTableConfiguration={"RecordExpiration":{"Expiration":"DISABLED"}},
+                IntelligentTieringConfiguration=dict(Id="audit",Status="Enabled",
+                    Tierings=[dict(Days=90,AccessTier="ARCHIVE_ACCESS")]),
+                Expression="SELECT * FROM S3Object", ExpressionType="SQL",
+                InputSerialization={"CSV":{}}, OutputSerialization={"CSV":{}},
                 AnalyticsConfiguration=dict(Id="audit",
                     StorageClassAnalysis={"DataExport":{"OutputSchemaVersion":"V_1","Destination":{
                         "S3BucketDestination":{"Format":"CSV","Bucket":"arn:aws:s3:::reports","Prefix":"analytics/"}}}}),
@@ -133,7 +146,12 @@ def exercise(names, runner, method, role=None):
                                                     BlockPublicPolicy=True, RestrictPublicBuckets=True))
             rule = dict(ID="cleanup", Status="Enabled", Prefix="tmp/",
                         AbortIncompleteMultipartUpload=dict(DaysAfterInitiation=7))
-            options = dict(CreateBucket=dict(Bucket="unassigned"),
+            options = dict(RestoreObject=dict(RestoreRequest={}),
+                CreateSession=dict(SessionMode="ReadOnly"),
+                WriteGetObjectResponse=dict(StatusCode=200,Body=b"transformed"),
+                ListDirectoryBuckets=dict(MaxDirectoryBuckets=50),
+                PutObjectAcl=dict(ACL="private"), PutBucketAcl=dict(ACL="private"),
+                CreateBucket=dict(Bucket="unassigned"),
                 CompleteMultipartUpload=dict(MultipartUpload={"Parts":[dict(PartNumber=1, ETag=part["ETag"])]}),
                 PutBucketLifecycle=dict(LifecycleConfiguration={"Rules":[rule]}),
                 PutBucketLifecycleConfiguration=dict(LifecycleConfiguration={"Rules":[rule]}),
@@ -151,6 +169,12 @@ def exercise(names, runner, method, role=None):
                 if name == "CreateBucket":
                     missing = bucket
                     expected = (409, "BucketAlreadyOwnedByYou")
+                elif name == "WriteGetObjectResponse":
+                    missing = dict(params,RequestRoute="unassigned")
+                    expected = (404,"NoSuchRequest")
+                elif name == "ListDirectoryBuckets":
+                    missing = dict(MaxDirectoryBuckets=50, ContinuationToken="invalid")
+                    expected = (400, "InvalidArgument")
                 elif name == "ListBuckets":
                     missing = dict(ContinuationToken="invalid")
                     expected = (400, "InvalidArgument")

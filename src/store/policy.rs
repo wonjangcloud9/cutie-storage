@@ -380,6 +380,7 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
                         | "s3:PutObjectRetention"
                         | "s3:BypassGovernanceRetention"
                         | "s3:PutObject"
+                        | "s3:UpdateObjectEncryption"
                         | "s3:DeleteObject"
                         | "s3:DeleteObjectVersion"
                 )
@@ -523,6 +524,7 @@ pub(super) fn put_object(
     tags: &TagSet,
     request: Preconditions,
 ) -> S3Result<()> {
+    sealed_parts::kms::reject(db, b, Some(k))?;
     evaluate(db, b, k, "s3:PutObject", tags, request)
 }
 

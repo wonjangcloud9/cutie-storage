@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -300,6 +301,164 @@ func bucketSettings(ctx context.Context, client *s3.Client, bucket *string) {
 	require(errors.As(missing, &problem) && problem.ErrorCode() == "NoSuchConfiguration", "analytics delete")
 }
 
+func legacyLifecycle(ctx context.Context, adapter *s3.Client, bucket *string) {
+	rule := types.LifecycleRule{ID: aws.String("old"), Status: "Disabled", Prefix: aws.String("old/"),
+		AbortIncompleteMultipartUpload: &types.AbortIncompleteMultipartUpload{DaysAfterInitiation: aws.Int32(7)}}
+	must(adapter.PutBucketLifecycleConfiguration(ctx, &s3.PutBucketLifecycleConfigurationInput{
+		Bucket: bucket, LifecycleConfiguration: &types.BucketLifecycleConfiguration{Rules: []types.LifecycleRule{rule}}}))
+	saved := must(adapter.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: bucket})).Rules
+	require(len(saved) == 1 && saved[0].Filter == nil && *saved[0].Prefix == *rule.Prefix && *saved[0].ID == *rule.ID &&
+		saved[0].Status == rule.Status && *saved[0].AbortIncompleteMultipartUpload.DaysAfterInitiation == 7, "legacy lifecycle")
+}
+
+func legacyNotification(ctx context.Context, adapter *s3.Client, bucket *string) {
+	type legacyQueue struct {
+		ID, Queue string
+		Event     types.Event
+	}
+	queue := legacyQueue{"v1", "arn:cutie:sqs:local:000000000000:reports", "s3:ObjectCreated:Put"}
+	rule := types.QueueConfiguration{Id: &queue.ID, QueueArn: &queue.Queue, Events: []types.Event{queue.Event}}
+	must(adapter.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{
+		Bucket: bucket, NotificationConfiguration: &types.NotificationConfiguration{QueueConfigurations: []types.QueueConfiguration{rule}}}))
+	saved := must(adapter.GetBucketNotificationConfiguration(ctx, &s3.GetBucketNotificationConfigurationInput{Bucket: bucket}))
+	require(len(saved.QueueConfigurations) == 1, "legacy queue count")
+	q := saved.QueueConfigurations[0]
+	require(len(q.Events) == 1 && (legacyQueue{*q.Id, *q.QueueArn, q.Events[0]}) == queue, "legacy queue")
+}
+
+func metadata(ctx context.Context, client *s3.Client, bucket *string) {
+	journal := &types.JournalTableConfiguration{RecordExpiration: &types.RecordExpiration{Expiration: "DISABLED"}}
+	must(client.CreateBucketMetadataConfiguration(ctx, &s3.CreateBucketMetadataConfigurationInput{
+		Bucket: bucket, MetadataConfiguration: &types.MetadataConfiguration{JournalTableConfiguration: journal}}))
+	expiration := &types.RecordExpiration{Expiration: "ENABLED", Days: aws.Int32(30)}
+	must(client.UpdateBucketMetadataJournalTableConfiguration(ctx, &s3.UpdateBucketMetadataJournalTableConfigurationInput{
+		Bucket: bucket, JournalTableConfiguration: &types.JournalTableConfigurationUpdates{RecordExpiration: expiration}}))
+	must(client.UpdateBucketMetadataInventoryTableConfiguration(ctx, &s3.UpdateBucketMetadataInventoryTableConfigurationInput{
+		Bucket: bucket, InventoryTableConfiguration: &types.InventoryTableConfigurationUpdates{ConfigurationState: "ENABLED"}}))
+	must(client.UpdateBucketMetadataAnnotationTableConfiguration(ctx, &s3.UpdateBucketMetadataAnnotationTableConfigurationInput{
+		Bucket: bucket, AnnotationTableConfiguration: &types.AnnotationTableConfigurationUpdates{ConfigurationState: "ENABLED"}}))
+	config := must(client.GetBucketMetadataConfiguration(ctx, &s3.GetBucketMetadataConfigurationInput{Bucket: bucket}))
+	result := config.GetBucketMetadataConfigurationResult.MetadataConfigurationResult
+	saved := result.JournalTableConfigurationResult
+	require(aws.ToString(saved.TableStatus) == "ACTIVE" && saved.RecordExpiration.Expiration == "ENABLED" &&
+		aws.ToInt32(saved.RecordExpiration.Days) == 30, "metadata journal")
+	require(result.InventoryTableConfigurationResult.ConfigurationState == "ENABLED" &&
+		result.AnnotationTableConfigurationResult.ConfigurationState == "ENABLED", "metadata tables")
+	must(client.DeleteBucketMetadataConfiguration(ctx, &s3.DeleteBucketMetadataConfigurationInput{Bucket: bucket}))
+	dest := &types.S3TablesDestination{
+		TableBucketArn: aws.String("arn:aws:s3tables:us-east-1:000000000000:bucket/local"),
+		TableName:      aws.String("mytable"),
+	}
+	must(client.CreateBucketMetadataTableConfiguration(ctx, &s3.CreateBucketMetadataTableConfigurationInput{
+		Bucket: bucket, MetadataTableConfiguration: &types.MetadataTableConfiguration{S3TablesDestination: dest}}))
+	get := &s3.GetBucketMetadataTableConfigurationInput{Bucket: bucket}
+	table := must(client.GetBucketMetadataTableConfiguration(ctx, get)).GetBucketMetadataTableConfigurationResult
+	name := table.MetadataTableConfigurationResult.S3TablesDestinationResult.TableName
+	require(aws.ToString(table.Status) == "ACTIVE" && aws.ToString(name) == "mytable", "metadata table destination")
+	must(client.DeleteBucketMetadataTableConfiguration(ctx, &s3.DeleteBucketMetadataTableConfigurationInput{Bucket: bucket}))
+}
+
+func tiering(ctx context.Context, client *s3.Client, bucket *string) {
+	id := aws.String("report")
+	plan := &types.IntelligentTieringConfiguration{Id: id, Status: "Enabled",
+		Tierings: []types.Tiering{{Days: aws.Int32(90), AccessTier: "ARCHIVE_ACCESS"}}}
+	must(client.PutBucketIntelligentTieringConfiguration(ctx, &s3.PutBucketIntelligentTieringConfigurationInput{
+		Bucket: bucket, Id: id, IntelligentTieringConfiguration: plan}))
+	query := &s3.GetBucketIntelligentTieringConfigurationInput{Bucket: bucket, Id: id}
+	saved := must(client.GetBucketIntelligentTieringConfiguration(ctx, query)).IntelligentTieringConfiguration
+	require(saved.Status == "Enabled" && len(saved.Tierings) == 1 &&
+		saved.Tierings[0].AccessTier == "ARCHIVE_ACCESS" && aws.ToInt32(saved.Tierings[0].Days) == 90, "tiering plan")
+	page := must(client.ListBucketIntelligentTieringConfigurations(ctx, &s3.ListBucketIntelligentTieringConfigurationsInput{Bucket: bucket}))
+	require(len(page.IntelligentTieringConfigurationList) == 1 && *page.IntelligentTieringConfigurationList[0].Id == *id, "tiering list")
+	must(client.DeleteBucketIntelligentTieringConfiguration(ctx, &s3.DeleteBucketIntelligentTieringConfigurationInput{Bucket: bucket, Id: id}))
+	_, missing := client.GetBucketIntelligentTieringConfiguration(ctx, query)
+	var problem smithy.APIError
+	require(errors.As(missing, &problem) && problem.ErrorCode() == "NoSuchConfiguration", "tiering delete")
+}
+
+func directory(ctx context.Context, client *s3.Client) {
+	bucket := aws.String("directory-sdk")
+	config := &types.CreateBucketConfiguration{
+		Bucket:   &types.BucketInfo{Type: "Directory", DataRedundancy: "SingleAvailabilityZone"},
+		Location: &types.LocationInfo{Type: "AvailabilityZone", Name: aws.String("local-1")}}
+	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket, CreateBucketConfiguration: config}))
+	page := must(client.ListDirectoryBuckets(ctx, &s3.ListDirectoryBucketsInput{MaxDirectoryBuckets: aws.Int32(50)}))
+	require(len(page.Buckets) == 1 && *page.Buckets[0].Name == *bucket, "directory listing")
+	must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: aws.String("source"), Body: bytes.NewReader([]byte("directory"))}))
+	key := aws.String("renamed")
+	must(client.RenameObject(ctx, &s3.RenameObjectInput{Bucket: bucket, Key: key,
+		RenameSource: aws.String("source"), DestinationIfNoneMatch: aws.String("*")}))
+	session := must(client.CreateSession(ctx, &s3.CreateSessionInput{Bucket: bucket, SessionMode: "ReadOnly"})).Credentials
+	require(aws.ToString(session.SessionToken) != "" && session.Expiration.After(time.Now()), "directory credentials")
+	opts := client.Options()
+	opts.Credentials = credentials.NewStaticCredentialsProvider(*session.AccessKeyId, *session.SecretAccessKey, *session.SessionToken)
+	reader := s3.New(opts)
+	data := read(must(reader.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key})))
+	require(string(data) == "directory", "directory session read")
+}
+
+func restoreArchive(ctx context.Context, client *s3.Client) {
+	bucket, key := aws.String("restore-sdk"), aws.String("doc")
+	head := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key}))
+	require(head.ArchiveStatus == "ARCHIVE_ACCESS", "cold archive")
+	must(client.RestoreObject(ctx, &s3.RestoreObjectInput{Bucket: bucket, Key: key, RestoreRequest: &types.RestoreRequest{}}))
+	body := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key})).Body
+	defer body.Close()
+	require(bytes.Equal(must(io.ReadAll(body)), bytes.Repeat([]byte("T"), 131072)), "archive restored")
+}
+
+func objectReads(ctx context.Context, client *s3.Client, bucket *string) {
+	key := aws.String("select.csv")
+	body := []byte("one,1\ntwo,2\n")
+	must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader(body)}))
+	ownership := func(mode types.ObjectOwnership) {
+		controls := &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: mode}}}
+		must(client.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: bucket, OwnershipControls: controls}))
+	}
+	ownership("BucketOwnerPreferred")
+	must(client.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: bucket, ACL: "private"}))
+	must(client.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: bucket, Key: key, ACL: "private"}))
+	acl := must(client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: bucket}))
+	obj := must(client.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: bucket, Key: key}))
+	for _, grants := range [][]types.Grant{acl.Grants, obj.Grants} {
+		require(len(grants) == 1 && *grants[0].Grantee.ID == *acl.Owner.ID && grants[0].Permission == "FULL_CONTROL", "owner-only grants")
+	}
+	ownership("BucketOwnerEnforced")
+	torrent := must(client.GetObjectTorrent(ctx, &s3.GetObjectTorrentInput{Bucket: bucket, Key: key})).Body
+	defer torrent.Close()
+	raw := must(io.ReadAll(torrent))
+	require(bytes.Contains(raw, []byte("6:pieces")) && bytes.Contains(raw, []byte("7:privatei1e")), "private torrent")
+	stream := must(client.SelectObjectContent(ctx, &s3.SelectObjectContentInput{Bucket: bucket, Key: key,
+		Expression: aws.String("SELECT * FROM S3Object"), ExpressionType: "SQL",
+		InputSerialization:  &types.InputSerialization{CSV: &types.CSVInput{}},
+		OutputSerialization: &types.OutputSerialization{CSV: &types.CSVOutput{}}})).GetStream()
+	defer stream.Close()
+	var rows bytes.Buffer
+	ended := false
+	for event := range stream.Events() {
+		require(!ended, "select event after end")
+		switch e := event.(type) {
+		case *types.SelectObjectContentEventStreamMemberRecords:
+			rows.Write(e.Value.Payload)
+		case *types.SelectObjectContentEventStreamMemberEnd:
+			ended = true
+		}
+	}
+	if err := stream.Err(); err != nil {
+		panic(err)
+	}
+	require(ended && bytes.Equal(rows.Bytes(), body), "select rows")
+
+	arn := "arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111"
+	kms := &types.ObjectEncryptionMemberSSEKMS{Value: types.SSEKMSEncryption{KMSKeyArn: aws.String(arn)}}
+	must(client.UpdateObjectEncryption(ctx, &s3.UpdateObjectEncryptionInput{Bucket: bucket, Key: key, ObjectEncryption: kms}))
+	head := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key}))
+	require(head.ServerSideEncryption == "aws:kms" && aws.ToString(head.SSEKMSKeyId) == arn, "KMS HEAD")
+	encrypted := must(client.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key}))
+	require(encrypted.ServerSideEncryption == "aws:kms" && aws.ToString(encrypted.SSEKMSKeyId) == arn, "KMS GET")
+	require(bytes.Equal(read(encrypted), body), "KMS payload")
+}
+
 func inventory(ctx context.Context, client *s3.Client, bucket *string) {
 	dest, id := aws.String("reports"), aws.String("check")
 	rule := types.MetricsConfiguration{Id: id, Filter: &types.MetricsFilterMemberPrefix{Value: "private/"}}
@@ -364,7 +523,7 @@ func main() {
 	if virtual {
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
-			require(err == nil && (host == "go-hybrid.s3.cutie.test" || host == "reports.s3.cutie.test"), "unexpected test host")
+			require(err == nil && (host == "go-hybrid.s3.cutie.test" || host == "reports.s3.cutie.test" || host == "restore-sdk.s3.cutie.test" || host == "legacy-sdk.s3.cutie.test"), "unexpected test host")
 			if host == "go-hybrid.s3.cutie.test" {
 				resolved.Store(true)
 			}
@@ -383,6 +542,8 @@ func main() {
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(os.Args[1])
 		o.UsePathStyle = !virtual
+		// Bucketless ListDirectoryBuckets must use the caller credentials.
+		o.DisableS3ExpressSessionAuth = aws.Bool(true)
 	})
 	if virtual {
 		bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
@@ -391,6 +552,14 @@ func main() {
 		verifyChecksumCopies(ctx, client, bucket, key)
 		bucketSettings(ctx, client, bucket)
 		inventory(ctx, client, bucket)
+		legacy := aws.String("legacy-sdk")
+		must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: legacy}))
+		legacyLifecycle(ctx, client, legacy)
+		legacyNotification(ctx, client, legacy)
+		metadata(ctx, client, bucket)
+		tiering(ctx, client, bucket)
+		objectReads(ctx, client, bucket)
+		restoreArchive(ctx, client)
 		require(resolved.Load(), "expected virtual-host routing")
 		return
 	}
@@ -507,4 +676,5 @@ func main() {
 	managed(ctx, client, bucket, append(data, tail...))
 	must(client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: bucket}))
 	checkBatch(ctx, client)
+	directory(ctx, client)
 }

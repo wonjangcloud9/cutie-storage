@@ -2,6 +2,7 @@
 //! fall back to a GET of the current object if that ID is no longer present.
 use super::*;
 mod control;
+pub(crate) mod response;
 use crate::security::{PartAccess, Policy, RouteTarget, authorize_route};
 use hyper::{HeaderMap, Method, Uri, http::Extensions};
 use s3s::{Body, route::S3Route};
@@ -82,13 +83,28 @@ impl S3Route for Route {
         headers: &HeaderMap,
         _: &mut Extensions,
     ) -> bool {
-        control::matches(uri, headers)
+        response::matches(method, uri, headers)
+            || directory::listing(method, uri, headers)
+            || control::matches(uri, headers)
             || storage_class_query(uri)
             || *method == Method::GET
                 && fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "part"))
     }
 
     async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
+        if response::matches(&req.method, &req.uri, &req.headers) {
+            return response::authorize(req, self.policy.as_ref()).await;
+        }
+        if directory::listing(&req.method, &req.uri, &req.headers) {
+            if req.extensions.get::<crate::addressing::Bucket>().is_some()
+                || !req.headers.contains_key("authorization")
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
+            authorize_route(self.policy.as_ref(), req, "", RouteTarget::Directories).await?;
+            req.extensions.insert(directory::Page::parse(&req.uri)?);
+            return Ok(());
+        }
         if control::matches(&req.uri, &req.headers) {
             return control::authorize(req, self.policy.as_ref()).await;
         }
@@ -177,6 +193,18 @@ impl S3Route for Route {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+        if let Some(callback) = req.extensions.remove::<response::Callback>() {
+            return response::deliver(callback);
+        }
+        if let Some(page) = req.extensions.remove::<directory::Page>() {
+            let xml = self.db.snapshot(move |db| page.xml(&db)).await?;
+            let mut out = S3Response::new(Body::from(xml));
+            out.headers.insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static("application/xml"),
+            );
+            return Ok(out);
+        }
         if let Some(input) = req.extensions.remove::<control::Input>() {
             return control::call(&self.db, input).await;
         }

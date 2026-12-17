@@ -195,6 +195,8 @@ pub(super) fn verify(
 ) -> Result<(), Error> {
     let a = open(source, source_key)?;
     let b = open(dest, key)?;
+    sealed_parts::kms::validate(&a)?;
+    sealed_parts::kms::validate(&b)?;
     views(
         View {
             db: &a,

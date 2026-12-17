@@ -64,6 +64,8 @@ def sdk_cases(command, url, cert, cases):
 def verify_gaps(language, command=None):
     fixtures = suite["requests"]
     names = sorted(set(fixtures) - set(suite["unverified"][language]))
+    if not names:
+        return
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         test_certificate(root / "cert", root / "private")

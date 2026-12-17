@@ -201,6 +201,21 @@ pub(super) fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
 }
 pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserve) -> S3Result<()> {
     bucket(db, b)?;
+    if controls::get::<bool>(db, b, "directory")? == Some(true) {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    sealed_parts::kms::reject(db, b, None)?;
+    if db.table_exists(None, "object_tiers").map_err(internal)?
+        && db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM object_tiers WHERE bucket=?)",
+                [b],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(internal)?
+    {
+        return Err(s3_error!(InvalidBucketState));
+    }
     // All callers already hold an immediate transaction. Recheck under the
     // writer lock before installing triggers or changing the bucket state.
     #[cfg(unix)]
@@ -436,6 +451,7 @@ pub fn record(
             }
         }
     }
+    metadata::record(db, b, k, version.as_deref(), "CREATE")?;
     Ok(version)
 }
 
@@ -691,6 +707,7 @@ pub(super) fn delete_one(
             params![b, k],
         )
         .map_err(write_error)?;
+        metadata::record(tx, b, k, out.version_id.as_deref(), "DELETE_MARKER")?;
         notifications::emit(
             tx,
             b,
@@ -700,6 +717,7 @@ pub(super) fn delete_one(
         )?;
     }
     if removed {
+        metadata::record(tx, b, k, out.version_id.as_deref(), "DELETE")?;
         notifications::emit(tx, b, k, out.version_id.as_deref(), "ObjectRemoved:Delete")?;
     }
     Ok(out)
@@ -813,7 +831,9 @@ pub fn list(
                 is_latest,
                 e_tag: Some(ETag::Strong(tag)),
                 size: row.get(4).map_err(internal)?,
-                storage_class: Some(ObjectVersionStorageClass::from_static("STANDARD")),
+                storage_class: Some(ObjectVersionStorageClass::from_static(tiering::class(
+                    db, b, &last,
+                )?)),
                 ..Default::default()
             });
         } else {

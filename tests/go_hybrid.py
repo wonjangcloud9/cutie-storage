@@ -11,7 +11,7 @@ from session_sdk import session_server
 from profile_sdk import profiles
 from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
-from hybrid_server import hybrid_server, virtual_server
+from hybrid_server import hybrid_server, verify_directory_session, virtual_server
 from local_store import binary, start
 from recovery import secret
 
@@ -79,9 +79,14 @@ with tempfile.TemporaryDirectory() as directory:
             subprocess.run([executable, endpoint, cert, action], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                            input=password, text=True, check=True, timeout=60)
     streamed = os.getenv("CUTIE_STREAMED_SDK") == "1"
+
+    def verify_main(root, events):
+        verify_directory_session(events)
+        verify_batch(root, events, "CRC64NVME", "CRC32C")
+
     with hybrid_server("Go", streamed=streamed, expected_errors=[404, 404, 403, 403, 403, 404, 404, 403, 400, 412, 416, 403, 403, 403], partial_reads=7,
                        prepare=prepare_batch, successes=successes,
-                       verify=lambda root, events: verify_batch(root, events, "CRC64NVME", "CRC32C")) as (endpoint, cert):
+                       verify=verify_main) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert, *(["streamed"] if streamed else [])], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                        input=secret, text=True, check=True, timeout=90)
 

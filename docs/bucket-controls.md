@@ -26,16 +26,43 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - [GetPart](versions.md#getpart)는 버전 관리 여부에 따라 s3:GetObject 또는 s3:GetObjectVersion 거부를 적용한다. 진행 중인 파트에는 s3:GetIncompleteUpload 거부도 적용한다. 이 작업만 거부해도 완료 후 읽기는 가능하다.
 - s3:GetObject와 s3:GetObjectVersion은 각각 현재 객체와 명시한 버전의 GET, HEAD, 속성 조회, 복사 원본 읽기를 제한한다. 두 경로 모두 막으려면 두 작업을 지정한다.
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
-- PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다. PutBucketAcl과 PutObjectAcl은 미지원이다.
-- 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 소유권은 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
+- PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다.
+- 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 기본적으로 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
 - 전송 가속 설정은 `Suspended`만 허용하며 재시작 후에도 유지한다. 최초 설정 전 조회에서는 상태를 생략한다. 요청 비용 부담은 `BucketOwner`로 고정된다. 같은 값을 다시 적용할 수 있다. 가속 활성화와 요청자 과금은 501로 거부한다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
 - s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
 - [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
 
+### 소유자 전용 ACL
+
+기본 설정에서는 PutBucketAcl과 PutObjectAcl을 400 AccessControlListNotSupported로 거부한다. 소유자 전용 ACL 재적용이 필요한 경우 서버에 `CUTIE_PRIVATE_ACLS=1`을 설정하고 관리자가 해당 버킷의 PutBucketOwnershipControls에서 `BucketOwnerPreferred`를 지정한다. 두 조건이 모두 충족되면 `ACL="private"` 또는 GetBucketAcl이 반환하는 Owner와 Grants의 정확한 조합을 받을 수 있다. 설치 단위 CanonicalUser 한 명의 FULL_CONTROL만 허용한다. 모든 버전에 같은 소유자 ID를 고정하며 객체의 바이트와 보존 기간은 변경하지 않는다. BucketOwnerEnforced로 되돌리면 ACL 쓰기가 차단된다. [검증](../tests/private_acl.py)
+
 ### 기본 스토리지 클래스
 
-관리자는 GetBucketDefaultStorageClass로 `STANDARD`를 조회할 수 있다. 목록 V1·V2, 버전 목록, 객체 속성과 인벤토리에도 같은 값이 표시된다. PutObject, CopyObject, CreateMultipartUpload에서 다른 클래스를 지정하면 501로 거부한다. PutBucketDefaultStorageClass로 `STANDARD`를 다시 적용할 수 있다. `INTELLIGENT_TIERING`은 501로 거부한다. 기존 객체의 등급은 바뀌지 않는다.
+GetBucketDefaultStorageClass와 PutBucketDefaultStorageClass의 기본값은 `STANDARD`로 고정된다. 목록 V1·V2, 버전 목록, 객체 속성과 인벤토리에는 실제 객체의 등급을 표시한다. CopyObject와 CreateMultipartUpload는 대상 등급으로 STANDARD만 허용한다.
+
+### 로컬 아카이브
+
+버전 관리를 켜지 않은 버킷에서 다음과 같이 새 객체를 명시적으로 등록한다. 버킷당 전체 키에 적용하는 규칙 하나와 ARCHIVE_ACCESS 90~730일을 지원한다. 데이터는 동일한 DB에 보관한다. 물리 저장 장치 이동이나 용량 절감 효과는 없다.
+
+```python
+rule = dict(Id="reports", Status="Enabled",
+            Tierings=[dict(Days=90, AccessTier="ARCHIVE_ACCESS")])
+s3.put_bucket_intelligent_tiering_configuration(
+    Bucket="reports", Id=rule["Id"], IntelligentTieringConfiguration=rule)
+s3.put_object(Bucket="reports", Key="daily.csv", Body=data,
+              StorageClass="INTELLIGENT_TIERING")
+```
+
+- 128 KiB 이상인 등록 객체는 마지막 PUT, 본문 읽기, 복사 원본 사용 또는 복원부터 지정 기간이 지나면 HEAD에서 `ArchiveStatus="ARCHIVE_ACCESS"`로 표시된다. HEAD는 접근 시각을 갱신하지 않는다. 아카이브 상태에서 GET과 원본 복사는 403 InvalidObjectState로 거부한다.
+- 관리자가 `s3.restore_object(Bucket="reports", Key="daily.csv", RestoreRequest={})`를 호출하면 즉시 다시 읽을 수 있다. Days와 별도 복원 사본은 지원하지 않는다. 규칙 중지나 삭제로는 이미 전환된 객체가 복원되지 않는다.
+- 등급을 지정한 객체가 남아 있으면 버전 관리를 켤 수 없다. Object Lock이나 버전 보존이 필요하면 처음부터 별도 버전 관리 버킷을 사용한다. [시각을 조정한 임시 DB 시험](../tests/tiering.py)
+
+### 디렉터리 객체 이름 변경
+
+[RenameObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html)는 로컬 디렉터리 버킷 안에서 관리자만 수행한다. `RenameSource`는 같은 버킷의 URL 인코딩된 키이며, `x-amz-rename-source`는 서명에 포함해야 한다. 기존 대상을 덮어쓰지 않으려면 `DestinationIfNoneMatch="*"`를 지정한다.
+
+변경과 재시도 기록은 한 트랜잭션에서 저장한다. 동일한 ClientToken과 요청을 24시간 이내에 다시 보내면 원래 키에 새로 쓴 객체를 옮기지 않는다. 토큰만 같고 매개변수가 다르면 400을 반환한다. 본문별 암호화 사용 시 새 키 이름으로 다시 암호화하고 읽어서 검증하므로 큰 객체에서는 시간이 걸릴 수 있다. 보호 버킷, 버전 관리, 버킷 정책, 알림 경로, 계층 등록 객체에는 적용할 수 없다. [재시작·서명·암호화 시험](../tests/rename.py)
 
 ### 객체 태그로 읽기 제한
 
@@ -362,3 +389,17 @@ scrape_configs:
 ListObjects와 ListObjectVersions는 객체, 버전과 삭제 마커에 GetBucketAcl과 같은 설치 단위 소유자 ID를 반환한다. ListObjectsV2는 `FetchOwner=true`일 때만 포함한다. ListMultipartUploads의 업로드와 ListParts 응답에도 소유자 ID와 STANDARD 등급을 반환한다. 이 ID는 사용자 액세스 키 및 12자리 계정 번호와 별개다. 개별 사용자 이름이나 Initiator는 반환하지 않는다.
 
 미완료 업로드는 요청자가 볼 수 있는 행에 한해서만 접두사로 묶는다. `Delimiter`로 묶은 CommonPrefixes 한 건은 MaxUploads 한 칸을 사용한다. 마지막 결과가 그룹이면 다음 요청에 NextKeyMarker만 사용한다. 개별 업로드이면 NextUploadIdMarker도 함께 사용한다. URL 인코딩을 직접 지정하면 키와 접두사, 키 마커를 UTF-8 기준으로 인코딩한다. 다음 요청의 KeyMarker에는 한 번만 디코딩한 키를 사용한다. 업로드 ID는 바꾸지 않는다. 객체·버전·미완료 업로드 목록에서 url 이외의 EncodingType은 400으로 거부한다.
+
+## 버킷 메타데이터와 변경 기록
+
+관리자는 `CreateBucketMetadataConfiguration`으로 버킷별 변경 기록을 시작한다. 저널의 `RecordExpiration`을 `DISABLED`로 설정하면 기록이 계속 쌓인다. `ENABLED`는 `Days`를 7 이상으로 지정한다. 쓰기 서버가 시작 시점과 이후 1분마다 만료된 기록을 최대 10,000건씩 지운다. 목록과 주석은 각각 `InventoryTableConfiguration`, `AnnotationTableConfiguration`의 `ConfigurationState`로 켜고 끈다. 별도 IAM 역할, 테이블별 암호화 옵션, 외부 전송은 지원하지 않는다.
+
+세 가지 결과는 같은 로컬 DB에 있다. 운영 DB 접근 권한은 모든 버킷에 대한 접근 권한이므로 신뢰할 수 있는 관리자만 검증된 백업을 읽기 전용으로 열고 `WHERE bucket = ?`로 범위를 지정한다. 보안 프로필의 SQLCipher 암호화가 메타데이터에도 적용된다. 평문 개발 모드의 DB와 WAL에는 키 이름 등이 그대로 남는다.
+
+- `metadata_journal` 테이블은 설정 이후 커밋된 생성·덮어쓰기·복사·멀티파트 완료를 `CREATE`, 삭제 마커 생성을 `DELETE_MARKER`, 실제 삭제를 `DELETE`로 기록한다. `seq` 순으로 조회하며 `recorded`는 Unix 초 단위다. 생성 기록에 크기, ETag, 당시 저장 클래스가 포함된다. 접근, 보존 설정, 주석, 태그, 등급 내 이동은 기록하지 않는다.
+- `metadata_inventory` 뷰는 설정 전부터 존재한 버전, 삭제 마커, 현재 저장 클래스와 아카이브 상태를 포함한다. 조회로 아카이브 시계가 갱신되거나 객체가 복원되지 않는다.
+- `metadata_annotations` 뷰는 버전별 주석 이름, ETag, 수정 시각, 체크섬을 제공한다. 주석 본문은 포함하지 않는다.
+
+구형 `CreateBucketMetadataTableConfiguration`은 로컬 식별자 `arn:aws:s3tables:us-east-1:000000000000:bucket/local`만 허용한다. `TableName`은 소문자 영문, 숫자, 밑줄로 된 1~255자 논리 이름이며 실제 기록은 동일한 `metadata_journal` 테이블에 버킷별로 저장된다. 두 설정 방식은 한 버킷에 동시에 쓸 수 없다. 외부 S3 Tables나 Iceberg 카탈로그를 생성하지 않는다.
+
+**설정이나 버킷을 삭제하면 해당 버킷의 로컬 저널도 삭제된다.** 객체 잠금은 저널에 적용되지 않는다. 독립적인 감사 기록이 필요하면 감사 로그를 별도로 보관한다. 업그레이드 전 서버를 정지하고 복원 가능한 백업을 보관한다. 새 쓰기 서버가 테이블과 뷰를 추가한 뒤에는 새 전체 스냅샷부터 시작한다. 이전 바이너리는 저널 기록을 누락할 수 있으므로 새 DB에 연결하지 않는다. 다운그레이드에는 업그레이드 전 백업을 사용한다.

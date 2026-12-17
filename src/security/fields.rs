@@ -183,6 +183,15 @@ impl Fields {
             return Ok(());
         };
         let i = &mut r.input;
+        if let Some(class) = fields.0.get("x-amz-storage-class") {
+            i.storage_class = Some(
+                class
+                    .to_str()
+                    .map_err(|_| s3_error!(InvalidRequest))?
+                    .to_owned()
+                    .into(),
+            );
+        }
         if fields.0.contains_key("x-amz-server-side-encryption") {
             i.server_side_encryption = Some(ServerSideEncryption::from_static("AES256"));
         }

@@ -102,7 +102,9 @@ fn csv(db: &Connection, source: &str, plan: &Plan) -> S3Result<(Vec<u8>, String)
                 }
                 _ if marker => String::new(),
                 "Size" => r.get::<_, i64>(4).map_err(internal)?.to_string(),
-                "StorageClass" => "STANDARD".into(),
+                "StorageClass" => {
+                    tiering::class(db, source, &r.get::<_, String>(0).map_err(internal)?)?.into()
+                }
                 "ETag" => etag.clone().unwrap_or_default(),
                 _ => return Err(s3_error!(InternalError)),
             });
@@ -132,7 +134,7 @@ fn analysis(db: &Connection, job: &Job) -> S3Result<Report> {
     plan.validate((!job.target.is_empty()).then_some(job.target.as_str()))?;
     let now = OffsetDateTime::now_utc();
     let mut stmt = db
-        .prepare("SELECT length(data),updated FROM objects WHERE bucket=? AND instr(key,?)=1")
+        .prepare("SELECT length(data),updated FROM objects WHERE bucket=? AND instr(key,?)=1 AND NOT EXISTS(SELECT 1 FROM object_tiers t WHERE t.bucket=objects.bucket AND t.key=objects.key)")
         .map_err(internal)?;
     let mut rows = stmt
         .query(params![job.source, plan.filter.as_deref().unwrap_or("")])

@@ -13,16 +13,30 @@ static SLOTS: Semaphore = Semaphore::const_new(2);
 
 tokio::task_local! { static INFERRED: (); }
 
+tokio::task_local! { static EXPRESS_LIST: (); }
+
+tokio::task_local! {static RESPONSE: ();}
 pub struct Config {
+    response: Arc<S3Config>,
+    directory: Arc<S3Config>,
     normal: Arc<S3Config>,
     inferred: Arc<S3Config>,
 }
 
 impl Config {
     pub fn new(config: S3Config) -> Self {
+        let mut response = config.clone();
+        response.sig_v4_allowed_services = vec!["s3-object-lambda".into()];
+        response.allow_presigned_url = false;
+        response.custom_route_max_body_size = Some(1024 * 1024);
+        let mut directory = config.clone();
+        directory.sig_v4_allowed_services = vec!["s3express".into()];
+        directory.allow_presigned_url = false;
         let mut inferred = config.clone();
         inferred.unsigned_amz_header_allowlist.push(DECODED.into());
         Self {
+            directory: Arc::new(directory),
+            response: Arc::new(response),
             normal: Arc::new(config),
             inferred: Arc::new(inferred),
         }
@@ -31,6 +45,12 @@ impl Config {
 
 impl S3ConfigProvider for Config {
     fn snapshot(&self) -> Arc<S3Config> {
+        if RESPONSE.try_with(|_| ()).is_ok() {
+            return self.response.clone();
+        }
+        if EXPRESS_LIST.try_with(|_| ()).is_ok() {
+            return self.directory.clone();
+        }
         if INFERRED.try_with(|_| ()).is_ok() {
             self.inferred.clone()
         } else {
@@ -144,6 +164,22 @@ pub async fn dispatch(
     secure: bool,
     virtual_bucket: bool,
 ) -> Result<Response<Body>, s3s::HttpError> {
+    if crate::store::part::response::matches(req.method(), req.uri(), req.headers()) {
+        return RESPONSE.scope((), s3.call(req)).await;
+    }
+    // Keep the express signature scope separate and restricted to signed
+    // root listing. The custom route validates the complete query after SigV4.
+    if !virtual_bucket
+        && req.method() == "GET"
+        && req.uri().path() == "/"
+        && req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("/s3express/aws4_request"))
+    {
+        return EXPRESS_LIST.scope((), s3.call(req)).await;
+    }
     let Some(trailer) = secure.then(|| candidate(&req, virtual_bucket)).flatten() else {
         return s3.call(req).await;
     };

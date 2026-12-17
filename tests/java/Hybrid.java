@@ -6,9 +6,11 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
@@ -154,6 +156,143 @@ class Hybrid {
         } catch (S3Exception e) {
             require("NoSuchConfiguration".equals(e.awsErrorDetails().errorCode()), "analytics delete");
         }
+    }
+
+    static void legacyLifecycle(S3Client adapter, String bucket) {
+        var rule = LifecycleRule.builder().id("old").prefix("old/").status("Disabled")
+                .abortIncompleteMultipartUpload(a -> a.daysAfterInitiation(7)).build();
+        adapter.putBucketLifecycleConfiguration(b -> b.bucket(bucket).lifecycleConfiguration(c -> c.rules(rule)));
+        var saved = adapter.getBucketLifecycleConfiguration(b -> b.bucket(bucket)).rules();
+        require(saved.size() == 1 && rule.equals(saved.getFirst()), "legacy lifecycle");
+    }
+
+    static void legacyNotification(S3Client adapter, String bucket) {
+        record LegacyQueue(String id, String queue, String event) {}
+        var queue = new LegacyQueue("v1", "arn:cutie:sqs:local:000000000000:reports", "s3:ObjectCreated:Put");
+        var config = QueueConfiguration.builder().id(queue.id()).queueArn(queue.queue()).eventsWithStrings(queue.event()).build();
+        adapter.putBucketNotificationConfiguration(b -> b.bucket(bucket).notificationConfiguration(c -> c.queueConfigurations(config)));
+        var saved = adapter.getBucketNotificationConfiguration(b -> b.bucket(bucket)).queueConfigurations();
+        require(saved.size() == 1 && saved.getFirst().events().size() == 1, "legacy queue count");
+        var q = saved.getFirst();
+        require(queue.equals(new LegacyQueue(q.id(), q.queueArn(), q.eventsAsStrings().getFirst())), "legacy queue");
+    }
+
+    static void metadata(S3Client s3, String bucket) {
+        s3.createBucketMetadataConfiguration(b -> b.bucket(bucket).metadataConfiguration(c ->
+                c.journalTableConfiguration(j -> j.recordExpiration(r -> r.expiration("DISABLED")))));
+        var expiration = RecordExpiration.builder().expiration("ENABLED").days(30).build();
+        s3.updateBucketMetadataJournalTableConfiguration(b -> b.bucket(bucket)
+                .journalTableConfiguration(j -> j.recordExpiration(expiration)));
+        s3.updateBucketMetadataInventoryTableConfiguration(b -> b.bucket(bucket)
+                .inventoryTableConfiguration(c -> c.configurationState("ENABLED")));
+        s3.updateBucketMetadataAnnotationTableConfiguration(b -> b.bucket(bucket)
+                .annotationTableConfiguration(c -> c.configurationState("ENABLED")));
+        var saved = s3.getBucketMetadataConfiguration(b -> b.bucket(bucket))
+                .getBucketMetadataConfigurationResult().metadataConfigurationResult();
+        require("ACTIVE".equals(saved.journalTableConfigurationResult().tableStatus()) &&
+                expiration.equals(saved.journalTableConfigurationResult().recordExpiration()), "metadata journal");
+        require("ENABLED".equals(saved.inventoryTableConfigurationResult().configurationStateAsString()) &&
+                "ENABLED".equals(saved.annotationTableConfigurationResult().configurationStateAsString()), "metadata tables");
+        s3.deleteBucketMetadataConfiguration(b -> b.bucket(bucket));
+
+        var destination = S3TablesDestination.builder().tableName("mytable")
+                .tableBucketArn("arn:aws:s3tables:us-east-1:000000000000:bucket/local").build();
+        s3.createBucketMetadataTableConfiguration(b -> b.bucket(bucket)
+                .metadataTableConfiguration(c -> c.s3TablesDestination(destination)));
+        var table = s3.getBucketMetadataTableConfiguration(b -> b.bucket(bucket)).getBucketMetadataTableConfigurationResult();
+        require("ACTIVE".equals(table.status()) && "mytable".equals(table.metadataTableConfigurationResult()
+                .s3TablesDestinationResult().tableName()), "metadata table destination");
+        s3.deleteBucketMetadataTableConfiguration(b -> b.bucket(bucket));
+    }
+
+    static void tiering(S3Client s3, String bucket) {
+        var id = "report";
+        var plan = IntelligentTieringConfiguration.builder().id(id).status("Enabled")
+                .tierings(Tiering.builder().days(90).accessTier("ARCHIVE_ACCESS").build()).build();
+        s3.putBucketIntelligentTieringConfiguration(b -> b.bucket(bucket).id(id).intelligentTieringConfiguration(plan));
+        var saved = s3.getBucketIntelligentTieringConfiguration(b -> b.bucket(bucket).id(id)).intelligentTieringConfiguration();
+        require(plan.equals(saved), "tiering plan");
+        var page = s3.listBucketIntelligentTieringConfigurations(b -> b.bucket(bucket)).intelligentTieringConfigurationList();
+        require(page.size() == 1 && plan.equals(page.getFirst()), "tiering list");
+        s3.deleteBucketIntelligentTieringConfiguration(b -> b.bucket(bucket).id(id));
+        try {
+            s3.getBucketIntelligentTieringConfiguration(b -> b.bucket(bucket).id(id));
+            throw new AssertionError("tiering survived deletion");
+        } catch (S3Exception e) {
+            require("NoSuchConfiguration".equals(e.awsErrorDetails().errorCode()), "tiering delete");
+        }
+    }
+
+    static void directory(S3Client s3) {
+        var bucket = "directory-sdk";
+        s3.createBucket(b -> b.bucket(bucket).createBucketConfiguration(c -> c
+                .bucket(d -> d.type("Directory").dataRedundancy("SingleAvailabilityZone"))
+                .location(l -> l.type("AvailabilityZone").name("local-1"))));
+        var page = s3.listDirectoryBuckets(b -> b.maxDirectoryBuckets(50));
+        require(page.buckets().size() == 1 && bucket.equals(page.buckets().getFirst().name()), "directory listing");
+        s3.putObject(b -> b.bucket(bucket).key("source"), RequestBody.fromString("directory"));
+        s3.renameObject(b -> b.bucket(bucket).key("renamed").renameSource("source").destinationIfNoneMatch("*"));
+        var session = s3.createSession(b -> b.bucket(bucket).sessionMode("ReadOnly")).credentials();
+        require(!session.sessionToken().isEmpty() && session.expiration().isAfter(java.time.Instant.now()), "directory credentials");
+        var credentials = AwsSessionCredentials.create(session.accessKeyId(), session.secretAccessKey(), session.sessionToken());
+        var config = s3.serviceClientConfiguration();
+        try (var reader = S3Client.builder().endpointOverride(config.endpointOverride().orElseThrow())
+                .region(config.region()).forcePathStyle(true).credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
+            var content = reader.getObjectAsBytes(b -> b.bucket(bucket).key("renamed"));
+            require("directory".equals(content.asUtf8String()), "directory session read");
+        }
+    }
+
+    static void restoreArchive(S3Client s3) {
+        var bucket = "restore-sdk";
+        var head = s3.headObject(b -> b.bucket(bucket).key("doc"));
+        require("ARCHIVE_ACCESS".equals(head.archiveStatusAsString()), "cold archive");
+        s3.restoreObject(b -> b.bucket(bucket).key("doc").restoreRequest(RestoreRequest.builder().build()));
+        var restored = s3.getObjectAsBytes(b -> b.bucket(bucket).key("doc"));
+        require("T".repeat(131072).equals(restored.asUtf8String()), "archive restored");
+    }
+
+    static void objectReads(S3Client s3, String bucket) {
+        var key = "select.csv";
+        var body = "one,1\ntwo,2\n";
+        s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString(body));
+        var preferred = OwnershipControlsRule.builder().objectOwnership("BucketOwnerPreferred").build();
+        s3.putBucketOwnershipControls(b -> b.bucket(bucket).ownershipControls(c -> c.rules(preferred)));
+        s3.putBucketAcl(b -> b.bucket(bucket).acl("private"));
+        s3.putObjectAcl(b -> b.bucket(bucket).key(key).acl("private"));
+        var acl = s3.getBucketAcl(b -> b.bucket(bucket));
+        require(acl.grants().equals(s3.getObjectAcl(b -> b.bucket(bucket).key(key)).grants()) &&
+                acl.grants().size() == 1 && acl.owner().id().equals(acl.grants().getFirst().grantee().id()) &&
+                "FULL_CONTROL".equals(acl.grants().getFirst().permissionAsString()), "owner-only grants");
+        var enforced = OwnershipControlsRule.builder().objectOwnership("BucketOwnerEnforced").build();
+        s3.putBucketOwnershipControls(b -> b.bucket(bucket).ownershipControls(c -> c.rules(enforced)));
+        var torrent = s3.getObjectTorrentAsBytes(b -> b.bucket(bucket).key(key))
+                .asString(java.nio.charset.StandardCharsets.ISO_8859_1);
+        require(torrent.contains("6:pieces") && torrent.contains("7:privatei1e"), "private torrent");
+
+        var config = s3.serviceClientConfiguration();
+        try (var async = S3AsyncClient.builder().endpointOverride(config.endpointOverride().orElseThrow())
+                .region(config.region()).credentialsProvider(config.credentialsProvider()).build()) {
+            var rows = new java.io.ByteArrayOutputStream();
+            var ended = new java.util.concurrent.atomic.AtomicBoolean();
+            var visitor = SelectObjectContentResponseHandler.Visitor.builder()
+                    .onRecords(e -> rows.writeBytes(e.payload().asByteArray()))
+                    .onEnd(e -> ended.set(true)).build();
+            async.selectObjectContent(b -> b.bucket(bucket).key(key).expression("SELECT * FROM S3Object")
+                    .expressionType("SQL").inputSerialization(i -> i.csv(CSVInput.builder().build()))
+                    .outputSerialization(o -> o.csv(CSVOutput.builder().build())),
+                    SelectObjectContentResponseHandler.builder().subscriber(visitor).build()).join();
+            require(ended.get() && body.equals(rows.toString(java.nio.charset.StandardCharsets.UTF_8)), "select rows");
+        }
+
+        var arn = "arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111";
+        s3.updateObjectEncryption(b -> b.bucket(bucket).key(key).objectEncryption(o -> o.ssekms(k -> k.kmsKeyArn(arn))));
+        var head = s3.headObject(b -> b.bucket(bucket).key(key));
+        require("aws:kms".equals(head.serverSideEncryptionAsString()) && arn.equals(head.ssekmsKeyId()), "KMS HEAD");
+        var encrypted = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key));
+        require("aws:kms".equals(encrypted.response().serverSideEncryptionAsString()) &&
+                arn.equals(encrypted.response().ssekmsKeyId()), "KMS GET");
+        require(body.equals(encrypted.asUtf8String()), "KMS payload");
     }
 
     static void inventory(S3Client s3, String bucket) throws Exception {
@@ -320,7 +459,8 @@ class Hybrid {
         var data = new byte[virtual ? 0 : sizeMiB * 1024 * 1024];
         new SecureRandom().nextBytes(data);
         try (var s3 = S3Client.builder().endpointOverride(URI.create(args[0]))
-                .forcePathStyle(!virtual).region(Region.US_EAST_1)
+                // Bucketless ListDirectoryBuckets must use the caller credentials.
+                .forcePathStyle(!virtual).disableS3ExpressSessionAuth(true).region(Region.US_EAST_1)
                 .credentialsProvider(StaticCredentialsProvider.create(credentials)).build()) {
             s3.createBucket(b -> b.bucket(bucket));
             if (virtual) {
@@ -328,6 +468,14 @@ class Hybrid {
                 checkCopies(s3, bucket, key);
                 bucketSettings(s3, bucket);
                 inventory(s3, bucket);
+                var legacy = "legacy-sdk";
+                s3.createBucket(b -> b.bucket(legacy));
+                legacyLifecycle(s3, legacy);
+                legacyNotification(s3, legacy);
+                metadata(s3, bucket);
+                tiering(s3, bucket);
+                objectReads(s3, bucket);
+                restoreArchive(s3);
                 return;
             }
             checkRetention(s3);
@@ -500,6 +648,7 @@ class Hybrid {
             s3.deleteObject(b -> b.bucket(bucket).key(key));
             s3.deleteBucket(b -> b.bucket(bucket));
             checkBatch(s3);
+            directory(s3);
         }
     }
 }

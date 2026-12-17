@@ -340,7 +340,7 @@ export CUTIE_DATA=/srv/cutie-new CUTIE_SECURITY_FILE=/secure/new.json
 
 `ListObjects`, `ListObjectsV2`, `ListObjectVersions`에서 저장된 체크섬이 있으면 `ChecksumAlgorithm`과 `ChecksumType`을 반환한다. 같은 키의 과거 버전은 각각의 기록을 따른다. `FULL_OBJECT`와 `COMPOSITE`의 구분에 ETag를 사용하지 않는다. 실제 체크섬 값은 `GetObjectAttributes`에서 조회한다. 목록 조회만으로 본문 무결성을 확인할 수는 없다.
 
-세 작업에서 `OptionalObjectAttributes=["RestoreStatus"]`를 지정할 수 있다. 현재 지원하는 STANDARD 객체에는 복원 작업이 없어 해당 필드를 생략한다. 장기 보관 클래스와 `RestoreObject`는 미지원이다. 삭제 마커 뒤의 보존 버전을 찾으려면 `ListObjectVersions`의 다음 키와 버전 ID를 함께 이어 받는다. boto3에서는 `get_paginator("list_object_versions")`를 사용할 수 있다.
+세 작업에서 `OptionalObjectAttributes=["RestoreStatus"]`를 지정할 수 있다. STANDARD와 동기식 [로컬 아카이브](bucket-controls.md#로컬-아카이브)는 진행 중인 복원 작업이 없어 해당 필드를 생략한다. 아카이브 상태는 HeadObject의 ArchiveStatus로 확인한다. 삭제 마커 뒤의 보존 버전을 찾으려면 `ListObjectVersions`의 다음 키와 버전 ID를 함께 이어 받는다. boto3에서는 `get_paginator("list_object_versions")`를 사용할 수 있다.
 
 ## 응답 헤더와 이전 버전 호환성
 

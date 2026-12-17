@@ -46,7 +46,13 @@ pub(crate) fn query_response(mut response: hyper::Response<Body>) -> hyper::Resp
     response
 }
 
+#[derive(Clone)]
+pub(crate) struct Directory {
+    pub bucket: String,
+    pub generation: String,
+}
 struct Session {
+    directory: Option<Directory>,
     parent: String,
     assumed: Option<roles::Identity>,
     secret: SecretKey,
@@ -166,6 +172,9 @@ impl Policy {
         if !bool::from(session.token.ct_eq(&supplied)) || !session.deadline.active() {
             return Err(s3_error!(AccessDenied));
         }
+        if session.directory.is_some() {
+            return Err(s3_error!(AccessDenied));
+        }
         let subject = match &session.assumed {
             Some(identity) => self
                 .roles
@@ -176,6 +185,40 @@ impl Policy {
         Ok(Some(subject.ok_or_else(|| s3_error!(AccessDenied))?))
     }
 
+    pub(super) fn directory_session(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+    ) -> S3Result<Option<Directory>> {
+        if !key.starts_with("ASIA") {
+            return Ok(None);
+        }
+        let sessions = self
+            .sessions
+            .0
+            .lock()
+            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let Some(s) = sessions.get(key).filter(|s| s.directory.is_some()) else {
+            return Ok(None);
+        };
+        let supplied = token(headers, uri)?.ok_or_else(|| s3_error!(AccessDenied))?;
+        if !s.deadline.active() || !bool::from(s.token.ct_eq(&supplied)) {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(s.directory.clone())
+    }
+    pub(crate) fn issue_directory(
+        &self,
+        directory: Directory,
+    ) -> S3Result<s3s::dto::SessionCredentials> {
+        self.mint(
+            &self.admin,
+            OffsetDateTime::now_utc().unix_timestamp() + 300,
+            None,
+            Some(directory),
+        )
+    }
     fn issue(
         &self,
         user: &User,
@@ -189,11 +232,25 @@ impl Policy {
             .map_or(now + seconds as i64, |v| {
                 (now + seconds as i64).min(v.unix as i64)
             });
-        let deadline = expiry::Deadline::at(end as u64).map_err(|_| s3_error!(AccessDenied))?;
+        let credential = self.mint(&user.access_key, end, assumed, None)?;
         let expiration = OffsetDateTime::from_unix_timestamp(end)
             .map_err(|_| s3_error!(InternalError))?
             .format(&Rfc3339)
             .map_err(|_| s3_error!(InternalError))?;
+        Ok(format!(
+            "<Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{expiration}</Expiration></Credentials>",
+            credential.access_key_id, credential.secret_access_key, credential.session_token
+        ))
+    }
+
+    fn mint(
+        &self,
+        parent: &str,
+        end: i64,
+        assumed: Option<roles::Identity>,
+        directory: Option<Directory>,
+    ) -> S3Result<s3s::dto::SessionCredentials> {
+        let deadline = expiry::Deadline::at(end as u64).map_err(|_| s3_error!(AccessDenied))?;
         let mut bytes = Zeroizing::new([0u8; 94]);
         aws_lc_rs::default_provider()
             .secure_random
@@ -215,11 +272,7 @@ impl Policy {
             .map_err(|_| s3_error!(ServiceUnavailable))?;
         sessions.retain(|_, s| s.deadline.active());
         if sessions.len() >= TOTAL
-            || sessions
-                .values()
-                .filter(|s| s.parent == user.access_key)
-                .count()
-                >= PER_KEY
+            || sessions.values().filter(|s| s.parent == parent).count() >= PER_KEY
         {
             return Err(s3_error!(SlowDown));
         }
@@ -230,18 +283,23 @@ impl Policy {
         {
             return Err(s3_error!(ServiceUnavailable));
         }
-        let result = format!(
-            "<Credentials><AccessKeyId>{id}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{expiration}</Expiration></Credentials>",
-            secret.expose(),
-            value.as_str()
-        );
+        let result = s3s::dto::SessionCredentials {
+            access_key_id: id.clone(),
+            secret_access_key: secret.expose().to_owned(),
+            session_token: value.as_str().to_owned(),
+            expiration: std::time::SystemTime::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_secs(end as u64))
+                .ok_or_else(|| s3_error!(InternalError))?
+                .into(),
+        };
         crate::audit::CURRENT.with(|audit| {
             audit.issued_session(format!("{:x}", Sha256::digest(id.as_bytes())), end)
         });
         sessions.insert(
             id,
             Session {
-                parent: user.access_key.clone(),
+                parent: parent.to_owned(),
+                directory,
                 assumed,
                 secret,
                 token: Sha256::digest(value.as_bytes()).into(),

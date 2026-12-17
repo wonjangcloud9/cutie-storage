@@ -14,7 +14,7 @@ from session_sdk import session_server
 from profile_sdk import profiles
 from sdk_scope import verify_scope
 from batch_hybrid import prepare_batch, verify_batch
-from hybrid_server import hybrid_server, virtual_server
+from hybrid_server import hybrid_server, verify_directory_session, virtual_server
 from recovery import secret, server
 
 
@@ -94,9 +94,14 @@ with tempfile.TemporaryDirectory() as directory:
                             "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
                             "tests/java/Session.java", endpoint, action], input=password, env=env, text=True, check=True, timeout=90)
     writer_secret = secrets.token_hex(32)
+
+    def verify_main(root, events):
+        verify_directory_session(events)
+        verify_batch(root, events, "SHA256", "SHA256")
+
     for name, credential, options in [
         ("Hybrid", secret, dict(expected_errors=[404, 404, 403, 403, 403, 404, 404, 403, 400, 416, 403, 403, 403], partial_reads=2, prepare=prepare_batch,
-                                verify=lambda root, events: verify_batch(root, events, "SHA256", "SHA256"))),
+                                verify=verify_main)),
         ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),
     ]:
@@ -114,7 +119,7 @@ with tempfile.TemporaryDirectory() as directory:
         trust = root / "virtual.p12"
         hosts = root / "hosts"
         # No entry for the path-style host. Java must resolve the bucket subdomain.
-        hosts.write_text("127.0.0.1 java-hybrid.s3.cutie.test reports.s3.cutie.test\n")
+        hosts.write_text("127.0.0.1 java-hybrid.s3.cutie.test reports.s3.cutie.test restore-sdk.s3.cutie.test legacy-sdk.s3.cutie.test\n")
         subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
                         "-storepass", "changeit"], check=True, timeout=15)
         subprocess.run(["java", "-Djdk.net.hosts.file=" + str(hosts),

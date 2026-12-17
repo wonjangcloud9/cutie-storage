@@ -41,6 +41,8 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 				return aws.Credentials{AccessKeyID: id, SecretAccessKey: password, SessionToken: token}, nil
 			})}, func(o *s3.Options) {
 			o.UsePathStyle = true
+			// Bucketless ListDirectoryBuckets must use the caller credentials.
+			o.DisableS3ExpressSessionAuth = aws.Bool(true)
 			o.BaseEndpoint = aws.String(os.Args[1])
 			o.RetryMaxAttempts = 1
 		})
@@ -51,7 +53,12 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 		if test.Publisher || test.Status == 403 {
 			sdk = scoped
 		}
-		method := reflect.ValueOf(sdk).MethodByName(test.Name)
+		operation := test.Name
+		switch operation {
+		case "GetBucketLifecycle", "PutBucketLifecycle", "GetBucketNotification", "PutBucketNotification":
+			operation += "Configuration"
+		}
+		method := reflect.ValueOf(sdk).MethodByName(operation)
 		request := reflect.New(method.Type().In(1).Elem())
 		// Streaming fields are io.Reader values, not JSON strings.
 		for _, name := range []string{"Body", "AnnotationPayload"} {
@@ -77,6 +84,26 @@ func checkScope(ctx context.Context, transport http.RoundTripper, input string) 
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(request.Interface()); err != nil {
 			panic(fmt.Errorf("%s: %w", test.Name, err))
+		}
+		if response, ok := request.Interface().(*s3.WriteGetObjectResponseInput); ok {
+			client := sdk
+			out, err := client.WriteGetObjectResponse(ctx, response, func(o *s3.Options) {
+				o.APIOptions = append(o.APIOptions, func(stack *smithymiddleware.Stack) error {
+					return stack.Finalize.Insert(smithymiddleware.FinalizeMiddlewareFunc("LocalCallback", func(ctx context.Context, in smithymiddleware.FinalizeInput, next smithymiddleware.FinalizeHandler) (smithymiddleware.FinalizeOutput, smithymiddleware.Metadata, error) {
+						return next.HandleFinalize(smithyhttp.DisableEndpointHostPrefix(ctx, true), in)
+					}), "EndpointHostPrefix", smithymiddleware.Before)
+				})
+			})
+			if err == nil {
+				raw := middleware.GetRawResponse(out.ResultMetadata).(*smithyhttp.Response)
+				fmt.Println(test.Name, raw.StatusCode, "-")
+			} else {
+				var reply *smithyhttp.ResponseError
+				var api smithy.APIError
+				require(errors.As(err, &reply) && errors.As(err, &api), fmt.Sprintf("%s: %v", test.Name, err))
+				fmt.Println(test.Name, reply.HTTPStatusCode(), api.ErrorCode())
+			}
+			continue
 		}
 		result := method.Call([]reflect.Value{reflect.ValueOf(ctx), request})
 		err, _ := result[1].Interface().(error)
