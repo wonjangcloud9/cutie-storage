@@ -2,20 +2,18 @@
 use super::*;
 use ::time::OffsetDateTime;
 
-pub(super) const SCHEMA: &str = "
+// Keep data last so SQLite can encode the zero-filled tail without
+// materializing the entire body. Existing tables keep their physical order.
+pub(super) const SCHEMA: &str = concat!(
+    "
 CREATE TABLE IF NOT EXISTS versioning(
  bucket TEXT PRIMARY KEY REFERENCES buckets(name) ON DELETE CASCADE,
  locked INTEGER NOT NULL DEFAULT 0, mode TEXT, days INTEGER, years INTEGER,
  CHECK((mode IS NULL AND days IS NULL AND years IS NULL) OR
        (mode IS NOT NULL AND ((days IS NULL) != (years IS NULL)))));
-CREATE TABLE IF NOT EXISTS history(
- seq INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL REFERENCES versioning(bucket),
- key TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL,
- etag TEXT, mime TEXT, metadata TEXT, data BLOB, crc32 TEXT, sha256 TEXT,
- hold INTEGER NOT NULL DEFAULT 0, mode TEXT, until_ms INTEGER,
- UNIQUE(bucket,key,id), CHECK((etag IS NULL)=(data IS NULL)));
-CREATE INDEX IF NOT EXISTS history_order ON history(bucket,key,seq DESC);
-CREATE TABLE IF NOT EXISTS object_parts(
+",
+    include_str!("history.sql"),
+    "CREATE TABLE IF NOT EXISTS object_parts(
  bucket TEXT NOT NULL, key TEXT NOT NULL, number INTEGER NOT NULL,
  start INTEGER NOT NULL, size INTEGER NOT NULL, crc32 TEXT, sha256 TEXT,
  PRIMARY KEY(bucket,key,number),
@@ -26,7 +24,8 @@ CREATE TABLE IF NOT EXISTS history_parts(
  PRIMARY KEY(seq,number));
 CREATE TABLE IF NOT EXISTS upload_locks(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
- hold INTEGER NOT NULL, mode TEXT, until_ms INTEGER);";
+ hold INTEGER NOT NULL, mode TEXT, until_ms INTEGER);"
+);
 
 pub(super) fn now() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
@@ -295,30 +294,62 @@ fn store_large_version(
     let id: String = db
         .query_row("SELECT id FROM history WHERE seq=?", [seq], |r| r.get(0))
         .map_err(internal)?;
-    {
-        let input = db
-            .blob_open("main", "objects", "data", row, true)
-            .map_err(internal)?;
-        let mut output = db
-            .blob_open("main", "history", "data", seq, false)
-            .map_err(write_error)?;
-        if input.len() != size || output.len() != size {
-            return Err(s3_error!(InternalError));
-        }
-        let mut buf = vec![0; download::CHUNK];
-        for offset in (0..size).step_by(download::CHUNK) {
-            let chunk = &mut buf[..(size - offset).min(download::CHUNK)];
-            input.read_at_exact(chunk, offset).map_err(internal)?;
-            output.write_at(chunk, offset).map_err(write_error)?;
-            #[cfg(test)]
-            if offset + chunk.len() < size {
-                crate::recovery::interrupt("history-copy");
-            }
-        }
-        output.close().map_err(write_error)?;
-    }
+    copy_body(db, ("objects", row), ("history", seq), size)?;
     Ok(id)
 }
+
+fn copy_body(db: &Connection, source: (&str, i64), dest: (&str, i64), size: usize) -> S3Result<()> {
+    let input = db
+        .blob_open("main", source.0, "data", source.1, true)
+        .map_err(internal)?;
+    let mut output = db
+        .blob_open("main", dest.0, "data", dest.1, false)
+        .map_err(write_error)?;
+    if input.len() != size || output.len() != size {
+        return Err(s3_error!(InternalError));
+    }
+    let mut buf = vec![0; size.min(download::CHUNK)];
+    for offset in (0..size).step_by(download::CHUNK) {
+        let chunk = &mut buf[..(size - offset).min(download::CHUNK)];
+        input.read_at_exact(chunk, offset).map_err(internal)?;
+        output.write_at(chunk, offset).map_err(write_error)?;
+        #[cfg(test)]
+        if offset + chunk.len() < size {
+            crate::recovery::interrupt(if dest.0 == "history" {
+                "history-copy"
+            } else {
+                "history-reveal"
+            });
+        }
+    }
+    output.close().map_err(write_error)
+}
+
+// Removing a current version or a marker can reveal a very large predecessor.
+// The new live projection and deletion must commit in one transaction.
+fn reveal(tx: &rusqlite::Transaction<'_>, b: &str, k: &str) -> S3Result<()> {
+    let prior: Option<(i64, u32)> = tx
+        .query_row(
+            "SELECT seq,length(data) FROM history WHERE seq=(
+            SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND etag IS NOT NULL",
+            params![b, k],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((seq, size)) = prior {
+        tx.execute(
+            "INSERT INTO objects(bucket,key,updated,etag,mime,metadata,data)
+          SELECT bucket,key,updated,etag,mime,metadata,zeroblob(0) FROM history WHERE seq=?",
+            [seq],
+        )
+        .map_err(write_error)?;
+        let live = size_object(tx, size as usize)?;
+        copy_body(tx, ("history", seq), ("objects", live), size as usize)?;
+    }
+    Ok(())
+}
+
 pub fn record(
     db: &Connection,
     b: &str,
@@ -540,8 +571,7 @@ pub(super) fn delete_one(
                     params![b, k],
                 )
                 .map_err(write_error)?;
-                tx.execute("INSERT INTO objects SELECT bucket,key,updated,etag,mime,metadata,data FROM history
-                    WHERE seq=(SELECT max(seq) FROM history WHERE bucket=? AND key=?) AND etag IS NOT NULL",params![b,k]).map_err(write_error)?;
+                reveal(tx, b, k)?;
                 tx.execute(
                     "INSERT INTO object_parts
                     SELECT h.bucket,h.key,p.number,p.start,p.size,p.crc32,p.sha256

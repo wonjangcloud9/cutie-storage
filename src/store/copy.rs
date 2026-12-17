@@ -385,18 +385,11 @@ pub(super) fn execute(
         row
     } else {
         tx.execute(
-            "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(?))",
-            params![
-                i.bucket,
-                i.key,
-                destination_tag,
-                mime,
-                metadata,
-                size as i64
-            ],
+            "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(0))",
+            params![i.bucket, i.key, destination_tag, mime, metadata],
         )
         .map_err(write_error)?;
-        tx.last_insert_rowid()
+        size_object(&tx, size)?
     };
     let (full, composite) = transfer(
         input,

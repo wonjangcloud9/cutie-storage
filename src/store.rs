@@ -1015,19 +1015,13 @@ impl S3 for Store {
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
             reserve.body(&tx, Some(&i.bucket), data.len() as u64)?;
-            if data.len() > LIMIT {
+            if data.len() > download::CHUNK {
                 tx.execute(
-                    "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(?))",
-                    params![
-                        i.bucket,
-                        i.key,
-                        etag,
-                        i.content_type,
-                        metadata,
-                        data.len() as i64
-                    ],
+                    "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(0))",
+                    params![i.bucket, i.key, etag, i.content_type, metadata],
                 )
                 .map_err(write_error)?;
+                size_object(&tx, data.len())?;
                 fill_large_blob(&tx, "objects", &data)?;
             } else {
                 tx.execute(
@@ -1516,6 +1510,24 @@ const URL_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~')
     .remove(b'.');
+// A BEFORE INSERT trigger copies the proposed row, expanding a large
+// zeroblob. Install a tiny placeholder, then size it before filling it.
+// Both statements run inside the same writer transaction.
+fn size_object(tx: &rusqlite::Transaction<'_>, size: usize) -> S3Result<i64> {
+    let row = tx.last_insert_rowid();
+    if tx
+        .execute(
+            "UPDATE objects SET data=zeroblob(?) WHERE rowid=? AND length(data)=0",
+            params![size as i64, row],
+        )
+        .map_err(write_error)?
+        != 1
+    {
+        return Err(s3_error!(InternalError));
+    }
+    Ok(row)
+}
+
 // Called immediately after inserting a zeroblob, inside the same transaction.
 fn fill_large_blob(tx: &Connection, table: &str, data: &[u8]) -> S3Result<()> {
     let mut output = tx
@@ -1691,6 +1703,19 @@ async fn bounded_body(
         {
             if data.len() + part.len() > limit {
                 return Err(s3_error!(EntityTooLarge));
+            }
+            // Grow small requests normally. Once a full chunk has arrived,
+            // avoid doubling a partly filled Vec past the declared length.
+            if data.len() < download::CHUNK
+                && data.len() + part.len() >= download::CHUNK
+                && limit <= LIMIT
+                && let Some(len) = i.content_length.and_then(|n| usize::try_from(n).ok())
+                && len > download::CHUNK
+                && len <= limit
+                && len >= data.len() + part.len()
+            {
+                data.try_reserve_exact(len - data.len())
+                    .map_err(|_| s3_error!(SlowDown))?;
             }
             data.extend_from_slice(&part)
         }

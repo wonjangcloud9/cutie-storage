@@ -58,10 +58,15 @@ pub(super) fn apply(db: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-fn refresh(db: &Connection, table: &str, buf: &mut [u8], other: &mut [u8]) -> Result<(), Error> {
+pub(super) fn refresh(
+    db: &Connection,
+    table: &str,
+    buf: &mut [u8],
+    other: &mut [u8],
+) -> Result<(), Error> {
     let name = ident(table)?;
     let mut info =
-        db.prepare("SELECT name,pk,type FROM pragma_table_info(?,'original') ORDER BY cid")?;
+        db.prepare("SELECT name,pk,type FROM pragma_table_info(?,'main') ORDER BY cid")?;
     let mut rows = info.query([table])?;
     let mut keys = Vec::new();
     let mut same = Vec::new();
@@ -158,7 +163,12 @@ fn refresh(db: &Connection, table: &str, buf: &mut [u8], other: &mut [u8]) -> Re
                 let n = buf.len().min(len - offset);
                 src.read_at_exact(&mut buf[..n], offset)?;
                 dst.write_at(&buf[..n], offset)?;
+                #[cfg(test)]
+                if table == "history" && offset == 0 && n < len {
+                    crate::recovery::interrupt("repack-history");
+                }
             }
+            dst.close()?;
         }
     }
     Ok(())

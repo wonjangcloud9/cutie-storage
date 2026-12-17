@@ -150,6 +150,7 @@ pub(super) fn verify(
     source_key: Option<&DbKey>,
     dest: &Path,
     key: Option<&DbKey>,
+    allow_repack: bool,
 ) -> Result<(), Error> {
     let a = open(source, source_key)?;
     let b = open(dest, key)?;
@@ -162,6 +163,7 @@ pub(super) fn verify(
             db: &b,
             name: "main",
         },
+        allow_repack,
     )
 }
 
@@ -172,12 +174,23 @@ pub(super) fn attached(db: &Connection) -> Result<(), Error> {
             name: "original",
         },
         View { db, name: "main" },
+        false,
     )
 }
 
-fn views(a: View<'_>, b: View<'_>) -> Result<(), Error> {
+fn views(a: View<'_>, b: View<'_>, allow_repack: bool) -> Result<(), Error> {
     let tables = schema(a)?;
-    if tables != schema(b)?
+    let target = schema(b)?;
+    if tables.len() != target.len()
+        || tables.iter().zip(&target).any(|(left, right)| {
+            left != right
+                && !(allow_repack
+                    && left.0 == "table"
+                    && right.0 == "table"
+                    && left.1 == "history"
+                    && right.1 == "history"
+                    && super::repack::equivalent(&left.2, &right.2))
+        })
         || !tables
             .iter()
             .any(|(kind, name, _)| kind == "table" && name == "objects")
@@ -195,7 +208,7 @@ fn views(a: View<'_>, b: View<'_>) -> Result<(), Error> {
             return Err("database failed integrity check".into());
         }
     }
-    // Both views have the same schema. Pre-versioning databases have no
+    // Pre-versioning databases have no
     // retention records. Validate the destination before publishing it.
     if b.db.table_exists(Some("main"), "versioning")?
         && !crate::store::bodies::locks_valid(b.db, None)?

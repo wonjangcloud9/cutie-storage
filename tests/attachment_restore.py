@@ -1,27 +1,32 @@
 """Optional Encrypted upload and legal hold. Allow 8 GiB free with --extended."""
 import argparse
-import threading
 import hashlib
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from pathlib import Path
 
 from botocore.exceptions import ReadTimeoutError
-
 from check_bodies import check
 from local_store import binary, test_certificate
-from recovery import server
 
+from recovery import server
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--extended", action="store_true")
 parser.add_argument("--rss", action="store_true", help="sample server RSS via ps on macOS/Linux")
+parser.add_argument("--max-rss-mib", type=int, help="fail if a sampled server peak exceeds this local budget")
 args = parser.parse_args()
+if args.max_rss_mib is not None:
+    if args.max_rss_mib <= 0:
+        parser.error("expected a positive RSS budget")
+    args.rss = True
+peaks = []
 mib = 768 if args.extended else 300
 os.environ.pop("CUTIE_MULTIPART_MIB", None)
 if args.extended:
@@ -30,7 +35,7 @@ if args.extended:
 
 def watch(proc, stop, usage):
     while not stop.wait(.25):
-        output = subprocess.run(["ps", "-p", str(proc.pid), "-o", "rss="], capture_output=True)
+        output = subprocess.run(["ps", "-p", str(proc.pid), "-o", "rss="], check=False, capture_output=True)
         if output.returncode == 0:
             usage.append(int(output.stdout.strip()) // 1024)
 
@@ -39,10 +44,10 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     test_certificate(root / "cert", root / "private")
     (root / "key").write_bytes(os.urandom(32))
-    (root / "profile.json").write_text(json.dumps(dict(
-        certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"),
-        hybrid_only=True, users=[], protected_buckets=[])))
-    obj = dict(Bucket="archive", Key="report.bin")
+    (root / "profile.json").write_text(json.dumps({
+        "certificate": str(root / "cert"), "private_key": str(root / "private"), "db_key_file": str(root / "key"),
+        "hybrid_only": True, "users": [], "protected_buckets": []}))
+    obj = {"Bucket": "archive", "Key": "report.bin"}
     expected = hashlib.sha256()
     with (root / "report").open("wb") as out:
         for n in range(mib):
@@ -79,7 +84,8 @@ with tempfile.TemporaryDirectory() as folder:
             if args.rss:
                 stop.set()
                 sampler.join()
-                print("Upload peak sampled server RSS (MiB)", max(usage))
+                peaks.append(max(usage))
+                print("Upload peak sampled server RSS (MiB)", peaks[-1])
         assert len(calls)==1
         print(f"Client completion {time.monotonic()-calls[0]:.3f}s, timeout={timed_out}")
         head = s3.head_object(**obj)
@@ -87,7 +93,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert head["ContentLength"] == mib * 1024 * 1024
         version = head["VersionId"]
         start_write = time.monotonic()
-        s3.put_object(**obj, Body=b"replacement")
+        replacement = s3.put_object(**obj, Body=b"replacement")["VersionId"]
         print(f"Following PUT {time.monotonic()-start_write:.3f}s")
     # Read retained data on the original default limit after restart.
     os.environ.pop("CUTIE_MULTIPART_MIB", None)
@@ -100,13 +106,13 @@ with tempfile.TemporaryDirectory() as folder:
     assert compared == b"Logical copy verified\n"
     elapsed = time.monotonic() - started
     summary = json.loads(subprocess.check_output([binary, "--check-all"], env=env, timeout=180))
-    assert summary == dict(verified=True, buckets=1, failed_buckets=0, pending_uploads=0,
-                           verified_bytes=mib * 1024**2 + 2 * len(b"replacement"))
+    assert summary == {"verified": True, "buckets": 1, "failed_buckets": 0, "pending_uploads": 0,
+                           "verified_bytes": mib * 1024**2 + 2 * len(b"replacement")}
     print(f"Logical comparison {elapsed:.2f}s, full body scan {time.monotonic() - started - elapsed:.2f}s")
     report = check(root / "restore", obj["Bucket"], profile=root / "profile.json")
     assert report["history"]["verified_bytes"] == mib * 1024 * 1024 + len(b"replacement")
     assert report["live"]["verified_bytes"] == len(b"replacement")
-    with (root / "audit").open("ab") as log, server(root / "restore", security=root, error_log=log) as (s3, _):
+    with (root / "audit").open("ab") as log, server(root / "restore", security=root, error_log=log, read_timeout=60) as (s3, proc):
         assert s3.get_object(**obj)["Body"].read() == b"replacement"
         old = s3.get_object(**obj, VersionId=version)
         assert old["CacheControl"] == "private" and old["ContentDisposition"] == 'attachment; filename="report.bin"'
@@ -115,6 +121,28 @@ with tempfile.TemporaryDirectory() as folder:
         for block in old["Body"].iter_chunks(1024 * 1024):
             actual.update(block)
         assert actual.digest() == expected.digest()
+        if args.rss:
+            stop, usage = threading.Event(), []
+            sampler = threading.Thread(target=watch, args=(proc, stop, usage), daemon=True)
+            sampler.start()
+        try:
+            s3.delete_object(**obj, VersionId=replacement)
+            current = s3.get_object(**obj)
+            assert current["VersionId"] == version and current["ObjectLockLegalHoldStatus"] == "ON"
+            actual = hashlib.sha256()
+            for block in current["Body"].iter_chunks(1024 * 1024):
+                actual.update(block)
+            assert actual.digest() == expected.digest()
+        finally:
+            if args.rss:
+                stop.set()
+                sampler.join()
+                peaks.append(max(usage))
+                print("Reveal and GET peak sampled server RSS (MiB)", peaks[-1])
+    summary = json.loads(subprocess.check_output([binary, "--check-all"], env=env, timeout=180))
+    assert summary["verified"] and summary["verified_bytes"] == 2 * mib * 1024**2
+    if args.max_rss_mib is not None:
+        assert max(peaks) <= args.max_rss_mib, peaks
     events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
     assert events and all(e["tls_group"] == "X25519MLKEM768" for e in events)
     if timed_out:

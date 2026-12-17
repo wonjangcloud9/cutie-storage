@@ -245,7 +245,7 @@ fn save_part(
     (crc, sha): (&Option<Crc>, &Option<String>),
     data: &[u8],
 ) -> S3Result<i64> {
-    if data.len() > LIMIT {
+    if data.len() > download::CHUNK {
         let updated = tx.query_row(
             "INSERT OR REPLACE INTO upload_parts VALUES(?,?,unixepoch(),?,?,?,zeroblob(?)) RETURNING updated",
             params![id, number, etag, crc, sha, data.len() as i64],
@@ -694,12 +694,12 @@ pub(super) async fn complete_multipart_upload(
             // No reader can see the placeholder or a partially assembled object.
             tx.execute(
                 "INSERT OR REPLACE INTO objects(bucket,key,updated,etag,mime,metadata,data)
-              VALUES(?4,?5,unixepoch(),?1,(SELECT mime FROM uploads WHERE id=?3),(SELECT metadata FROM uploads WHERE id=?3),zeroblob(?2))",
-                params![tag, total, i.upload_id,i.bucket,i.key],
+              VALUES(?3,?4,unixepoch(),?1,(SELECT mime FROM uploads WHERE id=?2),(SELECT metadata FROM uploads WHERE id=?2),zeroblob(0))",
+                params![tag, i.upload_id,i.bucket,i.key],
             )
             .map_err(write_error)?;
+            let rowid = size_object(&tx,total as usize)?;
             let allocated = Instant::now();
-            let rowid = tx.last_insert_rowid();
             let mut checksums = Vec::new();
             let mut whole = mode
                 .filter(|m| m.full())

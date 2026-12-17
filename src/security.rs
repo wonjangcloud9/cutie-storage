@@ -4,6 +4,7 @@ pub(crate) mod sts;
 pub use expiry::MetricsTokens;
 mod compare;
 mod incremental;
+mod repack;
 pub mod snapshot;
 mod writer_guard;
 use s3s::{
@@ -717,7 +718,7 @@ pub fn verify_copy(
     if source.canonicalize()? == dest.canonicalize()? {
         return Err("expected two different database paths".into());
     }
-    compare::verify(source, source_key, dest, key)?;
+    compare::verify(source, source_key, dest, key, true)?;
     println!("Logical copy verified");
     Ok(())
 }
@@ -733,7 +734,22 @@ pub fn encrypt_copy(
     Ok(())
 }
 
+pub fn repack_copy(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    let path = source.canonicalize()?;
+    #[cfg(unix)]
+    let _lock = crate::lock_directory(path.parent().ok_or("missing source directory")?)?;
+    export(&path, source_key.as_ref(), dest, &key, Export::Repack)?;
+    println!("Repacked encrypted copy verified");
+    Ok(())
+}
+
 enum Export<'a> {
+    Repack,
     Cold,
     Full,
     Incremental(&'a std::path::Path, &'a str),
@@ -763,7 +779,8 @@ fn export(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let online = !matches!(mode, Export::Cold);
+    let online = !matches!(mode, Export::Cold | Export::Repack);
+    let repack = matches!(mode, Export::Repack);
     let incremental = matches!(mode, Export::Incremental(..));
     {
         let mut out = options.open(&staging)?;
@@ -810,12 +827,18 @@ fn export(
             copy.execute_batch("COMMIT")?;
         } else {
             copy.query_row("SELECT sqlcipher_export('main','original')", [], |_| Ok(()))?;
+            if repack {
+                repack::rebuild(&copy)?;
+            }
         }
     }
     if online {
         snapshot::finish(&staging, dest, key, None)
     } else {
-        compare::verify(&path, source_key, &staging, Some(key))?;
+        compare::verify(&path, source_key, &staging, Some(key), repack)?;
+        if repack {
+            crate::store::bodies::validate_all(&staging, Some(key), false)?;
+        }
         publish_copy(&staging, dest)?;
         Ok(())
     }

@@ -54,7 +54,12 @@ pub(super) fn pause_after_capacity_check() {
 #[ignore = "interrupted offline conversion launched by tests/check_bodies.py"]
 fn convert() {
     let path = env::var_os("CUTIE_TEST_SOURCE").unwrap();
-    let args = [std::ffi::OsString::from("--encrypt-copy"), path];
+    let mode = if env::var("CUTIE_TEST_FAULT").as_deref() == Ok("repack-history") {
+        "--repack-copy"
+    } else {
+        "--encrypt-copy"
+    };
+    let args = [std::ffi::OsString::from(mode), path];
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(super::run(args.into_iter()))

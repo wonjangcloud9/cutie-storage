@@ -91,7 +91,9 @@ fn valid_credentials(key: &str, secret: &str) -> bool {
 // Advisory exclusion is local to this data directory. It cannot fence a
 // server using another copy of the same generation.
 #[cfg(unix)]
-fn lock_directory(dir: &str) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+fn lock_directory(
+    dir: impl AsRef<std::path::Path>,
+) -> Result<std::fs::File, Box<dyn std::error::Error>> {
     let guard = std::fs::File::open(dir)?;
     guard
         .try_lock()
@@ -238,9 +240,11 @@ async fn run(
             }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }
-        if (arg != "--encrypt-copy" && arg != "--verify-copy") || !(1..=2).contains(&args.len()) {
+        if (arg != "--repack-copy" && arg != "--encrypt-copy" && arg != "--verify-copy")
+            || !(1..=2).contains(&args.len())
+        {
             return Err(
-                "expected --encrypt-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE]".into(),
+                "expected --encrypt-copy, --repack-copy or --verify-copy SOURCE_DB [SOURCE_PROFILE]".into(),
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
@@ -254,7 +258,12 @@ async fn run(
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         let _lock = lock_directory(&dir)?;
-        return security::encrypt_copy(
+        let copy = if arg == "--repack-copy" {
+            security::repack_copy
+        } else {
+            security::encrypt_copy
+        };
+        return copy(
             &source,
             previous,
             &path,
