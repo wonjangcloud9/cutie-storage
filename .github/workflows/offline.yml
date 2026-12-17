@@ -59,6 +59,7 @@ jobs:
           cd "$RUNNER_TEMP/cutie-storage-0.1.0-linux-amd64-$GITHUB_SHA"
           test "$(cat REVISION)" = "$GITHUB_SHA"
           sha256sum -c SHA256SUMS
+          diff -u <(find . -type f ! -path './SHA256SUMS' -printf '%P\n' | sort) <(cut -c67- SHA256SUMS | sort)
           grep -q "  tools/check_tls.mjs$" SHA256SUMS
           node tools/check_tls.mjs --help
           ./import_image.sh

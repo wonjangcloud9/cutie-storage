@@ -16,7 +16,7 @@ from recovery import secret, server
 
 
 def manage(cmd, *args, success=True):
-    result = subprocess.run([*cmd, *args], capture_output=True, timeout=15)
+    result = subprocess.run([*cmd, *args], check=False, capture_output=True, timeout=15)
     assert (result.returncode == 0) == success and not result.stdout, result.stderr
 
 
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as directory:
         session = dict(**target, UploadId=client.create_multipart_upload(**target, ServerSideEncryption="AES256")["UploadId"])
         client.upload_part(**session, PartNumber=1, Body=b"pending")
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(offline),
-                                               CUTIE_RECOVERY_RESERVE_MIB="1"))
+                                               CUTIE_RECOVERY_RESERVE_MIB="1"), resume=True)
         client.put_object(**target, Body=b"after checkpoint")
     archive.seal_version(target, version, b"sealed")
     archive.seal_bucket(target, version, 2)
@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as directory:
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret, CUTIE_BIND="127.0.0.1:0")
     for bad in (command("wrapping", damaged), command("wrapping", rotated), command("next", wrapped)):
         configure(bad)
-        denied = subprocess.run([binary], env=env, capture_output=True, timeout=15)
+        denied = subprocess.run([binary], env=env, check=False, capture_output=True, timeout=15)
         assert denied.returncode and not denied.stdout and b"provider failed" in denied.stderr
 
     for store, cmd in ((copy, new_cmd), (root / "tip", new_cmd), (source, old_cmd), (rekeyed, fresh_cmd)):

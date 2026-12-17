@@ -1,6 +1,5 @@
 """Transfer, verify and restore encrypted snapshot generations. Never start a server."""
 import argparse
-import fcntl
 import hashlib
 import hmac
 import json
@@ -21,6 +20,12 @@ from audit_log import private_file
 HEADER = struct.Struct(">8s32sQQ32s32s")
 MAGIC = b"CUTIEDR1"
 DELTA = b"CUTIEDD1"
+RESUME = b"CUTIERS1"
+RECORD_SIZE = HEADER.size + 32
+CHECKPOINT = struct.Struct(f">8s{RECORD_SIZE}sQQ32s")
+PARTIAL = ".incoming-resume"
+RECEIPT_MAGIC = b"CUTIERP1"
+RECEIPT = struct.Struct(">8s32s32sQ32sB")
 DELTA_BLOCK = 64 * 1024
 ZERO = bytes(32)
 BLOCK = 1024 * 1024
@@ -41,8 +46,9 @@ def check_remaining(directory, reserve_mib):
         require(available_bytes(directory) >= reserve_mib * BLOCK, "recovery reserve exhausted")
 
 
-def copy(source, target, size, expected, *, reserve_mib=None):
-    actual = hashlib.sha256()
+def copy(source, target, size, expected, *, reserve_mib=None, actual=None):
+    if actual is None:
+        actual = hashlib.sha256()
     while size:
         chunk = source.read(min(size, BLOCK))
         require(chunk, "short snapshot")
@@ -55,11 +61,12 @@ def copy(source, target, size, expected, *, reserve_mib=None):
     require(actual.digest() == expected, "snapshot digest mismatch")
 
 
-def delta(source, target, base, size, previous, expected, *, encode, reserve_mib=None):
+def delta(source, target, base, size, previous, expected, *, encode, reserve_mib=None, offset=0, actual=None):
     """One tag per aligned block. A reuse tag never names a path or offset."""
     require(hashlib.file_digest(base, "sha256").digest() == previous, "base digest mismatch")
-    base.seek(0)
-    actual = hashlib.sha256()
+    base.seek(offset)
+    if actual is None:
+        actual = hashlib.sha256()
     while size:
         length = min(size, DELTA_BLOCK)
         old = base.read(length)
@@ -86,6 +93,99 @@ def delta(source, target, base, size, previous, expected, *, encode, reserve_mib
     require(actual.digest() == expected, "reconstructed snapshot digest mismatch")
 
 
+def prefix_hash(file, length):
+    actual = hashlib.sha256()
+    file.seek(0)
+    while length:
+        chunk = file.read(min(length, BLOCK))
+        require(chunk, "short resume prefix")
+        actual.update(chunk)
+        length -= len(chunk)
+    return actual
+
+
+def unpack_checkpoint(token, key):
+    require(len(token) == CHECKPOINT.size + 32, "wrong resume token length")
+    payload, mac = token[:-32], token[-32:]
+    require(hmac.compare_digest(mac, hmac.digest(key, payload, "sha256")), "invalid resume authentication")
+    marker, record, received, offset, prefix = CHECKPOINT.unpack(payload)
+    require(marker == RESUME and offset <= received and offset % DELTA_BLOCK == 0, "invalid resume checkpoint")
+    return record, received, offset, prefix
+
+
+def partial_manifest(folder):
+    require(archive_root(folder) == folder, "invalid partial path")
+    require(set(os.listdir(folder)) == {"cutie.db", "cutie.snapshot"}, "unexpected partial files")
+    with private_file(folder / "cutie.snapshot") as file:
+        require(os.fstat(file.fileno()).st_nlink == 1, "linked partial manifest")
+        return file.read(RECORD_SIZE + 1)
+
+
+def partial_size(file, size):
+    info = os.fstat(file.fileno())
+    require(info.st_nlink == 1 and info.st_uid == os.geteuid(), "unsafe partial snapshot")
+    require(info.st_size <= size, "oversized partial snapshot")
+    return info.st_size
+
+
+def resume_info(args, key, stream):
+    root = archive_root(args.root)
+    folder = root / PARTIAL
+    with private_file(root / ".lock", append=True):
+        record = partial_manifest(folder)
+        generation, size, previous, expected, magic = parse(record, key, stream)
+        count, parent, seen, _ = check_chain(root, key, stream)
+        require(generation == count + 1 and previous == parent and expected not in seen, "stale checkpoint")
+        with private_file(folder / "cutie.db") as file:
+            received = partial_size(file, size)
+            offset = received - received % DELTA_BLOCK if args.offset is None else args.offset
+            require(0 <= offset <= received and offset % DELTA_BLOCK == 0, "invalid resume offset")
+            prefix = prefix_hash(file, offset).digest()
+        payload = CHECKPOINT.pack(RESUME, record, received, offset, prefix)
+        token = payload + hmac.digest(key, payload, "sha256")
+    print(json.dumps(dict(generation=generation, snapshot_sha256=expected.hex(), delta=magic == DELTA,
+                          resume_offset=offset, resume_token=token.hex())))
+
+
+def receipt(args, key, stream):
+    """Attest the scrubbed tip for a caller-supplied, single-use challenge."""
+    nonce = digest(args.challenge)
+    require(nonce != ZERO, "empty receipt challenge")
+    root = archive_root(args.root)
+    with private_file(root / ".lock"):
+        count, latest, _, _ = check_chain(root, key, stream, scrub=True)
+        pending = int(os.path.lexists(root / PARTIAL))
+        payload = RECEIPT.pack(RECEIPT_MAGIC, stream, nonce, count, latest, pending)
+        sys.stdout.buffer.write(payload + hmac.digest(key, payload, "sha256"))
+
+
+def check_receipt(args, key, stream):
+    nonce = digest(args.challenge)
+    expected = digest(args.sha256)
+    require(nonce != ZERO and 0 < args.generation < 10**16, "invalid receipt reference")
+    wire = sys.stdin.buffer.read(RECEIPT.size + 33)
+    require(len(wire) == RECEIPT.size + 32, "invalid receipt length")
+    payload, mac = wire[:-32], wire[-32:]
+    require(hmac.compare_digest(mac, hmac.digest(key, payload, "sha256")), "invalid receipt authentication")
+    magic, identity, challenge, count, latest, pending = RECEIPT.unpack(payload)
+    require(magic == RECEIPT_MAGIC and identity == stream and nonce == challenge, "wrong stream or challenge")
+    require(pending in (0, 1) and count < 10**16 and (count == 0) == (latest == ZERO), "invalid receipt")
+    if count < args.generation:
+        status = "behind"
+    elif count > args.generation:
+        status = "ahead"
+    elif latest != expected:
+        status = "diverged"
+    elif pending:
+        status = "pending"
+    else:
+        status = "current"
+    print(json.dumps(dict(status=status, verified_generations=count, snapshot_sha256=latest.hex(),
+                          pending=bool(pending), generation_gap=args.generation - count)))
+    if status != "current":
+        raise SystemExit(3)
+
+
 def send(args, key, stream):
     previous = digest(args.previous) if args.previous else ZERO
     require(0 < args.generation < 10**16 and (previous == ZERO) == (args.generation == 1),
@@ -98,12 +198,23 @@ def send(args, key, stream):
         require(not args.base or args.generation > 1, "first generation must be full")
         header = HEADER.pack(DELTA if args.base else MAGIC, stream, args.generation, size, previous, expected)
         out = sys.stdout.buffer
-        out.write(header + hmac.digest(key, header, "sha256"))
+        record = header + hmac.digest(key, header, "sha256")
+        offset = 0
+        actual = None
+        if args.resume_token is not None:
+            token = bytes.fromhex(args.resume_token)
+            old, received, offset, prefix = unpack_checkpoint(token, key)
+            require(record == old and received <= size, "checkpoint for another snapshot")
+            actual = prefix_hash(source, offset)
+            require(actual.digest() == prefix, "resume prefix differs from source")
+            out.write(token)
+        else:
+            out.write(record)
         if args.base:
             with private_file(args.base) as base:
-                delta(source, out, base, size, previous, expected, encode=True)
+                delta(source, out, base, size - offset, previous, expected, encode=True, offset=offset, actual=actual)
         else:
-            copy(source, out, size, expected)
+            copy(source, out, size - offset, expected, actual=actual)
         out.flush()
 
 
@@ -201,6 +312,7 @@ def check_space(directory, size, count, reserve_mib):
 def rotate_transport(args, root, key, stream, chain):
     # A planned MAC key change only. Keep the source intact, including every
     # older generation. No SQLCipher keys or S3 credentials are needed here.
+    require(not os.path.lexists(root / PARTIAL), "pending transfer blocks key rotation")
     new = transfer_key(args.new_key_file)
     require(not hmac.compare_digest(new, key), "expected a different transfer key")
     dest = fresh_path(args.dest, root)
@@ -307,31 +419,62 @@ def receive(args, key, stream):
     signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(args.timeout)
     incoming = sys.stdin.buffer
-    record = incoming.read(HEADER.size + 32)
+    marker = incoming.read(8)
+    resuming = marker == RESUME
+    offset = 0
+    if resuming:
+        require(args.resumable, "resume requires --resumable")
+        record, received, offset, prefix = unpack_checkpoint(marker + incoming.read(CHECKPOINT.size + 24), key)
+    else:
+        record = marker + incoming.read(RECORD_SIZE - 8)
     generation, size, previous, expected, magic = parse(record, key, stream)
     require(4096 <= size <= args.max_bytes, "snapshot size outside local limit")
     with private_file(root / ".lock", append=True, create=True):
-        count, parent, seen, _ = check_chain(root, key, stream)
+        count, parent, seen, _ = check_chain(root, key, stream, scrub=args.resumable)
         require(generation == count + 1 and previous == parent, "out of sequence or wrong parent")
         require(expected not in seen, "repeated snapshot")
-        check_space(root, size, 1, args.reserve_mib)
+        require(not resuming or received <= size, "resume outside snapshot")
+        check_space(root, size - offset, 1, args.reserve_mib)
         final = root / f"{generation:016d}"
+        pending = root / PARTIAL
         with tempfile.TemporaryDirectory(prefix=".incoming-", dir=root) as staging:
             folder = Path(staging)
-            for name in ("cutie.db", "cutie.snapshot"):
-                with (folder / name).open("xb") as out:
-                    if name == "cutie.db" and magic == DELTA:
-                        with private_file(root / f"{count:016d}" / "cutie.db") as base:
-                            delta(incoming, out, base, size, previous, expected,
-                                  encode=False, reserve_mib=args.reserve_mib)
-                    elif name == "cutie.db":
-                        copy(incoming, out, size, expected, reserve_mib=args.reserve_mib)
-                    else:
-                        out.write(record)
-                    out.flush()
-                    os.fsync(out.fileno())
+            if resuming:
+                require(partial_manifest(pending) == record, "wrong partial manifest")
+                folder = pending
+            else:
+                require(not os.path.lexists(pending), "pending transfer requires resume or isolation")
+                with (folder / "cutie.snapshot").open("xb") as manifest:
+                    manifest.write(record)
+                    manifest.flush()
+                    os.fsync(manifest.fileno())
+                with (folder / "cutie.db").open("xb") as empty:
+                    os.fsync(empty.fileno())
+                if args.resumable:
+                    sync_dir(folder)
+                    folder.rename(pending)
+                    sync_dir(root)
+                    folder = pending
+            with private_file(folder / "cutie.db", append=True) as out:
+                retained = partial_size(out, size)
+                require(not resuming or retained == received, "stale resume token")
+                actual = prefix_hash(out, offset)
+                if resuming:
+                    require(actual.digest() == prefix, "partial prefix changed")
+                    out.truncate(offset)
+                if magic == DELTA:
+                    with private_file(root / f"{count:016d}" / "cutie.db") as base:
+                        delta(incoming, out, base, size - offset, previous, expected,
+                              encode=False, reserve_mib=args.reserve_mib, offset=offset, actual=actual)
+                else:
+                    copy(incoming, out, size - offset, expected, reserve_mib=args.reserve_mib, actual=actual)
+                out.flush()
+                os.fsync(out.fileno())
+            if args.resumable:
+                with private_file(folder / "cutie.db") as stored:
+                    require(hashlib.file_digest(stored, "sha256").digest() == expected, "stored digest mismatch")
             signal.alarm(0)
-            env = dict(os.environ, CUTIE_DATA=staging)
+            env = dict(os.environ, CUTIE_DATA=str(folder))
             env.pop("CUTIE_ACCESS_KEY", None)
             env.pop("CUTIE_SECRET_KEY", None)
             report = subprocess.check_output([args.binary.resolve(strict=True), "--check-all"],
@@ -351,13 +494,25 @@ def main():
     parser.add_argument("--key-file", required=True, type=Path)
     parser.add_argument("--stream", required=True)
     modes = parser.add_subparsers(dest="mode", required=True)
+    issue = modes.add_parser("receipt", help="emit an authenticated binary receipt for a verified archive")
+    issue.add_argument("--root", type=Path, required=True)
+    compare = modes.add_parser("check-receipt", help="compare a receipt on stdin with an external checkpoint")
+    compare.add_argument("--generation", type=int, required=True)
+    compare.add_argument("--sha256", required=True)
+    for command in (issue, compare):
+        command.add_argument("--challenge", required=True, help="fresh 32-byte challenge in lowercase hex")
     sender = modes.add_parser("send")
     sender.add_argument("database", type=Path)
     sender.add_argument("--sha256", required=True)
     sender.add_argument("--generation", required=True, type=int)
     sender.add_argument("--previous")
     sender.add_argument("--base", type=Path, help="send changed blocks against this previous generation")
+    sender.add_argument("--resume-token", help="authenticated checkpoint from resume-info")
+    info = modes.add_parser("resume-info", help="measure a partial snapshot without publishing it")
+    info.add_argument("--root", type=Path, required=True)
+    info.add_argument("--offset", type=int, help="rewind to an earlier 64 KiB boundary")
     receiver = modes.add_parser("receive")
+    receiver.add_argument("--resumable", action="store_true", help="retain one incomplete generation for resume")
     receiver.add_argument("--root", type=Path, required=True)
     receiver.add_argument("--binary", type=Path, required=True)
     receiver.add_argument("--max-bytes", type=int, required=True)
@@ -393,7 +548,9 @@ def main():
     key = transfer_key(args.key_file)
     require(args.stream, "invalid stream")
     stream = hashlib.sha256(args.stream.encode()).digest()
-    {"send": send, "receive": receive, "verify": verify, "plan": verify, "restore": verify, "restore-point": verify, "rotate-transport": verify}[args.mode](args, key, stream)
+    handlers = {"send": send, "receive": receive, "resume-info": resume_info,
+                "receipt": receipt, "check-receipt": check_receipt}
+    handlers.get(args.mode, verify)(args, key, stream)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,9 +51,9 @@ def current():
     return s.get_object(**obj)["Body"].read()
 
 
-def racing(data):
+def racing(client, data):
     try:
-        s.put_object(**obj, Body=data, IfNoneMatch="*")
+        client.put_object(**obj, Body=data, IfNoneMatch="*")
     except ClientError as e:
         assert e.response["Error"]["Code"] == "PreconditionFailed", e
         return None
@@ -121,8 +122,10 @@ with tempfile.TemporaryDirectory() as folder:
             reject("MalformedPolicy", lambda bad=bad: apply(bad))
         reject("AccessDenied", s.put_object, **obj, Body=b"first")
         reject("AccessDenied", s.complete_multipart_upload, **stale)
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            answers = list(pool.map(racing, [str(n).encode() for n in range(12)]))
+        # Avoid mutating a shared TLS context during the policy race.
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=6) as pool:
+            clients = recovery.tls_workers(stack, s, root, 12)
+            answers = list(pool.map(racing, clients, [str(n).encode() for n in range(12)]))
         assert answers.count(None) == 11 and current() == next(
             v for v in answers if v is not None
         )

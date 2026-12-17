@@ -171,7 +171,8 @@ def host_snapshot(root, key):
                                       "Bool": {"s3:ObjectCreationOperation": "true"}})
         s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(
             dict(Version="2012-10-17", Statement=[rule, frozen, create_only])))
-        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(recovery)), primary=primary)
+        archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(recovery)),
+                                  primary=primary, resume=True)
         s3.abort_multipart_upload(**pending, UploadId=upload["UploadId"])
         s3.put_object(**original, Body=b"later", Tagging="state=accepted")
         archive.advance(source, incremental=True)

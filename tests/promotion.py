@@ -280,6 +280,11 @@ def main(root):
         configure(folder, backup.parent, dict(grant, promotion=modified))
         refuse(data, folder)
     configure(folder, backup.parent, grant)
+    partial = vault / ".incoming-resume"
+    partial.mkdir(mode=0o700)
+    assert b"refused or unavailable" in refuse(data, folder)
+    assert status() == initial
+    partial.rmdir()
     first = vault / "0000000000000001" / "cutie.db"
     saved = first.read_bytes()
     first.write_bytes(bytes(len(saved)))

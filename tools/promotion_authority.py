@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from audit_log import private_file
-from standby import archive_root, check_chain, digest, require, sync_dir, transfer_key
+from standby import PARTIAL, archive_root, check_chain, digest, require, sync_dir, transfer_key
 from writer_guard import encode, exclusive, name
 
 ED25519_DER = bytes.fromhex("302a300506032b6570032100")
@@ -189,6 +189,7 @@ def authorize(args, fd, mirror, old, head):
     require(raw == wire(expected), "unexpected challenge")
     root = archive_root(args.root)
     with private_file(root / ".lock"):
+        require(not os.path.lexists(root / PARTIAL), "pending transfer blocks promotion")
         count, latest, seen, _ = check_chain(
             root, transfer_key(args.key_file), hashlib.sha256(args.stream.encode()).digest(), scrub=True
         )

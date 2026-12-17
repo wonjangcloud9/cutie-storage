@@ -10,7 +10,8 @@ from local_store import binary
 
 
 class ProviderArchive:
-    def __init__(self, root, source, env, *, primary=None):
+    def __init__(self, root, source, env, *, primary=None, resume=False):
+        self.resume = resume
         self.primary = primary or env["CUTIE_SECURITY_FILE"]
         transfer = root / "transfer"
         transfer.write_bytes(secrets.token_bytes(32))
@@ -38,12 +39,33 @@ class ProviderArchive:
         previous = [] if number == 1 else ["--previous", self.first]
         if incremental:
             previous.extend(["--base", base])
-        packet = subprocess.check_output([*self.tool, "send", snapshot / "cutie.db", *pin, *previous],
-                                         env=settings, timeout=15)
-        result = subprocess.run([*self.tool, "receive", "--root", self.archive, "--binary", binary,
-                                 "--max-bytes", str(manifest["bytes"])], input=packet, env=settings,
+        sender = [*self.tool, "send", snapshot / "cutie.db", *pin, *previous]
+        packet = subprocess.check_output(sender, env=settings, timeout=15)
+        receiver = [*self.tool, "receive", "--root", self.archive, "--binary", binary,
+                    "--max-bytes", str(manifest["bytes"])]
+        if self.resume:
+            receiver.append("--resumable")
+            interrupted = subprocess.run(receiver, input=packet[:len(packet)//2], env=settings,
+                                         check=False, capture_output=True, timeout=40)
+            assert interrupted.returncode and not interrupted.stdout
+            progress = json.loads(subprocess.check_output(
+                [*self.tool, "resume-info", "--root", self.archive], env=settings, timeout=15))
+            assert progress["snapshot_sha256"] == sha and progress["delta"] == incremental
+            assert progress["resume_offset"] > 0
+            packet = subprocess.check_output([*sender, "--resume-token", progress["resume_token"]],
+                                             env=settings, timeout=15)
+            print("Resuming encrypted generation", number, "at", progress["resume_offset"])
+        result = subprocess.run(receiver, input=packet, env=settings,
                                 check=True, stdout=subprocess.PIPE, timeout=40)
         assert json.loads(result.stdout)["snapshot_sha256"] == sha
+        if self.resume:
+            nonce = secrets.token_hex(32)
+            proof = subprocess.check_output(
+                [*self.tool, "receipt", "--root", self.archive, "--challenge", nonce], env=settings, timeout=30)
+            checked = subprocess.check_output(
+                [*self.tool, "check-receipt", *pin, "--challenge", nonce], env=settings, input=proof, timeout=15)
+            assert json.loads(checked)["status"] == "current"
+            print("Verified receiver receipt for generation", number)
         return sha
 
     def seal_version(self, obj, version, data, *, destination_profile=None):
@@ -96,7 +118,7 @@ class ProviderArchive:
         self.verify_delivery()
 
     def verify_delivery(self, *, refuse=False):
-        result = subprocess.run(self.comparison, env=self.renewal, capture_output=True, timeout=40)
+        result = subprocess.run(self.comparison, env=self.renewal, check=False, capture_output=True, timeout=40)
         if refuse:
             assert result.returncode and not result.stdout
             return
@@ -106,7 +128,7 @@ class ProviderArchive:
     def check_bucket(self, *, refuse=False):
         result = subprocess.run(
             [binary, "--check-bucket-versions", *self.bucket_source, *self.bundle],
-            env=self.delivery_env, input=self.bucket_input, capture_output=True, timeout=40)
+            env=self.delivery_env, input=self.bucket_input, check=False, capture_output=True, timeout=40)
         if refuse:
             assert result.returncode and not result.stdout
             return
@@ -122,7 +144,7 @@ class ProviderArchive:
     def extract_version(self, dest, *, refuse=False):
         result = subprocess.run(
             [binary, "--extract-version", *self.version],
-            env=dict(self.env, CUTIE_DATA=str(dest)), capture_output=True, timeout=40)
+            env=dict(self.env, CUTIE_DATA=str(dest)), check=False, capture_output=True, timeout=40)
         if refuse:
             assert result.returncode and not dest.exists()
         else:
@@ -132,7 +154,7 @@ class ProviderArchive:
         partial = dest.with_name(dest.name + "-range")
         result = subprocess.run(
             [binary, "--recover-version", *self.version, "bytes=1-3"],
-            env=dict(self.env, CUTIE_DATA=str(partial)), capture_output=True, timeout=40)
+            env=dict(self.env, CUTIE_DATA=str(partial)), check=False, capture_output=True, timeout=40)
         if refuse:
             assert result.returncode and not partial.exists()
             return
@@ -153,7 +175,7 @@ class ProviderArchive:
                    "--binary", binary, "--generation", "2", "--sha256", self.latest, "--dest", dest]
         if earlier:
             command.extend(["--point-generation", "1", "--point-sha256", self.first])
-        result = subprocess.run(command, capture_output=True, env=self.env, timeout=40)
+        result = subprocess.run(command, check=False, capture_output=True, env=self.env, timeout=40)
         if refuse:
             assert result.returncode and not result.stdout and not (dest / "cutie.db").exists()
             assert b"database key provider" in result.stderr
