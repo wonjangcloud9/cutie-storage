@@ -103,6 +103,31 @@ impl Lock {
                 .unwrap_or(false),
         }))
     }
+    // Explicit PUT retention overrides the bucket default in S3. A vault
+    // publisher must never be able to shorten or bypass that default.
+    pub(super) fn check_evidence_retention(
+        &self,
+        db: &Connection,
+        bucket: &str,
+        publisher: crate::security::EvidencePublisher,
+    ) -> S3Result<()> {
+        let Some(until) = self.until else {
+            return Ok(());
+        };
+        let days = publisher
+            .0
+            .and_then(|limits| limits.max_retention_days)
+            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let configured: bool = db.query_row(
+            "SELECT mode IS NOT NULL OR days IS NOT NULL OR years IS NOT NULL FROM versioning WHERE bucket=?",
+            [bucket], |row| row.get(0)
+        ).map_err(internal)?;
+        if configured || until > now() + i64::from(days.get()) * 86_400_000 {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
+
     pub fn date(&self) -> Option<Timestamp> {
         self.until.map(instant)
     }

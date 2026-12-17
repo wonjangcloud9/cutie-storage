@@ -43,7 +43,9 @@ def exercise(root, previous):
             buckets=["records"],
         )
     )
-    config["evidence_limits"] = dict(max_versions=100000, max_bytes=limit, puts_per_minute=120)
+    config["evidence_limits"] = dict(
+        max_versions=100000, max_bytes=limit, puts_per_minute=120, max_retention_days=14
+    )
     profile.write_text(json.dumps(config))
     os.environ["CUTIE_SEAL_BODIES"] = "1"
     data = root / "db"
@@ -111,20 +113,29 @@ def exercise(root, previous):
     usage = json.loads(probe.stdout)["evidence"]
     assert usage["versions"] == bodies + samples + 1 and usage["delete_markers"] == 1
     assert usage["body_bytes"] == limit and usage["remaining_bytes"] == 0
+    assert usage["max_retention_days"] == 14
     if previous:
         command = [previous, "--check-evidence", "records", "1"]
         old_env = dict(os.environ, CUTIE_DATA=str(data), CUTIE_SECURITY_FILE=str(profile))
         rejected = subprocess.run(command, env=old_env, capture_output=True, check=False, timeout=30)
-        assert rejected.returncode and not rejected.stdout and b"puts_per_minute" in rejected.stderr
+        assert (
+            rejected.returncode
+            and not rejected.stdout
+            and any(field in rejected.stderr for field in (b"puts_per_minute", b"max_retention_days"))
+        )
         legacy = root / "compatible.json"
-        config["evidence_limits"].pop("puts_per_minute")
+        config["evidence_limits"].pop("max_retention_days")
+        if b"puts_per_minute" in rejected.stderr:
+            config["evidence_limits"].pop("puts_per_minute")
         legacy.write_text(json.dumps(config))
         old_env["CUTIE_SECURITY_FILE"] = str(legacy)
         report = subprocess.run(command, env=old_env, capture_output=True, check=False, timeout=30)
         assert report.returncode == 1
         before = json.loads(report.stdout)["evidence"]
-        assert dict(before, puts_per_minute=120) == usage
-        print("Previous binary refused the new rate field and matched all durable quota counts without it")
+        assert dict(before, puts_per_minute=120, max_retention_days=14) == usage
+        print(
+            "Previous binary refused the unsupported limits and matched all durable quota counts without it"
+        )
 
     with server(data, security=security, error_log=subprocess.DEVNULL) as (admin, _):
         assert admin.get_object(**normal)["Body"].read() == mixed[-1]["Body"]
@@ -138,7 +149,9 @@ def exercise(root, previous):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--previous", type=Path, help="trusted binary with quota support predating rate limits"
+        "--previous",
+        type=Path,
+        help="trusted binary with quota support predating explicit publisher retention",
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:

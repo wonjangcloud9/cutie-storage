@@ -132,7 +132,7 @@ aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --c
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
-| evidence_publisher | 지정 버킷의 Object Lock 설정 조회, 해시 키 하나의 버전 목록, 고정 버전의 본문·법적 보류 조회, 새 기록의 조건부 PUT만 허용 |
+| evidence_publisher | 지정 버킷의 Object Lock 설정 조회, 해시 키 하나의 버전 목록, 고정 버전의 본문·법적 보류 조회, 새 기록의 조건부 PUT 허용. 기한 지정과 고정 버전 기한 조회는 [별도 설정](#전환-기록의-보존-기한-제한) 필요 |
 | evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject, GetObjectLegalHold, GetObjectRetention만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
 | event_consumer | 지정 버킷에서 서버가 발행한 현재 알림만 ListObjectsV2, GET, HEAD로 조회하고 정확한 ETag를 지정해 단건 삭제. [수신 도구](bucket-controls.md#객체-알림) 사용 시 별도 키를 발급한다. |
 | reader | 지정 버킷의 HeadBucket, GetBucketLocation, GetBucketVersioning, ListObjects, ListObjectsV2, 현재 객체의 HeadObject, GetObject, GetObjectAttributes, GetObjectTagging, GetObjectAnnotation, ListObjectAnnotations |
@@ -1110,3 +1110,11 @@ HTTPS의 헤더 방식 SigV4로 요청한 PutObject와 UploadPart에 한해 HTTP
 ### 전환 기록 복사 권한
 
 2026-12-17 변경으로 기존 `evidence_reader` 계정은 지정 버킷의 해시 경로와 실제 버전 ID를 함께 제시한 경우 보존 기간도 조회할 수 있다. 업그레이드 전에 이 계정의 담당자가 해당 정보를 열람해도 되는지 확인한다. 현재 버전 자동 선택, 다른 경로, null 버전과 보존 기간 변경은 계속 거부한다. 버킷 정책이 조회를 막거나 이전 서버가 요청을 거부하면 [두 번째 서버로의 복사](standby.md#고정한-전환-기록-한-건을-두-번째-서버로-복사하기)는 진행되지 않는다. 원본 서버를 먼저 업그레이드한다. 등록 계정에는 보존 기간 조회 권한을 추가하지 않았다.
+
+### 전환 기록의 보존 기한 제한
+
+`evidence_limits`에 `"max_retention_days": 14`를 추가하면 이 서버의 모든 `evidence_publisher`가 허용된 버킷 내 증거 경로의 고정 버전에 대해 보존 조건을 조회하고 새 기록에 GOVERNANCE 또는 COMPLIANCE를 지정할 수 있다. 1~65,535 사이의 정수만 허용한다. 설정을 생략하면 두 권한 모두 없다. 이전 실행 파일은 새 필드를 거부하므로 서버를 먼저 교체한다. DB 형식은 동일하다.
+
+- 보존 기한의 상한은 서버 승인 시각부터 지정 일수 × 24시간이다. 기한이 있는 PUT에는 모드와 UTC 기한을 각각 한 번씩 넣고 기존 필수 헤더와 함께 서명한다. 버킷 정책의 명시적 거부는 유지된다. 별도의 PutObjectRetention 권한이나 보류 해제 권한은 부여하지 않는다.
+- 이 설정은 **최소 보존 기간을 강제하지 않는다**. 기한 없는 등록에는 기존처럼 법적 보류가 필요하고 버킷의 기본 보존 규칙이 적용된다. 기본 규칙이 있으면 등록 계정의 명시적 기한은 항상 거부한다. 기본 규칙 자체나 관리자의 기한은 이 상한의 적용 대상이 아니다.
+- COMPLIANCE를 지정하면 잘못 등록한 데이터도 장기간 용량을 점유할 수 있다. 등록 키, 기한, 버전 수, 바이트 수, 등록 빈도를 함께 제한한다. `--check-evidence`는 설정된 상한을 표시하며 특정 기한의 승인 여부까지 예측하지 않는다. [사본 점검](standby.md#전환-기록의-보존-기한과-정기-점검)은 양쪽 모두 별도의 읽기 계정으로 실행한다.

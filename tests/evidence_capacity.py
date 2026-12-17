@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import boto3
@@ -91,6 +92,8 @@ def verify_sessions(root, delegated):
         )
     config.update(workload_sessions.bindings(users, assume=delegated))
     config["evidence_limits"] = dict(puts_per_minute=1, max_versions=20, max_bytes=20000)
+    if delegated:
+        config["evidence_limits"]["max_retention_days"] = 7
     profile.write_text(json.dumps(config))
     data = root / "store"
     os.environ["CUTIE_SEAL_BODIES"] = "1"
@@ -132,8 +135,34 @@ def verify_sessions(root, delegated):
         if not delegated:
             clients.append(client("s3", "miyu"))
 
+        def denied(operation, **params):
+            try:
+                operation(**params)
+            except ClientError as error:
+                assert error.response["Error"]["Code"] == "AccessDenied"
+                assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+            else:
+                raise AssertionError("unexpected publisher access")
+
+        until = datetime.now(UTC).replace(microsecond=0) + timedelta(days=2)
+        protected = dict(ObjectLockMode="GOVERNANCE", ObjectLockRetainUntilDate=until)
+        if not delegated:
+            denied(clients[0].put_object, **record(), **protected)
+        else:
+            # A proxy cannot add retention after the caller signs a normal held PUT.
+            def unsigned(request, **_):
+                request.headers["x-amz-object-lock-mode"] = "COMPLIANCE"
+                request.headers["x-amz-object-lock-retain-until-date"] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            probe = issue("miyu", "unsigned")
+            probe.meta.events.register("before-send.s3.PutObject", unsigned)
+            denied(probe.put_object, **record())
+        assert not admin.list_object_versions(Bucket="records").get("Versions")
+
         def attempt(user, bucket, retries=0):
             params = record(bucket)
+            if delegated:
+                params.update(protected)
             try:
                 saved = user.put_object(**params)
             except ClientError as error:
@@ -149,10 +178,17 @@ def verify_sessions(root, delegated):
         assert not attempt(issue("miyu", "renewed", attempts=2), "independent", retries=1)
         assert not admin.list_object_versions(Bucket="independent").get("Versions")
         assert clients[0].get_object_legal_hold(**accepted[0])["LegalHold"]["Status"] == "ON"
+        pinned = accepted[0]
+        if delegated:
+            expected = {"Mode": "GOVERNANCE", "RetainUntilDate": until}
+            assert clients[0].get_object_retention(**pinned)["Retention"] == expected
+            denied(clients[0].get_object_retention, Bucket="records", Key=pinned["Key"])
+            denied(clients[0].put_object_retention, **pinned, Retention=expected)
+            assert admin.get_object_retention(**pinned)["Retention"] == expected
+        else:
+            denied(clients[0].get_object_retention, **pinned)
         auth = base64.b64encode(f"test:{admin_secret}".encode()).decode()
-        req = Request(
-            admin.meta.endpoint_url + "/_cutie/metrics", headers={"Authorization": "Basic " + auth}
-        )
+        req = Request(admin.meta.endpoint_url + "/_cutie/metrics", headers={"Authorization": "Basic " + auth})
         with urlopen(
             req, context=ssl.create_default_context(cafile=str(security / "cert")), timeout=5
         ) as response:
@@ -170,7 +206,61 @@ def verify_sessions(root, delegated):
     )
 
 
-def verify_publisher(language, command):
+def cli_requests(executable, root, cert, endpoint, payload):
+    # The CLI exposes service error codes. verify_publisher cross-checks the
+    # corresponding HTTP status and temporary key in the server audit journal.
+    env = dict(
+        PATH=os.environ["PATH"],
+        HOME=str(root),
+        AWS_CONFIG_FILE=os.devnull,
+        AWS_SHARED_CREDENTIALS_FILE=os.devnull,
+        AWS_EC2_METADATA_DISABLED="true",
+        AWS_DEFAULT_REGION="us-east-1",
+        AWS_MAX_ATTEMPTS="1",
+        AWS_PAGER="",
+        AWS_CA_BUNDLE=str(cert),
+        AWS_ACCESS_KEY_ID=payload["access"],
+        AWS_SECRET_ACCESS_KEY=payload["manager"],
+        AWS_SESSION_TOKEN=payload["token"],
+        NO_PROXY="127.0.0.1,localhost",
+    )
+    print(subprocess.check_output([executable, "--version"], env=env, text=True, timeout=30).strip())
+    body = root / "payload"
+    errors = {403: "AccessDenied", 412: "PreconditionFailed", 400: "InvalidRequest", 503: "SlowDown"}
+    for case in payload["cases"]:
+        params = case["params"].copy()
+        body.write_text(params.pop("Body"))
+        result = subprocess.run(
+            [
+                executable,
+                "--endpoint-url",
+                endpoint,
+                "s3api",
+                "put-object",
+                "--body",
+                body,
+                "--cli-input-json",
+                json.dumps(params),
+                "--output",
+                "json",
+            ],
+            env=env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        status = case["status"]
+        if status == 200:
+            assert result.returncode == 0, result.stderr
+            detail = json.loads(result.stdout)["VersionId"]
+        else:
+            detail = errors[status]
+            assert result.returncode != 0 and f"({detail})" in result.stderr, result.stderr
+        yield f"PutObject {status} {detail}"
+
+
+def verify_publisher(language, command, *, cli=None):
     from unittest.mock import patch
 
     with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
@@ -192,7 +282,9 @@ def verify_publisher(language, command):
                 session_tokens=True,
             )
         )
-        config["evidence_limits"] = dict(max_versions=1, max_bytes=96, puts_per_minute=3)
+        config["evidence_limits"] = dict(
+            max_versions=1, max_bytes=96, puts_per_minute=4, max_retention_days=7
+        )
         profile.write_text(json.dumps(config))
         audit = root / "audit"
         with (
@@ -214,10 +306,22 @@ def verify_publisher(language, command):
             ) as sts:
                 credentials = sts.get_session_token(DurationSeconds=900)["Credentials"]
 
-            first = record()
+            now = datetime.now(UTC).replace(microsecond=0)
+
+            def deadline(days):
+                return (now + timedelta(days=days)).isoformat().replace("+00:00", "Z")
+
+            first = dict(record(), ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=deadline(6))
+            excessive = dict(first, ObjectLockRetainUntilDate=deadline(8))
             cases = [
                 dict(name="PutObject", params=params, status=status, publisher=True)
-                for params, status in ((first, 200), (first, 412), (record(), 400), (record(), 503))
+                for params, status in (
+                    (excessive, 403),
+                    (first, 200),
+                    (first, 412),
+                    (record(), 400),
+                    (record(), 503),
+                )
             ]
             access = credentials["AccessKeyId"]
             payload = dict(
@@ -227,7 +331,9 @@ def verify_publisher(language, command):
                 admin="unused",
                 cases=cases,
             )
-            if command is None:
+            if cli:
+                lines = list(cli_requests(cli, root, cert, endpoint, payload))
+            elif command is None:
                 lines = list(python_requests(endpoint, cert, payload))
             else:
                 args, env = command(endpoint, cert)
@@ -238,6 +344,7 @@ def verify_publisher(language, command):
             assert len(versions) == 1 and versions[0]["Key"] == first["Key"]
             version = versions[0]["VersionId"]
             assert lines == [
+                "PutObject 403 AccessDenied",
                 f"PutObject 200 {version}",
                 "PutObject 412 PreconditionFailed",
                 "PutObject 400 InvalidRequest",
@@ -245,6 +352,10 @@ def verify_publisher(language, command):
             ], lines
             pinned = dict(Bucket="records", Key=first["Key"], VersionId=version)
             assert admin.get_object(**pinned)["Body"].read() == first["Body"].encode()
+            assert admin.get_object_retention(**pinned)["Retention"] == {
+                "Mode": "COMPLIANCE",
+                "RetainUntilDate": now + timedelta(days=6),
+            }
             assert admin.get_object_legal_hold(**pinned)["LegalHold"]["Status"] == "ON"
 
         events = [json.loads(line) for line in audit.read_text().splitlines() if line.startswith("{")]
@@ -256,12 +367,13 @@ def verify_publisher(language, command):
         ]
         assert issued == [fingerprint]
         writes = [e for e in events if (e.get("request") or {}).get("operation") == "PutObject"]
-        assert [e["status"] for e in writes] == [200, 412, 400, 503]
+        assert [e["status"] for e in writes] == [403, 200, 412, 400, 503]
         assert all(e["request"]["access_key_sha256"] == fingerprint for e in writes)
         if os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1":
             assert all(e["tls_group"] == "X25519MLKEM768" for e in writes)
         print(
-            language, "STS publisher verified held version, 412 replay, 400 quota, 503 SlowDown and audit"
+            language,
+            "STS publisher verified 403 retention cap, held COMPLIANCE version, 412 replay, 400 quota, 503 SlowDown and audit",
         )
 
 
@@ -276,9 +388,7 @@ def trial(root):
         key.write_text(secrets.token_hex(32))
         key.chmod(0o600)
         config["users"].append(
-            dict(
-                name=name, access_key=name, secret_file=str(key), buckets=buckets, role="evidence_publisher"
-            )
+            dict(name=name, access_key=name, secret_file=str(key), buckets=buckets, role="evidence_publisher")
         )
     samples = 40
     levels = (0, 1000, 10000)
@@ -357,6 +467,13 @@ def trial(root):
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--aws-cli", type=Path, help="also verify publication with this AWS CLI v2 binary")
+    options = parser.parse_args()
+    if options.aws_cli:
+        verify_publisher("AWS CLI", None, cli=options.aws_cli.resolve(strict=True))
     verify_publisher("Python", None)
     for delegated in (False, True):
         with tempfile.TemporaryDirectory() as folder:

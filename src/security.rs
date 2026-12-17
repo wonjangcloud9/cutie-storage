@@ -144,6 +144,8 @@ struct EvidenceReader;
 pub(crate) struct EvidenceLimits {
     #[serde(default, deserialize_with = "expiry::configured")]
     pub puts_per_minute: Option<std::num::NonZeroU32>,
+    #[serde(default, deserialize_with = "expiry::configured")]
+    pub max_retention_days: Option<std::num::NonZeroU16>,
     pub max_versions: std::num::NonZeroU64,
     pub max_bytes: std::num::NonZeroU64,
 }
@@ -591,6 +593,14 @@ impl S3Access for Policy {
                 "GetObject" | "GetObjectLegalHold" => {
                     cx.extensions_mut().insert(EvidenceReader);
                 }
+                "GetObjectRetention"
+                    if self
+                        .evidence_limits
+                        .and_then(|l| l.max_retention_days)
+                        .is_some() =>
+                {
+                    cx.extensions_mut().insert(EvidenceReader);
+                }
                 "ListObjectVersions" | "GetObjectLockConfiguration" => (),
                 "PutObject" => {
                     // Never accept a presigned URL with injected hold or conditional headers.
@@ -604,12 +614,20 @@ impl S3Access for Policy {
                                 .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
                         })
                         .ok_or_else(|| s3_error!(AccessDenied))?;
+                    let retention = [
+                        "x-amz-object-lock-mode",
+                        "x-amz-object-lock-retain-until-date",
+                    ];
+                    let explicit = retention.iter().any(|name| headers.contains_key(*name));
                     for name in [
                         "if-none-match",
                         "x-amz-checksum-sha256",
                         "x-amz-object-lock-legal-hold",
                         "x-amz-server-side-encryption",
-                    ] {
+                    ]
+                    .into_iter()
+                    .chain(retention.into_iter().filter(|_| explicit))
+                    {
                         if headers.get_all(name).iter().count() != 1
                             || !signed.split(';').any(|v| v == name)
                         {
@@ -810,16 +828,20 @@ impl S3Access for Policy {
         self.check_copy_source(req, &req.input.copy_source)
     }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
-        if req.extensions.get::<EvidencePublisher>().is_some() {
+        if let Some(publisher) = req.extensions.get::<EvidencePublisher>() {
             let i = &req.input;
+            let explicit =
+                i.object_lock_mode.is_some() || i.object_lock_retain_until_date.is_some();
             if !evidence_key(&i.key)
                 || !matches!(i.if_none_match, Some(ETagCondition::Any))
                 || i.if_match.is_some()
                 || !matches!(i.content_length, Some(1..=8388608))
                 || i.tagging.is_some()
                 || i.metadata.is_some()
-                || i.object_lock_mode.is_some()
-                || i.object_lock_retain_until_date.is_some()
+                || (explicit
+                    && (publisher.0.and_then(|l| l.max_retention_days).is_none()
+                        || i.object_lock_mode.is_none()
+                        || i.object_lock_retain_until_date.is_none()))
                 || i.object_lock_legal_hold_status.as_ref().map(|v| v.as_str()) != Some("ON")
                 || i.server_side_encryption.as_ref().map(|v| v.as_str()) != Some("AES256")
                 || i.checksum_sha256.is_none()

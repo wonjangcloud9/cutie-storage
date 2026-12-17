@@ -441,6 +441,9 @@ pub fn check_write(
             "puts_per_minute":publisher.0.and_then(|l|l.puts_per_minute),
             "within_limits":fits
         });
+        if let Some(days) = publisher.0.and_then(|l| l.max_retention_days) {
+            report["evidence"]["max_retention_days"] = serde_json::json!(days.get());
+        }
         report["sufficient"] = serde_json::json!(fits && enough);
         report["parallel_sufficient"] =
             serde_json::json!(fits && parallel <= space.available_bytes);

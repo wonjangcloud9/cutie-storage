@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 from contextlib import ExitStack, closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -139,16 +140,67 @@ def existing(client, ref):
     return versions[0] if versions else None
 
 
-def fetch(client, ref, version, expected, *, mirror=False):
+SET_PROTOCOL = "cutie-evidence-set-v1"
+MODES = {"GOVERNANCE": 1, "COMPLIANCE": 2}
+
+
+def retention(client, target):
+    # GET alone can omit retention headers when permissions are missing.
+    value = client.get_object_retention(**target)["Retention"]
+    if value == {}:
+        return None
+    require(
+        isinstance(value, dict) and set(value) == {"Mode", "RetainUntilDate"},
+        "invalid retention",
+    )
+    until = value["RetainUntilDate"]
+    require(until.tzinfo is not None and value["Mode"] in MODES, "invalid deadline or mode")
+    return value["Mode"], until.astimezone(UTC)
+
+
+def covers(actual, floor):
+    if floor is not None:
+        require(
+            actual and MODES[actual[0]] >= MODES[floor[0]] and actual[1] >= floor[1],
+            "insufficient retention",
+        )
+
+
+def rounded(lock):
+    # Some SDK timestamp serializers discard fractions. Never round down.
+    mode, until = lock
+    if until.microsecond:
+        until = until.replace(microsecond=0) + timedelta(seconds=1)
+    return mode, until
+
+
+def audit_manifest(args, report, lock):
+    entry = dict(
+        ledger_sha256=args.ledger_sha256,
+        inventory_sha256=args.inventory_sha256,
+        sha256=report["sha256"],
+        version_id=report["version_id"],
+        replica_version_id=report["replica_version_id"],
+        retention=None,
+    )
+    if lock:
+        mode, until = lock
+        entry["retention"] = dict(mode=mode, until=until.isoformat().replace("+00:00", "Z"))
+    return dict(
+        protocol=SET_PROTOCOL,
+        source=dict(endpoint=args.endpoint, bucket=args.bucket, region=args.region),
+        replica=dict(
+            endpoint=args.replica_endpoint,
+            bucket=args.replica_bucket,
+            region=args.replica_region,
+        ),
+        entries=[entry],
+    )
+
+
+def fetch(client, ref, version, expected, *, mirror=False, lock=None):
     require(version and version != "null", "expected versioned evidence")
     target = dict(ref, VersionId=version)
-    if mirror:
-        # A GET can omit retention headers when the reader lacks permission.
-        # Require an explicit successful read of the exact version instead.
-        require(
-            client.get_object_retention(**target).get("Retention") == {},
-            "explicit absence of retention required",
-        )
     result = client.get_object(**target)
     with closing(result["Body"]) as stream:
         require(
@@ -157,7 +209,7 @@ def fetch(client, ref, version, expected, *, mirror=False):
             and 0 < result["ContentLength"] <= LIMIT,
             "unexpected stored object",
         )
-        if mirror:
+        if mirror and not lock:
             require(
                 not result.get("ObjectLockMode") and not result.get("ObjectLockRetainUntilDate"),
                 "retention settings require a separate migration",
@@ -167,7 +219,10 @@ def fetch(client, ref, version, expected, *, mirror=False):
             len(body) == result["ContentLength"] and hashlib.sha256(body).hexdigest() == expected,
             "stored evidence changed",
         )
-    require(client.get_object_legal_hold(**target)["LegalHold"]["Status"] == "ON", "missing hold")
+    require(
+        client.get_object_legal_hold(**target)["LegalHold"]["Status"] == "ON",
+        "missing hold",
+    )
     return body
 
 
@@ -175,16 +230,24 @@ class PublicationThrottled(Exception):
     """The operator must reconcile the pinned plan before retrying."""
 
 
-def publish(client, ref, body, sha):
+def publish(client, ref, body, sha, *, protection=None):
     from botocore.exceptions import ClientError
 
     lock = client.get_object_lock_configuration(Bucket=ref["Bucket"])
-    require(lock["ObjectLockConfiguration"]["ObjectLockEnabled"] == "Enabled", "object lock required")
+    require(
+        lock["ObjectLockConfiguration"]["ObjectLockEnabled"] == "Enabled",
+        "object lock required",
+    )
     version = existing(client, ref)
     if version is None:
+        extra = {}
+        if protection:
+            mode, until = rounded(protection)
+            extra = dict(ObjectLockMode=mode, ObjectLockRetainUntilDate=until)
         try:
             result = client.put_object(
                 **ref,
+                **extra,
                 Body=body,
                 IfNoneMatch="*",
                 ObjectLockLegalHoldStatus="ON",
@@ -207,6 +270,10 @@ def publish(client, ref, body, sha):
                 raise
             version = existing(client, ref)
     require(fetch(client, ref, version, sha) == body, "archive mismatch")
+    if protection:
+        # An independently extended replica can match the source to the
+        # millisecond. Rounding is only needed when serializing a new PUT.
+        covers(retention(client, dict(ref, VersionId=version)), protection)
     require(existing(client, ref) == version, "version changed during verification")
     return version
 
@@ -226,13 +293,26 @@ def run(args):
     report = {"sha256": sha, "key": key}
     if args.action == "restore":
         require(
-            args.destination.is_absolute() and not os.path.lexists(args.destination), "new path required"
+            args.destination.is_absolute() and not os.path.lexists(args.destination),
+            "new path required",
         )
     if restoring:
         ref = {"Bucket": args.bucket, "Key": key}
         with closing(connect(args)) as client:
             version = existing(client, ref) if args.discover_version else args.version_id
-            body = fetch(client, ref, version, sha, mirror=mirror)
+            lock = None
+            if mirror:
+                require(version and version != "null", "expected source version")
+                pinned = dict(ref, VersionId=version)
+                lock = retention(client, pinned)
+                if args.copy_retention:
+                    require(
+                        lock and lock[1] > datetime.now(UTC),
+                        "active retention required",
+                    )
+                else:
+                    require(lock is None, "explicit retention opt-in required")
+            body = fetch(client, ref, version, sha, mirror=mirror, lock=lock)
             if args.discover_version:
                 require(existing(client, ref) == version, "history changed during discovery")
         report["version_id"] = version
@@ -269,8 +349,20 @@ def run(args):
         )
         with closing(connect(replica, prefix=prefix)) as client:
             report["replica_version_id"] = publish(
-                client, {"Bucket": replica.bucket, "Key": key}, body, sha
+                client,
+                {"Bucket": replica.bucket, "Key": key},
+                body,
+                sha,
+                protection=lock,
             )
+        with closing(connect(args)) as client:
+            require(retention(client, pinned) == lock, "source retention changed")
+            require(
+                client.get_object_legal_hold(**pinned)["LegalHold"]["Status"] == "ON",
+                "source hold changed",
+            )
+        if args.audit_manifest:
+            report["audit_manifest"] = audit_manifest(args, report, lock)
     elif args.action == "publish":
         with closing(connect(args)) as client:
             report["version_id"] = publish(client, {"Bucket": args.bucket, "Key": key}, body, sha)
@@ -284,7 +376,12 @@ def main():
     modes = parser.add_subparsers(required=True, dest="action")
     for action in ("plan", "publish", "check", "restore", "mirror"):
         cmd = modes.add_parser(action)
-        for option in ("public-key-hex", "inspector-public-hex", "ledger-sha256", "inventory-sha256"):
+        for option in (
+            "public-key-hex",
+            "inspector-public-hex",
+            "ledger-sha256",
+            "inventory-sha256",
+        ):
             cmd.add_argument("--" + option, required=True)
         cmd.add_argument("--from-writer-generation", type=int, required=True)
         cmd.add_argument("--openssl", type=Path, required=True)
@@ -295,6 +392,16 @@ def main():
         elif action == "mirror":
             cmd.add_argument("--version-id", required=True)
             cmd.set_defaults(discover_version=False)
+            cmd.add_argument(
+                "--copy-retention",
+                action="store_true",
+                help="require and preserve an active source deadline",
+            )
+            cmd.add_argument(
+                "--audit-manifest",
+                action="store_true",
+                help="include a candidate audit manifest",
+            )
             cmd.add_argument("--replica-endpoint", required=True)
             cmd.add_argument("--replica-bucket", required=True)
             cmd.add_argument("--replica-ca")
@@ -316,7 +423,10 @@ def main():
     try:
         return run(args)
     except PublicationThrottled:
-        print("Evidence PUT throttled. Back off and retry the same pinned plan.", file=sys.stderr)
+        print(
+            "Evidence PUT throttled. Back off and retry the same pinned plan.",
+            file=sys.stderr,
+        )
         return 75
     except Exception as exc:  # noqa: BLE001 - redact third-party exception details at the CLI boundary
         # SDK errors can contain signed URLs, credentials, and user-controlled response text.

@@ -12,6 +12,7 @@ const owner = client("test", admin);
 try {
   for (const { name, params, status, publisher } of cases) {
     const method = name[0].toLowerCase() + name.slice(1);
+    if (params.ObjectLockRetainUntilDate) params.ObjectLockRetainUntilDate = new Date(params.ObjectLockRetainUntilDate);
     if (params.Retention) params.Retention.RetainUntilDate = new Date(params.Retention.RetainUntilDate);
     const sdk = publisher || status === 403 ? scoped : owner;
     try {

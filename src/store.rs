@@ -1237,6 +1237,9 @@ impl S3 for Store {
                 i.object_lock_retain_until_date,
                 i.object_lock_legal_hold_status,
             )?;
+            if let (Some(publisher), Some(lock)) = (evidence, &lock) {
+                lock.check_evidence_retention(&tx, &i.bucket, publisher)?;
+            }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             notifications::emit(

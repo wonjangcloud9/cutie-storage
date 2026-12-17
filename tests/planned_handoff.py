@@ -438,6 +438,7 @@ def check_evidence_limits(root, security, config, publisher):
             {"max_versions": 0, "max_bytes": 2},
             {"max_versions": 1, "max_bytes": 0},
             *invalid_rates,
+            *(dict(max_versions=1, max_bytes=1, max_retention_days=v) for v in (0, None, -1, 1.5, 65536)),
         ):
             profile.write_text(json.dumps(dict(config, evidence_limits=invalid)))
             result = subprocess.run(
@@ -453,7 +454,39 @@ def check_evidence_limits(root, security, config, publisher):
     print("Evidence quotas preserved held history across marker, concurrent admission, resize and restart")
 
 
-def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
+def pause_after_publish(command, credentials, change):
+    """Let the independent admin client act after PUT and before the source recheck."""
+    import select
+
+    hook = """import os,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+import evidence_vault
+sys.argv=sys.argv[1:]
+original=evidence_vault.publish
+def pause(*args, **kwargs):
+    result=original(*args, **kwargs)
+    os.write(1,b"!")
+    assert os.read(0,1)==b"+"
+    return result
+evidence_vault.publish=pause
+sys.exit(evidence_vault.main())
+"""
+    args = [command[0], "-c", hook, *command[1:]]
+    with subprocess.Popen(args, env=credentials, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        try:
+            assert select.select([process.stdout], [], [], 20)[0]
+            assert process.stdout.read(1) == b"!"
+            change()
+            out, err = process.communicate(input=b"+", timeout=20)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return subprocess.CompletedProcess(args, process.returncode, out, err)
+
+
+def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version, audit_command):
     from datetime import UTC, datetime, timedelta
 
     from sealed_parts import setup
@@ -473,7 +506,7 @@ def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
                 access_key=actor,
                 secret_file=str(secret),
                 role=role,
-                buckets=["mirror", "unlocked"],
+                buckets=["mirror", "unlocked", "retained", "changing"],
             )
         )
     config["evidence_limits"] = dict(max_versions=1, max_bytes=saved["bytes"], puts_per_minute=1)
@@ -484,11 +517,19 @@ def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
         CUTIE_REPLICA_SECRET_ACCESS_KEY=(security / "risa").read_text(),
     )
     credentials.pop("CUTIE_REPLICA_SESSION_TOKEN", None)
-    source = [*base, "--endpoint", client.meta.endpoint_url, "--version-id", saved["version_id"]]
+    source = [
+        *base,
+        "--endpoint",
+        client.meta.endpoint_url,
+        "--version-id",
+        saved["version_id"],
+    ]
     data = root / "receiver"
     with server(data, security=security, error_log=subprocess.DEVNULL) as (replica, _):
         replica.create_bucket(Bucket="mirror", ObjectLockEnabledForBucket=True)
         replica.create_bucket(Bucket="unlocked")
+        replica.create_bucket(Bucket="retained", ObjectLockEnabledForBucket=True)
+        replica.create_bucket(Bucket="changing", ObjectLockEnabledForBucket=True)
         options = [
             *source,
             "--replica-bucket",
@@ -511,7 +552,10 @@ def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
             "mirror",
             options,
             1,
-            dict(credentials, CUTIE_REPLICA_SECRET_ACCESS_KEY=auditor["AWS_SECRET_ACCESS_KEY"]),
+            dict(
+                credentials,
+                CUTIE_REPLICA_SECRET_ACCESS_KEY=auditor["AWS_SECRET_ACCESS_KEY"],
+            ),
         )
         obj = dict(Bucket="records", Key=saved["key"])
         body = client.get_object(**obj, VersionId=saved["version_id"])["Body"].read()
@@ -527,10 +571,14 @@ def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
         unheld = client.put_object(**obj, Body=body, ServerSideEncryption="AES256")
         invoke("mirror", [*options, "--version-id", unheld["VersionId"]], 1, credentials)
         deny = dict(
-            Effect="Deny", Principal="*", Action="s3:GetObjectRetention", Resource="arn:aws:s3:::records/*"
+            Effect="Deny",
+            Principal="*",
+            Action="s3:GetObjectRetention",
+            Resource="arn:aws:s3:::records/*",
         )
         client.put_bucket_policy(
-            Bucket="records", Policy=json.dumps(dict(Version="2012-10-17", Statement=[deny]))
+            Bucket="records",
+            Policy=json.dumps(dict(Version="2012-10-17", Statement=[deny])),
         )
         invoke("mirror", options, 1, credentials)
         client.delete_bucket_policy(Bucket="records")
@@ -549,8 +597,184 @@ def mirror_vault(root, client, invoke, base, saved, auditor, invalid_version):
         assert replica.get_object(**dest)["Body"].read() == body
         assert replica.get_object_legal_hold(**dest)["LegalHold"]["Status"] == "ON"
         assert replica.delete_object(Bucket="mirror", Key=saved["key"])["DeleteMarker"]
-        invoke("mirror", options, 1, dict(credentials, CUTIE_REPLICA_SESSION_TOKEN="invalid"))
+        invoke(
+            "mirror",
+            options,
+            1,
+            dict(credentials, CUTIE_REPLICA_SESSION_TOKEN="invalid"),
+        )
         assert invoke("mirror", options, credentials=credentials)["replica_version_id"] == dest_id
+        copy = [
+            *options,
+            "--version-id",
+            retained["VersionId"],
+            "--copy-retention",
+            "--audit-manifest",
+        ]
+        invoke("mirror", [*copy, "--replica-bucket", "retained"], 1, credentials)
+        assert not replica.list_object_versions(Bucket="retained").get("Versions")
+    config["evidence_limits"] = dict(max_versions=10, max_bytes=10 * saved["bytes"], max_retention_days=14)
+    path.write_text(json.dumps(config))
+    with server(data, security=security, error_log=subprocess.DEVNULL) as (replica, _):
+        copy.extend(["--replica-endpoint", replica.meta.endpoint_url])
+        invoke("mirror", copy, 1, credentials)  # existing, held but too short
+        assert not replica.get_object_retention(**dest)["Retention"]
+        copy.extend(["--replica-bucket", "retained"])
+        rule = dict(DefaultRetention=dict(Mode="COMPLIANCE", Days=30))
+        replica.put_object_lock_configuration(
+            Bucket="retained",
+            ObjectLockConfiguration=dict(ObjectLockEnabled="Enabled", Rule=rule),
+        )
+        invoke("mirror", copy, 1, credentials)
+        replica.put_object_lock_configuration(
+            Bucket="retained", ObjectLockConfiguration=dict(ObjectLockEnabled="Enabled")
+        )
+
+        def add(site, bucket, mode, days):
+            return site.put_object(
+                Bucket=bucket,
+                Key=saved["key"],
+                Body=body,
+                ServerSideEncryption="AES256",
+                ObjectLockLegalHoldStatus="ON",
+                ObjectLockMode=mode,
+                ObjectLockRetainUntilDate=datetime.now(UTC) + timedelta(days=days),
+            )["VersionId"]
+
+        moving = add(client, "records", "COMPLIANCE", 3)
+        race = [*copy, "--replica-bucket", "changing", "--version-id", moving]
+
+        def extend_source():
+            client.put_object_retention(**obj, VersionId=moving, Retention={
+                "Mode": "COMPLIANCE", "RetainUntilDate": datetime.now(UTC).replace(microsecond=123000) + timedelta(days=4)
+            })
+
+        invoke("mirror", race, 1, credentials, change=extend_source)
+        invoke("mirror", race, 1, credentials)
+        (unchanged,) = replica.list_object_versions(Bucket="changing")["Versions"]
+        old = dict(Bucket="changing", Key=saved["key"], VersionId=unchanged["VersionId"])
+        assert replica.get_object_legal_hold(**old)["LegalHold"]["Status"] == "ON"
+        original = replica.get_object_retention(**old)["Retention"]
+        later = client.get_object_retention(**obj, VersionId=moving)["Retention"]
+        assert original["Mode"] == later["Mode"] == "COMPLIANCE"
+        assert original["RetainUntilDate"] < later["RetainUntilDate"]
+        replica.put_object_retention(**old, Retention=later)
+        assert invoke("mirror", race, credentials=credentials)["replica_version_id"] == old["VersionId"]
+
+        def release_source():
+            client.put_object_legal_hold(**obj, VersionId=moving, LegalHold={"Status": "OFF"})
+
+        invoke("mirror", race, 1, credentials, change=release_source)
+        invoke("mirror", race, 1, credentials)
+        assert len(replica.list_object_versions(Bucket="changing")["Versions"]) == 1
+        assert replica.get_object_legal_hold(**old)["LegalHold"]["Status"] == "ON"
+        print("Source extension and hold release during mirror refused, retained copy reconciled after admin extension")
+
+        long_id = add(client, "records", "COMPLIANCE", 30)
+        invoke("mirror", [*copy, "--version-id", long_id], 1, credentials)
+        assert not replica.list_object_versions(Bucket="retained").get("Versions")
+        mirrored = invoke("mirror", copy, credentials=credentials)
+        assert mirrored == invoke("mirror", copy, credentials=credentials)
+        doc = mirrored["audit_manifest"]
+        first = doc["entries"][0]
+        assert first["retention"]["mode"] == "GOVERNANCE"
+        assert len(replica.list_object_versions(Bucket="retained")["Versions"]) == 1
+        second = dict(
+            first,
+            version_id=add(client, "records", "COMPLIANCE", 8),
+            replica_version_id=add(replica, "retained", "COMPLIANCE", 9),
+        )
+        doc["entries"].append(second)
+        readers = dict(
+            credentials,
+            CUTIE_REPLICA_ACCESS_KEY_ID="miyu",
+            CUTIE_REPLICA_SECRET_ACCESS_KEY=(security / "miyu").read_text(),
+        )
+        manifest = root / "set.json"
+
+        def check(document, failures=0, *, only=False, invalid=False, wrong_pin=False, warn=False):
+            manifest.write_text(json.dumps(document))
+            manifest.chmod(0o600)
+            pin = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            args = [
+                *audit_command,
+                "--manifest",
+                manifest,
+                "--manifest-sha256",
+                secrets.token_hex(32) if wrong_pin else pin,
+                "--ca",
+                base[3],
+                "--replica-ca",
+                security / "cert",
+            ]
+            if warn:
+                args.extend(["--warn-days","10"])
+            env = readers.copy()
+            if only:
+                args.append("--replica-only")
+                for name in ("AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
+                    env.pop(name)
+            result = subprocess.run(args, capture_output=True, env=env, check=False, timeout=30)
+            assert result.returncode == (3 if warn else int(bool(failures or invalid or wrong_pin))), (
+                result.stdout,
+                result.stderr,
+            )
+            if invalid or wrong_pin:
+                assert not result.stdout
+                return
+            result_doc = json.loads(result.stdout)
+            assert result_doc["scope"] == ("replica" if only else "both")
+            assert result_doc["review"] == (2 if warn else 0)
+            assert result_doc["failed"] == failures and result_doc["verified"] == 2 - failures - result_doc["review"]
+            if warn:
+                assert result_doc["checks"][0]["warnings"] == ["source_retention_due", "replica_retention_due"]
+            if failures:
+                failed = [row for row in result_doc["checks"] if row["result"] == "failed"]
+                assert all(row["site"] in ("source", "replica") and row["stage"] for row in failed)
+            assert all(
+                v.encode() not in result.stdout + result.stderr
+                for v in (
+                    saved["key"],
+                    readers["CUTIE_REPLICA_SECRET_ACCESS_KEY"],
+                    first["version_id"],
+                )
+            )
+
+        check(doc)
+        check(doc, warn=True)
+        check(doc, wrong_pin=True)
+        check(dict(doc, entries=[first, first]), invalid=True)
+        check(
+            dict(doc, entries=[dict(first, ledger_sha256=secrets.token_hex(32)), second]),
+            1,
+        )
+        check(
+            dict(
+                doc,
+                entries=[
+                    first,
+                    dict(
+                        second,
+                        replica_version_id=add(replica, "retained", "GOVERNANCE", 10),
+                    ),
+                ],
+            ),
+            1,
+        )
+    with server(data, security=security, error_log=subprocess.DEVNULL) as (replica, _):
+        doc["replica"]["endpoint"] = replica.meta.endpoint_url
+        doc["source"]["endpoint"] = "https://127.0.0.1:1"
+        check(doc, only=True)
+        replica.put_object_legal_hold(
+            Bucket="retained",
+            Key=saved["key"],
+            VersionId=first["replica_version_id"],
+            LegalHold={"Status": "OFF"},
+        )
+        check(doc, 1, only=True)
+    print(
+        "Retained mirror and pinned dual-site audit verified limits, defaults, retries, weaker mode, bad pins, isolated restart and released hold"
+    )
     print(
         "Independent vault mirror verified one held version, interrupted reply, 503, retry, marker, retention and credential refusals"
     )
@@ -628,7 +852,11 @@ def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
             "buckets": ["records"],
         }
     )
-    auditor = dict(env, AWS_ACCESS_KEY_ID="haruka", AWS_SECRET_ACCESS_KEY=auditor_secret.read_text())
+    auditor = dict(
+        env,
+        AWS_ACCESS_KEY_ID="haruka",
+        AWS_SECRET_ACCESS_KEY=auditor_secret.read_text(),
+    )
     publisher_secret = security / "publisher-key"
     publisher_secret.write_text(secrets.token_hex(32))
     publisher_secret.chmod(0o600)
@@ -641,11 +869,15 @@ def exercise_vault(root, profile, audit, receipts, rotation, rot_pin):
             "buckets": ["records"],
         }
     )
-    publisher = dict(env, AWS_ACCESS_KEY_ID="emiri", AWS_SECRET_ACCESS_KEY=publisher_secret.read_text())
+    publisher = dict(
+        env,
+        AWS_ACCESS_KEY_ID="emiri",
+        AWS_SECRET_ACCESS_KEY=publisher_secret.read_text(),
+    )
     (security / "profile.json").write_text(json.dumps(config))
     reader = dict(env, AWS_ACCESS_KEY_ID="kana", AWS_SECRET_ACCESS_KEY=reader_secret.read_text())
 
-    def invoke(mode, options, code=0, credentials=None, *, stale=False):
+    def invoke(mode, options, code=0, credentials=None, *, stale=False, change=None):
         command = [audit[0], tool, mode, *common, *options]
         if stale:
             # Simulate an empty first listing. All writes and subsequent reads
@@ -688,9 +920,12 @@ evidence_vault.main()
             ]
         if credentials is None and mode in ("publish", "check"):
             credentials = publisher
-        result = subprocess.run(
-            command, env=credentials or env, capture_output=True, timeout=30, check=False
-        )
+        if change:
+            result = pause_after_publish(command, credentials, change)
+        else:
+            result = subprocess.run(
+                command, env=credentials or env, capture_output=True, timeout=30, check=False
+            )
         if code == 75:
             assert result.stderr == b"Evidence PUT throttled. Back off and retry the same pinned plan.\n"
         if credentials:
@@ -713,10 +948,20 @@ evidence_vault.main()
     assert not plan["review_required"]
     bucket = "records"
     target = {"Bucket": bucket, "Key": plan["key"]}
-    base = ["--bucket", bucket, "--ca", profile.parent / "cert", "--sha256", plan["sha256"]]
+    base = [
+        "--bucket",
+        bucket,
+        "--ca",
+        profile.parent / "cert",
+        "--sha256",
+        plan["sha256"],
+    ]
     # A client that missed the successful version gets one throttled PUT.
     # A normal retry can still read and verify the original during backoff.
-    limited = dict(config, evidence_limits=dict(max_versions=10, max_bytes=83886080, puts_per_minute=1))
+    limited = dict(
+        config,
+        evidence_limits=dict(max_versions=10, max_bytes=83886080, puts_per_minute=1),
+    )
     (security / "profile.json").write_text(json.dumps(limited))
     try:
         with server(root / "throttled-vault", security=security, error_log=subprocess.DEVNULL) as (
@@ -736,7 +981,10 @@ evidence_vault.main()
     finally:
         (security / "profile.json").write_text(json.dumps(config))
     database = root / "independent-vault"
-    with server(database, security=security, error_log=subprocess.DEVNULL) as (client, _):
+    with server(database, security=security, error_log=subprocess.DEVNULL) as (
+        client,
+        _,
+    ):
         options = [*source, *base, "--endpoint", client.meta.endpoint_url]
         invoke("publish", [*options, "--sha256", secrets.token_hex(32)], 1)
         invoke("publish", [*options, "--endpoint", "http://localhost"], 1)
@@ -759,10 +1007,14 @@ evidence_vault.main()
         assert client.delete_object(**target)["DeleteMarker"]
         assert saved == invoke("publish", options)
         assert saved == invoke(
-            "restore", [*probe, "--reserve-mib", "0", "--destination", root / "discovered"]
+            "restore",
+            [*probe, "--reserve-mib", "0", "--destination", root / "discovered"],
         )
         other = client.put_object(
-            **target, Body=b"wrong latest", ServerSideEncryption="AES256", ObjectLockLegalHoldStatus="ON"
+            **target,
+            Body=b"wrong latest",
+            ServerSideEncryption="AES256",
+            ObjectLockLegalHoldStatus="ON",
         )
         invoke("publish", options, 1)
         invoke("publish", options, 1, stale=True)
@@ -773,7 +1025,10 @@ evidence_vault.main()
         assert saved == invoke("check", [*probe[:-1], "--version-id", version])
         assert len(client.list_object_versions(Bucket=bucket, Prefix=plan["key"])["Versions"]) == 2
     restored = root / "vault-restore"
-    with server(database, security=security, error_log=subprocess.DEVNULL) as (client, _):
+    with server(database, security=security, error_log=subprocess.DEVNULL) as (
+        client,
+        _,
+    ):
         options = [
             *base,
             "--endpoint",
@@ -797,7 +1052,20 @@ evidence_vault.main()
             "Evidence reader restored a pinned version, denied listing, writes, hold changes and unrelated data"
         )
         invoke("restore", options, 1)
-        replica = mirror_vault(root, client, invoke, base, saved, auditor, other["VersionId"])
+        audit_command = [audit[0], tool.with_name("evidence_audit.py"), *common]
+        for flag in ("--ledger-sha256", "--inventory-sha256"):
+            pos = audit_command.index(flag)
+            del audit_command[pos : pos + 2]
+        replica = mirror_vault(
+            root,
+            client,
+            invoke,
+            base,
+            saved,
+            auditor,
+            other["VersionId"],
+            audit_command,
+        )
         client.put_object_legal_hold(**target, VersionId=version, LegalHold={"Status": "OFF"})
         invoke("restore", [*options, "--destination", root / "released"], 1)
         assert not (root / "released").exists()
