@@ -97,6 +97,11 @@ with tempfile.TemporaryDirectory() as directory:
     (root / "missing").rename(root / "renewal.wrapped")
     archive.verify_delivery()
     archive.advance(source)
+    settings = {"SOFTHSM2_CONF": str(conf)}
+    if sys.platform == "darwin" and "DYLD_LIBRARY_PATH" in os.environ:
+        settings["DYLD_LIBRARY_PATH"] = os.environ["DYLD_LIBRARY_PATH"]
+    preflight = archive.provider_profile(settings)
+    archive.verify_source(source, provider=preflight)
     damaged = root / "damaged"
     damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
     for label in ("wrapping", "missing", "short", "exportable", "duplicate"):

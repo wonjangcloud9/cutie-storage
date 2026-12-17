@@ -38,7 +38,13 @@ if __name__ == "__main__" and sys.argv[1:]:
             writer="isolated", generation=int(sys.argv[3])
         )
         if len(sys.argv) == 5:
-            Path(sys.argv[4]).write_bytes(b"proof removed during fencing")
+            target = Path(sys.argv[4])
+            if target.is_dir():
+                moved = target.with_suffix(".old")
+                target.rename(moved)
+                shutil.copytree(moved, target)
+            else:
+                target.write_bytes(b"proof removed during fencing")
         print("FENCED", hashlib.sha256(request).hexdigest())
     sys.exit(0)
 
@@ -213,6 +219,10 @@ def main(root):
         files.append(db)
         digests.append(digest)
 
+    scratch = root / "scratch"
+    scratch.mkdir(mode=0o700)
+    planned = ["--require-stopped-source", str(live), str(src), str(backup), str(release), str(scratch), "1"]
+
     def promotion(number, writer="standby", epoch=2, previous="primary", fence=probe):
         pin = digests[number - 1]
         command = [
@@ -234,6 +244,7 @@ def main(root):
             "--writer-generation",
             str(epoch),
             *(["--require-drill", str(capture), str(tested), "900", "600", "60"] if number == 2 else []),
+            *(planned if number == 2 else []),
             "--fence-check",
             *fence,
         ]
@@ -274,6 +285,7 @@ def main(root):
         server(live, security=src.parent, error_log=subprocess.DEVNULL) as (client, _),
     ):
         client.create_bucket(Bucket="records", ObjectLockEnabledForBucket=True)
+    live.chmod(0o700)
     with server(live, security=source_profile, error_log=subprocess.DEVNULL) as (client, _):
         held = client.put_object(**obj, Body=b"retained", ServerSideEncryption="AES256")["VersionId"]
         client.put_object_legal_hold(**obj, VersionId=held, LegalHold={"Status": "ON"})
@@ -314,6 +326,10 @@ def main(root):
     side.unlink()
     original = grant["promotion"]
     command = original["command"]
+    from planned_handoff import exercise_source
+
+    exercise_source(root, command, live, src, scratch, vault, digests[-1], obj, held, session)
+    assert status() == initial
     for change in (
         None,
         dict(stream="other"),

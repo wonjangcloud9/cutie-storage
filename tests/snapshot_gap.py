@@ -35,7 +35,7 @@ def exercise(root, previous):
         upload = dict(**file, UploadId=s3.create_multipart_upload(**file)["UploadId"])
         s3.upload_part(**upload, PartNumber=1, Body=data)
         with patch("provider_archive.binary", previous or release):
-            archive = ProviderArchive(root, live, env, primary=primary)
+            archive = ProviderArchive(root, live, env, primary=primary, resume=True)
         base = root / "snapshot-1" / "cutie.db"
         tool = [sys.executable, "tools/recovery_drill.py", *archive.tool[2:]]
 
@@ -187,7 +187,13 @@ def exercise(root, previous):
         assert s3.get_object(**file)["Body"].read() == updated
         archive.advance(live, incremental=True)
         gap(idle, 1)
-        print("Encrypted idle/full and changed snapshots, lock, markers, tags, parts and corruption passed")
+        archive.verify_source(live, refuse=True)
+    archive.verify_source(live)
+    with server(live, security=primary.parent, error_log=subprocess.DEVNULL) as (s3, _):
+        s3.put_object(**file, Body=b"late write")
+    archive.verify_source(live, refuse=True)
+    print("Stopped preflight passed once, refused a running writer and a later write")
+    print("Encrypted idle/full and changed snapshots, lock, markers, tags, parts and corruption passed")
 
 
 if __name__ == "__main__":

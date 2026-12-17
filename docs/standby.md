@@ -473,3 +473,82 @@ esac
 - `objects`는 현재 조회 결과, `history`는 버전, `delete_markers`는 삭제 마커, `upload_parts`는 미완료 파트다. 같은 내용이 현재 조회 결과와 버전에 함께 나타날 수 있어 합산하지 않는다. `history.protection_changed`는 기존 버전의 법적 보존, 보존 모드 또는 기한 변경 건수다. 추가·제거된 버전에 법적 보존이나 보존 기한이 기록돼 있으면 `added_with_protection`과 `removed_with_protection`에 집계한다. 이미 지난 기한도 포함한다. 태그, 파트 구성, 버킷 정책, 키 재료 등은 별도 행으로 표시한다.
 - 두 시점 사이에서 생성 후 삭제된 객체, 다음 사본 이후의 쓰기, 별도 감사 로그와 외부 카탈로그는 이 비교로 복원할 수 없다. 실제 전송량이나 미복제 API 요청 수를 나타내지 않는다. 변경이 없어도 수신·복원 확인, 원본 쓰기 차단과 승인 절차는 모두 필요하다.
 - `--prometheus`를 추가하면 고정된 지표만 출력한다. 변경 여부는 `cutie_snapshot_gap_changed`, 기존 버전 보호 변경은 `cutie_snapshot_gap_protection_changed`, 새 파트 본문 크기는 `cutie_snapshot_gap_new_body_bytes{table="upload_parts"}`에서 확인한다. 각 값은 최근 비교 한 번에 대한 게이지다. 이전 결과가 남아 있을 수 있으므로 `cutie_snapshot_gap_checked_timestamp_seconds`와 원본 사본의 `cutie_snapshot_gap_next_timestamp_seconds`도 확인한다. 파일 교체는 종료 0과 3에서만 수행한다.
+
+### 계획 전환 전 마지막 쓰기 확인
+
+계획 점검으로 기존 서버를 정상 종료할 수 있을 때 사용하는 선택 기능이다. 중단한 서버의 실제 데이터 디렉터리와 승인 서버가 보관하는 수신 이력을 신뢰할 수 있는 Unix 호스트에서 함께 읽을 수 있어야 한다. 원본 검사를 별도 호스트에서 실행할 수도 있다. 원본을 잃었거나 사본만 접근할 수 있는 사고 복구에는 적용할 수 없다. 현장 차단 장치와 [전환 절차](#전환-절차)는 별도로 필요하다.
+
+**1. 쓰기를 중단하기 전에 공간을 확인한다.** 원본과 임시 작업 디렉터리는 운영 계정 소유이고 그룹·기타 권한이 없어야 한다. 원본, 작업 공간, 수신 이력은 서로 포함되지 않는 별도 경로를 사용한다. 예시는 작업 공간에 1 GiB를 남긴다.
+
+```sh
+python3 tools/promotion_authority.py plan-source \
+  --source /srv/live --scratch /var/lib/cutie/verify --reserve-mib 1024
+```
+
+이 명령은 키가 필요 없고 운영 서버의 잠금을 획득하지 않는다. 측정 시점의 DB와 WAL 크기에 4 MiB와 지정한 여유 공간을 더한다. 종료 3이면 `shortfall_bytes`를 확인한다. 종료 0이어도 전환 시점까지의 증가분과 복원 시험용 공간을 별도로 확보한다. 승인 단계에서는 잠금을 얻은 후 다시 계산한다.
+
+**2. 최종 사본을 준비한다.** 외부에서 새 쓰기를 막고 진행 중인 요청을 마친 뒤 원본 서비스를 정상 종료한다. 자동 재시작도 차단한다. [사본 생성과 복원 시험](#복원-시점과-시험-경과-시간-점검)에 따라 최종 사본을 만든다. 새 세대라면 수신까지 마친다. 무변경 증분이라면 직전 번호와 해시를 유지하고 새로운 생성 기록으로 다시 복원 시험을 한다. 전환 대상 세대는 직전 승인 원장의 사본 세대보다 커야 한다. 설정한 제한 시간 동안 원본 정지 상태를 유지한다.
+
+**3. 서명 키 없이 모의 점검한다.** 승인 서버에서 독립적으로 확인한 수신 번호와 해시를 `GEN`과 `PIN`에 넣는다. 아래 인자는 신뢰된 로컬 설정에서 읽는다. 후보가 보내는 요청에서 경로를 가져오지 않는다.
+
+```sh
+python3 tools/promotion_authority.py verify-source \
+  --stream site-a --root /vault/site-a --key-file /secure/transfer.key \
+  --generation "$GEN" --sha256 "$PIN" \
+  --require-drill /secure/proofs/capture.json /secure/proofs/restore.json 86400 7200 900 \
+  --require-stopped-source /srv/live /secure/live.json /secure/dr.json \
+  /opt/cutie/cutie-storage /var/lib/cutie/verify 1024
+```
+
+종료 0과 `source_matches=true`인 경우에만 다음 절차로 진행한다. 이 결과는 해당 시점에 한정된다. 원장 변경, 차단 명령과 서명 발급은 일어나지 않는다. 새 쓰기가 있었다면 원본을 다시 중단하고 새 사본의 전송과 복원 시험부터 반복한다. WAL이 남아 있거나 비정상 종료했다면 원본과 부속 파일을 함께 보존하고 정상 복구·종료 후 재시도한다. WAL이나 공유 메모리 파일을 직접 지우지 않는다.
+
+**4. 실제 승인에도 조건을 고정한다.** 승인 서버의 `authorize` 명령에 위와 같은 `--require-drill`과 `--require-stopped-source` 두 옵션을 `--fence-check`보다 앞에 넣는다. 원본 디렉터리, 원본 키 프로필, 수신 키 프로필, 바이너리, 임시 공간, 보존할 MiB 순이다. 소스 비교 옵션만 주면 거부한다. 승인 서버는 사전 점검 결과를 재사용하지 않고 다시 검사한다. 기존 승인 명령의 인자와 서명 형식은 유지된다.
+
+- 승인 서버는 원본 디렉터리를 잠그고 암호화 DB를 임시 공간에 복사한다. SQLCipher가 읽기 과정에서 만드는 WAL과 공유 메모리 파일을 원본에서 분리한다. `--verify-copy`로 서로 다른 DB 키로 열리는 두 DB의 논리 행과 본문을 대조한다. 변경 메타데이터, 삭제 마커와 미완료 파트도 대상이다.
+- 외부 차단을 확인하고 서명을 준비한 뒤 전체 수신 이력, 미완료 상태, 두 원장과 복원 기록 기한을 다시 확인한다. 원본 잠금은 원장 기록과 서명 응답까지 유지한다. 실패 시 이미 차단됐거나 원장에 기록됐을 수 있으므로 [응답 누락 절차](#승인이-전달되지-않았을-때)를 따른다.
+- 바이너리 호출 한도는 240초이고 후보 측 승인 요청 한도는 최대 300초다. 전체 이력을 두 번 읽고 원본 DB와 복구 사본을 비교하는 비용을 포함해 실제 크기로 연습한다. 기한을 넘기면 승인을 보류한다. 외부 키 공급자는 프로필에 고정한 절대 경로의 프로그램으로 설정한다. 비교 프로세스에 전달되는 환경 변수는 `PATH`, `CUTIE_DATA`, `CUTIE_SECURITY_FILE`뿐이다. 공급자 설정과 권한은 전용 실행 환경에서 준비한다.
+
+### 원본 검사와 쓰기 승인 분리
+
+검사 전용 호스트가 정지한 DB와 복구 사본을 읽고 별도 승인 서버가 최종 쓰기 서명을 발급하는 선택 방식이다. 승인 서버에는 DB 키를 두지 않는다. 두 호스트는 같은 수신 세대를 확인할 수 있어야 하며 전송 키, 수신 이력, 생성·복원 시험 기록과 외부에 고정한 마지막 번호와 해시가 필요하다. 승인 서버는 후보의 요청에서 명령이나 경로를 가져오지 않는다.
+
+1. 원본 쓰기를 차단한 뒤에도 검사 호스트에서 실제 정지된 원본을 읽을 수 있도록 준비한다. 읽기 전용으로 전환한 전용 볼륨을 예로 들 수 있다. 원본 서버의 전원을 끄면 검사 호스트도 함께 접근을 잃는 배치에는 이 방법을 사용할 수 없다.
+2. 검사 호스트에서 전용 Ed25519 키 쌍을 만든다. [승인 서버 준비](#승인-서버-준비)와 같은 방식으로 새 파일에 생성하고 원본 검사 공개 키 32바이트를 소문자 64자리 16진수로 승인 서버에 고정한다. 승인 키와 검사 키는 별도로 관리한다.
+3. 검사 호스트에서 앞의 `verify-source`를 실행해 정상 대조를 확인한다. 인증된 관리 경로로 아래 고정 명령만 실행하도록 설정한다. `GEN`과 `PIN`은 운영자가 지정한 이번 수신 세대 값이다. 계정 권한으로 인자나 실행 파일을 교체할 수 없어야 한다.
+
+```sh
+exec /usr/bin/python3 /opt/cutie/tools/promotion_authority.py attest-source \
+  --stream site-a --root /vault/site-a --key-file /secure/transfer.key \
+  --generation "$GEN" --sha256 "$PIN" \
+  --require-drill /secure/proofs/capture.json /secure/proofs/restore.json 86400 7200 900 \
+  --require-stopped-source /srv/live /secure/live.json /secure/dr.json \
+  /opt/cutie/cutie-storage /var/lib/cutie/verify 1024 \
+  --openssl /usr/bin/openssl --signing-key /secure/inspector.pem
+```
+
+4. 승인 서버에는 검사 명령을 호출하는 현장 전용 실행 파일을 준비한다. 예시 경로는 `/opt/site/check-stopped`이다. 인자 없이 실행하며 표준 입력을 그대로 전달하고 표준 출력으로 검사 서명 64바이트만 반환한다. 원격 호스트 인증과 명령 고정, 시간 제한, 재시도 정책은 운영자가 구성한다. 이 실행 파일에 전달되는 환경은 `PATH=/usr/bin:/bin`뿐이다. 실패하면 0 이외의 상태로 종료한다.
+5. 승인 서버의 `authorize` 명령에 아래 옵션을 `--fence-check` 앞에 둔다. 승인 서버에서 `--require-stopped-source`를 함께 지정하면 거부한다.
+
+```text
+--require-drill /secure/proofs/capture.json /secure/proofs/restore.json 86400 7200 900
+--require-source-proof /opt/site/check-stopped <INSPECTOR_PUBLIC_HEX>
+```
+
+승인 서버는 현장 차단 확인 후 난수 32바이트를 새로 생성한다. 검사 호스트는 요청 형식, 스트림과 수신 세대를 검증하고 원본 대조를 실행한다. 응답은 이번 난수와 후보 요청의 SHA256, 스트림, 사본 번호·해시를 포함하는 `cutie-stopped-source-v1` 메시지에 대한 서명이다. 실행 파일 응답 제한 240초에는 원격 검사 시간도 포함된다. 연결이 끊기면 이전 응답을 재사용하지 않는다.
+
+검사 호스트의 디렉터리 잠금은 검사 응답 뒤 해제된다. 외부 차단은 전환을 마친 뒤에도 계속 유지해야 한다. 실패하면 원본이 이미 차단됐을 수 있다. 승인 원장은 최종 승인 서명만 보관하므로 원장만 보고 두 호스트에서 어떤 검사를 수행했는지 추론하지 않는다.
+
+### 검사 서명 보관과 사후 대조
+
+분리 구성에서 원본 확인 서명을 보존하려면 승인 서버의 `authorize`에 `--save-source-receipt /secure/source-checks/attempt-0001.json`을 추가한다. `--fence-check` 앞에 두고 시도마다 새 파일 경로를 지정한다. 상위 디렉터리는 실행 계정 전용으로 미리 만들고 수신 이력과 두 승인 원장 바깥에 둔다. 기존 파일은 덮어쓰지 않는다. 이 옵션은 `--require-source-proof`와 함께 사용한다.
+
+승인 서버는 검사 요청과 검사 서명을 파일과 상위 디렉터리에 동기화하고 다시 읽은 뒤 두 원장에 기록한다. 검사 파일에 최종 쓰기 승인 서명은 포함하지 않는다. 파일이 만들어진 직후 중단되면 검사 파일만 남을 수 있다. 운영자는 파일의 SHA256과 원장 헤드를 각자 독립적으로 보존하고, 원장 교체나 복사 시 검사 파일도 별도 백업한다. `copy-ledger`는 이 파일을 복사하지 않는다.
+
+```sh
+python3 tools/promotion_authority.py verify \
+  --ledger /secure/cold-witness/history --mirror /witness-backup/history \
+  --openssl /usr/bin/openssl --public-key-hex "$PUBLIC" --ledger-sha256 "$EXPECTED_HEAD" \
+  --source-receipt /secure/source-checks/attempt-0001.json "$INSPECTOR_PUBLIC" "$RECEIPT_SHA256"
+```
+
+검증에는 두 개인 키와 DB 키가 필요 없다. 성공하면 `source_grant_sha256`은 검사 서명이 가리킨 후보 요청의 해시다. 원장 헤드가 이후에 진행됐더라도 전체 서명 이력 중 일치한 요청을 찾는다. 파일 해시, 검사 서명, 스트림·사본 번호·사본 해시와 원장 속 요청을 대조한다. 검증 실패 시 인수 근거로 사용하지 않는다. 일치는 해당 요청에 대한 두 서명을 확인해 준다. 실제 차단 장치의 상태, 현장 시각과 두 서명의 발급 순서는 별도 운영 기록으로 확인한다.

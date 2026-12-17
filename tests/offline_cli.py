@@ -176,6 +176,8 @@ def host_snapshot(root, key):
         s3.abort_multipart_upload(**pending, UploadId=upload["UploadId"])
         s3.put_object(**original, Body=b"later", Tagging="state=accepted")
         archive.advance(source, incremental=True)
+        archive.verify_source(source, refuse=True)
+    archive.verify_source(source)
     archive.restore(root / "isolated", earlier=True)
     isolated_version(root, archive, original, version["VersionId"], data)
     return version["VersionId"], data, upload["UploadId"], part

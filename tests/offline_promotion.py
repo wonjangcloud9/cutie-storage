@@ -46,6 +46,12 @@ def drill(docker, image, flags, credentials, env, cleanup, install, old, standby
         for path, content in [(db, payload), (transport, secrets.token_bytes(32))]:
             path.write_bytes(content)
             path.chmod(0o600)
+        scratch = root / "plan"
+        scratch.mkdir(mode=0o700)
+        estimate = json.loads(run(*authority, "plan-source", "--source", generation,
+                                  "--scratch", scratch, "--reserve-mib", "1"))
+        assert estimate["source_bytes"] == len(payload) and estimate["wal_bytes"] == 0
+        assert estimate["sufficient"] and not list(scratch.iterdir())
         packet = run(
             sys.executable,
             "tools/standby.py",
@@ -168,7 +174,7 @@ cat /data/approved"""
             "import hashlib,sys; h=hashlib.sha256(sys.stdin.buffer.read()).hexdigest();"
             "sys.exit(1) if h!=sys.argv[1] else print('FENCED',h)"
         )
-        proof = run(
+        issue = [
             *authority,
             "authorize",
             *common,
@@ -191,8 +197,18 @@ cat /data/approved"""
             "-c",
             probe,
             receipt,
-            data=request,
-        )
+        ]
+        # An unexpected partial transfer appeared while waiting for the fence.
+        pending = vault / ".incoming-resume"
+        interrupted = [*issue[:-2],
+                       "from pathlib import Path; import sys; Path(sys.argv[2]).mkdir();" + probe,
+                       receipt, str(pending)]
+        refused = subprocess.run(interrupted, input=request, capture_output=True, timeout=20, check=False)
+        assert refused.returncode == 1 and not refused.stdout
+        pending.rmdir()
+        assert json.loads(run(*authority, "status", "--ledger", ledger)) == initial
+        print("Offline scratch estimate and post-fence incomplete transfer refusal passed")
+        proof = run(*issue, data=request)
         docker(
             "exec",
             "-i",

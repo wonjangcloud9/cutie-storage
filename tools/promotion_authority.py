@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -11,13 +13,25 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from audit_log import private_file
-from standby import PARTIAL, archive_root, check_chain, digest, require, sync_dir, transfer_key
+from standby import (
+    BLOCK,
+    PARTIAL,
+    archive_root,
+    available_bytes,
+    check_chain,
+    check_remaining,
+    digest,
+    estimate,
+    require,
+    sync_dir,
+    transfer_key,
+)
 from writer_guard import encode, exclusive, name
 
 ED25519_DER = bytes.fromhex("302a300506032b6570032100")
 
 
-def execute(command, data=b""):
+def execute(command, data=b"", *, timeout=15):
     require(Path(command[0]).is_absolute(), "absolute executable required")
     return subprocess.run(
         command,
@@ -25,7 +39,7 @@ def execute(command, data=b""):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env={"PATH": "/usr/bin:/bin"},
-        timeout=15,
+        timeout=timeout,
         check=True,
     ).stdout
 
@@ -35,7 +49,17 @@ def public_key(args):
         meta = os.fstat(key.fileno())
         require(meta.st_uid == os.geteuid() and meta.st_nlink == 1, "private signing key required")
         der = execute(
-            [args.openssl, "pkey", "-in", args.signing_key, "-passin", "pass:", "-pubout", "-outform", "DER"]
+            [
+                args.openssl,
+                "pkey",
+                "-in",
+                args.signing_key,
+                "-passin",
+                "pass:",
+                "-pubout",
+                "-outform",
+                "DER",
+            ]
         )
     require(len(der) == 44 and der[:-32] == ED25519_DER, "expected Ed25519")
     return der[-32:].hex()
@@ -105,7 +129,8 @@ def verify_receipt(openssl, public, raw, signature):
         )
 
 
-def read_state(fd, openssl):
+def read_state(fd, openssl, source=None):
+    matched = False
     old = head = None
     for filename in sorted(os.listdir(fd)):
         with private_file(filename, dir_fd=fd) as handle:
@@ -134,11 +159,20 @@ def read_state(fd, openssl):
             require(len(proof) == 128 and bytes.fromhex(proof).hex() == proof, "invalid receipt")
             expected = challenge(old, current, record["challenge"]["nonce"])
             require(wire(record["challenge"]) == wire(expected), "unexpected receipt")
+            if source and hashlib.sha256(wire(record["challenge"])).hexdigest() == source["grant_sha256"]:
+                require(
+                    source["stream"] == current["stream"]
+                    and source["snapshot_generation"] == current["snapshot_generation"]
+                    and source["snapshot_sha256"] == current["snapshot_sha256"],
+                    "source receipt mismatch",
+                )
+                matched = True
             if openssl:
                 verify_receipt(openssl, current["public"], wire(expected), bytes.fromhex(proof))
         head = hashlib.sha256(raw).hexdigest()
         old = current
     require(old is not None, "empty ledger")
+    require(source is None or matched, "no matching grant in ledger")
     return old, head
 
 
@@ -200,6 +234,251 @@ def check_drill(args, key, stream):
     require(not evaluate(limits, key, stream)["alarms"], "restore evidence outside limits")
 
 
+def scratch_plan(source, scratch, reserve):
+    """Estimate before shutdown. WAL frames can grow the DB during the last checkpoint."""
+    require(source.is_absolute() and scratch.is_absolute(), "absolute directories required")
+    source, scratch = archive_root(source), archive_root(scratch)
+    require(not source.is_relative_to(scratch) and not scratch.is_relative_to(source), "overlapping paths")
+    require(reserve > 0, "positive scratch reserve required")
+    db = (source / "cutie.db").lstat()
+    require(stat.S_ISREG(db.st_mode) and db.st_nlink == 1 and db.st_size >= 4096, "invalid source")
+    try:
+        wal = (source / "cutie.db-wal").lstat()
+    except FileNotFoundError:
+        pending = 0
+    else:
+        require(stat.S_ISREG(wal.st_mode) and wal.st_nlink == 1, "invalid source WAL")
+        pending = wal.st_size
+    free = available_bytes(scratch)
+    return {
+        **estimate(free, db.st_size + pending, 0, reserve),
+        "source_bytes": db.st_size,
+        "wal_bytes": pending,
+        "free_bytes": free,
+        "reserve_bytes": reserve * BLOCK,
+    }
+
+
+def stopped_state(directory, fd):
+    require(os.path.samestat(os.fstat(fd), directory.lstat()), "source directory changed")
+    for suffix in ("db-journal", "snapshot", "encrypting"):
+        require(not os.path.lexists(directory / ("cutie." + suffix)), "expected a clean stopped writer")
+    # A read-only snapshot of a previously checkpointed writer may leave
+    # an empty WAL plus a shared-memory index. Never ignore any WAL frames.
+    wal, shm = (directory / suffix for suffix in ("cutie.db-wal", "cutie.db-shm"))
+    sidecars = []
+    if os.path.lexists(wal) or os.path.lexists(shm):
+        for path in (wal, shm):
+            meta = path.lstat()
+            require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1, "invalid source sidecar")
+            require(meta.st_size == 0 if path == wal else meta.st_size > 0, "uncheckpointed source")
+            sidecars.append((meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns))
+    info = (directory / "cutie.db").lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size >= 4096,
+        "expected an independent source database",
+    )
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, sidecars
+
+
+def compare_stopped(args, root, stack):
+    """Keep the former writer locked through ledger publication, including the fence callback."""
+    if args.require_stopped_source is None:
+        return None
+    require(args.require_drill, "planned handoff needs restore evidence")
+    *paths, reserve = args.require_stopped_source
+    source, profile, recovery, binary, scratch = map(Path, paths)
+    require(all(Path(p).is_absolute() for p in paths), "absolute source verification paths required")
+    source, scratch = archive_root(source), archive_root(scratch)
+    reserve = int(reserve)
+    for a, b in ((source, root), (scratch, root)):
+        require(not a.is_relative_to(b) and not b.is_relative_to(a), "overlapping verification paths")
+    fd = stack.enter_context(exclusive(source))
+    before = stopped_state(source, fd)
+    require(scratch_plan(source, scratch, reserve)["sufficient"], "insufficient scratch space")
+    # Opening a stopped WAL database read-only can create -shm and -wal.
+    # Only open a private encrypted copy with SQLite, never the former writer.
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="planned-") as temp:
+        staged = Path(temp) / "cutie.db"
+        raw = os.open("cutie.db", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(raw, "rb") as db, staged.open("xb") as target:
+            require(os.path.samestat(os.fstat(raw), (source / "cutie.db").lstat()), "source changed")
+            remaining = before[2]
+            while remaining:
+                chunk = db.read(min(remaining, BLOCK))
+                require(
+                    chunk and not (remaining == before[2] and chunk.startswith(b"SQLite format 3")),
+                    "expected encrypted source",
+                )
+                target.write(chunk)
+                check_remaining(scratch, reserve)
+                remaining -= len(chunk)
+            require(not db.read(1), "source grew")
+        require(stopped_state(source, fd) == before, "source changed during copy")
+        result = subprocess.run(
+            [binary, "--verify-copy", staged, profile],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "CUTIE_DATA": str(root / f"{args.generation:016d}"),
+                "CUTIE_SECURITY_FILE": str(recovery),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=240,
+        )
+        require(result.stdout == b"Logical copy verified\n", "unexpected verification result")
+    require(stopped_state(source, fd) == before, "source changed during comparison")
+    return source, fd, before
+
+
+def verified_tip(args, root, key, stream):
+    require(not os.path.lexists(root / PARTIAL), "pending transfer blocks promotion")
+    count, latest, seen, _ = check_chain(root, key, stream, scrub=True)
+    require(count == args.generation and latest.hex() == args.sha256, "not the verified tip")
+    check_drill(args, key, stream)
+    return seen
+
+
+def recheck_source(stopped):
+    if stopped:
+        source, directory, before = stopped
+        require(stopped_state(source, directory) == before, "source changed during verification")
+
+
+def still_locked(path, fd):
+    require(os.path.samestat(path.lstat(), os.fstat(fd)), "locked path changed")
+
+
+def check_paths(args, fd, mirror, root, lock):
+    still_locked(args.ledger, fd)
+    still_locked(args.mirror, mirror)
+    still_locked(root / ".lock", lock.fileno())
+
+
+def sign(args, public, raw):
+    # Ed25519 needs a seekable input. No private material goes into this file.
+    with tempfile.TemporaryDirectory() as folder:
+        request = Path(folder) / "challenge"
+        request.write_bytes(raw)
+        proof = execute(
+            [
+                args.openssl,
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                args.signing_key,
+                "-passin",
+                "pass:",
+                "-in",
+                request,
+            ]
+        )
+    require(len(proof) == 64, "invalid signature length")
+    verify_receipt(args.openssl, public, raw, proof)
+    return proof
+
+
+def source_request(args, nonce, grant):
+    require(any(digest(nonce)) and any(digest(grant)), "invalid source challenge")
+    return wire(
+        {
+            "protocol": "cutie-stopped-source-v1",
+            "nonce": nonce,
+            "grant_sha256": grant,
+            "snapshot_generation": args.generation,
+            "snapshot_sha256": args.sha256,
+            "stream": args.stream,
+        }
+    )
+
+
+def recorded_source(args):
+    """Only associate a separately pinned proof with a fully verified grant chain."""
+    path, public, pin = args.source_receipt
+    require(public != args.public_key_hex, "expected separate inspector")
+    with private_file(path) as handle:
+        raw = handle.read(2049)
+        require(
+            os.fstat(handle.fileno()).st_nlink == 1
+            and len(raw) <= 2048
+            and hashlib.sha256(raw).digest() == digest(pin),
+            "unexpected receipt file",
+        )
+    record = json.loads(raw)
+    request, signature = record["request"], record["signature"]
+    require(raw == wire({"request": request, "signature": signature}), "invalid source receipt")
+    scope = argparse.Namespace(
+        stream=name(request["stream"]),
+        generation=request["snapshot_generation"],
+        sha256=request["snapshot_sha256"],
+    )
+    require(type(scope.generation) is int and 0 < scope.generation < 10**16, "invalid source generation")
+    expected = source_request(scope, request["nonce"], request["grant_sha256"])
+    require(
+        expected == wire(request) and len(signature) == 128 and bytes.fromhex(signature).hex() == signature,
+        "invalid source signature record",
+    )
+    verify_receipt(args.openssl, public, expected, bytes.fromhex(signature))
+    return request
+
+
+def receipt_target(args, root, stack):
+    if args.save_source_receipt is None:
+        return None
+    path = args.save_source_receipt
+    require(
+        args.require_source_proof and path.is_absolute() and not os.path.lexists(path),
+        "expected new source receipt path",
+    )
+    directory = archive_root(path.parent)
+    for protected in (root, args.ledger.resolve(), args.mirror.resolve()):
+        require(
+            not directory.is_relative_to(protected) and not protected.is_relative_to(directory),
+            "overlapping receipt directory",
+        )
+    fd = stack.enter_context(exclusive(directory))
+    return directory, fd, path.name
+
+
+def verify_source(args):
+    """No promotion key or ledger. Only attest-source signs a domain-separated reply."""
+    request = None
+    if args.action == "attest-source":
+        request = sys.stdin.buffer.read(1025)
+        data = json.loads(request)
+        require(
+            request == source_request(args, data["nonce"], data["grant_sha256"]),
+            "unexpected source challenge",
+        )
+    root = archive_root(args.root)
+    key = transfer_key(args.key_file)
+    stream = hashlib.sha256(args.stream.encode()).digest()
+    with private_file(root / ".lock") as lock, ExitStack() as stack:
+        seen = verified_tip(args, root, key, stream)
+        stopped = compare_stopped(args, root, stack)
+        if request:
+            proof = sign(args, public_key(args), request)
+        require(verified_tip(args, root, key, stream) == seen, "archive changed during verification")
+        still_locked(root / ".lock", lock.fileno())
+        recheck_source(stopped)
+        if request:
+            sys.stdout.buffer.write(proof)
+            sys.stdout.buffer.flush()
+            return
+        print(
+            json.dumps(
+                {
+                    "source_matches": True,
+                    "snapshot_generation": args.generation,
+                    "snapshot_sha256": args.sha256,
+                }
+            )
+        )
+
+
 def authorize(args, fd, mirror, old, head):
     require(head == args.prior_sha256, "unexpected ledger head")
     raw = sys.stdin.buffer.read(1025)
@@ -207,48 +486,65 @@ def authorize(args, fd, mirror, old, head):
         args.stream, args.writer, args.writer_generation, public_key(args), args.generation, args.sha256
     )
     transition(old, new)
+    if args.require_source_proof:
+        command, public = args.require_source_proof
+        require(args.require_drill and args.require_stopped_source is None, "expected one planned check")
+        require(
+            Path(command).is_absolute() and any(digest(public)) and public != new["public"],
+            "independent source verifier required",
+        )
     expected = challenge(old, new, json.loads(raw)["nonce"])
     require(raw == wire(expected), "unexpected challenge")
     root = archive_root(args.root)
-    with private_file(root / ".lock"):
-        require(not os.path.lexists(root / PARTIAL), "pending transfer blocks promotion")
+    with private_file(root / ".lock") as lock, ExitStack() as stack:
         key = transfer_key(args.key_file)
         stream = hashlib.sha256(args.stream.encode()).digest()
-        count, latest, seen, _ = check_chain(root, key, stream, scrub=True)
-        check_drill(args, key, stream)
-        require(count == args.generation and latest.hex() == args.sha256, "not the verified tip")
+        seen = verified_tip(args, root, key, stream)
         if old["snapshot_generation"]:
             require(seen.get(digest(old["snapshot_sha256"])) == old["snapshot_generation"], "fork")
+        target = receipt_target(args, root, stack)
+        stopped = compare_stopped(args, root, stack)
+        check_paths(args, fd, mirror, root, lock)
         require(
             args.fence_check
             and execute(args.fence_check, raw)
             == b"FENCED " + hashlib.sha256(raw).hexdigest().encode() + b"\n",
             "fencing unconfirmed",
         )
-        # Ed25519 needs a seekable input. No private material goes into this file.
-        with tempfile.TemporaryDirectory() as folder:
-            request = Path(folder) / "challenge"
-            request.write_bytes(raw)
-            proof = execute(
-                [
-                    args.openssl,
-                    "pkeyutl",
-                    "-sign",
-                    "-rawin",
-                    "-inkey",
-                    args.signing_key,
-                    "-passin",
-                    "pass:",
-                    "-in",
-                    request,
-                ]
-            )
-        require(len(proof) == 64, "invalid signature length")
-        verify_receipt(args.openssl, new["public"], raw, proof)
-        # Fencing may have taken the evidence beyond its allowed age.
+        if args.require_source_proof:
+            # Generate this nonce only after the site confirms persistent fencing.
+            # Even a replay of the identical writer request needs a fresh source check.
+            command, public = args.require_source_proof
+            request = source_request(args, secrets.token_hex(32), hashlib.sha256(raw).hexdigest())
+            answer = execute([command], request, timeout=240)
+            require(len(answer) == 64, "invalid source proof")
+            verify_receipt(args.openssl, public, request, answer)
+        proof = sign(args, new["public"], raw)
+        # An external fence can take time. Do not publish on a changed chain,
+        # expired recovery evidence or a source that moved during the callback.
+        require(verified_tip(args, root, key, stream) == seen, "archive changed during fencing")
+        for directory in (fd, mirror):
+            require(read_state(directory, args.openssl) == (old, head), "ledger changed during fencing")
         check_drill(args, key, stream)
+        recheck_source(stopped)
+        check_paths(args, fd, mirror, root, lock)
+        if target:
+            directory, receipt_fd, filename = target
+            still_locked(directory, receipt_fd)
+            # Never store the grant signature before both ledgers are durable.
+            record = wire({"request": json.loads(request), "signature": answer.hex()})
+            write_once(receipt_fd, filename, record)
+            with private_file(filename, dir_fd=receipt_fd) as saved:
+                require(saved.read(2049) == record, "receipt readback mismatch")
+            still_locked(directory, receipt_fd)
+            check_drill(args, key, stream)
+            check_paths(args, fd, mirror, root, lock)
         # Lost replies consume the epoch too. Never automatically reissue a proof.
         publish_pair(fd, mirror, new, head, expected, proof.hex())
+        check_paths(args, fd, mirror, root, lock)
+        recheck_source(stopped)
+        if target:
+            still_locked(directory, receipt_fd)
         sys.stdout.buffer.write(proof)
         sys.stdout.buffer.flush()
 
@@ -261,7 +557,9 @@ def main():
     issue = modes.add_parser("authorize")
     status = modes.add_parser("status")
     verify = modes.add_parser("verify")
-    copy = modes.add_parser("copy-ledger", help="verify a pinned ledger and copy to a new private directory")
+    copy = modes.add_parser(
+        "copy-ledger", help="verify a pinned ledger and copy to a new private directory"
+    )
     for mode in (verify, copy):
         mode.add_argument("--public-key-hex", required=True)
         mode.add_argument("--ledger-sha256", required=True)
@@ -277,15 +575,55 @@ def main():
         mode.add_argument("--signing-key", type=Path, required=True)
         mode.add_argument("--openssl", type=Path, required=True)
     issue.add_argument("--prior-sha256", required=True)
-    issue.add_argument("--root", type=Path, required=True)
-    issue.add_argument("--key-file", type=Path, required=True)
-    issue.add_argument("--generation", type=int, required=True)
-    issue.add_argument("--sha256", required=True)
+    plan = modes.add_parser("plan-source", help="estimate scratch space without keys or a writer lock")
+    plan.add_argument("--source", required=True, type=Path)
+    plan.add_argument("--scratch", required=True, type=Path)
+    plan.add_argument("--reserve-mib", required=True, type=int)
+    preflight = modes.add_parser("verify-source", help="check a planned handoff without signing or fencing")
+    attest = modes.add_parser("attest-source", help="answer one pinned stopped-source challenge")
+    attest.add_argument("--signing-key", type=Path, required=True)
+    attest.add_argument("--openssl", type=Path, required=True)
+    for mode in (preflight, attest):
+        mode.add_argument("--stream", type=name, required=True)
+    for mode in (issue, preflight, attest):
+        mode.add_argument("--root", type=Path, required=True)
+        mode.add_argument("--key-file", type=Path, required=True)
+        mode.add_argument("--generation", type=int, required=True)
+        mode.add_argument("--sha256", required=True)
+        mode.add_argument(
+            "--require-drill",
+            nargs=5,
+            required=mode is not issue,
+            metavar=("CAPTURE", "RESTORE", "POINT_S", "DRILL_S", "RESTORE_S"),
+        )
+        mode.add_argument(
+            "--require-stopped-source",
+            nargs=6,
+            required=mode is not issue,
+            metavar=("SOURCE_DIR", "SOURCE_PROFILE", "ARCHIVE_PROFILE", "BINARY", "SCRATCH", "RESERVE_MIB"),
+            help="planned handoff only, require a matching stopped writer and --require-drill",
+        )
     issue.add_argument(
-        "--require-drill", nargs=5, metavar=("CAPTURE", "RESTORE", "POINT_S", "DRILL_S", "RESTORE_S")
+        "--require-source-proof",
+        nargs=2,
+        metavar=("EXECUTABLE", "SOURCE_PUBLIC_KEY_HEX"),
+        help="confirm a separate stopped-source signature after fencing",
+    )
+    issue.add_argument("--save-source-receipt", type=Path, help="new file for separate source evidence")
+    verify.add_argument(
+        "--source-receipt", nargs=3, metavar=("FILE", "INSPECTOR_PUBLIC_HEX", "FILE_SHA256")
     )
     issue.add_argument("--fence-check", nargs=argparse.REMAINDER, required=True)
     args = parser.parse_args()
+    if args.action == "plan-source":
+        result = scratch_plan(args.source, args.scratch, args.reserve_mib)
+        print(json.dumps(result))
+        if not result["sufficient"]:
+            raise SystemExit(3)
+        return
+    if args.action in ("verify-source", "attest-source"):
+        require(0 < args.generation < 10**16, "invalid snapshot generation")
+        return verify_source(args)
     require(args.ledger.is_absolute(), "absolute ledger required")
     mirror_path = getattr(args, "mirror", None)
     if mirror_path is not None:
@@ -302,7 +640,8 @@ def main():
         if args.action == "init":
             mirror = stack.enter_context(exclusive(archive_root(mirror_path)))
             publish_pair(fd, mirror, initial)
-        old, head = read_state(fd, getattr(args, "openssl", None))
+        source = recorded_source(args) if getattr(args, "source_receipt", None) else None
+        old, head = read_state(fd, getattr(args, "openssl", None), source)
         if args.action in ("verify", "copy-ledger"):
             require(old["public"] == args.public_key_hex and head == args.ledger_sha256, "wrong receipt")
         if args.action == "copy-ledger":
@@ -319,7 +658,10 @@ def main():
         if args.action == "authorize":
             authorize(args, fd, mirror, old, head)
         else:
-            print(json.dumps(dict(old, ledger_sha256=head), sort_keys=True))
+            report = dict(old, ledger_sha256=head)
+            if source:
+                report["source_grant_sha256"] = source["grant_sha256"]
+            print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

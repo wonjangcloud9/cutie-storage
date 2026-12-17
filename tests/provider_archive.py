@@ -203,6 +203,45 @@ class ProviderArchive:
         self.latest = self.capture(source, 2, incremental)
         assert self.latest != self.first
 
+    def provider_profile(self, settings):
+        # Pin only this fixture's local provider configuration. The witness
+        # intentionally does not forward its own environment to the verifier.
+        root = self.archive.parent
+        wrapper = root / "local-helper.py"
+        wrapper.write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "assert 'CUTIE_SECRET_KEY' not in os.environ and 'CUTIE_ACCESS_KEY' not in os.environ\n"
+            "env = json.loads(Path(sys.argv[1]).read_bytes())\n"
+            "os.execve(sys.argv[2], sys.argv[2:], env)\n")
+        profile = json.loads(Path(self.primary).read_bytes())
+        config = root / "provider-settings.json"
+        config.write_text(json.dumps(settings))
+        config.chmod(0o600)
+        profile["db_key_command"] = [sys.executable, str(wrapper), str(config), *profile["db_key_command"]]
+        path = root / "provider-preflight.json"
+        path.write_text(json.dumps(profile))
+        return path
+
+    def verify_source(self, source, *, refuse=False, provider=None):
+        root = self.archive.parent
+        scratch = root / "compare-scratch"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        source.chmod(0o700)
+        command = [sys.executable, "tools/promotion_authority.py", "verify-source", *self.tool[2:],
+                   "--root", self.archive, "--generation", "2", "--sha256", self.latest,
+                   "--require-drill", root / "capture-2.json", root / "restore-2.json", "900", "600", "60",
+                   "--require-stopped-source", source.resolve(), Path(provider or self.primary).resolve(),
+                   Path(provider or self.env["CUTIE_SECURITY_FILE"]).resolve(), binary, scratch.resolve(), "1"]
+        result = subprocess.run(command, capture_output=True, check=False, timeout=60, env=self.env)
+        assert not list(scratch.iterdir())
+        if refuse:
+            assert result.returncode == 1 and not result.stdout
+            return
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == dict(source_matches=True, snapshot_generation=2,
+                                                 snapshot_sha256=self.latest)
+        print("Stopped encrypted source matched restored generation 2 without signing credentials")
+
     def restore(self, dest: Path, *, refuse=False, earlier=False):
         command = [*self.tool, "restore-point" if earlier else "restore", "--root", self.archive,
                    "--binary", binary, "--generation", "2", "--sha256", self.latest, "--dest", dest]
