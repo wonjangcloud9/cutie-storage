@@ -5,19 +5,50 @@ use std::io;
 
 const MIB: u64 = 1024 * 1024;
 
+#[derive(Default)]
+struct Active {
+    throttled: u64,
+    count: usize,
+    bytes: u64,
+}
+
+// Keep the charge through the blocking transaction, even if the HTTP
+// future is cancelled. No lock is held during network or database I/O.
+pub(super) struct Ticket {
+    active: Arc<Mutex<Active>>,
+    charge: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
+        active.count -= 1;
+        active.bytes -= self.charge;
+    }
+}
+
 /// Opt-in admission budget, not a filesystem quota. Never rely on pages
 /// becoming reusable from an overwrite, an abort or a completed upload.
 #[derive(Clone, Default)]
 pub(crate) struct Reserve {
     pub bytes: u64,
+    extra_slots: usize,
+    active: Arc<Mutex<Active>>,
     rejected: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Reserve {
     pub(crate) fn configured() -> io::Result<Self> {
-        let Some(value) = std::env::var_os("CUTIE_RESERVE_MIB") else {
-            return Ok(Self::default());
+        let slots = match std::env::var_os("CUTIE_LARGE_WRITES") {
+            None => 1,
+            Some(v) => v
+                .to_str()
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| (1..=4).contains(n))
+                .ok_or_else(|| io::Error::other("CUTIE_LARGE_WRITES must be 1..4"))?,
         };
+        let value = std::env::var_os("CUTIE_RESERVE_MIB").unwrap_or_else(|| "0".into());
         let bytes = value
             .to_str()
             .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
@@ -28,11 +59,17 @@ impl Reserve {
                     "CUTIE_RESERVE_MIB must be a nonnegative integer MiB count that fits in bytes",
                 )
             })?;
+        if slots > 1 && bytes == 0 {
+            return Err(io::Error::other(
+                "CUTIE_LARGE_WRITES above 1 requires positive CUTIE_RESERVE_MIB",
+            ));
+        }
         if bytes > 0 && !cfg!(unix) {
             return Err(io::Error::other("CUTIE_RESERVE_MIB requires Unix"));
         }
         Ok(Self {
             bytes,
+            extra_slots: slots - 1,
             ..Self::default()
         })
     }
@@ -41,7 +78,58 @@ impl Reserve {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub(super) fn large_write_metrics(&self) -> String {
+        let active = self.active.lock().unwrap_or_else(|err| err.into_inner());
+        format!(
+            concat!(
+                "# TYPE cutie_large_write_limit gauge\ncutie_large_write_limit {}\n",
+                "# TYPE cutie_large_writes_active gauge\ncutie_large_writes_active {}\n",
+                "# TYPE cutie_large_write_budget_bytes gauge\ncutie_large_write_budget_bytes {}\n",
+                "# TYPE cutie_large_write_throttled_total counter\ncutie_large_write_throttled_total {}\n"
+            ),
+            self.extra_slots + 1,
+            active.count,
+            active.bytes,
+            active.throttled
+        )
+    }
+
     fn admit(&self, space: &Space, needed: u64) -> S3Result<()> {
+        self.admit_except(space, needed, None)
+    }
+
+    fn admit_except(&self, space: &Space, needed: u64, own: Option<&Ticket>) -> S3Result<()> {
+        let booked = self
+            .active
+            .lock()
+            .map_err(|_| s3_error!(InternalError))?
+            .bytes;
+        let others = booked
+            .checked_sub(own.map_or(0, |t| t.charge))
+            .ok_or_else(|| s3_error!(InternalError))?;
+        self.check_space(space, needed.saturating_add(others))
+    }
+
+    fn book(&self, space: &Space, charge: u64) -> S3Result<Ticket> {
+        let mut active = self.active.lock().map_err(|_| s3_error!(InternalError))?;
+        if active.count > self.extra_slots {
+            active.throttled = active.throttled.saturating_add(1);
+            return Err(s3_error!(SlowDown));
+        }
+        let combined = active
+            .bytes
+            .checked_add(charge)
+            .ok_or_else(|| s3_error!(ServiceUnavailable))?;
+        self.check_space(space, combined.saturating_add(self.bytes))?;
+        active.count += 1;
+        active.bytes = combined;
+        Ok(Ticket {
+            active: self.active.clone(),
+            charge,
+        })
+    }
+
+    fn check_space(&self, space: &Space, needed: u64) -> S3Result<()> {
         if needed > space.available_bytes {
             self.rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -53,30 +141,43 @@ impl Reserve {
         Ok(())
     }
 
-    // Before receiving an opt-in large request. The separate write-time
-    // check sees the temporary file already consuming its space.
+    // Charge the entire estimate until publication. This can count bytes
+    // already written twice, deliberately preferring an early retry to ENOSPC.
     pub(super) fn stage(
         &self,
         db: &Connection,
         destination: Option<&str>,
         bytes: u64,
-    ) -> S3Result<()> {
+        network: bool,
+    ) -> S3Result<Ticket> {
         #[cfg(not(unix))]
         if self.bytes == 0 {
-            return Ok(());
+            return self.book(
+                &Space {
+                    available_bytes: u64::MAX,
+                    pending_growth_bytes: 0,
+                },
+                0,
+            );
         }
         let history = destination
             .map(|b| versions::enabled(db, b))
             .transpose()?
             .unwrap_or(false);
         let space = Space::read(db).map_err(internal)?;
-        let scratch = ingest::scratch_bytes(bytes);
-        let required = if self.bytes == 0 {
-            scratch
+        let scratch = if network {
+            ingest::scratch_bytes(bytes)
         } else {
-            scratch.saturating_add(space.body_required(bytes, history, self))
+            0
         };
-        self.admit(&space, required)
+        let growth = if self.bytes == 0 {
+            0
+        } else {
+            space
+                .body_required(bytes, history, self)
+                .saturating_sub(self.bytes)
+        };
+        self.book(&space, scratch.saturating_add(growth))
     }
 
     // Called inside the immediate write transaction after access checks.
@@ -87,6 +188,16 @@ impl Reserve {
         destination: Option<&str>,
         bytes: u64,
     ) -> S3Result<()> {
+        self.publish(db, destination, bytes, None)
+    }
+
+    pub(super) fn publish(
+        &self,
+        db: &Connection,
+        destination: Option<&str>,
+        bytes: u64,
+        own: Option<&Ticket>,
+    ) -> S3Result<()> {
         if self.bytes == 0 {
             return Ok(());
         }
@@ -95,7 +206,7 @@ impl Reserve {
             .transpose()?
             .unwrap_or(false);
         let space = Space::read(db).map_err(internal)?;
-        self.admit(&space, space.body_required(bytes, history, self))
+        self.admit_except(&space, space.body_required(bytes, history, self), own)
     }
 }
 
@@ -254,11 +365,21 @@ pub fn check_write(
     let required = space
         .body_required(bytes, history, &reserve)
         .saturating_add(scratch);
+    let slots = if scratch > 0 {
+        reserve.extra_slots + 1
+    } else {
+        1
+    };
+    let parallel = required
+        .saturating_sub(reserve.bytes)
+        .saturating_mul(slots as u64)
+        .saturating_add(reserve.bytes);
     let enough = required <= space.available_bytes;
     println!(
         "{}",
         serde_json::json!({
             "bucket":name, "versioned":history, "object_bytes":bytes, "scratch_bytes":scratch,
+            "planned_writes":slots,"parallel_required_bytes":parallel,"parallel_sufficient":parallel<=space.available_bytes,
             "reserve_bytes":reserve.bytes, "space":space,
             "estimated_required_bytes":required, "sufficient":enough,
             "shortfall_bytes":required.saturating_sub(space.available_bytes)
@@ -300,6 +421,33 @@ pub fn report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn charge_held_across_clones_until_drop() {
+        let budget = Reserve {
+            bytes: 10,
+            extra_slots: 1,
+            ..Reserve::default()
+        };
+        let space = Space {
+            available_bytes: 110,
+            pending_growth_bytes: 0,
+        };
+        let first = budget.book(&space, 70).unwrap();
+        let other = budget.clone();
+        assert!(other.book(&space, 31).is_err());
+        let second = other.book(&space, 30).unwrap();
+        assert!(budget.book(&space, 0).is_err());
+        assert_eq!(budget.rejected(), 1);
+        assert!(budget.admit(&space, 11).is_err());
+        budget.admit_except(&space, 80, Some(&first)).unwrap();
+        assert!(other.admit_except(&space, 41, Some(&second)).is_err());
+        drop(first);
+        let third = other.book(&space, 70).unwrap();
+        drop((third, second));
+        budget.admit(&space, 110).unwrap();
+        assert!(other.book(&space, u64::MAX).is_err());
+    }
+
     #[test]
     fn publication_budget_and_boundary() {
         let reserve = Reserve {

@@ -17,6 +17,7 @@ from recovery import secret, server
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("binary", type=Path)
 parser.add_argument("--mib", type=int, choices=(40, 199, 200, 201), default=40)
+parser.add_argument("--parallel", action="store_true", help="four direct uploads or concurrent 40 MiB parts")
 args = parser.parse_args()
 exe = args.binary.resolve(strict=True)
 remote = "cutie:archive"
@@ -58,12 +59,20 @@ with tempfile.TemporaryDirectory() as folder:
     with (src / "parts.bin").open("wb") as output:
         for _ in range(args.mib):
             output.write(os.urandom(1024**2))
+    if args.parallel and args.mib < 200:
+        for i in range(3):
+            with (src / f"more-{i}.bin").open("wb") as out:
+                for _ in range(40):
+                    out.write(os.urandom(1024**2))
     expected = {p.name: digest(p) for p in src.iterdir()}
     env = dict(HOME=folder, PATH=os.environ["PATH"], RCLONE_CONFIG_CUTIE_TYPE="s3",
                RCLONE_CONFIG_CUTIE_PROVIDER="Other", RCLONE_CONFIG_CUTIE_REGION="us-east-1",
                RCLONE_CONFIG_CUTIE_ACCESS_KEY_ID="test", RCLONE_CONFIG_CUTIE_SECRET_ACCESS_KEY=secret)
     with (root / "audit").open("wb") as log:
         os.environ["CUTIE_PUT_MIB"] = "200"
+        if args.parallel:
+            os.environ.update(CUTIE_LARGE_WRITES="4", CUTIE_RESERVE_MIB="128", CUTIE_PART_MIB="40")
+            env.update(RCLONE_CONFIG_CUTIE_CHUNK_SIZE="40Mi", RCLONE_CONFIG_CUTIE_UPLOAD_CONCURRENCY="4")
         with server(root / "db", security=root, error_log=log) as (client, _):
             if workload_sessions.enabled:
                 workload_sessions.configure(root, client, env, "RCLONE_CONFIG_CUTIE_")
@@ -83,6 +92,9 @@ with tempfile.TemporaryDirectory() as folder:
             run("deletefile", remote + "/copy.bin")
             run("sync", src, remote)
         del os.environ["CUTIE_PUT_MIB"]
+        if args.parallel:
+            for name in ("CUTIE_LARGE_WRITES", "CUTIE_RESERVE_MIB", "CUTIE_PART_MIB"):
+                del os.environ[name]
         with server(root / "db", security=root, error_log=log) as (client, _):
             if workload_sessions.enabled:
                 workload_sessions.configure(root, client, env, "RCLONE_CONFIG_CUTIE_")
@@ -97,5 +109,9 @@ with tempfile.TemporaryDirectory() as folder:
     ok = [row["request"]["operation"] for row in rows if row["status"] == 200]
     assert ok.count("CopyObject") == 1
     assert ("CompleteMultipartUpload" in ok) == (args.mib >= 200)
-    assert ok.count("PutObject") == (2 if args.mib >= 200 else 3)
+    assert ok.count("PutObject") == (2 if args.mib >= 200 else len(expected))
+    if args.parallel:
+        assert not any(row["status"] == 503 for row in rows)
+        assert ok.count("UploadPart") == ((args.mib + 39) // 40 if args.mib >= 200 else 0)
+        print("Parallel rclone, no throttling,", ok.count("UploadPart"), "parts,", ok.count("PutObject"), "PUTs")
     print(f"Verified {args.mib} MiB, server copy, cold restore and {len(rows)} hybrid requests")

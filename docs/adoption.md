@@ -285,7 +285,7 @@ macOS ARM64에서 8 MiB 파트 4개씩 두 건을 전송할 때 서버 RSS의 �
 
 ## 대형 요청의 수신과 복원
 
-새로 설정할 수 있는 최대 단일 PUT과 네트워크 파트는 각각 768 MiB다. 두 기본값은 32 MiB로 유지한다. 768 MiB 파트를 받으려면 `CUTIE_PART_MIB=768`과 `CUTIE_MULTIPART_MIB=768`을 함께 설정한다. 후자는 보관하는 파트의 합계 한도이며 기본값은 512 MiB다. `CUTIE_PUT_MIB`는 단일 PUT에만 적용한다. 32 MiB를 초과하는 수신은 한 번에 한 건이며, [임시 파일과 WAL 공간](security.md#큰-단일-put)을 함께 확인한다.
+새로 설정할 수 있는 최대 단일 PUT과 네트워크 파트는 각각 768 MiB다. 두 기본값은 32 MiB로 유지한다. 768 MiB 파트를 받으려면 `CUTIE_PART_MIB=768`과 `CUTIE_MULTIPART_MIB=768`을 함께 설정한다. 후자는 보관하는 파트의 합계 한도이며 기본값은 512 MiB다. `CUTIE_PUT_MIB`는 단일 PUT에만 적용한다. 32 MiB를 초과하는 수신은 [기본 한 건, 설정 시 최대 네 건](#대형-업로드-병렬-수신)이며, [임시 파일과 WAL 공간](security.md#큰-단일-put)을 함께 확인한다.
 
 - 768 MiB 단일 PUT을 계획하면 `--check-write`에 805306368바이트를 지정한다. 임시 파일 예상량은 인증 태그를 합쳐 805355520바이트다. 실제 DB와 WAL의 여유 공간은 추가로 필요하다. 임시 데이터는 수신 요청의 수명 동안만 필요하다. 연결이 불안정하거나 전체 HTTP 처리 시간 120초 안에 전송하기 어려우면 더 작은 파트로 나눈다.
 - [수신 시험](../tests/streamed_upload.py)은 임시 SQLCipher DB의 기존 법적 보존 버전을 유지한다. 단일 PUT은 조건부 교체를, 파트는 진행 중인 업로드의 1번 파트 교체와 재기동 후 GetPart 및 완료를 확인한다. 두 경로 모두 기본 한도로 다시 기동해 SHA256과 보존 상태를 대조한다. 선택 인자 `--previous`에는 신뢰하는 이전 바이너리의 경로만 지정한다. 예시는 한 번에 한 명령씩 여유 공간 8 GiB 이상인 시험 호스트에서 실행한다. 128 MiB는 해당 시험의 RSS 표본 기준이다.
@@ -310,3 +310,38 @@ CUTIE_STREAMED_SDK=1 .venv/bin/python tests/java_hybrid.py
 서버 설정에 따른 시험 크기다. SDK별 최대 전송량은 별도로 검증해야 한다. Windows 파일 삭제 동작, 실제 NAS와 장시간 업로드, 768 MiB 초과 객체는 검증 범위 밖이다.
 
 멀티파트 완료 응답 시점에는 WAL에 커밋한 데이터를 DB 파일로 옮기는 작업이 남아 있을 수 있다. 768 MiB 파트의 완료 직후 동시에 다른 시험이 실행되던 환경에서 12초 종료 대기가 한 번 만료됐다. 운영 서버의 종료 유예 기간은 대표 데이터와 실제 디스크에서 측정한다. 쓰기를 중단하고 프로세스 종료를 확인한 뒤 백업하며, WAL을 임의로 지우지 않는다.
+
+## 대형 업로드 병렬 수신
+
+S3 클라이언트가 32 MiB보다 큰 본문을 여러 개 보낼 때 사용한다. Unix의 단일 노드 기준이다. 기본 슬롯은 하나다. 슬롯을 늘려도 DB 반영은 한 번에 한 트랜잭션씩 진행한다. 한 업로드의 파트 합계 및 객체 상한은 768 MiB다. 전송 시간과 처리량은 실제 디스크에서 측정한다.
+
+다음은 64 MiB씩 네 건을 받을 때의 설정 예시다. Compose와 단일 바이너리에서 같은 변수를 사용한다. 기존 인증 설정과 DB 경로를 유지하고 재기동 전에 대상 버킷에서 [여유 공간을 점검](security.md#쓰기-전-여유-공간-점검)한다.
+
+```sh
+export CUTIE_PUT_MIB=64 CUTIE_PART_MIB=64 CUTIE_MULTIPART_MIB=512
+export CUTIE_LARGE_WRITES=4 CUTIE_RESERVE_MIB=1024
+./cutie-storage --check-write archive 67108864
+```
+
+`sufficient`와 종료 코드는 한 요청 기준이다. `planned_writes`와 `parallel_required_bytes`는 같은 크기의 단일 PUT을 동시에 받을 때의 건수와 예상 필요 공간이다. `parallel_sufficient`까지 확인한다. 실행 중인 요청의 예약은 별도 프로세스가 조회할 수 없으므로 트래픽을 중지한 상태에서 계획한다. 멀티파트 완료 시 추가로 필요한 공간도 남긴다. 구버전 실행 파일로 돌아가면 수신은 다시 한 건으로 제한된다. 이번 변경은 DB 형식을 바꾸지 않는다.
+
+### 임시 데이터로 확인한 전송과 복구
+
+2026-12-17 macOS ARM64에서 확인했다. 각 도구의 모든 옵션이나 별도 호스트 장애 전환은 검증하지 않았다.
+
+| 시험 | 확인한 결과 |
+| --- | --- |
+| [서명된 조건부 PUT](../tests/parallel_writes.py) | 같은 ETag를 지정한 33 MiB 요청 네 건 모두 본문 전송을 허용했다. 하나만 성공하고 세 건은 412였다. 소형 읽기·쓰기 성공, 다섯 번째 대형 파트 503, 이전 법적 보존 버전과 승자 SHA256을 확인했다. |
+| boto3 전송 관리자 | 33 MiB 네 파트를 조립한 뒤 기본 설정으로 재기동했다. ba82d10과 새 바이너리에서 같은 본문과 법적 보존을 조회했다. |
+| [AWS CLI classic](../tests/native_capacity.py) | 동시성 4, 파트 64 MiB, 최대 시도 1회로 256 MiB를 보냈다. 재시작 후 보존과 SHA256이 일치했다. |
+| [rclone](../tests/rclone_backup.py) | AssumeRole을 사용해 40 MiB 파일 네 개와 작은 파일 두 개를 전송했다. 201 MiB 별도 시험은 40 MiB씩 마지막 짧은 파트를 포함해 여섯 파트였다. 두 시험 모두 503 없이 서버 복사, 재기동, 새 세션과 파일 복원을 확인했다. |
+
+릴리스 빌드와 하이브리드 TLS용 시험 환경을 준비한 뒤 실행한다. `--headroom`은 다른 쓰기가 없는 시험 볼륨에서 여유 공간 설정만 바꾼다. 한 건을 허용하고 두 번째를 본문 수신 전에 거부한 뒤, 첫 연결을 닫아 예약이 반환되면 다시 수신할 수 있는지 검사한다. `--previous`에는 신뢰하는 이전 바이너리만 지정한다.
+
+```sh
+.venv/bin/python tests/parallel_writes.py --headroom --previous /path/to/previous
+.venv/bin/python tests/native_capacity.py --parallel
+for size in 40 201; do
+  CUTIE_WORKLOAD_SESSIONS=role .venv/bin/python tests/rclone_backup.py /path/to/rclone --parallel --mib "$size" || exit 1
+done
+```

@@ -178,7 +178,7 @@ pub(super) async fn upload_part(
         input.checksum_algorithm = p.checksum_algorithm;
         input
     });
-    if let Some(n) = req
+    let permit = if let Some(n) = req
         .input
         .content_length
         .and_then(|n| usize::try_from(n).ok())
@@ -191,19 +191,22 @@ pub(super) async fn upload_part(
             owner.clone(),
         );
         let space = reserve.clone();
-        store
-            .snapshot(move |db| {
-                session(&db, &upload, &b, &k, actor.as_deref())?;
-                policy::write(&db, &b, &k, "s3:PutObject", &tags::staged(&db, &upload)?)?;
-                check_capacity(&db, &upload, number, n, limit)?;
-                space.stage(&db, None, n as u64)
-            })
-            .await?;
-    }
-    let (i, data, etag, permit) = admitted_body(store, req, store.part_limit, false).await?;
+        Some(
+            store
+                .snapshot(move |db| {
+                    session(&db, &upload, &b, &k, actor.as_deref())?;
+                    policy::write(&db, &b, &k, "s3:PutObject", &tags::staged(&db, &upload)?)?;
+                    check_capacity(&db, &upload, number, n, limit)?;
+                    space.stage(&db, None, n as u64, true)
+                })
+                .await?,
+        )
+    } else {
+        None
+    };
+    let (i, data, etag) = admitted_body(store, req, store.part_limit, false).await?;
     store
         .run(move |db| {
-            let _admission = permit;
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
@@ -229,7 +232,7 @@ pub(super) async fn upload_part(
                 return Err(s3_error!(InvalidRequest));
             }
             check_capacity(&tx, &id, number, data.len(), limit)?;
-            reserve.body(&tx, None, data.len() as u64)?;
+            reserve.publish(&tx, None, data.len() as u64, permit.as_ref())?;
             save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), data)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
@@ -372,9 +375,16 @@ pub(super) async fn upload_part_copy(
                 },
             )?;
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
-            let _admission = admit_write(range.len(), part_limit)?;
-            check_capacity(&tx,&i.upload_id,i.part_number,range.len(),limit)?;
-            reserve.body(&tx, None, range.len() as u64)?;
+            if range.len() > part_limit {
+                return Err(s3_error!(EntityTooLarge));
+            }
+            check_capacity(&tx, &i.upload_id, i.part_number, range.len(), limit)?;
+            let admission = if range.len() > LIMIT {
+                Some(reserve.stage(&tx, None, range.len() as u64, false)?)
+            } else {
+                None
+            };
+            reserve.publish(&tx, None, range.len() as u64, admission.as_ref())?;
             let copy::PartDigest {tag, crc, sha: checksum_sha256} =
                 source.verify_part(&tx, &bucket, &key, &range, algorithm)?;
             let updated = tx.query_row(

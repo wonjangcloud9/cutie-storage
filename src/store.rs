@@ -40,10 +40,6 @@ mod versions;
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const MAX_BODY: usize = 768 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
-// One large upload at a time, including any queued blocking transaction.
-// A client disconnect must not free this slot while its detached write runs.
-static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 #[derive(Clone)]
 pub struct Store {
@@ -995,7 +991,7 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
         let reserve = self.reserve.clone();
-        if let Some(n) = r
+        let large = if let Some(n) = r
             .input
             .content_length
             .and_then(|n| usize::try_from(n).ok())
@@ -1005,17 +1001,20 @@ impl S3 for Store {
             let k = r.input.key.clone();
             let incoming = tags.clone();
             let space = reserve.clone();
-            self.snapshot(move |db| {
-                bucket(&db, &b)?;
-                policy::write(&db, &b, &k, "s3:PutObject", &incoming)?;
-                tags::check_new(&db, &b, &k, &incoming)?;
-                space.stage(&db, Some(&b), n as u64)
-            })
-            .await?;
-        }
-        let (i, data, etag, large) = admitted_body(self, r, self.put_limit, true).await?;
+            Some(
+                self.snapshot(move |db| {
+                    bucket(&db, &b)?;
+                    policy::write(&db, &b, &k, "s3:PutObject", &incoming)?;
+                    tags::check_new(&db, &b, &k, &incoming)?;
+                    space.stage(&db, Some(&b), n as u64, true)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        let (i, data, etag) = admitted_body(self, r, self.put_limit, true).await?;
         self.run(move |db| {
-            let _admission = large;
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1025,7 +1024,7 @@ impl S3 for Store {
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
-            reserve.body(&tx, Some(&i.bucket), data.len() as u64)?;
+            reserve.publish(&tx, Some(&i.bucket), data.len() as u64, large.as_ref())?;
             if data.len() > download::CHUNK {
                 tx.execute(
                     "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,zeroblob(0))",
@@ -1545,32 +1544,19 @@ fn size_object(tx: &rusqlite::Transaction<'_>, size: usize) -> S3Result<i64> {
     Ok(row)
 }
 
-type LargePermit = Option<tokio::sync::SemaphorePermit<'static>>;
-
-fn admit_write(size: usize, cap: usize) -> S3Result<LargePermit> {
-    if size > cap {
-        return Err(s3_error!(EntityTooLarge));
-    }
-    if size > LIMIT {
-        return Ok(Some(
-            LARGE_PUT.try_acquire().map_err(|_| s3_error!(SlowDown))?,
-        ));
-    }
-    Ok(None)
-}
-
 async fn admitted_body(
     store: &Store,
     r: S3Request<PutObjectInput>,
     cap: usize,
     default_crc: bool,
-) -> S3Result<(PutObjectInput, ingest::Body, String, LargePermit)> {
+) -> S3Result<(PutObjectInput, ingest::Body, String)> {
     let size = usize::try_from(r.input.content_length.unwrap_or_default())
         .map_err(|_| s3_error!(InvalidArgument))?;
-    let permit = admit_write(size, cap)?;
+    if size > cap {
+        return Err(s3_error!(EntityTooLarge));
+    }
     // An unknown length cannot opt in to a larger allocation.
-    let (i, data, etag) = bounded_body(store, r, size.max(LIMIT), default_crc).await?;
-    Ok((i, data, etag, permit))
+    bounded_body(store, r, size.max(LIMIT), default_crc).await
 }
 
 async fn bounded_body(
