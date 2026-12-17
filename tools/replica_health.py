@@ -13,6 +13,7 @@ import sys
 from datetime import UTC, datetime
 
 from promotion_authority import public_key, sign, verify_receipt, wire
+from replica_archive import advance, fields, read_file, read_sites
 
 DOMAIN = "cutie-replica-report-v1"
 
@@ -20,12 +21,6 @@ DOMAIN = "cutie-replica-report-v1"
 def require(condition):
     if not condition:
         raise ValueError()
-
-
-def fields(pairs):
-    result = dict(pairs)
-    require(len(result) == len(pairs))
-    return result
 
 
 def prepare_signer(args):
@@ -49,29 +44,6 @@ def scope_digest(sites, scope):
     else:
         identity = [sites["restore_endpoint"]]
     return hashlib.sha256(wire([scope, *identity, sites["replica_bucket"], sites["prefix"]])).hexdigest()
-
-
-def read_file(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 16384)
-        raw = stream.read(16385)
-        require(len(raw) == info.st_size)
-        return raw
-
-
-def read_sites(args):
-    raw = read_file(args.sites)
-    sites = json.loads(raw, object_pairs_hook=fields)
-    keys = {"endpoint", "bucket", "replica_endpoint", "replica_bucket", "prefix"}
-    if "replication_role" in sites:
-        keys.add("replication_role")
-    if args.replica_report is not None:
-        keys.add("restore_endpoint")
-    require(type(sites) is dict and set(sites) == keys)
-    require(all(type(v) is str and (v or k == "prefix") for k, v in sites.items()))
-    return sites
 
 
 def output_report(args, report):
@@ -255,6 +227,17 @@ def main():
         "--prometheus", metavar="ROUTE", help="emit signed evidence results as textfile gauges"
     )
     parser.add_argument("--textfile-dir", help="publish gauges atomically to this node exporter directory")
+    parser.add_argument(
+        "--archive-reserve-mib", type=int, default=0, help="minimum space to leave on the archive volume"
+    )
+    parser.add_argument(
+        "--archive-max-points", type=int, help="stop before adding a point past this local limit"
+    )
+    parser.add_argument("--archive-dir", help="private directory for independently verified checkpoints")
+    parser.add_argument("--archive-point", help="candidate versions.json from the completed follow point")
+    parser.add_argument(
+        "--initialize-archive", action="store_true", help="seed an empty archive at the trusted anchor"
+    )
     parser.add_argument("--require-anchor", help="trusted earlier point required in signed backlog evidence")
     parser.add_argument("--max-age-seconds", type=int, required=True, help="maximum age from scan start")
     parser.add_argument("--max-lag-seconds", type=int, default=0, help="zero rejects any pending row")
@@ -287,6 +270,20 @@ def main():
         require((args.replica_report is None) == (args.checkpoint_sha256 is None))
         options = (args.openssl, args.report_challenge, args.challenge_dir, args.replica_public, args.sites)
         args.source_public = args.follow_public if args.backlog_public is None else args.backlog_public
+        require((args.archive_dir is None) == (args.archive_point is None))
+        require(
+            args.archive_reserve_mib >= 0 and (args.archive_max_points is None or args.archive_max_points > 0)
+        )
+        require(
+            args.archive_dir is not None
+            or (
+                not args.initialize_archive
+                and args.archive_max_points is None
+                and not args.archive_reserve_mib
+            )
+        )
+        if args.archive_dir is not None:
+            require(args.observer_report and args.require_anchor and args.prometheus is None)
         if args.require_anchor is not None:
             require(
                 (args.backlog_public or args.observer_public)
@@ -309,7 +306,7 @@ def main():
             ]
             require(args.sites and len(set(keys)) == len(keys))
             require(all(re.fullmatch("[0-9a-f]{64}", key) for key in keys))
-            args.expected_sites = read_sites(args)
+            args.expected_sites = read_sites(args.sites, args.replica_report is not None)
         raw = sys.stdin.buffer.read(16385)
         now = datetime.now(UTC)
         scope = "backlog" if args.backlog_public is not None else "follow"
@@ -353,6 +350,10 @@ def main():
             lag_seconds=None if lag is None else int(lag),
             restore_compared=args.replica_report is not None,
         )
+        if args.archive_dir is not None:
+            if passed:
+                advance(args, report, started)
+            status["archived_checkpoint_sha256"] = pin if passed else None
         if args.prometheus is None:
             print(json.dumps(status))
         else:

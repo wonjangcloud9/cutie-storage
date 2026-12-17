@@ -131,6 +131,7 @@ export CUTIE_BIN="$PWD/target/release/cutie-storage"
 .venv/bin/python tests/replica_multipart.py --rule --mib 768 --source-offline
 .venv/bin/python tests/replica_follow.py --rule --outage
 .venv/bin/python tests/restic_replica.py --rule --follow
+.venv/bin/python tests/restic_replica.py --rule --follow --archive
 ```
 
 `--outage`는 로컬 시험용 수신 프로세스를 종료한 뒤 같은 루프백 주소로 재기동합니다. 멀티파트 시험의 기본 모드는 원본과 수신 서버가 모두 가동 중일 때 사본을 만듭니다. `--source-offline`은 임시 원본을 제거한 후 가동 중인 수신 서버에서, `--cold-snapshot`은 두 서버가 종료된 후 수신 저장소에서 사본을 만듭니다. 세 시험의 여유 공간 검사는 같습니다. 복구 공간 부족이 발생하면 사용 가능한 공간과 두 서버의 가동 상태를 기록하세요.
@@ -149,6 +150,7 @@ export CUTIE_BIN="$PWD/target/release/cutie-storage"
 .venv/bin/python tests/replica_multipart.py --mib 768 --source-offline
 .venv/bin/python tests/replica_multipart.py --mib 768 --cold-snapshot
 .venv/bin/python -S tests/offline_reports.py
+.venv/bin/python -S tests/offline_archive.py
 .venv/bin/python tests/replica_follow.py --outage
 .venv/bin/python tests/replica_pages.py
 .venv/bin/python tests/replica_limits.py --extended

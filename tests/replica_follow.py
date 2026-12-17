@@ -184,6 +184,10 @@ def exercise(root, previous, outage, rule):
                 assert body["anchor_compared"] == ("--require-anchor" in extra)
                 assert body["observer_compared"] == ("--observer-report" in extra)
                 assert body["restore_compared"] == ("--replica-report" in extra)
+                if "--archive-dir" in extra:
+                    assert (
+                        body["archived_checkpoint_sha256"] == report["payload"]["report"]["checkpoint_sha256"]
+                    )
 
         obj = dict(Bucket="archive", Key="docs/secret-file")
         src.put_object(**obj, Body=b"hidden-body", ObjectLockLegalHoldStatus="ON")
@@ -270,6 +274,49 @@ def exercise(root, previous, outage, rule):
                 )
             assert prior == (journal / "versions.json").read_bytes()
             return observation
+
+        archive = root / "independent"
+        ledger = root / "archive-ledger"
+        for folder in (archive, ledger):
+            folder.mkdir(mode=0o700)
+        head = archive / "HEAD"
+        candidate = root / "candidate.json"
+        evidence = root / "reader.json"
+
+        def store_point(expected_pin, *options, expected=0):
+            nonce = secrets.token_hex(32)
+            (receipt,) = invoke(*follow, *signing, "--report-challenge", nonce)
+            assert receipt["payload"]["report"]["checkpoint_sha256"] == expected_pin
+            evidence.write_text(json.dumps(observe(nonce)))
+            arguments = [
+                *validation,
+                "--challenge-dir",
+                ledger,
+                "--report-challenge",
+                nonce,
+                "--observer-report",
+                evidence,
+                "--observer-public",
+                monitor_public,
+                "--require-anchor",
+                pin,
+                "--archive-dir",
+                archive,
+                "--archive-point",
+                candidate,
+                *options,
+            ]
+            check(receipt, *arguments, expected=expected)
+            check(receipt, *arguments, expected=1)
+
+        candidate.write_bytes((points / pin / "versions.json").read_bytes())
+        candidate.chmod(0o600)
+        store_point(pin, expected=1)
+        assert not list(archive.iterdir())
+        store_point(pin, "--initialize-archive")
+        store_point(pin)
+        assert head.read_text() == pin + "\n"
+        assert (archive / pin / "versions.json").read_bytes() == candidate.read_bytes()
 
         before_follow = observe(triple)
         (signed_final,) = invoke(*follow, *signing, "--report-challenge", triple)
@@ -446,6 +493,21 @@ def exercise(root, previous, outage, rule):
             "Append-only follow caught two markers, a later body and an earlier key, rejected a stale journal and kept the first point"
         )
 
+        store_point(second, expected=1)
+        assert head.read_text().strip() == pin and not (archive / second).exists()
+        candidate.write_bytes(stale)
+        store_point(second, "--archive-max-points", "1", expected=1)
+        store_point(second, "--archive-reserve-mib", str(2**50), expected=1)
+        assert head.read_text().strip() == pin and not (archive / second).exists()
+        store_point(second, "--archive-max-points", "2", "--archive-reserve-mib", "1")
+        assert (
+            head.read_text().strip() == second and (archive / second / "versions.json").read_bytes() == stale
+        )
+        store_point(second, expected=1)
+        store_point(second, "--initialize-archive", expected=1)
+        assert head.read_text().strip() == second
+        print("Independent recovery archive seeded, advanced and refused a stale predecessor and wrong file")
+
         src.put_object(**obj, Body=b"lost")
         (recovered,) = invoke(*follow, action=lambda: None, loss=True)
         assert recovered["retries"] == 1 and recovered["verified"] == 7
@@ -560,6 +622,34 @@ def exercise(root, previous, outage, rule):
                     "Signing key replaced during PUT, unsigned output refused and new public pin verified without duplicate writes"
                 )
 
+    # Restore without either the active worker journal or its points.
+    shutil.rmtree(journal)
+    shutil.rmtree(points)
+    points = archive
+    export = root / "export"
+    export.mkdir(mode=0o700)
+    command = [
+        sys.executable,
+        "-S",
+        "tools/replica_archive.py",
+        "--sites",
+        sites,
+        "--archive-dir",
+        archive,
+        "--checkpoint-sha256",
+        second,
+        "--historical-sha256",
+        pin,
+        "--export-dir",
+        export,
+    ]
+    summary = json.loads(subprocess.check_output(command, timeout=10))
+    assert summary["exported"] and summary["rows"] == 1 and summary["later_rows"] == 5
+    assert summary["confirmed_history_sha256"] == first["confirmed_history_sha256"]
+    assert {item.name for item in export.iterdir()} == {pin}
+    cold_point = export / pin
+    assert (cold_point / "versions.json").read_bytes() == saved
+    print("Cold host received only the independently pinned historical checkpoint; five later rows excluded")
     call(
         root / "restored",
         vault / "key.json",
@@ -596,6 +686,7 @@ def exercise(root, previous, outage, rule):
         check(first, "--replica-report", proof, expected=1)
         proof.write_text(json.dumps(dict(verified, confirmed_history_sha256="0" * 64)))
         check(first, *compare_args, expected=1)
+        print("Archived checkpoint restored after removing both original journal and points")
         print("Lag, stale scan, future clock, independent pin and restored history evidence verified")
         (restored,) = invoke(
             "--state-dir", cold_point, "--checkpoint-sha256", pin, *request, "--report-key", restore_key

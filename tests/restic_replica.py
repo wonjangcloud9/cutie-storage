@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ def variables(creds, prefix="AWS_"):
     return {prefix + key: value for key, value in creds.items()}
 
 
-def exercise(root, follow, rule):
+def exercise(root, follow, rule, archive):
     origin, receiver = root / "source", root / "receiver"
     reader = profile(origin, "replica_reader")
     writer = profile(receiver, "replica_writer")
@@ -135,6 +136,104 @@ def exercise(root, follow, rule):
             token = login(source, origin, "backup", backup)
             credentials = login(source, origin, "replica_reader", reader)
 
+            if archive:
+                openssl = shutil.which("openssl")
+                assert openssl
+                audit_token = login(target, receiver, "replica_reader", auditor)
+                source_monitor = login(source, origin, "replica_reader", reader)
+                monitor = root / "monitor"
+                ledger = root / "consumed"
+                monitor.mkdir(mode=0o700)
+                ledger.mkdir(mode=0o700)
+                sites = root / "sites.json"
+                sites.write_text(
+                    json.dumps(
+                        dict(
+                            endpoint=source.meta.endpoint_url,
+                            bucket="archive",
+                            replica_endpoint=target.meta.endpoint_url,
+                            replica_bucket="archive",
+                            prefix="backup/",
+                            **({"replication_role": ROLE} if rule else {}),
+                        )
+                    )
+                )
+
+                def signer(label):
+                    key = root / label
+                    subprocess.run([openssl, "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+                    key.chmod(0o600)
+                    der = subprocess.check_output([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER"])
+                    return key, der[-32:].hex()
+
+                worker_key, worker_public = signer("worker.pem")
+                review_key, review_public = signer("observer.pem")
+
+            def retain(pin, previous):
+                nonce = secrets.token_hex(32)
+                signature = ["--openssl", openssl, "--report-challenge", nonce]
+                base_point = previous or pin
+                anchor_args = ["--points-dir", points, "--resume-from", base_point]
+                (final,) = replay(
+                    target,
+                    sink,
+                    "--follow-seconds",
+                    "1",
+                    "--passes",
+                    "1",
+                    *anchor_args,
+                    *signature,
+                    "--report-key",
+                    worker_key,
+                    source=source,
+                    creds=credentials,
+                )
+                observer = replay(
+                    target,
+                    audit_token,
+                    "--check-backlog",
+                    *anchor_args,
+                    *signature,
+                    "--report-key",
+                    review_key,
+                    source=source,
+                    creds=source_monitor,
+                )
+                path = root / "observer.json"
+                path.write_text(json.dumps(observer))
+                result = subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-S",
+                        tool.with_name("replica_health.py"),
+                        *signature,
+                        "--challenge-dir",
+                        ledger,
+                        "--sites",
+                        sites,
+                        "--follow-public",
+                        worker_public,
+                        "--observer-public",
+                        review_public,
+                        "--observer-report",
+                        path,
+                        "--require-anchor",
+                        base_point,
+                        "--max-age-seconds",
+                        "600",
+                        "--archive-dir",
+                        monitor,
+                        "--archive-point",
+                        points / pin / "versions.json",
+                        *([] if previous else ["--initialize-archive"]),
+                    ],
+                    env=base,
+                    input=json.dumps(final).encode(),
+                    timeout=30,
+                )
+                assert json.loads(result)["archived_checkpoint_sha256"] == pin
+                assert (monitor / "HEAD").read_text().strip() == pin
+
             def copy(anchor=None):
                 plan = replay(target, sink, "--plan", source=source, creds=credentials)
                 if follow:
@@ -161,6 +260,8 @@ def exercise(root, follow, rule):
                     assert (points / report["checkpoint_sha256"] / "versions.json").read_bytes() == (
                         journal / "versions.json"
                     ).read_bytes()
+                    if archive:
+                        retain(report["checkpoint_sha256"], anchor)
                     print("restic follow", passes, "passes for", report["verified"], "versions")
                     return report
                 report = replay(
@@ -204,6 +305,34 @@ def exercise(root, follow, rule):
     if follow:
         assert len(list(points.iterdir())) == 3
         journal = points / pruned["checkpoint_sha256"]
+    if archive:
+        assert len(list(ledger.iterdir())) == 3
+        shutil.rmtree(points)
+        shutil.rmtree(root / "checkpoint")
+        delivery = root / "delivery"
+        delivery.mkdir(mode=0o700)
+        summary = json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-S",
+                    tool.with_name("replica_archive.py"),
+                    "--archive-dir",
+                    monitor,
+                    "--sites",
+                    sites,
+                    "--checkpoint-sha256",
+                    pruned["checkpoint_sha256"],
+                    "--export-dir",
+                    delivery,
+                ],
+                env=base,
+                timeout=20,
+            )
+        )
+        assert summary["rows"] == pruned["verified"] and summary["markers"] == pruned["markers"]
+        journal = delivery / pruned["checkpoint_sha256"]
+        print("Restic signed archive covered three points and recovered after loss of worker state")
     with server(root / "target-db", security=receiver, error_log=subprocess.DEVNULL) as (cold, _):
         audit = login(cold, receiver, "replica_reader", auditor)
         report = replay(cold, audit, "--replica-only", "--checkpoint-sha256", pruned["checkpoint_sha256"])
@@ -223,6 +352,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rule", action="store_true")
     parser.add_argument("--follow", action="store_true")
+    parser.add_argument(
+        "--archive", action="store_true", help="require independent checkpoints for every follow pass group"
+    )
     options = parser.parse_args()
+    if options.archive and not options.follow:
+        parser.error("--archive requires --follow")
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
-        exercise(Path(tmp), options.follow, options.rule)
+        exercise(Path(tmp), options.follow, options.rule, options.archive)

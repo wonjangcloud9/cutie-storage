@@ -119,3 +119,16 @@ promtool test rules docs/replication-alerts.test.yml
 ```sh
 python3 -S tests/offline_reports.py --node-exporter /opt/monitoring/node_exporter
 ```
+
+## 작업 호스트 이력 유실에 대비하기
+
+[독립 보관과 내보내기](replication.md#감시-호스트에-복구-이력-별도-보관) 도구는 `tools/replica_archive.py`를 포함한다. 기존 이력 형식과 DB를 유지한다. `640d5c2`에서 시작한 작업의 이력을 현재 도구로 열고 읽기 전용 검사와 새 보관 절차를 실행했다. 기존 패키지는 보관 명령과 기준 시점에 연결한 계획 승인을 지원하지 않는다. 반입 시 `tools` 전체를 같은 커밋으로 맞추고 중단 중인 승인 계획을 다시 대조한다.
+
+감시 호스트에서 네트워크와 S3 키 없이 파일 보관 단계를 시험할 수 있다. Python 3.11 이상과 디렉터리 잠금, 원자적 이름 교체, 파일과 디렉터리 동기화를 지원하는 로컬 POSIX 파일시스템을 사용한다.
+
+```sh
+python3 -S tests/offline_archive.py
+python3 -S tools/replica_archive.py --help
+```
+
+시험은 임시 디렉터리 안에서 서로 다른 후보의 동시 게시, 다섯 번의 프로세스 중단, 저용량, 손상과 링크 거부, 이전 시점만 내보내기를 검사한다. 실제 매체 전원 상실, 공유 파일시스템과 장비 장애는 환경별로 별도 시험한다.

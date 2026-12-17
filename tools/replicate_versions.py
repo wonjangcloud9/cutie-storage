@@ -23,6 +23,7 @@ from botocore.exceptions import (
 )
 from evidence_vault import connect, retention, rounded
 from promotion_authority import wire
+from replica_archive import history_digest
 from replica_health import output_report, prepare_signer
 from writer_guard import exclusive
 
@@ -490,16 +491,6 @@ def compare(client, bucket, row, has_lock, expected, composite=None):
     )
 
 
-def history_digest(scope, entries):
-    # Keys can be appended in different batches. Preserve only the ordering
-    # that S3 exposes: per-key version order, including consecutive markers.
-    groups = {}
-    for entry in entries:
-        row = entry["source"]
-        groups.setdefault(row["key"], []).append([row, entry["source_hash"]])
-    return sha(wire(["cutie-source-history-v1", scope["source"], scope["bucket"], scope["prefix"], groups]))
-
-
 def pending_metrics(rows, modified, started):
     observed = datetime.now(UTC)
     times = [modified[row["key"], row["version"]] for row in rows]
@@ -639,7 +630,7 @@ def replay(args, fd, source, target, route):
     if route is not None:
         scope["replication_role_sha256"] = sha(args.replication_role.encode())
     state = load(fd, scope, args.verify_only or args.check_backlog)
-    if args.check_backlog and args.resume_from is not None:
+    if args.follow_seconds is None and args.resume_from is not None:
         with exclusive(args.points_dir) as points:
             validate_points(fd, points)
             compare_anchor(state, point_state(points, args.resume_from))
@@ -762,6 +753,7 @@ def replay(args, fd, source, target, route):
                     put_mib=args.put_mib,
                     multipart_mib=args.multipart_mib,
                     part_limit=args.part_limit,
+                    **({"anchor_sha256": args.resume_from} if args.resume_from is not None else {}),
                     **({"replication_rule_sha256": route} if route is not None else {}),
                     **({"history_limit": args.history_limit} if args.history_limit != MAX_ROWS else {}),
                 )
@@ -793,6 +785,7 @@ def replay(args, fd, source, target, route):
             return dict(
                 capacity=capacity,
                 scope="plan",
+                **({"anchor_sha256": args.resume_from} if args.resume_from is not None else {}),
                 plan_sha256=plan_hash,
                 existing=len(state["rows"]),
                 pending=len(plans),
@@ -1182,10 +1175,14 @@ def main():
                 args.passes is None
                 and (
                     (args.points_dir is None and args.resume_from is None)
-                    or (args.check_backlog and args.points_dir and args.resume_from)
+                    or (
+                        (args.check_backlog or args.plan or args.plan_sha256)
+                        and args.points_dir
+                        and args.resume_from
+                    )
                 )
                 and args.session_dir is None,
-                "expected follow mode or anchored backlog check",
+                "expected follow, anchored backlog check or approved plan",
             )
         cancelling = args.abort_plan or args.abort_sha256 is not None
         if args.replication_role is not None:

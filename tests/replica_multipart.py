@@ -364,7 +364,7 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
 
         refresh()
 
-        def invoke(*opts, code=0, crash=None, tool="tools/replicate_versions.py"):
+        def invoke(*opts, code=0, crash=None, tool="tools/replicate_versions.py", pinned=True):
             args = [sys.executable]
             if crash:
                 args.extend(["-c", CRASH, crash])
@@ -390,6 +390,8 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
                     *opts,
                 ]
             )
+            if pinned and {"--plan", "--plan-sha256"}.intersection(opts):
+                args.extend(anchor)
             if rule and not {"--abort-plan", "--abort-sha256", "--replica-only"}.intersection(opts):
                 args.extend(["--replication-role", ROLE])
             result = subprocess.run(args, env=env, capture_output=True, check=False, timeout=360)
@@ -411,7 +413,12 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
 
             configure("Enabled")
         source.put_object(**obj, Body=b"prior")
-        invoke(tool=previous)
+        prior = invoke(tool=previous)
+        approved_points = root / "approved"
+        approved_points.mkdir(mode=0o700)
+        checkpoint = invoke("--follow-seconds", "1", "--points-dir", approved_points, "--passes", "1")
+        assert checkpoint["checkpoint_sha256"] == prior["checkpoint_sha256"]
+        anchor = ["--points-dir", approved_points, "--resume-from", checkpoint["checkpoint_sha256"]]
         part = os.urandom(8 * MIB)
         upload = source.create_multipart_upload(
             **obj,
@@ -457,6 +464,7 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
             assert target.get_object(**obj)["Body"].read() == b"prior"
         plan = invoke(*flags, "--plan", "--part-limit", "2")
         assert plan["multipart_parts"] == count and plan["saved_parts"] == 0
+        assert plan["anchor_sha256"] == anchor[-1]
         before = capacity(plan)
         assert before["peak_uploads"] == 1 and before["peak_part_bytes"] == mib * MIB
         assert before["batch"]["new_part_bytes"] == mib * MIB and before["batch"]["new_parts"] == count
@@ -471,6 +479,21 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
             capacity(dict(plan, capacity=dict(plan["capacity"], bucket="wrong")), invalid=True)
             capacity(dict(plan, saved_parts=count + 1), invalid=True)
             capacity(b" " * 65537, invalid=True)
+            unpinned = invoke(*flags, "--plan", "--part-limit", "2", pinned=False)
+            assert unpinned["plan_sha256"] != plan["plan_sha256"]
+            assert capacity(unpinned)["capacity_sha256"] != before["capacity_sha256"]
+            invoke(
+                *flags,
+                "--part-limit",
+                "2",
+                "--plan-sha256",
+                plan["plan_sha256"],
+                "--capacity-sha256",
+                before["capacity_sha256"],
+                pinned=False,
+                code=1,
+            )
+            print("Trusted history bound both multipart approval and receiver capacity before staging")
             smaller = capacity(dict(plan, capacity=dict(plan["capacity"], sizes=[1])))
             invoke(
                 *flags,

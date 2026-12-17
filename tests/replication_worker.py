@@ -156,6 +156,21 @@ def run(root, previous):
         print(
             "Rule-bound V1 backfill, V2 marker, role, prefix, bucket and plan pins passed; deleted rule stopped next write"
         )
+        hint = ["--points-dir", points, "--resume-from", result["checkpoint_sha256"]]
+        src.put_object(**obj, Body=b"delta")
+        approved = invoke("--plan", *hint)
+        assert approved["anchor_sha256"] == hint[-1] and approved["pending"] == 1
+        assert approved["plan_sha256"] != invoke("--plan")["plan_sha256"]
+        approval = ["--plan-sha256", approved["plan_sha256"]]
+        invoke(*approval, code=1)
+        invoke(*hint, code=1)
+        invoke(*approval, *hint, "--resume-from", "f" * 64, code=1)
+        assert dst.get_object(**obj)["Body"].read() == b"gamma"
+        assert invoke(*approval, *hint)["advanced"] == 1
+        invoke(*approval, *hint, code=1)
+        assert dst.get_object(**obj)["Body"].read() == b"delta"
+        assert len(dst.list_object_versions(**bucket)["Versions"]) == 4
+        print("Checkpoint-bound replay approval rejected omission, changed anchor and reuse")
         snap = call(root / "copy", vault / "key.json", "--snapshot", root / "src/cutie.db", left / "key.json")
     call(
         root / "restore",
@@ -169,7 +184,7 @@ def run(root, previous):
     call(root / "rotated", fresh / "key.json", "--rotate-key", root / "restore/cutie.db", vault / "key.json")
     with server(root / "rotated", security=fresh, error_log=subprocess.DEVNULL) as (cold, _):
         assert cold.get_bucket_replication(**bucket)["ReplicationConfiguration"] == saved
-        assert cold.get_object(**obj)["Body"].read() == b"gamma"
+        assert cold.get_object(**obj)["Body"].read() == b"delta"
     print("Replication rule survived encrypted restore and DB key rotation")
 
 

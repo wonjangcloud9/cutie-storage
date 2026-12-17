@@ -33,9 +33,11 @@ on:
       - 'tools/evidence_vault.py'
       - 'tools/replicate_versions.py'
       - 'tools/replica_health.py'
+      - 'tools/replica_archive.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
       - 'tests/offline_reports.py'
+      - 'tests/offline_archive.py'
       - 'tests/offline.py'
       - 'tests/offline_promotion.py'
       - 'tests/import_image.py'
@@ -87,12 +89,14 @@ jobs:
           grep -q "  tools/promotion_authority.py$" SHA256SUMS
           grep -q "  tools/evidence_vault.py$" SHA256SUMS
           grep -q "  tools/replicate_versions.py$" SHA256SUMS
+          grep -q "  tools/replica_archive.py$" SHA256SUMS
           grep -q "  tools/replica_health.py$" SHA256SUMS
           .venv/bin/python tools/replicate_versions.py --help
           .venv/bin/python tools/replica_health.py --help
           grep -q "  docs/replication-alerts.yml$" SHA256SUMS
           grep -q "  docs/replication-alerts.test.yml$" SHA256SUMS
           .venv/bin/python -S tests/offline_reports.py
+          .venv/bin/python -S tests/offline_archive.py
           .venv/bin/python tools/evidence_vault.py plan --help
           .venv/bin/python tools/evidence_vault.py publish --help
           .venv/bin/python tools/evidence_vault.py check --help

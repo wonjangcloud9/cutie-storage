@@ -217,6 +217,58 @@ python3 -S tools/replica_health.py --max-age-seconds 3600 \
 
 세 스캔이 시간순이고 미확정 행이 없으며 현재 복구 시점, 이력 해시, 버전 수와 마커 수가 같아야 한다. 규칙을 고정한 경우 작업자와 읽기 전용 점검자가 본 규칙 해시도 일치해야 한다. 사이트 시계를 동기화한다. 작업자 없이 이미 보관한 시점을 검사할 때는 위 명령에서 `--follow-public`과 `--observer-report`를 빼고 `--observer-public`을 `--backlog-public`으로 바꿔 `backlog.json`을 표준 입력에 넣는다. 이 경로도 두 서명과 독립적으로 보관한 현재 해시가 필요하다.
 
+### 감시 호스트에 복구 이력 별도 보관
+
+작업 호스트의 이력 파일을 잃어도 독립적으로 확인한 복구 시점을 찾도록 감시 호스트에 전용 보관 디렉터리를 둔다. 이 디렉터리에는 키 이름, 버전 ID, 주소와 해시가 평문으로 들어간다. 접근을 제한한 암호화 볼륨이 필요하다. **객체 본문은 포함되지 않는다.** 같은 시점의 수신 서버 사본과 복구 키를 별도로 보관한다.
+
+1. 쓰기를 멈춘 상태에서 작업자의 첫 복구 시점과 수신 사본을 확인한다. 최초 해시를 보고서와 별도의 신뢰 경로로 감시자에게 전달해 `anchor`로 고정한다. 감시자는 전용 디렉터리 `/secure/archive-a`를 0700으로 한 번만 만든다.
+2. 매회 새 난수로 [작업자의 최종 추적과 읽기 전용 점검](#읽기-전용-검사와-복원-결과를-함께-대조하기)을 순서대로 실행한다. 점검자는 `--points-dir`과 `--resume-from "$anchor"`로 현재 이력의 시작 부분을 확인한다. 작업자의 새 복구 시점 디렉터리에서 `versions.json`만 별도 안전한 경로로 전달한다. 감시자 소유의 일반 파일로 권한을 0600으로 둔다.
+3. 감시 호스트에서 아래와 같이 서명과 이력을 함께 확인한다. 최초 등록에서만 `--initialize-archive`를 사용한다. 최초 등록은 전달된 시점과 신뢰한 해시가 같아야 한다.
+
+```bash
+archive=/secure/archive-a
+initial=(--initialize-archive)  # 최초 등록 후에는 initial=()
+python3 -S tools/replica_health.py --max-age-seconds 600 \
+  --openssl /usr/bin/openssl --follow-public "$follow_public" \
+  --observer-public "$monitor_public" --observer-report backlog.json \
+  --report-challenge "$nonce" --challenge-dir /secure/seen --sites /secure/sites.json \
+  --archive-dir "$archive" --archive-point /secure/incoming/versions.json \
+  --archive-max-points 256 --archive-reserve-mib 1024 \
+  --require-anchor "$anchor" "${initial[@]}" < final.json
+```
+
+종료 코드 0이면 결과의 `archived_checkpoint_sha256`을 별도 관리 영역에 기록하고 다음 점검의 `anchor`로 사용한다. 이전 값으로 다시 요청하면 실패한다. 새 이력이 없으면 같은 해시를 다시 확인할 수 있다. 실패나 응답 유실 후에는 보관한 해시와 후보 해시를 아래 읽기 전용 검사로 대조한다. 검증된 마지막 해시를 잃어버린 채 로컬 `HEAD` 값만 믿고 재등록하지 않는다. 점검을 다시 할 때는 난수도 새로 발급한다.
+
+- 새 시점은 이전 이력의 모든 행을 순서대로 포함해야 한다. 완성한 `<해시>/versions.json`을 동기화하고 다시 읽은 뒤 `HEAD`를 교체한다. 중단 시 이전 또는 새 시점을 확인하고, 기존 이력은 자동 삭제하지 않는다.
+- 각 시점은 최대 16 MiB의 전체 이력 파일이다. `--archive-max-points`는 새 시점 추가 시 기존 시점과 중단된 임시 디렉터리를 센다. `--archive-reserve-mib`는 쓰기 직전의 예상 여유 공간을 검사한다. 두 옵션은 선택 사항이다. 디스크를 예약하지 않으므로 저장 공간과 inode도 감시한다.
+- 서명 검증, 지표 발행, 보관은 같은 난수를 중복 소비할 수 없다. 지표 발행은 별도 검사로 실행한다. 복구 시점 공개는 쓰기 승격이나 수신 서버의 가용성을 보장하지 않는다.
+
+### 복원할 시점만 꺼내기
+
+감시자는 외부에 보관한 최신 해시 `tip`과 대상 시점의 해시 `selected`를 사용한다. 현재 시점을 검사할 때는 `--historical-sha256`을 생략한다. 내보내기 전 검사는 `--export-dir`과 `--reserve-mib`를 빼고 실행한다. `--sites`에는 복원 주소를 추가하지 않은 원본·수신 설정을 쓴다.
+
+```bash
+mkdir -m 700 /secure/export-a
+python3 -S tools/replica_archive.py --archive-dir /secure/archive-a \
+  --sites /secure/sites.json --checkpoint-sha256 "$tip" \
+  --historical-sha256 "$selected" --export-dir /secure/export-a --reserve-mib 128
+```
+
+이 명령은 S3 계정 없이 현재 해시와 대상 이력을 검증한다. 과거 시점은 현재 이력 앞부분과 완전히 일치해야 한다. `later_rows`는 선택 시점 뒤의 행 수다. 새 전용 디렉터리에 선택된 시점 하나만 내보낸다. 복원 호스트에는 `/secure/export-a/$selected`와 같은 시점의 수신 사본을 전달한다. 별도로 받은 해시와 함께 [원본 없는 복구 확인](#원본-없이-복구-확인)에 사용한다. 파일 검사만으로 본문 무결성이나 버전 보존을 판단하지 않는다.
+
+### 승인한 시점에서 재처리
+
+작업자가 보관한 마지막 복구 시점 또는 검증된 내보내기 사본을 사용한다. 계획과 실행에 같은 두 옵션을 넣는다.
+
+```bash
+base=(--points-dir /secure/points-a --resume-from "$anchor")
+"${tool[@]}" "${source_args[@]}" "${target_args[@]}" "${base[@]}" --plan
+# 계획, 변경 범위와 수신 용량을 검토한 뒤 승인한 plan_sha256 사용
+"${tool[@]}" "${source_args[@]}" "${target_args[@]}" "${base[@]}" --plan-sha256 "$approved"
+```
+
+기준 시점이 달라지거나 옵션을 누락하면 해당 승인은 효력이 없다. 멀티파트의 수신 용량 승인도 다시 받아야 한다. 다른 쓰기가 발생하거나 중단 후 이력이 변경됐으면 다시 계획한다. 기준 시점 없이 시작한 기존 수동 복사와 추적 명령은 그대로 동작하므로 승인만 허용하려면 작업자 실행 권한과 수신 계정도 제한한다.
+
 ### 임시 키 교체
 
 환경 변수 대신 `--session-dir /secure/relay-sessions`를 선택할 수 있다. 양쪽 키 ID, 비밀 키, 세션 토큰 환경 변수를 모두 제거한다. 별도 발급 프로세스에서 [세션 도구](../tools/session_credentials.py)의 credential_process JSON을 각각 `source.json`과 `replica.json`으로 제공한다. 디렉터리는 실행 계정 소유 0700, 파일은 같은 소유자 0600으로 두고 링크 없이 같은 디렉터리의 임시 파일에서 원자적으로 교체한다. 상위 경로도 보호한다. 작업 기록 또는 복구 기록 디렉터리를 겸용할 수 없다.
