@@ -15,7 +15,10 @@ pub(super) fn inventory(db: &Connection) -> Result<Vec<Selection>, Error> {
         return Err("bucket request too large".into());
     }
     let request: Request = serde_json::from_slice(&raw).map_err(|_| "expected bucket on stdin")?;
-    let bucket = request.bucket;
+    collect(db, request.bucket)
+}
+
+fn collect(db: &Connection, bucket: String) -> Result<Vec<Selection>, Error> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=?)",
         [&bucket],
@@ -27,10 +30,10 @@ pub(super) fn inventory(db: &Connection) -> Result<Vec<Selection>, Error> {
     // An extra row must fail the job, never silently drop older bodies.
     let mut stmt = db.prepare(
         "SELECT key,id FROM history WHERE bucket=? AND etag IS NOT NULL
-         ORDER BY key,seq DESC LIMIT 1001",
+         ORDER BY key,seq DESC LIMIT ?",
     )?;
     let entries = stmt
-        .query_map([&bucket], |r| {
+        .query_map(params![bucket, batch::MAX_VERSIONS as i64 + 1], |r| {
             Ok(Selection {
                 bucket: bucket.clone(),
                 key: r.get(0)?,
@@ -38,8 +41,8 @@ pub(super) fn inventory(db: &Connection) -> Result<Vec<Selection>, Error> {
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if !(1..=1000).contains(&entries.len()) {
-        return Err("expected 1 to 1000 bucket body versions".into());
+    if !(1..=batch::MAX_VERSIONS).contains(&entries.len()) {
+        return Err("expected 1 to 10000 bucket body versions".into());
     }
     Ok(entries)
 }
@@ -81,4 +84,31 @@ pub(super) fn compare(
         serde_json::json!({"verified":true,"body_versions":count,"bytes":bytes,"manifest_sha256":pin})
     );
     Ok(())
+}
+
+#[test]
+fn inventory_never_truncates_hidden_versions() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE versioning(bucket TEXT);
+        INSERT INTO versioning VALUES('test');
+        CREATE TABLE history(bucket TEXT,key TEXT,seq INTEGER,id TEXT,etag TEXT);
+        INSERT INTO history VALUES('test','same',10002,'marker',NULL);",
+    )
+    .unwrap();
+    let inventory = || collect(&db, "test".into());
+    assert!(inventory().is_err());
+    db.execute_batch(
+        "WITH RECURSIVE versions(n) AS (
+        VALUES(1) UNION ALL SELECT n+1 FROM versions WHERE n<10000)
+        INSERT INTO history SELECT 'test','same',n,n,'body' FROM versions;",
+    )
+    .unwrap();
+    let versions = inventory().unwrap();
+    assert_eq!(versions.len(), 10000);
+    assert_eq!(versions[0].version_id, "10000");
+    assert_eq!(versions[9999].version_id, "1");
+    db.execute_batch("INSERT INTO history VALUES('test','same',10001,'extra','body')")
+        .unwrap();
+    assert!(inventory().is_err());
 }

@@ -582,6 +582,17 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     assert.deepEqual((await s3.listObjectsV2({ ...bucket, FetchOwner: true })).Contents[0].Owner, owner);
     const deleted = await s3.deleteObject(obj);
     assert.equal(deleted.DeleteMarker, true);
+    const marker = await s3.listObjectVersions({ ...bucket, MaxKeys: 1 });
+    assert.equal(marker.NextVersionIdMarker, deleted.VersionId);
+    assert.equal(marker.NextKeyMarker, obj.Key);
+    const older = await s3.listObjectVersions({ ...bucket, KeyMarker: marker.NextKeyMarker,
+      VersionIdMarker: marker.NextVersionIdMarker, OptionalObjectAttributes: ["RestoreStatus"] });
+    assert.equal(older.IsTruncated, false);
+    assert.equal(older.Versions[0].VersionId, version.VersionId);
+    assert.equal(older.Versions[0].IsLatest, false);
+    assert.deepEqual(older.Versions[0].ChecksumAlgorithm, ["CRC32"]);
+    assert.equal(older.Versions[0].ChecksumType, "FULL_OBJECT");
+    assert.equal(older.Versions[0].RestoreStatus, undefined);
     const list = await s3.listObjectVersions(bucket);
     assert.deepEqual(list.DeleteMarkers[0].Owner, owner);
     assert.deepEqual(list.Versions[0].Owner, owner);

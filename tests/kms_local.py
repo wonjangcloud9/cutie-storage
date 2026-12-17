@@ -83,12 +83,16 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         if not n:
             archive.seal_version(obj, version, data)
             archive.seal_bucket(obj, version, 1)
+            renewal = [*tool, keys[1], str(root / "renewal.wrapped"), "delivery"]
+            subprocess.run([*renewal, "--generate"], env=env, check=True, capture_output=True, timeout=15)
+            archive.rotate_delivery(renewal)
             archive.advance(root / "data")
     server.shutdown()
     thread.join(timeout=5)
     server.server_close()
     archive.extract_version(root / "unavailable", refuse=True)
     archive.check_bucket(refuse=True)
+    archive.verify_delivery(refuse=True)
     archive.restore(root / "offline", refuse=True)
     archive.restore(root / "expired", refuse=True, earlier=True)
     failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)

@@ -11,6 +11,21 @@ from crc_reference import crc32c, encode
 from local_store import start
 
 
+def listed(s3, obj, algorithm, mode):
+    query = dict(Bucket=obj["Bucket"], Prefix=obj["Key"], OptionalObjectAttributes=["RestoreStatus"])
+    for api in (s3.list_objects, s3.list_objects_v2, s3.list_object_versions):
+        page = api(**query)
+        item, = page.get("Contents", page.get("Versions"))
+        assert item["Key"] == obj["Key"] and "RestoreStatus" not in item
+        assert item["ChecksumAlgorithm"] == [algorithm] and item["ChecksumType"] == mode
+        try:
+            api(**dict(query, OptionalObjectAttributes=["Unknown"]))
+        except ClientError as error:
+            assert error.response["Error"]["Code"] == "InvalidArgument"
+        else:
+            raise AssertionError("unknown listing attribute accepted")
+
+
 body = b"123456789"
 assert crc32c(body) == 0xE3069283
 bucket = dict(Bucket="archive")
@@ -35,6 +50,7 @@ with tempfile.TemporaryDirectory() as directory:
             raise AssertionError("ignored wrong complete checksum")
         result = s3.complete_multipart_upload(**args)
         assert result["ChecksumCRC64NVME"] == "rosUhgp5mIg=" and result["ChecksumType"] == "FULL_OBJECT"
+        listed(s3, target, "CRC64NVME", "FULL_OBJECT")
         attrs = s3.get_object_attributes(**target, ObjectAttributes=["Checksum", "ObjectParts"])
         assert attrs["ObjectParts"]["Parts"][0]["ChecksumCRC64NVME"] == "rosUhgp5mIg="
         assert attrs["ObjectParts"]["Parts"][0]["PartNumber"] == 7
@@ -76,6 +92,7 @@ with tempfile.TemporaryDirectory() as directory:
                     raise AssertionError("published incorrect checksum")
                 assert s3.get_object(**obj)["Body"].read() == body
                 result = s3.complete_multipart_upload(**args, **{field: expected})
+                listed(s3, obj, name, mode)
                 assert result[field] == expected and result["ChecksumType"] == mode
                 attrs = s3.get_object_attributes(**obj, ObjectAttributes=["Checksum", "ObjectParts"])
                 assert attrs["Checksum"] == {field: expected, "ChecksumType": mode}

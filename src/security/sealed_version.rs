@@ -396,6 +396,7 @@ pub(crate) enum Action {
     SealBucket,
     CheckBucket,
     CheckSet,
+    CheckRotation,
     Check,
     Inspect,
     Extract,
@@ -419,6 +420,7 @@ impl Action {
             "--check-bucket-versions" => Self::CheckBucket,
             "--seal-version" => Self::Seal,
             "--seal-versions" => Self::SealMany,
+            "--verify-version-set-rotation" => Self::CheckRotation,
             "--check-version-set" => Self::CheckSet,
             "--check-sealed-version" => Self::Check,
             "--inspect-sealed-version" => Self::Inspect,
@@ -445,6 +447,7 @@ impl Action {
             Seal | SealMany
                 | SealBucket
                 | CheckBucket
+                | CheckRotation
                 | Rekey
                 | RekeySet
                 | SealRange
@@ -452,7 +455,7 @@ impl Action {
                 | Join
         );
         let lengths = match self {
-            CheckBucket => 5..=5,
+            CheckBucket | CheckRotation => 5..=5,
             SealRange | Split => 4..=4,
             Recover | RecoverSet => 2..=3,
             CheckRange => 3..=3,
@@ -470,7 +473,7 @@ impl Action {
             .to_ascii_lowercase();
         if !matches!(
             self,
-            Check | CheckSet | CheckBucket | CheckRange | CheckParts | Inspect
+            Check | CheckSet | CheckRotation | CheckBucket | CheckRange | CheckParts | Inspect
         ) && env::var_os("CUTIE_DATA").is_none()
         {
             return Err("set CUTIE_DATA to a private recovery directory".into());
@@ -496,6 +499,18 @@ impl Action {
                 &requested[0],
                 args.get(2),
                 dest,
+            );
+        }
+        if self == CheckRotation {
+            let next_digest = args[4]
+                .to_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("invalid target SHA256")?
+                .to_ascii_lowercase();
+            let next = replacement(profile, &source_key).await?;
+            return batch::verify_rotation(
+                (source, &digest, &source_key),
+                (Path::new(&args[3]), &next_digest, &next),
             );
         }
         if self == RekeySet {

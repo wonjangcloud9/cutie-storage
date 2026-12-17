@@ -15,9 +15,9 @@ from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
 
-def docker(*args, data=None, env=None, check=True):
+def docker(*args, data=None, env=None, check=True, timeout=60):
     return subprocess.run(["docker", *args], input=data, env=env, check=check,
-                          stdout=subprocess.PIPE, timeout=60).stdout
+                          stdout=subprocess.PIPE, timeout=timeout).stdout
 
 
 def request(container, creds, method, path, body=b"", headers=None, *, status=200):

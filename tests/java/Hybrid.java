@@ -204,7 +204,7 @@ class Hybrid {
                 .rule(r -> r.defaultRetention(d -> d.mode("COMPLIANCE").days(1))).build();
         s3.putObjectLockConfiguration(b -> b.bucket(bucket).objectLockConfiguration(lock));
         require(lock.equals(s3.getObjectLockConfiguration(b -> b.bucket(bucket)).objectLockConfiguration()), "lock");
-        var version = s3.putObject(b -> b.bucket(bucket).key(key), RequestBody.fromString("receipt")).versionId();
+        var version = s3.putObject(b -> b.bucket(bucket).key(key).checksumAlgorithm("SHA256"), RequestBody.fromString("receipt")).versionId();
         require(version != null && !version.isEmpty(), "version");
         var current = s3.listObjects(b -> b.bucket(bucket)).contents();
         require(current.size() == 1 && key.equals(current.get(0).key()) && current.get(0).size() == 7, "objects");
@@ -236,6 +236,17 @@ class Hybrid {
         } catch (S3Exception e) {
             require("AccessDenied".equals(e.awsErrorDetails().errorCode()), "retention bypass");
         }
+        var marker = s3.deleteObject(b -> b.bucket(bucket).key(key));
+        var pages = s3.listObjectVersionsPaginator(b -> b.bucket(bucket).maxKeys(1)).iterator();
+        var first = pages.next();
+        require(marker.versionId().equals(first.nextVersionIdMarker()) && key.equals(first.nextKeyMarker()), "marker");
+        var older = pages.next();
+        require(!pages.hasNext() && older.versions().size() == 1, "version pagination");
+        var item = older.versions().get(0);
+        require(version.equals(item.versionId()) && !item.isLatest(), "held version");
+        require(item.checksumAlgorithm().equals(java.util.List.of(ChecksumAlgorithm.SHA256))
+                && "FULL_OBJECT".equals(item.checksumTypeAsString()), "version digest");
+        s3.deleteObject(b -> b.bucket(bucket).key(key).versionId(marker.versionId()));
     }
 
     public static void main(String[] args) throws Exception {

@@ -623,9 +623,7 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
     if max < 0 || (i.key_marker.is_none() && i.version_id_marker.is_some()) {
         return Err(s3_error!(InvalidArgument));
     }
-    if i.optional_object_attributes.is_some() {
-        return Err(s3_error!(NotImplemented));
-    }
+    list_attributes(i.optional_object_attributes.as_ref())?;
     let prefix = i.prefix.as_deref().unwrap_or("");
     let marker = i.key_marker.as_deref().unwrap_or("");
     let versioned = enabled(db, b)?;
@@ -643,10 +641,10 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
             .ok_or_else(|| s3_error!(InvalidArgument))?,
     };
     let sql = if versioned {
-        "SELECT key,id,updated,etag,length(data),seq=(SELECT max(seq) FROM history x WHERE x.bucket=h.bucket AND x.key=h.key)
+        "SELECT key,id,updated,etag,length(data),seq=(SELECT max(seq) FROM history x WHERE x.bucket=h.bucket AND x.key=h.key),crc32,sha256
          FROM history h WHERE bucket=?1 AND key>=?2 AND (key>?3 OR (key=?3 AND seq<?4)) ORDER BY key,seq DESC"
     } else {
-        "SELECT key,'null',updated,etag,length(data),1 FROM objects WHERE bucket=?1 AND key>=?2 AND key>?3 AND ?4=0 ORDER BY key"
+        "SELECT key,'null',updated,etag,length(data),1,crc32,sha256 FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=?1 AND key>=?2 AND key>?3 AND ?4=0 ORDER BY key"
     };
     let mut stmt = db.prepare(sql).map_err(internal)?;
     let mut rows = stmt
@@ -689,7 +687,10 @@ pub fn list(db: &Connection, i: ListObjectVersionsInput) -> S3Result<ListObjectV
         let is_latest = Some(row.get(5).map_err(internal)?);
         let key = Some(encode(&last));
         if let Some(tag) = row.get::<_, Option<String>>(3).map_err(internal)? {
+            let (checksum_algorithm, checksum_type) = listed_checksums(row, 6)?;
             versions.push(ObjectVersion {
+                checksum_algorithm,
+                checksum_type,
                 key,
                 version_id: last_id.clone(),
                 last_modified,

@@ -1294,7 +1294,8 @@ impl S3 for Store {
         r: S3Request<ListObjectsInput>,
     ) -> S3Result<S3Response<ListObjectsOutput>> {
         let i = r.input;
-        if i.optional_object_attributes.is_some() || i.request_payer.is_some() {
+        list_attributes(i.optional_object_attributes.as_ref())?;
+        if i.request_payer.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         let (page, next_marker) = self
@@ -1349,6 +1350,7 @@ impl Store {
         i: ListObjectsV2Input,
         event_only: bool,
     ) -> S3Result<(ListObjectsV2Output, Option<String>)> {
+        list_attributes(i.optional_object_attributes.as_ref())?;
         let encode = list_encoder(i.encoding_type.as_ref())?;
         let max = i.max_keys.unwrap_or(1000).min(1000);
         if max < 0 {
@@ -1375,10 +1377,10 @@ impl Store {
                 if !db.table_exists(None, "notification_messages").map_err(internal)? {
                     return Err(s3_error!(AccessDenied));
                 }
-                "SELECT key,updated,etag,length(data) FROM notification_messages JOIN objects USING(bucket,key)
+                "SELECT key,updated,etag,length(data),crc32,sha256 FROM notification_messages JOIN objects USING(bucket,key) LEFT JOIN object_checksums USING(bucket,key)
                  WHERE bucket=? AND key>=? AND key>? ORDER BY key"
             } else {
-                "SELECT key,updated,etag,length(data) FROM objects WHERE bucket=? AND key>=? AND key>? ORDER BY key"
+                "SELECT key,updated,etag,length(data),crc32,sha256 FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key>=? AND key>? ORDER BY key"
             };
             let mut stmt = db.prepare(sql).map_err(internal)?;
             let mut rows = stmt.query(params![i.bucket, p, after]).map_err(internal)?;
@@ -1410,7 +1412,9 @@ impl Store {
                         prefix: Some(encode(entry)),
                     })
                 } else {
+                    let (checksum_algorithm, checksum_type) = listed_checksums(row, 4)?;
                     contents.push(Object {
+                        checksum_algorithm, checksum_type,
                         owner: owner.clone(),
                         storage_class: Some(ObjectStorageClass::from_static("STANDARD")),
                         key: Some(encode(&k)),
@@ -1566,6 +1570,48 @@ fn verify_configuration<T>(
         return Err(s3_error!(BadDigest));
     }
     Ok(algorithm)
+}
+
+// STANDARD bodies remain online. There is no restore operation to report.
+fn list_attributes(attrs: Option<&OptionalObjectAttributesList>) -> S3Result<()> {
+    if let Some(attrs) = attrs
+        && (attrs.len() != 1 || attrs[0].as_str() != OptionalObjectAttributes::RESTORE_STATUS)
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok(())
+}
+
+fn listed_checksums(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> S3Result<(Option<ChecksumAlgorithmList>, Option<ChecksumType>)> {
+    let crc: Option<Crc> = row.get(index).map_err(internal)?;
+    let sha: Option<String> = row.get(index + 1).map_err(internal)?;
+    let mut algorithms = Vec::new();
+    if let Some(value) = &crc {
+        algorithms.push(ChecksumAlgorithm::from_static(value.algorithm()));
+    }
+    if sha.is_some() {
+        algorithms.push(ChecksumAlgorithm::from_static("SHA256"));
+    }
+    if algorithms.is_empty() {
+        return Ok((None, None));
+    }
+    Ok((
+        Some(algorithms),
+        Some(stored_checksum_type(crc.as_ref(), sha.as_deref())),
+    ))
+}
+
+fn stored_checksum_type(crc: Option<&Crc>, sha: Option<&str>) -> ChecksumType {
+    ChecksumType::from_static(
+        if crc.is_some_and(Crc::composite) || sha.is_some_and(|s| s.contains('-')) {
+            "COMPOSITE"
+        } else {
+            "FULL_OBJECT"
+        },
+    )
 }
 
 // Compare and paginate raw keys. Encode only fields returned to the client.

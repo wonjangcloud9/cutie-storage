@@ -32,7 +32,7 @@ def profile(path):
     return config
 
 
-def call(dest, profile_path, *args, selection=None, fail=False, reserve="1"):
+def call(dest, profile_path, *args, selection=None, fail=False, reserve="1", executable=release, timeout=120):
     env = dict(
         os.environ,
         CUTIE_SECURITY_FILE=str(profile_path),
@@ -43,10 +43,10 @@ def call(dest, profile_path, *args, selection=None, fail=False, reserve="1"):
     if dest:
         env["CUTIE_DATA"] = str(dest)
     result = subprocess.run(
-        [release, *args],
+        [executable, *args],
         env=env,
         input=json.dumps(selection).encode(),
-        timeout=120,
+        timeout=timeout,
         check=False,
         capture_output=True,
     )
@@ -105,29 +105,51 @@ def bucket_versions(root, args, master, new, selector, size, scale):
     seal = ("--seal-bucket-versions", source, digest, archive)
     for bad in (selector, {"bucket": "absent"}, {"bucket": "ordinary"}):
         call(dest, master, *seal, selection=bad, fail=True)
-    if scale:
-        call(dest, archive, *plan, selection=request, fail=True)
-        call(dest, master, *seal, selection=request, fail=True)
-        assert not dest.exists()
-        return
+    count = 1004 if scale else 3
+    size += 1001 * 4096 if scale else 0
     call(dest, archive, *seal, selection=request, fail=True)
     call(dest, master, *seal, selection=request, reserve=HIGH, fail=True)
     report = call(dest, archive, *plan, selection=request)
-    assert report["versions"] == 3 and report["bytes"] == size + len(b"replacement")
+    assert report["versions"] == count and report["bytes"] == size + len(b"replacement")
     assert not dest.exists()
+    t0 = time.monotonic()
     result = call(dest, master, *seal, selection=request)
-    assert result["versions"] == 3 and result["bytes"] == report["bytes"]
+    t1 = time.monotonic()
+    assert result["versions"] == count and result["bytes"] == report["bytes"]
     folder = dest / "versions"
     check = ("--check-bucket-versions", source, digest, archive)
     pins = (folder, result["manifest_sha256"])
+    old_reader = os.getenv("CUTIE_PRE_PAGED_SET_BIN")
+    if old_reader:
+        legacy = call(None, master, "--check-version-set", *pins, executable=old_reader, fail=scale)
+        if not scale:
+            assert legacy["verified"] and legacy["versions"] == count
     receipt = call(None, master, *check, *pins, selection=request)
-    assert receipt["body_versions"] == 3 and receipt["bytes"] == report["bytes"]
+    assert receipt["body_versions"] == count and receipt["bytes"] == report["bytes"]
     call(None, new, *check, *pins, selection=request, fail=True)
     call(None, master, *check, *pins, selection={"bucket": "another"}, fail=True)
     call(None, master, *check, folder, "0" * 64, selection=request, fail=True)
     rotated = root / "bucket-rotated"
+    t2 = time.monotonic()
     swap = call(rotated, new, "--rekey-version-set", *pins, master)
+    t3 = time.monotonic()
     swapped = (rotated / "versions", swap["manifest_sha256"])
+    verify = ("--verify-version-set-rotation", *pins, master)
+    proof = call(None, new, *verify, *swapped)
+    t4 = time.monotonic()
+    assert proof == dict(verified=True, versions=count, bytes=report["bytes"],
+                         source_manifest_sha256=pins[1], manifest_sha256=swapped[1])
+    call(None, master, *verify, *pins, fail=True)
+    call(None, new, *verify, swapped[0], pins[1], fail=True)
+    if not scale:
+        # A valid set of the same records in a different order is not this rotation.
+        index = swapped[0] / "manifest.json"
+        raw = index.read_bytes()
+        index.write_bytes(json.dumps(json.loads(raw)[::-1]).encode())
+        reordered = (swapped[0], sha256(index.read_bytes()).hexdigest())
+        assert call(None, new, *check, *reordered, selection=request)["verified"]
+        call(None, new, *verify, *reordered, fail=True)
+        index.write_bytes(raw)
     assert call(None, new, *check, *swapped, selection=request)["verified"]
     call(None, master, *check, *swapped, selection=request, fail=True)
     recover = ("--recover-from-set", *swapped)
@@ -141,18 +163,45 @@ def bucket_versions(root, args, master, new, selector, size, scale):
     assert segment["legal_hold"] and segment["retention_mode"] == "COMPLIANCE"
     assert (out / "range").read_bytes() == b"known"
     # Corrupt a different file after the requested version in manifest order.
-    last = json.loads((swapped[0] / "manifest.json").read_bytes())[-1]
+    tail = "page-1.json" if scale else "manifest.json"
+    last = json.loads((swapped[0] / tail).read_bytes())[-1]
     (swapped[0] / last["file"]).write_bytes(b"damaged")
     call(blocked, new, *recover, selection=selector, fail=True)
     assert not blocked.exists()
     # A perfectly valid, newly pinned subset is still incomplete.
     manifest = folder / "manifest.json"
     records = json.loads(manifest.read_bytes())
-    (folder / records.pop()["file"]).unlink()
+    if scale:
+        assert len(records["pages_v1"]) == 2
+        page = folder / tail
+        original = page.read_bytes()
+        items = json.loads(original)
+        assert len(items) == 4
+        first = json.loads((folder / "page-0.json").read_bytes())
+        assert len(first) == 1000
+        page.unlink()
+        call(blocked, master, "--recover-from-set", *pins, selection=selector, fail=True)
+        assert not blocked.exists()
+        page.write_bytes(original + b" ")
+        call(None, master, *check, *pins, selection=request, fail=True)
+        # Even with a fresh index digest, repeating a file across pages is invalid.
+        page.write_bytes(json.dumps(items + [first[0]]).encode())
+        records["pages_v1"][1] = sha256(page.read_bytes()).hexdigest()
+        manifest.write_bytes(json.dumps(records).encode())
+        bad = sha256(manifest.read_bytes()).hexdigest()
+        call(None, master, "--check-version-set", folder, bad, fail=True)
+        (folder / items.pop()["file"]).unlink()
+        page.write_bytes(json.dumps(items).encode())
+        records["pages_v1"][1] = sha256(page.read_bytes()).hexdigest()
+    else:
+        (folder / records.pop()["file"]).unlink()
     manifest.write_bytes(json.dumps(records).encode())
     subset = (folder, sha256(manifest.read_bytes()).hexdigest())
     assert call(None, master, "--check-version-set", *subset)["verified"]
     call(None, master, *check, *subset, selection=request, fail=True)
+    if scale:
+        print(f"1004 body versions sealed {t1-t0:.3f}s, rotated {t3-t2:.3f}s, compared {t4-t3:.3f}s, "
+              "missing, altered and duplicate pages rejected")
 
 
 def batch(root, args, master, new, selection, meta):
@@ -623,6 +672,13 @@ def main(root, large, scale):
         held = s3.complete_multipart_upload(**upload, MultipartUpload={"Parts": parts})
         s3.put_object(**OBJ, Body=b"replacement")
         marker = s3.delete_object(**OBJ)["VersionId"]
+        if scale:
+            pages = list(s3.get_paginator("list_object_versions").paginate(
+                Bucket=OBJ["Bucket"], PaginationConfig={"PageSize": 1000}
+            ))
+            assert len(pages) == 2 and pages[0]["DeleteMarkers"][0]["VersionId"] == marker
+            ids = [item["VersionId"] for page in pages for item in page["Versions"]]
+            assert len(ids) == 1004 and ids[1:] == [held["VersionId"], zero, *reversed(versions)]
         if previous == Path(release).resolve() and not scale:
             page = s3.list_object_versions(Bucket=OBJ["Bucket"], EncodingType="url", MaxKeys=1)
             latest = page["DeleteMarkers"][0]

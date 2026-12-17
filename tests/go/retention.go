@@ -44,7 +44,7 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	must(client.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{Bucket: bucket, ObjectLockConfiguration: cfg}))
 	lock := must(client.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: bucket})).ObjectLockConfiguration
 	require(lock.ObjectLockEnabled == "Enabled" && aws.ToInt32(lock.Rule.DefaultRetention.Days) == 1, "lock")
-	v := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, Body: bytes.NewReader([]byte("receipt"))})).VersionId
+	v := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32c, Body: bytes.NewReader([]byte("receipt"))})).VersionId
 	require(aws.ToString(v) != "", "version")
 	current := must(client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: bucket})).Contents
 	require(len(current) == 1 && aws.ToString(current[0].Key) == *key && aws.ToInt64(current[0].Size) == 7, "object listing")
@@ -70,4 +70,13 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 	require(must(client.GetObjectLegalHold(ctx, &s3.GetObjectLegalHoldInput{Bucket: bucket, Key: key, VersionId: v})).LegalHold.Status == "ON", "hold")
 	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key, VersionId: v, BypassGovernanceRetention: aws.Bool(true)})
 	require(errors.As(err, &api) && api.ErrorCode() == "AccessDenied", "retention bypass")
+	marker := must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key}))
+	pages := s3.NewListObjectVersionsPaginator(client, &s3.ListObjectVersionsInput{Bucket: bucket, MaxKeys: aws.Int32(1)})
+	first := must(pages.NextPage(ctx))
+	require(len(first.DeleteMarkers) == 1 && *first.NextVersionIdMarker == *marker.VersionId && *first.NextKeyMarker == *key && pages.HasMorePages(), "version marker")
+	older := must(pages.NextPage(ctx))
+	require(!pages.HasMorePages() && len(older.Versions) == 1 && *older.Versions[0].VersionId == *v && !aws.ToBool(older.Versions[0].IsLatest), "held version page")
+	item := older.Versions[0]
+	require(len(item.ChecksumAlgorithm) == 1 && item.ChecksumAlgorithm[0] == "CRC32C" && item.ChecksumType == "FULL_OBJECT", "version digest")
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: key, VersionId: marker.VersionId}))
 }

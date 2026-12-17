@@ -81,6 +81,28 @@ class ProviderArchive:
         self.bundle = [folder / "versions", receipt["manifest_sha256"]]
         self.selector = dict(bucket=obj["Bucket"], key=obj["Key"], version_id=version)
 
+    def rotate_delivery(self, command):
+        root = self.archive.parent
+        profile = root / "renewal.json"
+        profile.write_text(json.dumps({"db_key_command": command, "db_key_timeout_seconds": 8}))
+        self.renewal = dict(self.delivery_env, CUTIE_SECURITY_FILE=str(profile))
+        output = root / "rotated-set"
+        source = [*self.bundle, self.delivery_env["CUTIE_SECURITY_FILE"]]
+        receipt = subprocess.check_output(
+            [binary, "--rekey-version-set", *source],
+            env=dict(self.renewal, CUTIE_DATA=str(output)), timeout=40)
+        self.comparison = [binary, "--verify-version-set-rotation", *source,
+                           output / "versions", json.loads(receipt)["manifest_sha256"]]
+        self.verify_delivery()
+
+    def verify_delivery(self, *, refuse=False):
+        result = subprocess.run(self.comparison, env=self.renewal, capture_output=True, timeout=40)
+        if refuse:
+            assert result.returncode and not result.stdout
+            return
+        assert result.returncode == 0 and json.loads(result.stdout)["verified"]
+        print("Provider verified both pinned version sets after rotation")
+
     def check_bucket(self, *, refuse=False):
         result = subprocess.run(
             [binary, "--check-bucket-versions", *self.bucket_source, *self.bundle],

@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as directory:
     writer_secret = secrets.token_hex(32)
     for name, credential, options in [
         ("Hybrid", secret, dict(expected_errors=[404, 403, 403, 403, 404, 404, 403, 400, 416, 403, 403, 403], partial_reads=2, prepare=prepare_batch,
-                                verify=lambda root, events: verify_batch(root, events, "SHA256"))),
+                                verify=lambda root, events: verify_batch(root, events, "SHA256", "SHA256"))),
         ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),
     ]:

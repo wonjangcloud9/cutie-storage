@@ -66,17 +66,12 @@ pub(super) fn read(
         ..Default::default()
     };
     if wants("Checksum") && (crc.is_some() || sha.is_some()) {
-        let composite = crc.as_ref().is_some_and(Crc::composite)
-            || sha.as_ref().is_some_and(|s| s.contains('-'));
+        let kind = stored_checksum_type(crc.as_ref(), sha.as_deref());
         let (crc, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
         out.checksum = Some(Checksum {
             checksum_crc32: crc,
             checksum_sha256: sha,
-            checksum_type: Some(ChecksumType::from_static(if composite {
-                "COMPOSITE"
-            } else {
-                "FULL_OBJECT"
-            })),
+            checksum_type: Some(kind),
             checksum_crc32c,
             checksum_crc64nvme,
             ..Default::default()

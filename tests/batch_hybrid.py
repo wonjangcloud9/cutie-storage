@@ -23,10 +23,11 @@ def prepare_batch(root):
         s3.put_object(Bucket=bucket, Key="remove", Body=b"temporary")
 
 
-def verify_batch(root, events, last_algorithm):
+def verify_batch(root, events, last_algorithm, receipt_algorithm):
     retained = [e for e in events if e["request"].get("bucket") == "retention-sdk"]
     for operation, statuses in (("PutObjectRetention", [200, 403]), ("PutObjectLegalHold", [200]),
-                                ("DeleteObject", [403]), ("GetBucketLifecycleConfiguration", [200, 404])):
+                                ("DeleteObject", [403, 204, 204]), ("ListObjectVersions", [200, 200, 200]),
+                                ("GetBucketLifecycleConfiguration", [200, 404])):
         assert [e["status"] for e in retained if e["request"]["operation"] == operation] == statuses, operation
     batches = [e for e in events if e["request"]["operation"] == "DeleteObjects"]
     assert [e["status"] for e in batches] == [200, 200, 200, 403]
@@ -47,6 +48,8 @@ def verify_batch(root, events, last_algorithm):
         receipt = dict(Bucket="retention-sdk", Key="records/receipt")
         latest, = s3.list_object_versions(Bucket=receipt["Bucket"])["Versions"]
         assert latest["IsLatest"] and latest["Key"] == receipt["Key"]
+        assert latest["ChecksumAlgorithm"] == [receipt_algorithm]
+        assert latest["ChecksumType"] == "FULL_OBJECT"
         obj = s3.get_object(**receipt, VersionId=latest["VersionId"])
         assert obj["Body"].read() == b"receipt"
         assert obj["ObjectLockMode"] == "COMPLIANCE" and obj["ObjectLockLegalHoldStatus"] == "ON"
