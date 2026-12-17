@@ -687,6 +687,7 @@ async fn run(
                                     "cors",
                                     "inventory",
                                     "metrics",
+                                    "replication",
                                     "object-lock",
                                     "versioning",
                                     "ownershipControls",

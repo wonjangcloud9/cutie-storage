@@ -576,7 +576,55 @@ def verify_replica(args, fd, target):
     )
 
 
+def source_rule(args, source):
+    # Never derive an endpoint, credentials or a broader prefix from the server.
+    config = source.get_bucket_replication(Bucket=args.bucket)["ReplicationConfiguration"]
+    require(
+        set(config) == {"Role", "Rules"}
+        and config["Role"] == args.replication_role
+        and len(config["Rules"]) == 1,
+        "unapproved replication route",
+    )
+    rule = config["Rules"][0]
+    require(
+        rule.get("Status") == "Enabled"
+        and rule.get("Destination") == {"Bucket": "arn:aws:s3:::" + args.replica_bucket},
+        "inactive or unapproved receiver",
+    )
+    options = set(rule) - {"ID", "Status", "Destination"}
+    if options == {"Prefix"}:
+        require(rule["Prefix"] == args.prefix, "wrong replication prefix")
+    else:
+        require(
+            options == {"Filter", "Priority", "DeleteMarkerReplication"}
+            and rule["Filter"] == {"Prefix": args.prefix}
+            and type(rule["Priority"]) is int
+            and rule["Priority"] >= 0
+            and rule["DeleteMarkerReplication"] == {"Status": "Enabled"},
+            "unsupported replication filter or marker policy",
+        )
+    return sha(wire(config))
+
+
 def reconcile(args, fd, source, target):
+    if args.replication_role is None:
+        return replay(args, fd, source, target, None)
+    route = source_rule(args, source)
+
+    def guard(request, **_):
+        if request.method not in ("HEAD", "GET"):
+            require(source_rule(args, source) == route, "replication rule changed before write")
+
+    # A worker owns both clients for one pass. Check even individual parts,
+    # then confirm once more before issuing a point or signing the result.
+    target.meta.events.register("before-send.s3", guard)
+    result = replay(args, fd, source, target, route)
+    require(source_rule(args, source) == route, "replication rule changed during replay")
+    result["replication_rule_sha256"] = route
+    return result
+
+
+def replay(args, fd, source, target, route):
     has_lock = locked(source, args.bucket)
     locked(target, args.replica_bucket, target=True)
     scope = dict(
@@ -588,6 +636,8 @@ def reconcile(args, fd, source, target):
         replica_bucket=args.replica_bucket,
         source_lock=has_lock,
     )
+    if route is not None:
+        scope["replication_role_sha256"] = sha(args.replication_role.encode())
     state = load(fd, scope, args.verify_only or args.check_backlog)
     require(not state.get("aborting"), "finish approved abort before replay")
     started = datetime.now(UTC)
@@ -705,6 +755,7 @@ def reconcile(args, fd, source, target):
                     put_mib=args.put_mib,
                     multipart_mib=args.multipart_mib,
                     part_limit=args.part_limit,
+                    **({"replication_rule_sha256": route} if route is not None else {}),
                     **({"history_limit": args.history_limit} if args.history_limit != MAX_ROWS else {}),
                 )
             )
@@ -827,6 +878,8 @@ def reconcile(args, fd, source, target):
         remaining = [row for key, rows in latest.items() for row in rows[processed.get(key, 0) :]]
         require(len(remaining) == len(todo) - changed + added, "inconsistent pending history")
         stats.update(pending_metrics(remaining, observed, started))
+    if route is not None:
+        require(source_rule(args, source) == route, "replication rule changed before confirmation")
     complete = changed == len(todo) and not added
     if not args.verify_only and state.get("complete") != complete:
         state["complete"] = complete
@@ -1078,6 +1131,9 @@ def main():
     modes.add_argument(
         "--replica-only", action="store_true", help="verify a restored copy against a trusted checkpoint"
     )
+    parser.add_argument(
+        "--replication-role", help="require an enabled, locally pinned S3 replication rule before each write"
+    )
     parser.add_argument("--checkpoint-sha256", help="required only with --replica-only")
     parser.add_argument(
         "--report-key", dest="signing_key", help="private Ed25519 key for one signed observation"
@@ -1115,6 +1171,11 @@ def main():
                 "expected follow mode",
             )
         cancelling = args.abort_plan or args.abort_sha256 is not None
+        if args.replication_role is not None:
+            require(
+                args.replication_role and not cancelling and not args.replica_only,
+                "invalid replication role options",
+            )
         if cancelling:
             require(args.plan_sha256 is None and args.checkpoint_sha256 is None, "conflicting approvals")
         if args.capacity_sha256 is not None:
@@ -1184,6 +1245,7 @@ def main():
             "InvalidRequest",
             "InvalidArgument",
             "InvalidBucketState",
+            "ReplicationConfigurationNotFoundError",
             "BadDigest",
             "EntityTooLarge",
             "PreconditionFailed",

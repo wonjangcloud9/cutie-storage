@@ -132,8 +132,8 @@ aws --profile archive-reader --endpoint-url https://storage.example.org:9000 --c
 | 주체 | 허용 범위 |
 | --- | --- |
 | 관리자 | 콘솔과 전체 S3 작업. 보호 버킷 제한은 동일하게 적용 |
-| replica_reader | 지정 버킷의 버전 관리와 잠금 설정 조회, 버전 목록, 본문·태그·보류·기한 조회와 주석 목록 확인 |
-| replica_writer | replica_reader 범위와 Object Lock 버킷의 조건부 본문 등록 및 삭제 마커 추가. [기한 제한](#복사-전용-권한) 필요 |
+| replica_reader | 지정 버킷의 복제 규칙, 버전 관리와 잠금 설정 조회, 버전 목록, 본문·태그·보류·기한 조회와 주석 목록 확인 |
+| replica_writer | 복제 규칙 조회를 제외한 replica_reader 범위와 Object Lock 버킷의 조건부 본문 등록 및 삭제 마커 추가. [기한 제한](#복사-전용-권한) 필요 |
 | evidence_publisher | 지정 버킷의 Object Lock 설정 조회, 해시 키 하나의 버전 목록, 고정 버전의 본문·법적 보류 조회, 새 기록의 조건부 PUT 허용. 기한 지정과 고정 버전 기한 조회는 [별도 설정](#전환-기록의-보존-기한-제한) 필요 |
 | evidence_reader | 지정 버킷의 `cutie-evidence/v1/<소문자 SHA256>.json`에서 명시한 버전의 GetObject, GetObjectLegalHold, GetObjectRetention만 허용. 현재 버전 자동 선택, null 버전, 목록, 변경과 삭제는 거부 |
 | event_consumer | 지정 버킷에서 서버가 발행한 현재 알림만 ListObjectsV2, GET, HEAD로 조회하고 정확한 ETag를 지정해 단건 삭제. [수신 도구](bucket-controls.md#객체-알림) 사용 시 별도 키를 발급한다. |
@@ -799,21 +799,21 @@ PutObjectLegalHold, PutObjectRetention, PutObjectLockConfiguration, PutBucketVer
 
 | 역할 | Python 거부 확인 | JavaScript·Go·Java 각각 거부 확인 |
 | --- | ---: | ---: |
-| reader | 69 | 65 |
-| writer | 56 | 52 |
-| backup | 55 | 51 |
-| object_manager | 54 | 50 |
-| replica_reader | 73 | 69 |
-| replica_writer | 72 | 68 |
-| evidence_reader | 81 | 77 |
-| evidence_publisher | 80 | 76 |
-| event_consumer | 77 | 73 |
+| reader | 72 | 68 |
+| writer | 59 | 55 |
+| backup | 58 | 54 |
+| object_manager | 57 | 53 |
+| replica_reader | 75 | 71 |
+| replica_writer | 75 | 71 |
+| evidence_reader | 84 | 80 |
+| evidence_publisher | 83 | 79 |
+| event_consumer | 80 | 76 |
 
-[확장 검사](../CONTRIBUTING.md#임시-자격-증명-확장-검사)에서는 이 표의 2,360건과 미할당 버킷 등 범위 밖 요청 320건을 장기 키, GetSessionToken 키, AssumeRole 키로 각각 대조했다. 관리자 비교 요청은 장기 키만 사용한다. 임시 키 발급 시 감사 응답에 기록한 지문으로 실제 403 응답을 대조하고 발급용 키로 잘못 거부된 요청이 없음을 확인한다.
+[확장 검사](../CONTRIBUTING.md#임시-자격-증명-확장-검사)에서는 이 표의 2,464건과 미할당 버킷 등 범위 밖 요청 332건을 장기 키, GetSessionToken 키, AssumeRole 키로 각각 대조했다. 관리자 비교 요청은 장기 키만 사용한다. 임시 키 발급 시 감사 응답에 기록한 지문으로 실제 403 응답을 대조하고 발급용 키로 잘못 거부된 요청이 없음을 확인한다.
 
 [발급 한도 시험](../tests/session_limits.py)은 한 사용자와 서버 전체에 각각 한 자리만 남긴 뒤 8개 요청을 동시에 시작한다. 각 경쟁에서 1개만 성공했다. 추가 발급도 거부했고 최초·마지막 발급 키는 모두 기존 본문을 읽었다. 장기 운영 중의 자원 사용량은 별도 측정이 필요하다.
 
-세 가지 인증 방식의 합계는 거부 요청 8,040건이다. 관리자 비교 요청은 이 합계에서 제외했다. 이 표는 SDK 요청 수다. Python의 이전 수명주기·알림 API 네 개는 같은 서버 작업에 대응하더라도 각각 한 번으로 센다. 전환 기록용 두 역할은 허용된 버킷에서도 일반 객체와 범위가 지정되지 않은 요청을 거부했다. 허용된 해시 키와 버전 ID의 성공은 [보관 시험](adoption.md#보관-전용-계정과-조건부-쓰기)에서 별도로 확인했다. 리소스별 조건이 있는 GetPart, 특정 알림의 수신·삭제, 같은 버킷의 다른 사용자 업로드에는 개별 시험을 사용한다. 네 SDK의 모든 허용 동작과 정책 조합을 증명하지 않는다.
+세 가지 인증 방식의 합계는 거부 요청 8,388건이다. 관리자 비교 요청은 이 합계에서 제외했다. 이 표는 SDK 요청 수다. Python의 이전 수명주기·알림 API 네 개는 같은 서버 작업에 대응하더라도 각각 한 번으로 센다. 전환 기록용 두 역할은 허용된 버킷에서도 일반 객체와 범위가 지정되지 않은 요청을 거부했다. 허용된 해시 키와 버전 ID의 성공은 [보관 시험](adoption.md#보관-전용-계정과-조건부-쓰기)에서 별도로 확인했다. 리소스별 조건이 있는 GetPart, 특정 알림의 수신·삭제, 같은 버킷의 다른 사용자 업로드에는 개별 시험을 사용한다. 네 SDK의 모든 허용 동작과 정책 조합을 증명하지 않는다.
 
 ## 전송 키와 DB 키의 복구 검증
 
@@ -1124,6 +1124,8 @@ HTTPS의 헤더 방식 SigV4로 요청한 PutObject와 UploadPart에 한해 HTTP
 - COMPLIANCE를 지정하면 잘못 등록한 데이터도 장기간 용량을 점유할 수 있다. 등록 키, 기한, 버전 수, 바이트 수, 등록 빈도를 함께 제한한다. `--check-evidence`는 설정된 상한을 표시하며 특정 기한의 승인 여부까지 예측하지 않는다. [사본 점검](standby.md#전환-기록의-보존-기한과-정기-점검)은 양쪽 모두 별도의 읽기 계정으로 실행한다.
 
 ### 복사 전용 권한
+
+[복제 규칙](replication.md#s3-복제-규칙으로-전송-제어하기)을 등록·교체·삭제하려면 관리자 권한이 필요하다. 기존 `replica_reader`도 지정된 버킷의 대상 ARN과 접두사를 조회할 수 있게 된다. 업그레이드 전에 권한을 점검한다. 규칙은 작업자의 전송 조건이다. S3 키에 허용된 버킷 자체의 읽기 범위를 접두사로 제한하지 않는다. 서로 신뢰하지 않는 작업은 버킷과 키를 분리한다.
 
 [버전 이력 복사 도구](replication.md)에 서버마다 서로 다른 자격 증명을 발급한다. 두 역할 모두 지정 버킷의 과거 본문과 보존 정보를 볼 수 있다. `--prefix`는 작업 범위이며 서버의 권한 경계는 버킷이다. 이 역할을 다른 조직의 자료가 있는 공용 버킷에 할당하지 않는다.
 

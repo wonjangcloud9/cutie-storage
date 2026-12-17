@@ -32,6 +32,45 @@ target_args=(--replica-endpoint https://standby.example.org:9000 --replica-bucke
 "${tool[@]}" "${source_args[@]}" "${target_args[@]}" --plan
 ```
 
+## S3 복제 규칙으로 전송 제어하기
+
+S3 관리자가 원본 버킷에서 규칙을 관리하고, 별도 호스트의 작업자가 해당 규칙을 확인한 뒤 복사한다. 서버는 규칙만으로 다른 서버에 접속하지 않는다. 원본의 버전 관리를 먼저 켜고 수신 버킷은 위의 조건에 맞춰 미리 만든다. 예를 들어 다음 내용을 `route.json`으로 저장한다.
+
+```json
+{
+  "Role": "arn:aws:iam::123456789012:role/Copy",
+  "Rules": [{
+    "ID": "backup",
+    "Status": "Enabled",
+    "Filter": {"Prefix": "backup/"},
+    "Priority": 1,
+    "DeleteMarkerReplication": {"Status": "Enabled"},
+    "Destination": {"Bucket": "arn:aws:s3:::archive-copy"}
+  }]
+}
+```
+
+관리자 전용 셸에서 실행한다. PUT은 기존 구성을 통째로 교체한다. 교체 요청이 유효하지 않으면 기존 규칙이 유지된다.
+
+```bash
+admin=(aws --endpoint-url https://primary.example.org:9000 --ca-bundle /secure/primary.pem --region us-east-1 s3api)
+"${admin[@]}" put-bucket-replication --bucket archive --replication-configuration file://route.json
+"${admin[@]}" get-bucket-replication --bucket archive
+```
+
+작업자 셸에서는 위 준비 단계의 배열과 별도 계정을 사용한다. 첫 계획부터 새 전용 이력 디렉터리로 시작한다. 원본에 접속하는 계획·실행·추적·검증·지연 점검에는 매번 같은 옵션이 필요하다.
+
+```bash
+source_args+=(--replication-role arn:aws:iam::123456789012:role/Copy)
+"${tool[@]}" "${source_args[@]}" "${target_args[@]}" --plan
+```
+
+- 규칙은 하나다. V1은 위 예시의 Filter, Priority, DeleteMarkerReplication 세 필드를 모두 빼고 Rule 바로 아래에 `"Prefix": "backup/"`을 넣는다. V2는 음수가 아닌 우선순위와 마커 복사 활성화가 필요하다. 명시적 빈 접두사는 버킷 전체다. 태그 조건, 대상 암호화 옵션, 지표, RTC, 다중 목적지는 지원하지 않는다.
+- Role은 12자리 계정 번호와 경로 없는 역할 이름을 가진 ARN으로 로컬에서 대조한다. AWS 자격 증명을 발급하지 않는다. URL, CA, 계정, 대상 버킷과 접두사는 운영자가 고정한다. 원본의 역할, 대상 버킷 ARN, 접두사 중 하나라도 다르면 복사하지 않는다. 서명된 원본 보고서의 검증 호스트에도 `--sites` JSON에 같은 `"replication_role": "arn:aws:iam::123456789012:role/Copy"`를 추가한다.
+- 최초 실행은 기존 이력도 복사한다. 변경된 규칙은 기존 계획 승인을 무효화한다. 같은 역할과 범위에서 재개하려면 다시 계획하고 승인한다. 이력 파일에서 역할 고정을 제거하거나 기존 수동 작업의 이력에 역할을 추가할 수 없다.
+- 중지하려면 관리자가 Status를 Disabled로 바꿔 다시 PUT하거나 `"${admin[@]}" delete-bucket-replication --bucket archive`를 실행한다. 작업자는 시작 시점, 수신 측 쓰기 직전과 최종 확인 시점에 원본 규칙을 다시 읽는다. 이미 전송한 요청은 완료될 수 있다. 기존 사본과 파트는 남는다. 즉시 차단이 필요하면 작업자도 중지하고 수신 권한을 회수한다.
+- `--replica-only`와 승인된 미완료 전송 정리는 원본 없이 실행하므로 역할 옵션을 빼야 한다. 이 옵션 없이 처음부터 별도로 구성한 수동 복사는 S3 규칙으로 제어되지 않는다. 수신 권한이 있는 계정과 작업자 호스트를 독립적으로 보호한다.
+
 ## 새 버전과 삭제 마커 따라가기
 
 원본에 **새 버전과 삭제 마커만 추가**할 수 있는 접두사에서 사용한다. 기존 버전의 물리 삭제, 태그 변경, 보류 해제와 보존 기한 변경을 차단한다. 수신 범위는 이 작업만 쓴다. 이 조건을 강제할 수 없거나 매번 계획과 용량 승인이 필요하다면 아래의 단발 작업을 사용한다. 반복 모드는 승인 해시를 받지 않으며 새 항목에 대한 **지속적인 쓰기 허가**가 필요하다.

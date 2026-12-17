@@ -119,6 +119,18 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 
 ### 버전 이력 복사 시험
 
+`--rule`은 원본에 S3 복제 규칙을 만들고 현재 도구로 역할과 대상이 일치할 때만 전송합니다. 이전 도구를 시험할 때는 이 옵션을 제외합니다. 다음 명령은 임시 서버를 사용합니다.
+
+```sh
+export CUTIE_BIN="$PWD/target/release/cutie-storage"
+.venv/bin/python tests/replication.py
+.venv/bin/python tests/replication_worker.py --previous /opt/previous/cutie-storage
+.venv/bin/python tests/replica_multipart.py --rule --aws-cli /opt/aws-cli/bin/aws
+.venv/bin/python tests/replica_multipart.py --rule --mib 768 --source-offline
+.venv/bin/python tests/replica_follow.py --rule --outage
+.venv/bin/python tests/restic_replica.py --rule --follow
+```
+
 `--outage`는 로컬 시험용 수신 프로세스를 종료한 뒤 같은 루프백 주소로 재기동합니다. 멀티파트 시험의 기본 모드는 원본과 수신 서버가 모두 가동 중일 때 사본을 만듭니다. `--source-offline`은 임시 원본을 제거한 후 가동 중인 수신 서버에서, `--cold-snapshot`은 두 서버가 종료된 후 수신 저장소에서 사본을 만듭니다. 세 시험의 여유 공간 검사는 같습니다. 복구 공간 부족이 발생하면 사용 가능한 공간과 두 서버의 가동 상태를 기록하세요.
 
 `./tools/check.sh`에서 두 HTTPS 저장소의 복사, 응답 유실, 기한·권한 거부, 스냅샷 복원과 키 교체를 확인합니다. 추가 시험은 [복사 인수 기록](docs/adoption.md#서로-다른-서버의-버전-이력과-restic-복구)을 참조하세요. 실행 파일과 restic은 신뢰한 경로를 사용합니다.

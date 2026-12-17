@@ -1801,3 +1801,18 @@ AWS [객체 메타데이터](https://docs.aws.amazon.com/AmazonS3/latest/usergui
 | S3 복제 규칙 실행과 재처리 | 6 | 3 | 0.6 | 6 | 1.8 |
 
 **결과와 한계**　[수신 중단과 서명 검증](adoption.md#수신-중단과-서명-검증)에서 구현과 실측을 구분했다. 로컬 프로세스를 종료하고 재시도 한도를 넘긴 뒤 복구했다. 실제 망 단절, 장기간의 쓰기 누적, 서로 다른 사이트의 키 폐기와 재발급, 서버가 직접 처리하는 S3 복제 규칙은 후속 검증 대상이다.
+
+## 2026-12-18 · S3 복제 규칙으로 단방향 전송 제어
+
+**조사일 2026-12-18**　AWS [등록·전체 교체](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketReplication.html), [조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketReplication.html), [삭제](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteBucketReplication.html)와 [규칙 필드](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ReplicationRule.html)를 대조했다. [복제 구성](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-add-config.html)과 [삭제 마커 운영 지침](https://docs.aws.amazon.com/AmazonS3/latest/userguide/delete-marker-replication.html)에 따라 V1 접두사와 V2 필터를 구분했다. V2에서 마커를 복사하지 않는 구성을 지정하면 사본에서 삭제한 본문이 최신으로 보일 수 있다. 현재 도구는 원본 이력을 따라가므로 그런 구성은 거부한다.
+
+[Terraform AWS 공급자 문서](https://github.com/hashicorp/terraform-provider-aws/blob/main/website/docs/r/s3_bucket.html.markdown#replication_configuration)는 버킷의 복제 설정 전체를 관리할 때 다른 규칙이 차이로 감지될 수 있다고 설명한다. [공개 이슈 #22774](https://github.com/hashicorp/terraform-provider-aws/issues/22774)에는 Metrics와 ReplicationTime 필드 조합 및 기본값에 따른 반복 차이가 보고됐다. 한 규칙을 정확히 돌려주고 미지원 옵션은 교체 전에 거부한다. Terraform 자체 실행은 미검증이다.
+
+| 분기 가정 | 도달 / 10팀 | 영향 | 확신 | 노력 인주 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 기존 전송 도구를 단일 규칙에 연결하고 중단 시 다음 쓰기 차단 | 6 | 3 | 0.8 | 2 | 7.2 |
+| 작업자 장애 후 누락·지연 탐지와 운영자 재처리 | 6 | 3 | 0.7 | 3 | 4.2 |
+| 로컬 ACL 소유권과 공개 권한 차단을 여러 SDK로 검증 | 5 | 2 | 0.6 | 2 | 3.0 |
+| 다중 대상 우선순위와 태그 조건 | 3 | 2 | 0.5 | 5 | 0.6 |
+
+가상의 도입 팀을 기준으로 도달 × 영향 × 확신 ÷ 노력으로 계산했다. 기존 복제 과제를 분리해 첫 항목은 버전 전송과 서명된 점검 기능을 재사용하는 비용만 추정했다. 실측한 [동작과 남은 차이](adoption.md#복제-규칙과-실제-전송)는 수요 추정과 구분한다. 데이터 손실과 권한 회귀는 점수와 무관하게 우선한다.

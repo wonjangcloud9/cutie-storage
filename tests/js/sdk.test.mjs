@@ -569,6 +569,14 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await s3.createBucket(bucket);
     await s3.putBucketVersioning({ ...bucket, VersioningConfiguration: { Status: "Enabled" } });
     assert.equal((await s3.getBucketVersioning(bucket)).Status, "Enabled");
+    const replication = {
+      Role: "arn:aws:iam::123456789012:role/Copy",
+      Rules: [{ ID: "archive", Status: "Enabled", Prefix: "docs/", Destination: { Bucket: "arn:aws:s3:::backup-documents" } }],
+    };
+    await s3.putBucketReplication({ ...bucket, ReplicationConfiguration: replication });
+    assert.deepEqual((await s3.getBucketReplication(bucket)).ReplicationConfiguration, replication);
+    await s3.deleteBucketReplication(bucket);
+    await assert.rejects(s3.getBucketReplication(bucket), { name: "ReplicationConfigurationNotFoundError" });
     const config = { ObjectLockEnabled: "Enabled", Rule: { DefaultRetention: { Mode: "GOVERNANCE", Days: 1 } } };
     await s3.putObjectLockConfiguration({ ...bucket, ObjectLockConfiguration: config });
     assert.deepEqual((await s3.getObjectLockConfiguration(bucket)).ObjectLockConfiguration, config);

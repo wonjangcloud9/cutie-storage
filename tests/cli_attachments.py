@@ -147,6 +147,16 @@ with tempfile.TemporaryDirectory() as folder:
         print("CLI stdin without expected size passed for small and multipart-sized input")
         cli("s3api", "put-bucket-logging", "--bucket", "archive", "--bucket-logging-status", "{}")
         assert s3.list_objects_v2(Bucket="archive-logs", Prefix="s3/")["KeyCount"] > 0
+        route = dict(Role="arn:aws:iam::123456789012:role/Copy", Rules=[dict(
+            ID="backup", Status="Enabled", Filter={"Prefix": "backup/"}, Priority=1,
+            DeleteMarkerReplication={"Status": "Enabled"}, Destination={"Bucket": "arn:aws:s3:::archive-copy"}
+        )])
+        bucket = ("--bucket", "archive")
+        cli("s3api", "put-bucket-versioning", *bucket, "--versioning-configuration", "Status=Enabled")
+        cli("s3api", "put-bucket-replication", *bucket, "--replication-configuration", json.dumps(route))
+        assert json.loads(cli("s3api", "get-bucket-replication", *bucket))["ReplicationConfiguration"] == route
+        cli("s3api", "delete-bucket-replication", *bucket)
+        print("AWS CLI V2 replication rule round trip and deletion passed")
         print("CLI metrics, logging, CORS, tags, sync, copy, multipart copy, headers, V1, location and batch deletion passed")
     if options.hybrid:
         events = [json.loads(line) for line in (root/"audit").read_text().splitlines() if line.startswith("{")]

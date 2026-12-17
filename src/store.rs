@@ -34,6 +34,7 @@ mod multipart;
 mod notifications;
 pub(crate) mod part;
 mod policy;
+mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
 mod tags;
@@ -250,6 +251,30 @@ impl Store {
 }
 #[async_trait::async_trait]
 impl S3 for Store {
+    async fn put_bucket_replication(
+        &self,
+        r: S3Request<PutBucketReplicationInput>,
+    ) -> S3Result<S3Response<PutBucketReplicationOutput>> {
+        config_xml::verify(&r, "ReplicationConfiguration")?;
+        self.run(move |db| replication::put(db, r.input)).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_replication(
+        &self,
+        r: S3Request<GetBucketReplicationInput>,
+    ) -> S3Result<S3Response<GetBucketReplicationOutput>> {
+        self.snapshot(move |db| replication::get(&db, &r.input.bucket))
+            .await
+            .map(S3Response::new)
+    }
+    async fn delete_bucket_replication(
+        &self,
+        r: S3Request<DeleteBucketReplicationInput>,
+    ) -> S3Result<S3Response<DeleteBucketReplicationOutput>> {
+        self.run(move |db| replication::delete(db, &r.input.bucket))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
     async fn put_bucket_metrics_configuration(
         &self,
         r: S3Request<PutBucketMetricsConfigurationInput>,

@@ -65,6 +65,9 @@
   "GetBucketPolicy": [
     "404"
   ],
+  "GetBucketReplication": [
+    "404"
+  ],
   "GetBucketTagging": [
     "404"
   ],
@@ -135,6 +138,9 @@
     "400"
   ],
   "PutBucketPolicy": [
+    "400"
+  ],
+  "PutBucketReplication": [
     "400"
   ],
   "PutBucketTagging": [

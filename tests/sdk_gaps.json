@@ -51,13 +51,11 @@
     "DeleteBucketIntelligentTieringConfiguration": {},
     "DeleteBucketMetadataConfiguration": {},
     "DeleteBucketMetadataTableConfiguration": {},
-    "DeleteBucketReplication": {},
     "DeleteBucketWebsite": {},
     "GetBucketAnalyticsConfiguration": {},
     "GetBucketIntelligentTieringConfiguration": {},
     "GetBucketMetadataConfiguration": {},
     "GetBucketMetadataTableConfiguration": {},
-    "GetBucketReplication": {},
     "GetBucketWebsite": {},
     "GetObjectTorrent": {},
     "ListBucketAnalyticsConfigurations": {},
@@ -90,20 +88,6 @@
           {
             "Days": 90,
             "AccessTier": "ARCHIVE_ACCESS"
-          }
-        ]
-      }
-    },
-    "PutBucketReplication": {
-      "ReplicationConfiguration": {
-        "Role": "arn:aws:iam::123456789012:role/Copy",
-        "Rules": [
-          {
-            "Status": "Enabled",
-            "Prefix": "",
-            "Destination": {
-              "Bucket": "arn:aws:s3:::replica"
-            }
           }
         ]
       }

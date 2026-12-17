@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as directory:
             subprocess.run([executable, endpoint, cert, action], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},
                            input=password, text=True, check=True, timeout=60)
     streamed = os.getenv("CUTIE_STREAMED_SDK") == "1"
-    with hybrid_server("Go", streamed=streamed, expected_errors=[404, 403, 403, 403, 404, 404, 403, 400, 412, 416, 403, 403, 403], partial_reads=7,
+    with hybrid_server("Go", streamed=streamed, expected_errors=[404, 404, 403, 403, 403, 404, 404, 403, 400, 412, 416, 403, 403, 403], partial_reads=7,
                        prepare=prepare_batch, successes=successes,
                        verify=lambda root, events: verify_batch(root, events, "CRC64NVME", "CRC32C")) as (endpoint, cert):
         subprocess.run([executable, endpoint, cert, *(["streamed"] if streamed else [])], env={"HOME": directory, "AWS_EC2_METADATA_DISABLED": "true"},

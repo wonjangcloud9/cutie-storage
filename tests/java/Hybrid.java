@@ -205,6 +205,18 @@ class Hybrid {
 
         s3.putBucketVersioning(b -> b.bucket(bucket).versioningConfiguration(c -> c.status("Enabled")));
         require("Enabled".equals(s3.getBucketVersioning(b -> b.bucket(bucket)).statusAsString()), "versioning");
+        var route = ReplicationConfiguration.builder().role("arn:aws:iam::123456789012:role/Copy")
+                .rules(ReplicationRule.builder().id("archive").status("Enabled").prefix("docs/")
+                        .destination(d -> d.bucket("arn:aws:s3:::backup-documents")).build()).build();
+        s3.putBucketReplication(b -> b.bucket(bucket).replicationConfiguration(route));
+        require(route.equals(s3.getBucketReplication(b -> b.bucket(bucket)).replicationConfiguration()), "replication");
+        s3.deleteBucketReplication(b -> b.bucket(bucket));
+        try {
+            s3.getBucketReplication(b -> b.bucket(bucket));
+            throw new AssertionError("replication survived deletion");
+        } catch (S3Exception e) {
+            require("ReplicationConfigurationNotFoundError".equals(e.awsErrorDetails().errorCode()), "removed route");
+        }
         var lock = ObjectLockConfiguration.builder().objectLockEnabled("Enabled")
                 .rule(r -> r.defaultRetention(d -> d.mode("COMPLIANCE").days(1))).build();
         s3.putObjectLockConfiguration(b -> b.bucket(bucket).objectLockConfiguration(lock));

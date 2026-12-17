@@ -49,7 +49,7 @@ def variables(creds, prefix="AWS_"):
     return {prefix + key: value for key, value in creds.items()}
 
 
-def exercise(root, follow):
+def exercise(root, follow, rule):
     origin, receiver = root / "source", root / "receiver"
     reader = profile(origin, "replica_reader")
     writer = profile(receiver, "replica_writer")
@@ -108,6 +108,8 @@ def exercise(root, follow):
             *args,
         ]
         if source:
+            if rule:
+                command.extend(["--replication-role", ROLE])
             env.update(variables(creds))
             command.extend(
                 ["--endpoint", source.meta.endpoint_url, "--ca", origin / "cert", "--bucket", "archive"]
@@ -123,6 +125,13 @@ def exercise(root, follow):
         with server(root / "source-db", security=origin, error_log=subprocess.DEVNULL) as (source, _):
             source.create_bucket(Bucket="archive")
             source.put_bucket_versioning(Bucket="archive", VersioningConfiguration={"Status": "Enabled"})
+            if rule:
+                from replication import ROLE, configuration
+
+                cfg = configuration("backup/")
+                cfg["Rules"][0]["Destination"]["Bucket"] = "arn:aws:s3:::archive"
+                source.put_bucket_replication(Bucket="archive", ReplicationConfiguration=cfg)
+                print("Restic replay bound to enabled S3 rule")
             token = login(source, origin, "backup", backup)
             credentials = login(source, origin, "replica_reader", reader)
 
@@ -212,7 +221,8 @@ def exercise(root, follow):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rule", action="store_true")
     parser.add_argument("--follow", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
-        exercise(Path(tmp), options.follow)
+        exercise(Path(tmp), options.follow, options.rule)

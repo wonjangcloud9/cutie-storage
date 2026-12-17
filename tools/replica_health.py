@@ -42,6 +42,8 @@ def scope_digest(sites, scope):
     # Bind the site without exporting endpoint URLs or the customer prefix.
     if scope != "replica":
         identity = [sites["endpoint"], sites["bucket"], sites["replica_endpoint"]]
+        if sites.get("replication_role") is not None:
+            identity.append(sites["replication_role"])
     else:
         identity = [sites["restore_endpoint"]]
     return hashlib.sha256(wire([scope, *identity, sites["replica_bucket"], sites["prefix"]])).hexdigest()
@@ -61,6 +63,8 @@ def read_sites(args):
     raw = read_file(args.sites)
     sites = json.loads(raw, object_pairs_hook=fields)
     keys = {"endpoint", "bucket", "replica_endpoint", "replica_bucket", "prefix"}
+    if "replication_role" in sites:
+        keys.add("replication_role")
     if args.replica_report is not None:
         keys.add("restore_endpoint")
     require(type(sites) is dict and set(sites) == keys)

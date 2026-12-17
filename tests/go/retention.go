@@ -44,6 +44,16 @@ func checkRetention(ctx context.Context, client *s3.Client) {
 
 	must(client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: bucket, VersioningConfiguration: &types.VersioningConfiguration{Status: "Enabled"}}))
 	require(must(client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: bucket})).Status == "Enabled", "versioning")
+	route := &types.ReplicationConfiguration{Role: aws.String("arn:aws:iam::123456789012:role/Copy"), Rules: []types.ReplicationRule{{
+		ID: aws.String("archive"), Status: "Enabled", Prefix: aws.String("docs/"), Destination: &types.Destination{Bucket: aws.String("arn:aws:s3:::backup-documents")},
+	}}}
+	must(client.PutBucketReplication(ctx, &s3.PutBucketReplicationInput{Bucket: bucket, ReplicationConfiguration: route}))
+	getRoute := &s3.GetBucketReplicationInput{Bucket: bucket}
+	config := must(client.GetBucketReplication(ctx, getRoute)).ReplicationConfiguration
+	require(aws.ToString(config.Role) == *route.Role && len(config.Rules) == 1 && aws.ToString(config.Rules[0].Prefix) == "docs/" && aws.ToString(config.Rules[0].Destination.Bucket) == "arn:aws:s3:::backup-documents", "replication")
+	must(client.DeleteBucketReplication(ctx, &s3.DeleteBucketReplicationInput{Bucket: bucket}))
+	_, err = client.GetBucketReplication(ctx, getRoute)
+	require(errors.As(err, &api) && api.ErrorCode() == "ReplicationConfigurationNotFoundError", "removed replication")
 	cfg := &types.ObjectLockConfiguration{ObjectLockEnabled: "Enabled", Rule: &types.ObjectLockRule{
 		DefaultRetention: &types.DefaultRetention{Mode: "COMPLIANCE", Days: aws.Int32(1)}}}
 	must(client.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{Bucket: bucket, ObjectLockConfiguration: cfg}))

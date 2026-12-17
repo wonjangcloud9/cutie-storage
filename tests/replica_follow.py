@@ -57,7 +57,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')
 """
 
 
-def exercise(root, previous, outage):
+def exercise(root, previous, outage, rule):
     left, right = root / "left", root / "right"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
@@ -96,6 +96,14 @@ def exercise(root, previous, outage):
             "--state-dir",
             journal,
         ]
+        if rule:
+            from replication import ROLE, configuration
+
+            cfg = configuration("docs/")
+            cfg["Rules"][0]["Destination"]["Bucket"] = "arn:aws:s3:::archive"
+            src.put_bucket_replication(Bucket="archive", ReplicationConfiguration=cfg)
+            args.extend(["--replication-role", ROLE])
+            print("Follow and checkpoint recovery bound to source replication rule")
         follow = ["--follow-seconds", "1", "--points-dir", points, "--passes", "1"]
 
         def invoke(*extra, expected=0, action=None, op="PutObject", loss=False, refusal="", script=tool):
@@ -196,6 +204,8 @@ def exercise(root, previous, outage):
             replica_bucket="archive",
             prefix="docs/",
         )
+        if rule:
+            pinned["replication_role"] = ROLE
         sites.write_text(json.dumps(pinned))
         validation = [
             *request,
@@ -543,10 +553,13 @@ def exercise(root, previous, outage):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rule", action="store_true")
     parser.add_argument("--previous-tool", default="tools/replicate_versions.py")
     parser.add_argument(
         "--outage", action="store_true", help="kill and restart the receiver with an outstanding write"
     )
     args = parser.parse_args()
+    if args.rule and args.previous_tool != "tools/replicate_versions.py":
+        parser.error("rule mode needs the current worker")
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
-        exercise(Path(tmp), args.previous_tool, args.outage)
+        exercise(Path(tmp), args.previous_tool, args.outage, args.rule)

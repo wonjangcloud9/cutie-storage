@@ -619,6 +619,7 @@ impl S3Access for Policy {
         };
         if matches!(user.role, Role::ReplicaReader | Role::ReplicaWriter) {
             match op {
+                "GetBucketReplication" if matches!(user.role, Role::ReplicaReader) => (),
                 "GetBucketVersioning"
                 | "GetObjectLockConfiguration"
                 | "ListObjectVersions"

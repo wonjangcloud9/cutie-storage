@@ -264,7 +264,7 @@ pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite:
         return Ok(true);
     }
     let valid = |b: &str| {
-        if controls::explicit_aes(db, b).is_err() {
+        if controls::explicit_aes(db, b).is_err() || !replication::valid(db, b) {
             return false;
         }
         let Ok(tags) = controls::abac_tags(db, b) else {
@@ -281,7 +281,7 @@ pub(crate) fn policies_valid(db: &Connection, bucket: Option<&str>) -> rusqlite:
         return Ok(valid(b));
     }
     let mut stmt = db.prepare(
-        "SELECT DISTINCT bucket FROM bucket_settings WHERE kind IN ('abac','policy','encryption')",
+        "SELECT DISTINCT bucket FROM bucket_settings WHERE kind IN ('abac','policy','encryption','replication')",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {

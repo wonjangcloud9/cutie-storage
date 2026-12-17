@@ -31,7 +31,7 @@ WRITE = READ | set("""PutObjectAnnotation DeleteObjectAnnotation PutObjectTaggin
 REPLICA = set("""GetBucketVersioning GetObjectLockConfiguration ListObjectVersions GetObject
     GetObjectRetention GetObjectLegalHold GetObjectTagging ListObjectAnnotations""".split())
 POSSIBLE = {
-    "replica_reader": REPLICA,
+    "replica_reader": REPLICA | {"GetBucketReplication"},
     "replica_writer": REPLICA | {"DeleteObject"},
     # Ordinary objects and unscoped requests are denied even in assigned buckets.
     "evidence_reader": set(),
@@ -107,6 +107,9 @@ def exercise(names, runner, method, role=None):
             part = admin.upload_part(**session, PartNumber=1, Body=b"unfinished")
             values = dict(**session, PartNumber=1, Id="audit",
                 MetricsConfiguration=dict(Id="audit"),
+                ReplicationConfiguration=dict(Role="arn:aws:iam::123456789012:role/Copy",
+                    Rules=[dict(ID="archive",Prefix="docs/",Status="Enabled",
+                                Destination=dict(Bucket="arn:aws:s3:::backup-documents"))]),
                 InventoryConfiguration=dict(Id="audit", IsEnabled=True, IncludedObjectVersions="Current",
                     Destination={"S3BucketDestination":{"Bucket":"arn:aws:s3:::reports","Format":"CSV"}},
                     Schedule={"Frequency":"Daily"}), CopySource=permitted, BucketLoggingStatus={}, NotificationConfiguration={},

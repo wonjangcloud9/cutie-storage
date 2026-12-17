@@ -17,7 +17,10 @@ pub(super) fn verify_optional_checksum<T>(request: &S3Request<T>) -> S3Result<()
 pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
     if matches!(
         root,
-        "InventoryConfiguration" | "MetricsConfiguration" | "AbacStatus"
+        "InventoryConfiguration"
+            | "MetricsConfiguration"
+            | "AbacStatus"
+            | "ReplicationConfiguration"
     ) {
         verify_optional_checksum(request)?;
     } else {
@@ -41,6 +44,22 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                 let parent = stack.last().map(String::as_str).unwrap_or("");
                 let valid = match (parent, name) {
                     ("", n) => n == root && seen.is_empty(),
+                    _ if root == "ReplicationConfiguration" => matches!(
+                        (parent, name),
+                        ("ReplicationConfiguration", "Role" | "Rule")
+                            | (
+                                "Rule",
+                                "ID" | "Status"
+                                    | "Destination"
+                                    | "Prefix"
+                                    | "Filter"
+                                    | "Priority"
+                                    | "DeleteMarkerReplication"
+                            )
+                            | ("Destination", "Bucket")
+                            | ("Filter", "Prefix")
+                            | ("DeleteMarkerReplication", "Status")
+                    ),
                     (
                         "InventoryConfiguration",
                         "Id"
@@ -100,6 +119,9 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                                 | "BucketKeyEnabled"
                                 | "EncryptionType"
                                 | "Id"
+                                | "ID"
+                                | "Role"
+                                | "Priority"
                                 | "Bucket"
                                 | "Prefix"
                                 | "Format"

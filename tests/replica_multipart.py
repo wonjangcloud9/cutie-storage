@@ -285,7 +285,7 @@ def cli_append(binary, root, ca, target, env):
     )
 
 
-def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
+def exercise(root, mib, previous, cli, cold_snapshot, source_offline, rule):
     left, right = root / "origin", root / "receiver"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
@@ -390,6 +390,8 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
                     *opts,
                 ]
             )
+            if rule and not {"--abort-plan", "--abort-sha256", "--replica-only"}.intersection(opts):
+                args.extend(["--replication-role", ROLE])
             result = subprocess.run(args, env=env, capture_output=True, check=False, timeout=360)
             assert result.returncode == (71 if crash else code), (result.stderr, result.stdout)
             for value in (reader, writer, env["CUTIE_REPLICA_SESSION_TOKEN"], "private.bin"):
@@ -399,6 +401,15 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
             assert not result.stdout
 
         obj = dict(Bucket="archive", Key="docs/private.bin")
+        if rule:
+            from replication import ROLE, configuration
+
+            def configure(status):
+                cfg = configuration("docs/", status)
+                cfg["Rules"][0]["Destination"]["Bucket"] = "arn:aws:s3:::archive"
+                source.put_bucket_replication(Bucket="archive", ReplicationConfiguration=cfg)
+
+            configure("Enabled")
         source.put_object(**obj, Body=b"prior")
         invoke(tool=previous)
         part = os.urandom(8 * MIB)
@@ -492,6 +503,13 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
         staged = json.loads(path.read_bytes())["state"]["upload"]
         assert len(staged["receipts"]) == 2
         active = dict(**obj, UploadId=staged["id"])
+        if rule:
+            saved = path.read_bytes()
+            configure("Disabled")
+            invoke(*flags, code=1)
+            assert path.read_bytes() == saved and len(target.list_parts(**active)["Parts"]) == 2
+            configure("Enabled")
+            print("Disabled rule blocked multipart resume and preserved exactly two receipts")
         if mib == 33:
             monitor_keys = login(target, right, "monitor", monitor.read_text())
             before_check = path.read_bytes()
@@ -517,31 +535,42 @@ def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
                             replica_endpoint=target.meta.endpoint_url,
                             replica_bucket="archive",
                             prefix="docs/",
+                            **({"replication_role": ROLE} if rule else {}),
                         )
                     )
                 )
                 request = ["--openssl", openssl, "--report-challenge", secrets.token_hex(32)]
                 signed = invoke(*flags, "--check-backlog", *request, "--report-key", key, code=3)
                 assert signed["payload"]["report"]["pending_bytes"] == mib * MIB
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "tools/replica_health.py",
-                        *request,
-                        "--sites",
-                        sites,
-                        "--challenge-dir",
-                        consumed,
-                        "--backlog-public",
-                        der[-32:].hex(),
-                        "--max-age-seconds",
-                        "600",
-                    ],
-                    check=False,
-                    input=json.dumps(signed).encode(),
-                    capture_output=True,
-                    timeout=15,
-                )
+
+                def verify_alarm():
+                    return subprocess.run(
+                        [
+                            sys.executable,
+                            "tools/replica_health.py",
+                            *request,
+                            "--sites",
+                            sites,
+                            "--challenge-dir",
+                            consumed,
+                            "--backlog-public",
+                            der[-32:].hex(),
+                            "--max-age-seconds",
+                            "600",
+                        ],
+                        check=False,
+                        input=json.dumps(signed).encode(),
+                        capture_output=True,
+                        timeout=15,
+                    )
+
+                if rule:
+                    expected = sites.read_bytes()
+                    sites.write_bytes(expected.replace(ROLE.encode(), (ROLE + "Other").encode()))
+                    assert verify_alarm().returncode == 1
+                    sites.write_bytes(expected)
+                    print("Signed backlog rejected another role without consuming the challenge")
+                result = verify_alarm()
                 assert result.returncode == 3, result.stderr
                 alert = json.loads(result.stdout)
                 assert alert["signatures_verified"] and not alert["within_limits"] and alert["remaining"] == 1
@@ -774,10 +803,13 @@ if __name__ == "__main__":
         action="store_true",
         help="snapshot after shutdown and removal of the isolated test source",
     )
+    parser.add_argument("--rule", action="store_true")
     parser.add_argument("--mib", type=int, default=33)
     parser.add_argument("--previous-tool", default="tools/replicate_versions.py")
     parser.add_argument("--aws-cli", type=Path)
     args = parser.parse_args()
+    if args.rule and args.previous_tool != "tools/replicate_versions.py":
+        parser.error("rule mode needs the current worker")
     size = args.mib
     if not 33 <= size <= 768:
         parser.error("expected 33 to 768 MiB")
@@ -790,4 +822,12 @@ if __name__ == "__main__":
         if size == 33:
             staging_quota(Path(tmp))
             policy_restart(Path(tmp))
-        exercise(Path(tmp), size, args.previous_tool, args.aws_cli, args.cold_snapshot, args.source_offline)
+        exercise(
+            Path(tmp),
+            size,
+            args.previous_tool,
+            args.aws_cli,
+            args.cold_snapshot,
+            args.source_offline,
+            args.rule,
+        )
