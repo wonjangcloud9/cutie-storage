@@ -49,8 +49,8 @@ def tls_workers(stack, admin, root, count):
 
 
 @contextmanager
-def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None, snapshot=None, read_timeout=15):
-    env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
+def server(folder, fault=None, *, capture_errors=False, security=None, error_log=None, snapshot=None, read_timeout=15, port=0):
+    env = dict(os.environ, CUTIE_BIND=f"127.0.0.1:{port}", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
     scheme = "http"

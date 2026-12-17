@@ -6,11 +6,12 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -284,7 +285,7 @@ def cli_append(binary, root, ca, target, env):
     )
 
 
-def exercise(root, mib, previous, cli):
+def exercise(root, mib, previous, cli, cold_snapshot, source_offline):
     left, right = root / "origin", root / "receiver"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
@@ -311,10 +312,22 @@ def exercise(root, mib, previous, cli):
     path.write_text(json.dumps(config))
     state = root / "state"
     state.mkdir(mode=0o700)
+    vault = root / "vault"
+    setup(vault)
+
+    def capture():
+        return call(
+            root / "snapshot", vault / "key.json", "--snapshot", root / "dst/cutie.db", right / "key.json"
+        )
+
     with (
-        server(root / "src", security=left, error_log=subprocess.DEVNULL, read_timeout=90) as (source, _),
         server(root / "dst", security=right, error_log=subprocess.DEVNULL) as (target, _),
+        ExitStack() as origin,
     ):
+        disposable = origin.enter_context(tempfile.TemporaryDirectory(dir=root))
+        source, _ = origin.enter_context(
+            server(Path(disposable) / "src", security=left, error_log=subprocess.DEVNULL, read_timeout=90)
+        )
         for site in (source, target):
             site.create_bucket(Bucket="archive", ObjectLockEnabledForBucket=True)
         env = dict(os.environ)
@@ -487,6 +500,52 @@ def exercise(root, mib, previous, cli):
                 behind = invoke(*flags, "--check-backlog", code=3)
                 assert behind["pending_bytes"] == mib * MIB and behind["remaining"] == 1
                 assert behind["checkpoint_sha256"] is None
+                openssl = shutil.which("openssl")
+                assert openssl
+                key = root / "monitor.pem"
+                subprocess.run([openssl, "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+                key.chmod(0o600)
+                der = subprocess.check_output([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER"])
+                consumed = root / "consumed"
+                consumed.mkdir(mode=0o700)
+                sites = root / "sites.json"
+                sites.write_text(
+                    json.dumps(
+                        dict(
+                            endpoint=source.meta.endpoint_url,
+                            bucket="archive",
+                            replica_endpoint=target.meta.endpoint_url,
+                            replica_bucket="archive",
+                            prefix="docs/",
+                        )
+                    )
+                )
+                request = ["--openssl", openssl, "--report-challenge", secrets.token_hex(32)]
+                signed = invoke(*flags, "--check-backlog", *request, "--report-key", key, code=3)
+                assert signed["payload"]["report"]["pending_bytes"] == mib * MIB
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "tools/replica_health.py",
+                        *request,
+                        "--sites",
+                        sites,
+                        "--challenge-dir",
+                        consumed,
+                        "--backlog-public",
+                        der[-32:].hex(),
+                        "--max-age-seconds",
+                        "600",
+                    ],
+                    check=False,
+                    input=json.dumps(signed).encode(),
+                    capture_output=True,
+                    timeout=15,
+                )
+                assert result.returncode == 3, result.stderr
+                alert = json.loads(result.stdout)
+                assert alert["signatures_verified"] and not alert["within_limits"] and alert["remaining"] == 1
+                print("Signed read-only backlog alarm verified without any staging access")
             assert path.read_bytes() == before_check
             print("Read-only STS backlog account saw pending bytes without access to staged parts")
         assert target.get_object(**obj)["Body"].read() == b"prior"
@@ -639,11 +698,22 @@ def exercise(root, mib, previous, cli):
         )
         if cli:
             cli_append(cli, root, right / "cert", target, env)
-        vault = root / "vault"
-        setup(vault)
-        snapshot = call(
-            root / "snapshot", vault / "key.json", "--snapshot", root / "dst/cutie.db", right / "key.json"
-        )
+        if source_offline:
+            origin.close()
+            assert not Path(disposable).exists()
+        if not cold_snapshot:
+            snapshot = capture()
+            if source_offline:
+                assert target.head_object(**obj)["ContentLength"] == (
+                    32 * MIB + 1 if mib == 33 else mib * MIB
+                )
+                print("Live receiver snapshot verified after disposable source removal")
+    if cold_snapshot:
+        # Simulate permanent loss of the isolated source. Keep all receiver
+        # capacity checks enabled and take a snapshot only after shutdown.
+        assert not Path(disposable).exists()
+        snapshot = capture()
+        print("Cold snapshot taken after both services stopped and temporary source was removed")
     call(
         root / "restore",
         vault / "key.json",
@@ -693,6 +763,17 @@ def exercise(root, mib, previous, cli):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--source-offline",
+        action="store_true",
+        help="snapshot the running receiver after removing the temporary source",
+    )
+    modes.add_argument(
+        "--cold-snapshot",
+        action="store_true",
+        help="snapshot after shutdown and removal of the isolated test source",
+    )
     parser.add_argument("--mib", type=int, default=33)
     parser.add_argument("--previous-tool", default="tools/replicate_versions.py")
     parser.add_argument("--aws-cli", type=Path)
@@ -709,4 +790,4 @@ if __name__ == "__main__":
         if size == 33:
             staging_quota(Path(tmp))
             policy_restart(Path(tmp))
-        exercise(Path(tmp), size, args.previous_tool, args.aws_cli)
+        exercise(Path(tmp), size, args.previous_tool, args.aws_cli, args.cold_snapshot, args.source_offline)

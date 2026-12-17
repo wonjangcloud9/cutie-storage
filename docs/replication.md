@@ -69,7 +69,62 @@ watch_args=(--follow-seconds 60 --points-dir /secure/points-a --limit 100)
   --checkpoint-sha256 "$pin" --replica-report /secure/restored.json < /secure/final.json
 ```
 
-이 명령은 입력 파일의 출처와 서명을 확인하지 않는다. 보호된 실행 환경에서 직접 수집한 결과만 사용한다. 과거 출력의 재사용, 실제 쓰기 차단 여부와 전환 후 읽기 가능 여부는 별도로 점검한다.
+위의 기본 명령은 입력 파일의 출처와 서명을 확인하지 않는다. 보호된 실행 환경에서 직접 수집한 결과만 사용한다. 과거 출력의 재사용, 실제 쓰기 차단 여부와 전환 후 읽기 가능 여부는 별도로 점검한다.
+
+### 분리된 호스트에서 서명 확인하기
+
+감시 호스트가 매 검사마다 임의의 32바이트 값을 정하고 신뢰하는 작업자에게 전달한다. 작업자는 해당 값과 실제 대조 결과, 작업 종류, 접속 주소·버킷·접두사 조합의 해시를 Ed25519로 함께 서명한다. 감시 호스트에는 S3 자격 증명이 필요 없다. 원격 명령 실행과 보고서 운반은 운영자가 관리하는 경로를 사용한다.
+
+Python 3.11 이상과 Ed25519를 지원하는 OpenSSL 3 이상을 준비한다. 도구 디렉터리를 한 세트로 갱신한다. 예시의 `openssl` 경로는 각 호스트에서 신뢰하는 절대 경로로 바꾼다. 작업별로 별도 비공개 디렉터리와 키를 준비한다. 이미 사용 중인 키를 덮어쓰지 않는다.
+
+```bash
+# 작업 호스트에서 최초 한 번만 수행
+umask 077
+mkdir -m 700 /secure/relay-proof || exit 1
+/usr/bin/openssl genpkey -algorithm ED25519 -out /secure/relay-proof/sign.pem || exit 1
+/usr/bin/openssl pkey -in /secure/relay-proof/sign.pem -pubout -outform DER |
+  python3 -c 'import sys; k=sys.stdin.buffer.read(); assert len(k)==44 and k[:12].hex()=="302a300506032b6570032100"; print(k[12:].hex())'
+```
+
+64자리 공개 키를 독립적으로 확인하고 감시 호스트에 고정한다. 보고서에서 받은 키나 실행 파일 경로는 사용하지 않는다. 복사 작업, 읽기 전용 점검, 복원 검사는 각각 다른 키를 사용한다. 감시 호스트에서 `/secure/seen`을 0700으로 한 번만 만들고 `/secure/sites.json`에는 아래처럼 실제 명령 인수와 문자열 단위로 일치하는 값을 등록한다.
+
+```json
+{
+  "endpoint": "https://primary.example.org:9000",
+  "bucket": "archive",
+  "replica_endpoint": "https://standby.example.org:9000",
+  "replica_bucket": "archive-copy",
+  "prefix": "backup/"
+}
+```
+
+**읽기 전용 점검**　감시 호스트가 `nonce=$(/usr/bin/openssl rand -hex 32)`로 새 값을 생성한다. 아래 예시에서 작업 호스트는 양쪽 모두 읽기 전용 계정을 쓴다. 기존 작업 기록과 위의 Bash 배열을 사용하고 필요하면 멀티파트와 이력 한도도 동일하게 지정한다. 반복 작업이 디렉터리 잠금을 보유한 동안에는 동시에 실행할 수 없다.
+
+```bash
+# 작업 호스트
+"${tool[@]}" "${source_args[@]}" "${target_args[@]}" --check-backlog \
+  --openssl /usr/bin/openssl --report-key /secure/relay-proof/sign.pem \
+  --report-challenge "$nonce" > backlog.json
+
+# 감시 호스트
+.venv/bin/python tools/replica_health.py --max-age-seconds 300 \
+  --openssl /usr/bin/openssl --backlog-public "$monitor_public" \
+  --report-challenge "$nonce" --challenge-dir /secure/seen \
+  --sites /secure/sites.json < backlog.json
+```
+
+작업 명령의 종료 코드 3도 유효한 미확정 보고서이므로 감시 호스트로 전달한다. 오류 1이나 출력 중단은 별도 경보다. 감시 명령은 기본적으로 미확정 항목을 허용하지 않는다. 미확정 항목의 허용 지연을 설정하려면 `--max-lag-seconds`를 추가한다. 종료 코드 0과 3은 모두 검증된 값으로 처리하고 재사용을 차단한다. 1은 잘못된 증거나 검증 실패다.
+
+**복원 훈련**　새 난수를 한 쌍의 검사에만 사용한다. 원본 쓰기를 차단하고 `--follow-seconds 60 --passes 1 --points-dir /secure/points-a`에 위의 서명 인수 세 개를 추가한다. 종료 코드 0인 최종 보고서의 `payload.report.checkpoint_sha256`을 독립적인 기록과 대조한다. 수신 스냅샷을 복원한 후 `--replica-only`에도 동일한 난수와 복원 호스트의 별도 개인 키로 서명 인수를 추가한다. 감시 호스트에서만 아래 명령을 실행한다. 대상 설정과 수신 검사 결과에는 링크나 파이프를 사용하지 않고 각각 16 KiB 이하의 일반 파일을 사용한다. `drill-sites.json`은 앞의 다섯 필드와 복원 서버 주소인 `restore_endpoint` 한 필드를 포함한다.
+
+```bash
+.venv/bin/python tools/replica_health.py --max-age-seconds 3600 \
+  --openssl /usr/bin/openssl --follow-public "$follow_public" --replica-public "$restore_public" \
+  --report-challenge "$nonce" --challenge-dir /secure/seen --sites /secure/drill-sites.json \
+  --checkpoint-sha256 "$pin" --replica-report restored.json < final.json
+```
+
+서명은 단일 회차에서만 지원한다. 동일 난수를 중간 점검과 최종 대조에 재사용하지 않는다. `--challenge-dir`은 신뢰하는 로컬 파일시스템에서 동일한 검증 주체가 계속 사용한다. 수신 성공과 경보마다 파일이 하나 생긴다. 검사 유효 기간과 시계 오차를 고려해 용량을 관리한다. 검증 중단 후에는 새 난수로 다시 대조한다. 원장을 과거 상태로 복원하거나 감시 호스트 여러 대가 서로 다른 원장을 쓰면 중복 수락을 막지 못한다. 이 검사는 자동 승격 권한을 부여하지 않는다.
 
 ### 임시 키 교체
 

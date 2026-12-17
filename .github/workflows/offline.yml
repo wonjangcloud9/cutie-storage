@@ -34,6 +34,7 @@ on:
       - 'tools/replica_health.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
+      - 'tests/offline_reports.py'
       - 'tests/offline.py'
       - 'tests/offline_promotion.py'
       - 'tests/import_image.py'
@@ -88,6 +89,7 @@ jobs:
           grep -q "  tools/replica_health.py$" SHA256SUMS
           .venv/bin/python tools/replicate_versions.py --help
           .venv/bin/python tools/replica_health.py --help
+          .venv/bin/python -S tests/offline_reports.py
           .venv/bin/python tools/evidence_vault.py plan --help
           .venv/bin/python tools/evidence_vault.py publish --help
           .venv/bin/python tools/evidence_vault.py check --help

@@ -23,6 +23,7 @@ from botocore.exceptions import (
 )
 from evidence_vault import connect, retention, rounded
 from promotion_authority import wire
+from replica_health import output_report, prepare_signer
 from writer_guard import exclusive
 
 MAX_ROWS = 1024
@@ -521,6 +522,7 @@ def backlog(state, plans, modified, started):
     return dict(
         scope="backlog",
         verified=len(confirmed),
+        markers=sum(item["source"]["marker"] for item in confirmed),
         remaining=len(plans),
         advanced=0,
         requires_reconciliation=not ready,
@@ -1018,7 +1020,7 @@ def follow(args, fd, points, replica):
             retries=attempt,
             attempt_started_at=started.isoformat(),
         )
-        print(json.dumps(result, sort_keys=True), flush=True)
+        print(output_report(args, result), flush=True)
         if iteration == args.passes:
             return 3 if result["remaining"] else 0
         time.sleep(args.follow_seconds)
@@ -1077,9 +1079,15 @@ def main():
         "--replica-only", action="store_true", help="verify a restored copy against a trusted checkpoint"
     )
     parser.add_argument("--checkpoint-sha256", help="required only with --replica-only")
+    parser.add_argument(
+        "--report-key", dest="signing_key", help="private Ed25519 key for one signed observation"
+    )
+    parser.add_argument("--report-challenge", help="fresh 32-byte verifier challenge in lowercase hex")
+    parser.add_argument("--openssl", help="absolute OpenSSL path for report signing")
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        args.report_public = prepare_signer(args)
         require(32 <= args.put_mib <= 64, "invalid receiver limit")
         require(
             args.multipart_mib == 0 or args.put_mib < args.multipart_mib <= 768,
@@ -1166,7 +1174,7 @@ def main():
             else:
                 with closing(connect(args)) as source:
                     report = reconcile(args, fd, source, target)
-        print(json.dumps(report, sort_keys=True))
+        print(output_report(args, report))
         return 3 if report.get("remaining") or report.get("requires_reconciliation") else 0
     except ClientError as error:
         status = int(error.response["ResponseMetadata"]["HTTPStatusCode"])

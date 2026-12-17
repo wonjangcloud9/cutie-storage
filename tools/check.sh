@@ -49,6 +49,7 @@ cargo build --locked --release
 .venv/bin/python tests/promotion.py
 .venv/bin/python tests/evidence_capacity.py
 .venv/bin/python tests/replicate_versions.py
+.venv/bin/python -S tests/offline_reports.py
 .venv/bin/python tests/replica_follow.py
 .venv/bin/python tests/replica_multipart.py
 .venv/bin/python tests/representation.py

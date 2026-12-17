@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import select
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from replicate_versions import login, profile
 from sealed_parts import setup
@@ -55,7 +57,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')
 """
 
 
-def exercise(root, previous):
+def exercise(root, previous, outage):
     left, right = root / "left", root / "right"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
@@ -68,7 +70,7 @@ def exercise(root, previous):
     with (
         audit.open("wb") as log,
         server(root / "src", security=left, error_log=subprocess.DEVNULL) as (src, _),
-        server(root / "dst", security=right, error_log=log) as (dst, _),
+        server(root / "dst", security=right, error_log=log) as (dst, receiver),
     ):
         for site, keys, role, password, prefix in [
             (src, left, "replica_reader", reader, "AWS_"),
@@ -152,6 +154,7 @@ def exercise(root, previous):
                 assert not result.stdout and result.stderr
             else:
                 body = json.loads(result.stdout)
+                assert body["signatures_verified"] == ("--follow-public" in extra)
                 assert body["within_limits"] is (expected == 0)
                 assert body["restore_compared"] == ("--replica-report" in extra)
 
@@ -168,6 +171,64 @@ def exercise(root, previous):
         (first,) = invoke(*follow)
         assert not first["advanced"] and first["checkpoint_sha256"] == original["checkpoint_sha256"]
         pin = first["checkpoint_sha256"]
+        openssl = shutil.which("openssl")
+        assert openssl
+
+        def signer(label):
+            key = root / label
+            subprocess.run([openssl, "genpkey", "-algorithm", "Ed25519", "-out", key], check=True)
+            key.chmod(0o600)
+            der = subprocess.check_output([openssl, "pkey", "-in", key, "-pubout", "-outform", "DER"])
+            return key, der[-32:].hex()
+
+        follow_key, follow_public = signer("follow.pem")
+        restore_key, restore_public = signer("restore.pem")
+        consumed = root / "consumed"
+        consumed.mkdir(mode=0o700)
+        challenge = secrets.token_hex(32)
+        request = ["--openssl", openssl, "--report-challenge", challenge]
+        signing = [*request, "--report-key", follow_key]
+        sites = root / "sites.json"
+        pinned = dict(
+            endpoint=src.meta.endpoint_url,
+            bucket="archive",
+            replica_endpoint=dst.meta.endpoint_url,
+            replica_bucket="archive",
+            prefix="docs/",
+        )
+        sites.write_text(json.dumps(pinned))
+        validation = [
+            *request,
+            "--follow-public",
+            follow_public,
+            "--challenge-dir",
+            consumed,
+            "--sites",
+            sites,
+        ]
+        invoke("--plan", *signing, expected=1)
+        invoke(*follow, *signing, "--passes", "2", expected=1)
+        invoke(*follow, *request, expected=1)
+        follow_key.chmod(0o644)
+        invoke(*follow, *signing, expected=1)
+        follow_key.chmod(0o600)
+        (signed,) = invoke(*follow, *signing)
+        assert signed["payload"]["report"]["checkpoint_sha256"] == pin
+        check(first, *validation, expected=1)
+        check(signed, expected=1)
+        check(signed, *validation, "--report-challenge", secrets.token_hex(32), expected=1)
+        check(signed, *validation, "--follow-public", restore_public, expected=1)
+        damaged = json.loads(json.dumps(signed))
+        damaged["payload"]["report"]["verified"] += 1
+        check(damaged, *validation, expected=1)
+        sites.write_text(json.dumps(dict(pinned, prefix="other/")))
+        check(signed, *validation, expected=1)
+        sites.write_text(json.dumps(pinned))
+        single = secrets.token_hex(32)
+        (live,) = invoke(*follow, *signing, "--report-challenge", single)
+        check(live, *validation, "--report-challenge", single)
+        check(live, *validation, "--report-challenge", single, expected=1)
+        assert list(consumed.iterdir()) == [consumed / single]
         for code in ("AccessDenied", "ServiceUnavailable", "SlowDown"):
             invoke(*follow, expected=1, op="ListObjectVersions", refusal=code)
         print(
@@ -344,6 +405,73 @@ def exercise(root, previous):
             "Batch boundary, damaged point, released historical hold and missing source version blocked readiness"
         )
 
+        if outage:
+            (baseline,) = invoke(*follow)
+            before = set(points.iterdir())
+            resume = [*follow, "--resume-from", baseline["checkpoint_sha256"]]
+            lost = dict(Bucket="archive", Key="docs/outage")
+            src.put_object(**lost, Body=b"confirmed-on-receiver", ObjectLockLegalHoldStatus="ON")
+
+            def shutdown():
+                receiver.kill()
+                receiver.wait(timeout=10)
+
+            invoke(*resume, action=shutdown, loss=True, expected=1)
+            pending = (journal / "versions.json").read_bytes()
+            assert set(points.iterdir()) == before
+            for i in range(24):
+                src.put_object(**lost, Body=str(i).encode())
+                if i % 4 == 0:
+                    src.delete_object(**lost)
+            assert (journal / "versions.json").read_bytes() == pending
+            port = urlsplit(dst.meta.endpoint_url).port
+            with server(root / "dst", security=right, port=port, error_log=log) as (restarted, _):
+                assert restarted.meta.endpoint_url == dst.meta.endpoint_url
+                renewed = login(restarted, right, "replica_writer", writer)
+                env.update({"CUTIE_REPLICA_" + k: v for k, v in renewed.items()})
+                (lag,) = invoke("--check-backlog", expected=3)
+                assert lag["remaining"] == 31 and lag["pending_markers"] == 6
+                assert (journal / "versions.json").read_bytes() == pending
+                reports = invoke(*resume, "--limit", "8", "--passes", "4")
+                assert [r["remaining"] for r in reports] == [23, 15, 7, 0]
+                assert all(r["checkpoint_sha256"] is None for r in reports[:-1])
+                assert reports[-1]["confirmed_history_sha256"] == lag["source_history_sha256"]
+                assert reports[-1]["verified"] == baseline["verified"] + 31
+                assert len(set(points.iterdir()) - before) == 1
+                entries = restarted.list_object_versions(Bucket="archive", Prefix=lost["Key"])
+                assert len(entries["Versions"]) == 25 and len(entries["DeleteMarkers"]) == 6
+                oldest = entries["Versions"][-1]["VersionId"]
+                assert (
+                    restarted.get_object_legal_hold(**lost, VersionId=oldest)["LegalHold"]["Status"] == "ON"
+                )
+                assert restarted.get_object(**lost)["Body"].read() == b"23"
+                print(
+                    "Receiver killed after successful PUT, 31 unconfirmed rows recovered in four batches with one held original and six markers"
+                )
+
+                replacement, new_public = signer("renewed.pem")
+                src.put_object(**lost, Body=b"rotated")
+                invoke(
+                    *resume,
+                    *signing,
+                    "--report-challenge",
+                    secrets.token_hex(32),
+                    action=lambda: replacement.replace(follow_key),
+                    expected=1,
+                )
+                next_nonce = secrets.token_hex(32)
+                (fresh,) = invoke(*resume, *signing, "--report-challenge", next_nonce)
+                assert fresh["payload"]["report"]["advanced"] == 0
+                check(fresh, *validation, "--report-challenge", next_nonce, expected=1)
+                check(fresh, *validation, "--report-challenge", next_nonce, "--follow-public", new_public)
+                assert (
+                    len(restarted.list_object_versions(Bucket="archive", Prefix=lost["Key"])["Versions"])
+                    == 26
+                )
+                print(
+                    "Signing key replaced during PUT, unsigned output refused and new public pin verified without duplicate writes"
+                )
+
     call(
         root / "restored",
         vault / "key.json",
@@ -381,6 +509,31 @@ def exercise(root, previous):
         proof.write_text(json.dumps(dict(verified, confirmed_history_sha256="0" * 64)))
         check(first, *compare_args, expected=1)
         print("Lag, stale scan, future clock, independent pin and restored history evidence verified")
+        (restored,) = invoke(
+            "--state-dir", cold_point, "--checkpoint-sha256", pin, *request, "--report-key", restore_key
+        )
+        sites.write_text(json.dumps(dict(pinned, restore_endpoint=cold.meta.endpoint_url)))
+        both = [*validation, *compare_args, "--replica-public", restore_public]
+        check(signed, *both, expected=1)
+        proof.write_text(json.dumps(restored))
+        check(signed, *both, "--replica-public", follow_public, expected=1)
+        check(signed, *both, "--checkpoint-sha256", second, expected=1)
+        sites.write_text(json.dumps(dict(pinned, restore_endpoint=pinned["endpoint"])))
+        check(signed, *both, expected=1)
+        sites.write_text(json.dumps(dict(pinned, restore_endpoint=cold.meta.endpoint_url)))
+        consumed.chmod(0o755)
+        check(signed, *both, expected=1)
+        consumed.chmod(0o700)
+        expected_nonces = {consumed / single}
+        if outage:
+            expected_nonces.add(consumed / next_nonce)
+        assert set(consumed.iterdir()) == expected_nonces
+        check(signed, *both)
+        check(signed, *both, expected=1)
+        assert set(consumed.iterdir()) == expected_nonces | {consumed / challenge}
+        print(
+            "Independent Ed25519 follow and restore signatures checked, swapped keys, tamper and replay refused"
+        )
         assert cold.get_object(**obj)["Body"].read() == b"hidden-body"
         assert cold.get_object_legal_hold(**obj)["LegalHold"]["Status"] == "ON"
         print(
@@ -391,6 +544,9 @@ def exercise(root, previous):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous-tool", default="tools/replicate_versions.py")
+    parser.add_argument(
+        "--outage", action="store_true", help="kill and restart the receiver with an outstanding write"
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
-        exercise(Path(tmp), args.previous_tool)
+        exercise(Path(tmp), args.previous_tool, args.outage)
