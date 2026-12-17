@@ -1021,6 +1021,8 @@ impl S3 for Store {
         &self,
         r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let preconditions =
+            policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref());
         let tags = tags::parse(r.input.tagging.as_deref())?;
         let reserve = self.reserve.clone();
         let large = if let Some(n) = r
@@ -1036,7 +1038,7 @@ impl S3 for Store {
             Some(
                 self.snapshot(move |db| {
                     bucket(&db, &b)?;
-                    policy::write(&db, &b, &k, "s3:PutObject", &incoming)?;
+                    policy::put_object(&db, &b, &k, &incoming, preconditions)?;
                     tags::check_new(&db, &b, &k, &incoming)?;
                     space.stage(&db, Some(&b), n as u64, true)
                 })
@@ -1052,7 +1054,7 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
-            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
+            policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;

@@ -14,7 +14,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     bucket: String,
@@ -22,9 +22,20 @@ struct Selection {
     version_id: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Extent {
+    offset: u64,
+    object_bytes: u64,
+    object_sha256: String,
+    parent_sealed_sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extent: Option<Extent>,
     selection: Selection,
     snapshot_sha256: String,
     etag: String,
@@ -36,7 +47,18 @@ struct Record {
     sha256: String,
 }
 
-fn derived(master: &DbKey, id: &str) -> Result<DbKey, Error> {
+fn segment(mut record: Record, pin: &str, offset: u64, bytes: u64) -> Record {
+    record.extent = Some(Extent {
+        offset,
+        object_bytes: record.bytes,
+        object_sha256: std::mem::take(&mut record.sha256),
+        parent_sealed_sha256: pin.to_owned(),
+    });
+    record.bytes = bytes;
+    record
+}
+
+fn derived(master: &DbKey, id: &str, partial: bool) -> Result<DbKey, Error> {
     if id.len() != 48
         || !id
             .bytes()
@@ -47,12 +69,14 @@ fn derived(master: &DbKey, id: &str) -> Result<DbKey, Error> {
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, id.as_bytes());
     let prk = salt.extract(master.as_bytes());
     let mut key = Zeroizing::new([0u8; 32]);
-    prk.expand(
-        &[b"cutie-storage/sealed-version/v1/sqlcipher-256"],
-        hkdf::HKDF_SHA256,
-    )
-    .and_then(|okm| okm.fill(&mut key[..]))
-    .map_err(|_| "version key derivation failed")?;
+    let context: &[u8] = if partial {
+        b"cutie-storage/sealed-range/v1/sqlcipher-256"
+    } else {
+        b"cutie-storage/sealed-version/v1/sqlcipher-256"
+    };
+    prk.expand(&[context], hkdf::HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut key[..]))
+        .map_err(|_| "version key derivation failed")?;
     super::sqlcipher_key(&key)
 }
 
@@ -127,6 +151,8 @@ fn read_record(db: &Connection) -> Result<Record, Error> {
 }
 
 mod batch;
+mod recovery;
+mod segments;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,12 +167,28 @@ fn write_version(
     record: &mut Record,
     source: impl Read,
 ) -> Result<Pin, Error> {
+    write_from(folder, master, record, |blob| {
+        transfer(source, blob, Some(folder))
+    })
+}
+
+fn write_from(
+    folder: &Path,
+    master: &DbKey,
+    record: &mut Record,
+    fill: impl FnOnce(rusqlite::blob::Blob<'_>) -> Result<String, Error>,
+) -> Result<Pin, Error> {
     let mut salt = [0u8; 24];
     rand::fill(&mut salt).map_err(|_| "version randomness unavailable")?;
     let id = hex_id(&salt);
-    let key = derived(master, &id)?;
+    let key = derived(master, &id, record.extent.is_some())?;
     let staging = folder.join("version.partial");
-    let name = format!("{id}.cv1");
+    let suffix = if record.extent.is_some() {
+        "cr1"
+    } else {
+        "cv1"
+    };
+    let name = format!("{id}.{suffix}");
     private(&staging)?;
     {
         let mut db = open(&staging, &key, true)?;
@@ -160,7 +202,7 @@ fn write_version(
             [i64::try_from(record.bytes)?],
         )?;
         let blob = tx.blob_open("main", "sealed_v1", "data", 1, false)?;
-        let sha = transfer(source, blob, Some(folder))?;
+        let sha = fill(blob)?;
         if !record.sha256.is_empty() && record.sha256 != sha {
             return Err("source body mismatch".into());
         }
@@ -241,6 +283,7 @@ fn select(db: &Connection, sel: &Selection, digest: &str) -> Result<(i64, Record
             Ok((
                 r.get::<_, i64>(0)?,
                 Record {
+                    extent: None,
                     selection: Selection {
                         bucket: sel.bucket.clone(),
                         key: sel.key.clone(),
@@ -265,14 +308,18 @@ fn verified(
     digest: &str,
     source_key: &DbKey,
 ) -> Result<(Connection, Record), Error> {
+    let partial = source.extension() == Some(OsStr::new("cr1"));
+    let suffix = if partial { ".cr1" } else { ".cv1" };
     let id = source
         .file_name()
         .and_then(OsStr::to_str)
-        .and_then(|s| s.strip_suffix(".cv1"))
-        .ok_or("expected .cv1 file")?;
-    let key = derived(source_key, id)?;
-    for ext in ["cv1-journal", "cv1-wal", "cv1-shm"] {
-        match source.with_extension(ext).symlink_metadata() {
+        .and_then(|s| s.strip_suffix(suffix))
+        .ok_or("expected .cv1 or .cr1 file")?;
+    let key = derived(source_key, id, partial)?;
+    for ext in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = source.as_os_str().to_owned();
+        sidecar.push(ext);
+        match Path::new(&sidecar).symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
             Ok(_) => return Err("unexpected version sidecar".into()),
@@ -283,6 +330,21 @@ fn verified(
     }
     let db = open(source, &key, false)?;
     let record = read_record(&db)?;
+    if partial != record.extent.is_some() {
+        return Err("sealed file type mismatch".into());
+    }
+    if let Some(extent) = &record.extent {
+        let valid_hash =
+            |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+        if record.bytes == 0
+            || record.bytes >= extent.object_bytes
+            || extent.offset > extent.object_bytes - record.bytes
+            || !valid_hash(&extent.object_sha256)
+            || !valid_hash(&extent.parent_sealed_sha256)
+        {
+            return Err("invalid sealed range provenance".into());
+        }
+    }
     Ok((db, record))
 }
 
@@ -324,78 +386,176 @@ async fn replacement(profile: OsString, old: &DbKey) -> Result<DbKey, Error> {
     Ok(next)
 }
 
-pub(crate) async fn run(dest: &Path, command: &OsStr, args: Vec<OsString>) -> Result<(), Error> {
-    let planning = command == "--plan-versions";
-    let many = command == "--seal-versions" || planning;
-    let exporting = command == "--seal-version" || command == "--seal-versions";
-    let rotating = command == "--rekey-version" || command == "--rekey-version-set";
-    let extracting = command == "--extract-version";
-    if args.len() != if exporting || rotating { 3 } else { 2 } {
-        return Err("expected FILE SHA256 and a source profile for seal or rekey".into());
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Action {
+    Plan,
+    Seal,
+    SealMany,
+    CheckSet,
+    Check,
+    Inspect,
+    Extract,
+    Recover,
+    CheckRange,
+    SealRange,
+    Split,
+    CheckParts,
+    Join,
+    RekeySet,
+    Rekey,
+}
+
+impl Action {
+    pub(crate) fn parse(value: &OsStr) -> Option<Self> {
+        Some(match value.to_str()? {
+            "--plan-versions" => Self::Plan,
+            "--seal-version" => Self::Seal,
+            "--seal-versions" => Self::SealMany,
+            "--check-version-set" => Self::CheckSet,
+            "--check-sealed-version" => Self::Check,
+            "--inspect-sealed-version" => Self::Inspect,
+            "--extract-version" => Self::Extract,
+            "--recover-version" => Self::Recover,
+            "--check-version-range" => Self::CheckRange,
+            "--seal-version-range" => Self::SealRange,
+            "--split-version" => Self::Split,
+            "--check-version-parts" => Self::CheckParts,
+            "--join-version" => Self::Join,
+            "--rekey-version-set" => Self::RekeySet,
+            "--rekey-version" => Self::Rekey,
+            _ => return None,
+        })
     }
-    let source = Path::new(&args[0]);
-    let digest = args[1]
-        .to_str()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("invalid SHA256")?
-        .to_ascii_lowercase();
-    if (planning || exporting || rotating || extracting) && env::var_os("CUTIE_DATA").is_none() {
-        return Err("set CUTIE_DATA to a new private directory".into());
-    }
-    let profile = env::var_os("CUTIE_SECURITY_FILE").ok_or("security profile required")?;
-    let source_key = offline_key(args.get(2).unwrap_or(&profile).into()).await?;
-    if command == "--rekey-version-set" {
-        return batch::rotate(source, &digest, &source_key, dest, profile).await;
-    }
-    if command == "--check-version-set" {
-        return batch::verify(source, &digest, &source_key);
-    }
-    if exporting || planning {
-        let requested = read_selection(many)?;
-        snapshot::validate_archive(source, &source_key, &digest)?;
-        let db = open(source, &source_key, false)?;
-        if many {
-            let entries = requested
-                .iter()
-                .map(|sel| select(&db, sel, &digest))
-                .collect::<Result<Vec<_>, _>>()?;
-            let bytes = entries.iter().map(|(_, rec)| rec.bytes).sum::<u64>();
-            recovery_space::version_set(dest, bytes, entries.len() as u64, planning)?;
-            if planning {
-                return Ok(());
-            }
-            let master = offline_key(profile.into()).await?;
-            return batch::create(dest, &master, &db, entries, bytes);
-        }
-        let (seq, record) = select(&db, &requested[0], &digest)?;
-        recovery_space::check_version(dest, record.bytes, false)?;
-        let master = offline_key(profile.into()).await?;
-        let blob = db.blob_open("main", "history", "data", seq, true)?;
-        return seal(dest, &master, record, blob);
-    }
-    let (db, record) = verified(source, &digest, &source_key)?;
-    if command == "--inspect-sealed-version" {
-        println!("{}", serde_json::to_string(&record)?);
-        return Ok(());
-    }
-    if rotating {
-        recovery_space::check_version(dest, record.bytes, false)?;
-        let blob = db.blob_open("main", "sealed_v1", "data", 1, true)?;
-        return seal(
-            dest,
-            &replacement(profile, &source_key).await?,
-            record,
-            blob,
+
+    pub(crate) async fn run(self, dest: &Path, args: Vec<OsString>) -> Result<(), Error> {
+        use Action::*;
+        // Only these commands take a second profile. Never treat user range
+        // text or a chunk size as a key-provider configuration path.
+        let separate = matches!(
+            self,
+            Seal | SealMany | Rekey | RekeySet | SealRange | Split | Join
         );
-    }
-    if extracting {
-        extract(dest, &record, &db)?;
-    }
-    println!(
-        "{}",
-        serde_json::json!({"verified":true,"bytes":record.bytes,"sha256":record.sha256,
+        let lengths = match self {
+            SealRange | Split => 4..=4,
+            Recover => 2..=3,
+            CheckRange => 3..=3,
+            _ if separate => 3..=3,
+            _ => 2..=2,
+        };
+        if !lengths.contains(&args.len()) {
+            return Err("invalid sealed recovery arguments (see docs/sealed-versions.md)".into());
+        }
+        let source = Path::new(&args[0]);
+        let digest = args[1]
+            .to_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("invalid SHA256")?
+            .to_ascii_lowercase();
+        if !matches!(self, Check | CheckSet | CheckRange | CheckParts | Inspect)
+            && env::var_os("CUTIE_DATA").is_none()
+        {
+            return Err("set CUTIE_DATA to a private recovery directory".into());
+        }
+        let profile = env::var_os("CUTIE_SECURITY_FILE").ok_or("security profile required")?;
+        let source_profile = if separate { &args[2] } else { &profile };
+        let source_key = offline_key(source_profile.into()).await?;
+        if matches!(self, Join | CheckParts) {
+            return segments::read(
+                source,
+                &digest,
+                &source_key,
+                (self == Join).then_some((dest, profile)),
+            )
+            .await;
+        }
+        if self == RekeySet {
+            return batch::rotate(source, &digest, &source_key, dest, profile).await;
+        }
+        if self == CheckSet {
+            return batch::verify(source, &digest, &source_key);
+        }
+        if matches!(self, Seal | SealMany | Plan) {
+            let planning = self == Plan;
+            let many = self != Seal;
+            let requested = read_selection(many)?;
+            snapshot::validate_archive(source, &source_key, &digest)?;
+            let db = open(source, &source_key, false)?;
+            if many {
+                let entries = requested
+                    .iter()
+                    .map(|sel| select(&db, sel, &digest))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bytes = entries.iter().map(|(_, rec)| rec.bytes).sum::<u64>();
+                recovery_space::version_set(dest, bytes, entries.len() as u64, planning)?;
+                if planning {
+                    return Ok(());
+                }
+                let master = offline_key(profile.into()).await?;
+                return batch::create(dest, &master, &db, entries, bytes);
+            }
+            let (seq, record) = select(&db, &requested[0], &digest)?;
+            recovery_space::check_version(dest, record.bytes, false)?;
+            let master = offline_key(profile.into()).await?;
+            let blob = db.blob_open("main", "history", "data", seq, true)?;
+            return seal(dest, &master, record, blob);
+        }
+        let (db, record) = verified(source, &digest, &source_key)?;
+        if self == Split {
+            return segments::split(&db, record, &digest, &args[3], dest, &source_key, profile)
+                .await;
+        }
+        if self == SealRange {
+            return recovery::seal_range(
+                &db,
+                record,
+                &digest,
+                &args[3],
+                dest,
+                &source_key,
+                profile,
+            )
+            .await;
+        }
+        if record.extent.is_some()
+            && (matches!(self, Extract | CheckRange) || (self == Recover && args.len() != 2))
+        {
+            return Err("use --recover-version without an extra range for a sealed range".into());
+        }
+        if matches!(self, Recover | CheckRange) {
+            return recovery::run(
+                &db,
+                &record,
+                &digest,
+                args.get(2),
+                (self == Recover).then_some(dest),
+            );
+        }
+        if self == Inspect {
+            println!("{}", serde_json::to_string(&record)?);
+            return Ok(());
+        }
+        if self == Rekey {
+            recovery_space::check_version(dest, record.bytes, false)?;
+            let blob = db.blob_open("main", "sealed_v1", "data", 1, true)?;
+            return seal(
+                dest,
+                &replacement(profile, &source_key).await?,
+                record,
+                blob,
+            );
+        }
+        if record.extent.is_some() {
+            return recovery::run(&db, &record, &digest, None, None);
+        }
+        if self == Extract {
+            extract(dest, &record, &db)?;
+        }
+        println!(
+            "{}",
+            serde_json::json!({"verified":true,"bytes":record.bytes,"sha256":record.sha256,
        "snapshot_sha256":record.snapshot_sha256,"legal_hold":record.legal_hold,
        "retention_mode":record.retention_mode,"retain_until_ms":record.retain_until_ms})
-    );
-    Ok(())
+        );
+        Ok(())
+    }
 }

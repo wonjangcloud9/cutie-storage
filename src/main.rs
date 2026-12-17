@@ -155,17 +155,8 @@ async fn run(
     let read_only = archive.is_some();
     // Recovery workers need the DB key, never admin credentials or the TLS private key.
     if let Some(arg) = command.as_deref() {
-        if arg == "--seal-version"
-            || arg == "--seal-versions"
-            || arg == "--plan-versions"
-            || arg == "--check-version-set"
-            || arg == "--check-sealed-version"
-            || arg == "--inspect-sealed-version"
-            || arg == "--extract-version"
-            || arg == "--rekey-version-set"
-            || arg == "--rekey-version"
-        {
-            return security::sealed_version::run(&path, arg, args.collect()).await;
+        if let Some(action) = security::sealed_version::Action::parse(arg) {
+            return action.run(&path, args.collect()).await;
         }
         if arg == "--snapshot" || arg == "--restore-snapshot" {
             if args.len() != 2 && !(arg == "--snapshot" && args.len() == 4) {

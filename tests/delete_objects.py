@@ -153,3 +153,33 @@ with tempfile.TemporaryDirectory() as folder:
     if hybrid:
         assert all(e["tls_group"] == "X25519MLKEM768" for e in events)
     print("Batch owner, protected bucket, Object Lock, audit and SQLCipher restore passed")
+
+# Never delete an earlier valid item if a later guard was skipped by the XML decoder.
+with tempfile.TemporaryDirectory() as root, server(root) as (s3, _):
+    s3.create_bucket(Bucket=bucket)
+    obj = dict(Bucket=bucket, Key="conditional")
+    s3.put_object(**obj, Body=b"keep")
+    s3.put_object(Bucket=bucket, Key="first", Body=b"keep too")
+
+    def substitute(params, **_):
+        params["body"] = (
+            "<Delete><Object><Key>first</Key></Object><Object><Key>conditional</Key>"
+            + guard + "</Object></Delete>"
+        ).encode()
+
+    s3.meta.events.register("before-call.s3.DeleteObjects", substitute)
+    for guard in [
+        "<VersionID>old</VersionID>", "<Etag>stale</Etag>", "<Key>first</Key>",
+        "<VersionId>old</VersionId><VersionId>new</VersionId>",
+        "<ETag>stale</ETag><ETag>*</ETag>", "<IfMatch>*</IfMatch>",
+    ]:
+        try:
+            s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": "conditional"}]})
+        except ClientError as exc:
+            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 400, exc
+            assert exc.response["Error"]["Code"] in ("MalformedXML", "InvalidRequest", "InvalidArgument"), exc
+        else:
+            raise AssertionError("ambiguous conditional delete accepted")
+        assert s3.get_object(**obj)["Body"].read() == b"keep"
+        assert s3.get_object(Bucket=bucket, Key="first")["Body"].read() == b"keep too"
+    print("Six malformed delete batches left both objects intact")

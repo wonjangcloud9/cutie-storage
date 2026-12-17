@@ -83,7 +83,13 @@ pub(super) async fn create_multipart_upload(
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             let tags = tags::parse(i.tagging.as_deref())?;
-            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags)?;
+            policy::put_object(
+                &tx,
+                &i.bucket,
+                &i.key,
+                &tags,
+                policy::Preconditions::staging(),
+            )?;
             reserve.body(&tx, None, 0)?;
             let sequence: i64 = tx
                 .query_row(
@@ -195,7 +201,13 @@ pub(super) async fn upload_part(
             store
                 .snapshot(move |db| {
                     session(&db, &upload, &b, &k, actor.as_deref())?;
-                    policy::write(&db, &b, &k, "s3:PutObject", &tags::staged(&db, &upload)?)?;
+                    policy::put_object(
+                        &db,
+                        &b,
+                        &k,
+                        &tags::staged(&db, &upload)?,
+                        policy::Preconditions::staging(),
+                    )?;
                     check_capacity(&db, &upload, number, n, limit)?;
                     space.stage(&db, None, n as u64, true)
                 })
@@ -212,12 +224,12 @@ pub(super) async fn upload_part(
                 .map_err(write_error)?;
             let mode = session(&tx, &id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::write(
+            policy::put_object(
                 &tx,
                 &i.bucket,
                 &i.key,
-                "s3:PutObject",
                 &tags::staged(&tx, &id)?,
+                policy::Preconditions::staging(),
             )?;
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
@@ -357,7 +369,7 @@ pub(super) async fn upload_part_copy(
             let tx = versions::begin(db)?;
             let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
-            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &tags::staged(&tx, &i.upload_id)?)?;
+            policy::put_object(&tx, &i.bucket, &i.key, &tags::staged(&tx, &i.upload_id)?,policy::Preconditions::staging())?;
             let source = copy::resolve(
                 &tx,
                 &bucket,
@@ -626,7 +638,7 @@ pub(super) async fn complete_multipart_upload(
             let mode = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
             let algorithm = mode.map(Mode::algorithm);
             let staged_tags = tags::staged(&tx, &i.upload_id)?;
-            policy::write(&tx, &i.bucket, &i.key, "s3:PutObject", &staged_tags)?;
+            policy::put_object(&tx, &i.bucket, &i.key, &staged_tags,policy::Preconditions::new(i.if_match.as_ref(),i.if_none_match.as_ref()))?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
             let mut total = 0i64;
             let mut previous = 0;

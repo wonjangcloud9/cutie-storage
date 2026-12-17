@@ -13,7 +13,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 
 ## 기업용 보안 설정
 
-백업에서 문서 몇 건만 복구하려면 [버전별 암호화 내보내기](docs/sealed-versions.md)를 사용하세요. 운영 서버를 시작하지 않고 보존된 버전을 선택해 별도 키로 전달할 수 있습니다. 파일 자체의 삭제 방지는 보관 시스템에서 설정해야 합니다.
+백업에서 문서 몇 건만 복구하려면 [버전별 암호화 내보내기](docs/sealed-versions.md)를 사용하세요. 운영 서버를 시작하지 않고 보존된 버전을 선택해 별도 키로 전달할 수 있습니다. [일부 구간만 암호화해 전달](docs/sealed-versions.md#암호화된-구간만-전달하기)하거나 중단한 복구를 이어갈 수 있습니다. 파일 자체의 삭제 방지는 보관 시스템에서 설정해야 합니다.
 
 백업 작업자에게 [DB 키 전용 프로필](docs/security.md#복구-작업의-최소-권한)을 제공하면 S3 관리자 키와 TLS 개인 키를 분리할 수 있습니다. 백업, 복원과 키 교체 전에 [복구용 공간 점검](docs/standby.md#복구용-디스크-사전-점검)을 실행하세요. Unix에서는 `CUTIE_RECOVERY_RESERVE_MIB`로 복구 작업에 남겨 둘 공간을 지정합니다.
 
@@ -122,7 +122,7 @@ PutObject, CopyObject, CompleteMultipartUpload에서 `If-None-Match: *`로 최�
 
 브라우저가 다른 출처의 앱에서 첨부파일을 직접 전송한다면 [버킷 CORS 설정](docs/security.md#브라우저-첨부파일과-cors)에 앱 출처를 등록하세요. 기본값은 교차 출처 응답을 허용하지 않습니다. 백엔드에서 짧은 유효 기간의 서명 URL을 발급하고 브라우저에 저장소 비밀 키를 전달하지 마세요.
 
-관리자는 DeleteObject의 `IfMatch` 또는 DeleteObjects의 항목별 `ETag`로 삭제 조건을 지정할 수 있습니다. [일괄 삭제](docs/versions.md#조건부-삭제와-일괄-삭제)는 한 번에 최대 1,000건까지 처리하며 HTTP 200에서도 `Errors`를 확인해야 합니다. [Go와 Java SDK 검증 결과](docs/security.md#go와-java의-일괄-삭제)에서 기본 체크섬과 보존 대상 처리 방식을 확인하세요.
+[버킷 정책으로 조건부 쓰기와 삭제를 요구](docs/bucket-controls.md#조건부-쓰기와-삭제-요구)할 수 있습니다. 관리자는 DeleteObject의 `IfMatch` 또는 DeleteObjects의 항목별 `ETag`로 삭제 조건을 지정할 수 있습니다. [일괄 삭제](docs/versions.md#조건부-삭제와-일괄-삭제)는 한 번에 최대 1,000건까지 처리하며 HTTP 200에서도 `Errors`를 확인해야 합니다. [Go와 Java SDK 검증 결과](docs/security.md#go와-java의-일괄-삭제)에서 기본 체크섬과 보존 대상 처리 방식을 확인하세요.
 
 CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 복구할 수 있습니다. 조회 후 원본이 바뀐 경우 복사를 중단하려면 `CopySourceIfMatch`에 조회한 ETag를 지정하고, 대상에 처음 쓸 때는 `IfNoneMatch="*"`를 함께 사용하세요. [권한, 보존 정책과 복사 예제](docs/versions.md#서버에서-객체-복사)를 참고하세요. boto3의 `copy`가 큰 객체를 분할할 때 사용하는 UploadPartCopy도 지원합니다. 복사 파트는 기본 32 MiB이며 서버의 `CUTIE_COPY_PART_MIB`로 최대 768 MiB까지 조정할 수 있습니다. 합계는 기본 512 MiB입니다.
 

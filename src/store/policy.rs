@@ -40,10 +40,11 @@ struct Statement {
 }
 
 #[derive(Default)]
-struct Condition(Vec<TagMatch>);
+struct Condition(Vec<Predicate>);
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 enum Operator {
+    Bool,
     StringEquals,
     StringNotEquals,
     Null,
@@ -68,12 +69,43 @@ impl Operator {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
+    Match,
+    NoneMatch,
+    Creation,
     Request,
     Existing,
     Bucket,
 }
 
-struct TagMatch {
+// Only final destination predicates count. Source-copy checks and the
+// existence of staged parts cannot satisfy a destination precondition.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Preconditions {
+    staged: bool,
+    matching: Option<bool>,
+    none_matching: Option<bool>,
+}
+impl Preconditions {
+    pub(super) fn new(
+        matching: Option<&ETagCondition>,
+        none_matching: Option<&ETagCondition>,
+    ) -> Self {
+        let wildcard = |value: &ETagCondition| matches!(value, ETagCondition::Any);
+        Self {
+            staged: false,
+            matching: matching.map(wildcard),
+            none_matching: none_matching.map(wildcard),
+        }
+    }
+    pub(super) fn staging() -> Self {
+        Self {
+            staged: true,
+            ..Self::default()
+        }
+    }
+}
+
+struct Predicate {
     op: Operator,
     source: Source,
     key: String,
@@ -119,6 +151,39 @@ impl<'de> Deserialize<'de> for Condition {
                 return Err(D::Error::custom("duplicate operator"));
             }
             for (name, values) in keys.0 {
+                let precondition = match name.as_str() {
+                    "s3:if-match" => Some(Source::Match),
+                    "s3:if-none-match" => Some(Source::NoneMatch),
+                    "s3:ObjectCreationOperation" => Some(Source::Creation),
+                    _ => None,
+                };
+                if let Some(source) = precondition {
+                    let valid = match (source, op, &values) {
+                        (Source::Creation, Operator::Bool, Many::Single(v))
+                        | (Source::Match | Source::NoneMatch, Operator::Null, Many::Single(v)) => {
+                            v == "true" || v == "false"
+                        }
+                        (
+                            Source::Match | Source::NoneMatch,
+                            Operator::StringEquals | Operator::StringNotEquals,
+                            Many::Single(v),
+                        ) => v == "*",
+                        _ => false,
+                    };
+                    if !valid || result.0.iter().any(|r| r.op == op && r.source == source) {
+                        return Err(D::Error::custom("invalid request precondition"));
+                    }
+                    result.0.push(Predicate {
+                        op,
+                        source,
+                        key: name,
+                        values,
+                    });
+                    continue;
+                }
+                if op == Operator::Bool {
+                    return Err(D::Error::custom("unsupported boolean condition"));
+                }
                 let (source, key) = if op.set() {
                     if name != "s3:RequestObjectTagKeys" {
                         return Err(D::Error::custom("unsupported set condition"));
@@ -153,7 +218,7 @@ impl<'de> Deserialize<'de> for Condition {
                 {
                     return Err(D::Error::custom("invalid tag condition"));
                 }
-                result.0.push(TagMatch {
+                result.0.push(Predicate {
                     op,
                     source,
                     key: key.to_owned(),
@@ -168,7 +233,11 @@ impl<'de> Deserialize<'de> for Condition {
 impl Condition {
     fn supports(&self, action: &str) -> bool {
         self.0.iter().all(|r| {
-            if r.source == Source::Bucket {
+            if r.source == Source::Match {
+                matches!(action, "s3:PutObject" | "s3:DeleteObject")
+            } else if matches!(r.source, Source::NoneMatch | Source::Creation) {
+                action == "s3:PutObject"
+            } else if r.source == Source::Bucket {
                 true
             } else if r.source == Source::Request {
                 matches!(
@@ -181,9 +250,27 @@ impl Condition {
         })
     }
 
-    fn denies(&self, object: &[Tag], bucket: &[Tag]) -> bool {
+    fn denies(&self, object: &[Tag], bucket: &[Tag], request: Preconditions) -> bool {
         let mut deny = true;
         for rule in &self.0 {
+            if rule.source == Source::Creation {
+                deny &= request.staged == (rule.values.items()[0] == "false");
+                continue;
+            }
+            if matches!(rule.source, Source::Match | Source::NoneMatch) {
+                let header = if rule.source == Source::Match {
+                    request.matching
+                } else {
+                    request.none_matching
+                };
+                deny &= match rule.op {
+                    Operator::Null => header.is_none() == (rule.values.items()[0] == "true"),
+                    Operator::StringEquals => header == Some(true),
+                    Operator::StringNotEquals => header != Some(true),
+                    _ => return true,
+                };
+                continue;
+            }
             let tags = if rule.source == Source::Bucket {
                 bucket
             } else {
@@ -322,7 +409,9 @@ pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result
 }
 
 pub(super) fn denied(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<bool> {
-    denied_with(db, b, k, action, || Err(s3_error!(AccessDenied)))
+    denied_with(db, b, k, action, Preconditions::default(), || {
+        Err(s3_error!(AccessDenied))
+    })
 }
 
 fn denied_with(
@@ -330,6 +419,7 @@ fn denied_with(
     b: &str,
     k: &str,
     action: &str,
+    request: Preconditions,
     load: impl Fn() -> S3Result<TagSet>,
 ) -> S3Result<bool> {
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
@@ -369,7 +459,7 @@ fn denied_with(
                 .condition
                 .0
                 .iter()
-                .any(|rule| rule.source != Source::Bucket)
+                .any(|rule| matches!(rule.source, Source::Request | Source::Existing))
         {
             let loaded = load()?;
             tags::validate(&loaded, 10).map_err(|_| s3_error!(AccessDenied))?;
@@ -378,6 +468,7 @@ fn denied_with(
         if st.condition.denies(
             tags.as_deref().unwrap_or_default(),
             bucket_tags.as_deref().unwrap_or_default(),
+            request,
         ) {
             return Ok(true);
         }
@@ -392,7 +483,47 @@ pub(super) fn write(
     action: &str,
     tags: &TagSet,
 ) -> S3Result<()> {
-    if denied_with(db, b, k, action, || Ok(tags.clone()))? {
+    evaluate(db, b, k, action, tags, Preconditions::default())
+}
+
+pub(super) fn put_object(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    tags: &TagSet,
+    request: Preconditions,
+) -> S3Result<()> {
+    evaluate(db, b, k, "s3:PutObject", tags, request)
+}
+
+pub(super) fn delete_object(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    matching: Option<&ETagCondition>,
+) -> S3Result<()> {
+    if denied_with(
+        db,
+        b,
+        k,
+        "s3:DeleteObject",
+        Preconditions::new(matching, None),
+        || Err(s3_error!(AccessDenied)),
+    )? {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
+
+fn evaluate(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    action: &str,
+    tags: &TagSet,
+    request: Preconditions,
+) -> S3Result<()> {
+    if denied_with(db, b, k, action, request, || Ok(tags.clone()))? {
         return Err(s3_error!(AccessDenied));
     }
     Ok(())
@@ -410,7 +541,7 @@ fn check_read(
     } else {
         "s3:GetObject"
     };
-    if denied_with(db, b, k, action, load)? {
+    if denied_with(db, b, k, action, Preconditions::default(), load)? {
         return Err(s3_error!(AccessDenied));
     }
     Ok(())

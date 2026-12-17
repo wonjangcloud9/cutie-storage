@@ -70,6 +70,20 @@ class ProviderArchive:
             assert result.returncode == 0 and json.loads(result.stdout)["legal_hold"]
             assert (dest / "body").read_bytes() == self.expected
             print("Provider-backed held version decrypted after wrapping key change")
+        partial = dest.with_name(dest.name + "-range")
+        result = subprocess.run(
+            [binary, "--recover-version", *self.version, "bytes=1-3"],
+            env=dict(self.env, CUTIE_DATA=str(partial)), capture_output=True, timeout=40)
+        if refuse:
+            assert result.returncode and not partial.exists()
+            return
+        assert not result.returncode, result.stderr
+        receipt = json.loads(result.stdout)
+        assert receipt["legal_hold"] and receipt["offset"] == 1
+        assert receipt["object_sha256"] == hashlib.sha256(self.expected).hexdigest()
+        assert receipt["sha256"] == hashlib.sha256(self.expected[1:4]).hexdigest()
+        assert (partial / "range").read_bytes() == self.expected[1:4]
+        print("Provider-backed range verified after key change")
 
     def advance(self, source, *, incremental=False):
         self.latest = self.capture(source, 2, incremental)

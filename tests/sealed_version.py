@@ -256,6 +256,250 @@ def many_versions(root, versions, source, digest, archive, master, new):
     )
 
 
+def transport(root, master, new, file, target, checked, previous):
+    transfer = profile(root / "transit")
+    final = profile(root / "final")
+    dest = root / "split"
+    split = "--split-version"
+    join = "--join-version"
+    check = "--check-version-parts"
+    for bad in ("0", "8", "-1", "x"):
+        call(dest, transfer, split, *target, new, bad, fail=True)
+    call(dest, new, split, *target, new, "2", fail=True)
+    call(dest, transfer, split, *target, new, "2", reserve=HIGH, fail=True)
+    assert not dest.exists()
+    split_args = [split, *target, new, "2"]
+    interrupt(root / "interrupted-split", transfer, "set-staged", split_args)
+    assert not (root / "interrupted-split" / "parts").exists()
+    packet = call(dest, transfer, *split_args)
+    assert packet["parts"] == 4 and packet["bytes"] == checked["bytes"]
+    folder = dest / "parts"
+    manifest = folder / "manifest.json"
+    digest = packet["manifest_sha256"]
+    args = (join, folder, digest, transfer)
+    raw = manifest.read_bytes()
+    pins = json.loads(raw)
+    assert len(pins) == 4 and b"private/" not in raw
+    assert sha256(raw).hexdigest() == digest
+    assert call(None, transfer, check, folder, digest)["sha256"] == checked["sha256"]
+    call(None, master, check, folder, digest, fail=True)
+    call(None, transfer, "--check-version-set", folder, digest, fail=True)
+    out = root / "joined"
+    call(out, transfer, *args, fail=True)
+    call(out, final, *args, reserve=HIGH, fail=True)
+    call(out, final, join, folder, "0" * 64, transfer, fail=True)
+    first = folder / pins[0]["file"]
+    moved = root / first.name
+    first.rename(moved)
+    call(out, final, *args, fail=True)
+    with moved.open("rb") as src:
+        first.write_bytes(src.read(4096))
+    call(out, final, *args, fail=True)
+    moved.replace(first)
+
+    def forged(items):
+        body = json.dumps(items).encode()
+        manifest.write_bytes(body)
+        call(out, final, join, folder, sha256(body).hexdigest(), transfer, fail=True)
+        manifest.write_bytes(raw)
+
+    forged(pins[::-1])
+    forged(pins + [pins[0]])
+    forged([dict(pins[0], file="../file.cr1"), *pins[1:]])
+    last = folder / pins[-1]["file"]
+    last.rename(root / last.name)
+    forged(pins[:-1])
+    (root / last.name).rename(last)
+    # Identical plaintext and object metadata, but a different encrypted parent.
+    other = root / "other-parts"
+    call(other, transfer, split, *file, master, "2")
+    replace = json.loads((other / "parts" / "manifest.json").read_bytes())[0]
+    first.rename(moved)
+    sibling = folder / replace["file"]
+    shutil.copyfile(other / "parts" / replace["file"], sibling)
+    forged([replace, *pins[1:]])
+    sibling.unlink()
+    moved.rename(first)
+    assert not out.exists()
+    interrupted = root / "interrupted-join"
+    interrupt(interrupted, final, "version-staged", args)
+    assert not list(interrupted.glob("*.cv1"))
+    united = pin(out, call(out, final, *args))
+    call(out, final, *args, fail=True)
+    assert call(None, final, "--inspect-sealed-version", *united) == call(
+        None, new, "--inspect-sealed-version", *target
+    )
+    if previous != release:
+        with patch.dict(call.__globals__, release=previous):
+            assert call(None, final, "--check-sealed-version", *united) == checked
+    print(
+        "Four sealed parts, ordered reassembly, mixed parent, truncation, interruption and key change passed"
+    )
+
+
+def delegate(root, master, new, file, target, expected, checked):
+    dest = root / "delegated"
+    issue = "--seal-version-range"
+    recipient = profile(root / "recipient")
+    next_key = profile(root / "successor")
+    bounds = list(expected)[2]
+    header, data = expected[bounds]
+    # Cover both full-body syntax and an overlong suffix.
+    for bad in ("bytes=0-", "bytes=-999999999", "bytes=1-2,3-4"):
+        call(dest, recipient, issue, *target, new, bad, fail=True)
+    call(dest, new, issue, *target, new, bounds, fail=True)
+    call(dest, recipient, issue, *target, new, bounds, fail=True, reserve=HIGH)
+    call(dest, recipient, issue, *target, master, bounds, fail=True)
+    assert not dest.exists()
+    sealed = pin(dest, call(dest, recipient, issue, *target, new, bounds))
+    assert sealed[0].suffix == ".cr1" and sealed[0].stat().st_size < MIB
+    check = "--check-sealed-version"
+    original = call(None, new, "--check-version-range", *target, bounds)
+    subset = call(None, recipient, check, *sealed)
+    for field in (
+        "content_range",
+        "object_sha256",
+        "object_bytes",
+        "offset",
+        "legal_hold",
+        "retain_until_ms",
+        "bytes",
+        "sha256",
+    ):
+        assert subset[field] == original[field], field
+    assert (
+        subset["parent_sealed_sha256"] == target[1]
+        and subset["object_sha256"] == checked["sha256"]
+    )
+    assert subset["content_range"] == header and subset["bytes"] == len(data)
+    call(None, recipient, check, *target, fail=True)
+    call(None, recipient, check, *file, fail=True)
+    call(None, new, check, *sealed, fail=True)
+    invalid = root / "wrong-kind"
+    call(invalid, recipient, "--extract-version", *sealed, fail=True)
+    call(invalid, recipient, "--recover-version", *sealed, "bytes=1-2", fail=True)
+    call(invalid, next_key, issue, *sealed, recipient, "bytes=1-2", fail=True)
+    renamed = sealed[0].with_suffix(".cv1")
+    shutil.copyfile(sealed[0], renamed)
+    call(None, recipient, check, renamed, sealed[1], fail=True)
+    renamed.unlink()
+    side = sealed[0].with_suffix(".cr1-wal")
+    side.touch()
+    call(None, recipient, check, *sealed, fail=True)
+    side.unlink()
+    assert not invalid.exists()
+    rotated = root / "rotate-slice"
+    updated = pin(
+        rotated, call(rotated, next_key, "--rekey-version", *sealed, recipient)
+    )
+    assert updated[0].suffix == ".cr1" and updated[1] != sealed[1]
+    call(None, recipient, check, *updated, fail=True)
+    result = call(root / "read-slice", next_key, "--recover-version", *updated)
+    assert result["file"] == "range" and result["parent_sealed_sha256"] == target[1]
+    assert (root / "read-slice" / "range").read_bytes() == data
+    assert not (root / "read-slice" / "body").exists()
+    print(
+        "Separately keyed cross-part range, selective disclosure, isolated recovery and rotation passed"
+    )
+
+
+def recovery_ranges(root, master, new, file, target, empty, chunks, checked, expected):
+    import fcntl
+
+    delegate(root, master, new, file, target, expected, checked)
+
+    recover = "--recover-version"
+    probe = "--check-version-range"
+    denied = root / "bad-span"
+    length = checked["bytes"]
+    # Reject invalid syntax, multiple ranges, empty suffixes and empty objects.
+    for bounds in (
+        "",
+        "1-10",
+        "bytes=2-1",
+        "bytes=0-1,3-4",
+        "bytes=-0",
+        f"bytes={length}-",
+        "bytes=18446744073709551616-",
+    ):
+        call(denied, new, recover, *target, bounds, fail=True)
+    call(denied, master, recover, *empty, "bytes=0-", fail=True)
+    call(denied, master, recover, *target, "bytes=0-1", fail=True)
+    call(denied, new, recover, *target, "bytes=0-1", reserve=HIGH, fail=True)
+    call(None, new, recover, *target, fail=True)
+    call(None, new, probe, *target, fail=True)
+    assert not denied.exists()
+    assert call(root / "zero-resume", master, recover, *empty)["bytes"] == 0
+    assert (root / "zero-resume" / "body").read_bytes() == b""
+    for idx, (bounds, (content_range, data)) in enumerate(expected.items()):
+        dest = root / f"range-{idx}"
+        result = call(None, new, probe, *target, bounds)
+        assert "file" not in result and result["content_range"] == content_range
+        assert (
+            result["object_sha256"] == checked["sha256"]
+            and result["object_bytes"] == length
+        )
+        assert result["legal_hold"] and result["retention_mode"] == "COMPLIANCE"
+        assert (
+            result["bytes"] == len(data)
+            and result["sha256"] == sha256(data).hexdigest()
+        )
+        restored = call(dest, new, recover, *target, bounds)
+        assert restored == dict(result, file="range", reused_bytes=0)
+        assert (dest / "range").read_bytes() == data and not (dest / "body").exists()
+        assert not ((dest / "range").stat().st_mode & 0o077)
+        call(dest, new, recover, *target, bounds, fail=True)
+    args = [recover, *target, "bytes=4-1048579"]
+    path = root / "resume"
+    interrupt(path, new, "range-prefix", args)
+    (stage,) = list(path.iterdir())
+    prefix = stage.read_bytes()
+    assert stage.name.endswith(".partial") and prefix == chunks[0][4 : 4 + 256 * 1024]
+    for refused in [args[:-1], [*args[:-1], "bytes=5-1048580"]]:
+        call(path, new, *refused, fail=True)
+    call(path, master, recover, *file, args[-1], fail=True)
+    call(path, new, *args, reserve=HIGH, fail=True)
+    alias = root / "alias-dir"
+    alias.symlink_to(path, target_is_directory=True)
+    call(alias, new, *args, fail=True)
+    stage.chmod(0o644)
+    call(path, new, *args, fail=True)
+    stage.chmod(0o600)
+    hard = root / "linked"
+    os.link(stage, hard)
+    call(path, new, *args, fail=True)
+    hard.unlink()
+    stage.rename(hard)
+    stage.symlink_to(hard)
+    call(path, new, *args, fail=True)
+    stage.unlink()
+    hard.rename(stage)
+    assert stage.read_bytes() == prefix
+    stage.write_bytes(b"x" + prefix)
+    call(path, new, *args, fail=True)
+    assert stage.read_bytes() == b"x" + prefix and not (path / "range").exists()
+    stage.write_bytes(prefix)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        call(path, new, *args, fail=True)
+    finally:
+        os.close(fd)
+    result = call(path, new, *args)
+    assert result["reused_bytes"] == len(prefix) and result["offset"] == 4
+    assert (path / "range").read_bytes() == chunks[0][4:1048580]
+    assert not stage.exists()
+    path = root / "full-resume"
+    interrupt(path, new, "range-staged", [recover, *target])
+    assert not (path / "body").exists()
+    result = call(path, new, recover, *target)
+    assert result["reused_bytes"] == length and result["sha256"] == checked["sha256"]
+    assert result["file"] == "body" and "content_range" not in result
+    print(
+        "Verified SDK byte ranges, private stage, failed prefix, lock, rekey and interrupted resume"
+    )
+
+
 def main(root, large, scale):
     old, archive, master, new = [
         profile(root / x) for x in ("old", "archive", "master", "new")
@@ -312,6 +556,18 @@ def main(root, large, scale):
         held = s3.complete_multipart_upload(**upload, MultipartUpload={"Parts": parts})
         s3.put_object(**OBJ, Body=b"replacement")
         marker = s3.delete_object(**OBJ)["VersionId"]
+        expected = {}
+        boundary = len(chunks[0])
+        for bounds in (
+            "bytes=0-0",
+            "bytes=-77",
+            f"bytes={boundary - 9}-{boundary + 16}",
+            f"bytes={sum(map(len, chunks)) - 12}-",
+            f"bytes={sum(map(len, chunks)) - 7}-999999999",
+        ):
+            result = s3.get_object(**OBJ, VersionId=held["VersionId"], Range=bounds)
+            assert result["ResponseMetadata"]["HTTPStatusCode"] == 206
+            expected[bounds] = (result["ContentRange"], result["Body"].read())
         packet = call(
             root / "generation", archive, "--snapshot", live / "cutie.db", old
         )
@@ -408,6 +664,7 @@ def main(root, large, scale):
 
         changed = hashlib.file_digest(f, "sha256").hexdigest()
     call(denied, master, "--extract-version", damaged, changed, fail=True)
+    call(denied, master, "--recover-version", damaged, changed, "bytes=-7", fail=True)
     assert not denied.exists()
     dest = root / "rekeyed"
     target = pin(dest, call(dest, new, "--rekey-version", file, digest, master))
@@ -415,6 +672,19 @@ def main(root, large, scale):
     call(None, master, check, *target, fail=True)
     assert call(None, new, "--inspect-sealed-version", *target) == meta
     assert call(None, master, check, file, digest) == checked
+    if os.name == "posix" and not large:
+        transport(root, master, new, (file, digest), target, checked, previous)
+        recovery_ranges(
+            root, master, new, (file, digest), target, empty, chunks, checked, expected
+        )
+    elif large:
+        for i, (bounds, (content_range, data)) in enumerate(expected.items()):
+            dest = root / f"sample-{i}"
+            restored = call(dest, new, "--recover-version", *target, bounds)
+            assert (
+                restored["content_range"] == content_range
+                and (dest / "range").read_bytes() == data
+            )
     output = root / "output"
     call(output, new, "--extract-version", *target)
     call(output, new, "--extract-version", *target, fail=True)

@@ -10,7 +10,7 @@ pub(super) fn create(
     entries: Vec<(i64, Record)>,
     bytes: u64,
 ) -> Result<(), Error> {
-    publish(dest, bytes, |stage| {
+    publish(dest, bytes, "versions", |stage| {
         let mut pins = Vec::with_capacity(entries.len());
         for (seq, mut record) in entries {
             let blob = db.blob_open("main", "history", "data", seq, true)?;
@@ -20,14 +20,15 @@ pub(super) fn create(
     })
 }
 
-fn publish(
+pub(super) fn publish(
     dest: &Path,
     bytes: u64,
+    name: &str,
     write: impl FnOnce(&Path) -> Result<Vec<Pin>, Error>,
 ) -> Result<(), Error> {
     snapshot::fresh(dest)?;
     let folder = dest.parent().ok_or("missing output directory")?;
-    let stage = folder.join("versions.partial");
+    let stage = folder.join(format!("{name}.partial"));
     fs::create_dir(&stage)?;
     let pins = write(&stage)?;
     let manifest = stage.join("manifest.json");
@@ -42,19 +43,19 @@ fn publish(
     recovery_space::remaining(folder)?;
     #[cfg(test)]
     crate::recovery::interrupt("set-staged");
-    fs::rename(stage, folder.join("versions"))?;
+    fs::rename(stage, folder.join(name))?;
     #[cfg(test)]
     crate::recovery::interrupt("set-published");
     #[cfg(unix)]
     fs::File::open(folder)?.sync_all()?;
     println!(
         "{}",
-        serde_json::json!({"versions":pins.len(),"bytes":bytes,"manifest_sha256":digest})
+        serde_json::json!({(name):pins.len(),"bytes":bytes,"manifest_sha256":digest})
     );
     Ok(())
 }
 
-fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u64), Error> {
+pub(super) fn manifest(folder: &Path, digest: &str, suffix: &str) -> Result<Vec<Pin>, Error> {
     let file = folder.join("manifest.json");
     let meta = file.symlink_metadata()?;
     if !folder.symlink_metadata()?.is_dir() || !meta.is_file() || meta.len() > 256 * 1024 {
@@ -69,23 +70,13 @@ fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u6
         return Err("invalid version count".into());
     }
     let mut files = HashSet::new();
-    let mut selections = HashSet::new();
-    let mut snapshots = HashSet::new();
-    let mut bytes = 0u64;
     for pin in &pins {
         // Validate the entire basename before joining any manifest input.
         if Path::new(&pin.file).file_name() != Some(OsStr::new(&pin.file))
+            || !pin.file.ends_with(suffix)
             || !files.insert(&pin.file)
         {
             return Err("invalid or duplicate sealed file".into());
-        }
-        let (_, record) = verified(&folder.join(&pin.file), &pin.sealed_sha256, master)?;
-        bytes = bytes
-            .checked_add(record.bytes)
-            .ok_or("version set too large")?;
-        snapshots.insert(record.snapshot_sha256);
-        if snapshots.len() != 1 || !selections.insert(record.selection) {
-            return Err("mixed snapshots or duplicate selection".into());
         }
     }
     for entry in fs::read_dir(folder)? {
@@ -95,6 +86,24 @@ fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u6
             .map_err(|_| "unexpected version set entry")?;
         if name != "manifest.json" && !files.contains(&name) {
             return Err("unexpected version set entry".into());
+        }
+    }
+    Ok(pins)
+}
+
+fn validate(folder: &Path, digest: &str, master: &DbKey) -> Result<(Vec<Pin>, u64), Error> {
+    let pins = manifest(folder, digest, ".cv1")?;
+    let mut selections = HashSet::new();
+    let mut snapshots = HashSet::new();
+    let mut bytes = 0u64;
+    for pin in &pins {
+        let (_, record) = verified(&folder.join(&pin.file), &pin.sealed_sha256, master)?;
+        bytes = bytes
+            .checked_add(record.bytes)
+            .ok_or("version set too large")?;
+        snapshots.insert(record.snapshot_sha256);
+        if snapshots.len() != 1 || !selections.insert(record.selection) {
+            return Err("mixed snapshots or duplicate selection".into());
         }
     }
     Ok((pins, bytes))
@@ -119,7 +128,7 @@ pub(super) async fn rotate(
     let (pins, bytes) = validate(source, digest, old)?;
     recovery_space::version_set(dest, bytes, pins.len() as u64, false)?;
     let next = replacement(profile, old).await?;
-    publish(dest, bytes, |stage| {
+    publish(dest, bytes, "versions", |stage| {
         let mut rotated = Vec::with_capacity(pins.len());
         for pin in pins {
             let (db, mut record) = verified(&source.join(pin.file), &pin.sealed_sha256, old)?;

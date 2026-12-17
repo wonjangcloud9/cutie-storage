@@ -63,7 +63,7 @@ impl Conditions {
     }
 }
 
-pub(super) fn byte_span(r: &Range, n: u64) -> S3Result<std::ops::Range<u64>> {
+pub(crate) fn byte_span(r: &Range, n: u64) -> S3Result<std::ops::Range<u64>> {
     // A suffix on a zero-length object can yield an empty
     // span. Never serialize that as a successful full GET.
     match r.check(n) {

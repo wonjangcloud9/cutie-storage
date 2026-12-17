@@ -1306,3 +1306,23 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 외부 본문 회수와 대용량 복원 | 6 | 3 | 0.60 | 4 | 2.70 |
 
 [인수 결과](adoption.md#버킷-태그-정책과-복구)와 [운영 절차](bucket-controls.md#버킷-태그로-객체-접근-제한)를 함께 관리한다. 다음 우선순위는 운영 객체별 키와 대형 본문의 구간 복구다. 두 작업 모두 기존 버전·법적 보존·미완료 파트와 교체 도중 중단된 DB를 포함해 시험한다.
+
+## 2026-12-17 · 109차 조건부 변경 정책과 보존 버전 구간 복구
+
+[AWS 조건부 쓰기 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html)은 멀티파트 준비 단계와 실제 객체 생성 단계를 구분한다. [조건부 삭제 정책](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-delete-enforce.html)과 [조건부 삭제 요청](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html)은 현재 객체의 존재와 구체적인 ETag 비교를 구분한다. [Overcast 이슈 1636](https://github.com/overcast-sh/overcast/issues/1636)은 조건이 있는 PUT이 기존 키를 교체했다고 보고한 사례다. 요청 성공 여부 외에 경쟁 요청에서 저장된 바이트, 실패 후 재시도, 이전 버전의 내용까지 확인했다.
+
+복사의 경우 위 정책 문서는 조건 헤더를 사용한 복사에 501을 설명하지만 [조건부 쓰기 가이드](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)는 CopyObject를 지원 작업에 포함한다. 기존 대상 조건을 유지하고 복사 원본 조건과 분리해 검사했다. 실제 AWS에서 같은 정책과 복사 요청을 대조하지 않았다.
+
+[GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)와 [AWS 성능 지침](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html)을 참고해 같은 버전의 단일 구간 응답과 오프라인 복구 결과를 대조했다. [restic 복원 지침](https://github.com/restic/restic/blob/master/doc/050_restore.rst)과 [복원 중 예기치 않은 EOF 사례](https://github.com/restic/restic/issues/3439)를 근거로 정전 뒤 임시 파일의 재검사와 손상된 조각의 결합 거부를 시험했다. 복구 명령은 원본 전체를 인증하므로 읽기 성능 개선은 별도 과제다.
+
+분기 평가 팀 10곳 중 예상 적용처 수 × 영향 × 확신 ÷ 인일이다. 아래 수치는 계획 가정이다. 데이터 유실 방지와 접근 통제를 먼저 반영했다.
+
+| 과제 | 도달 | 영향 | 확신 | 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 쓰기·삭제 조건 강제와 잘못된 일괄 삭제 거부 | 8 | 3 | 0.90 | 2 | 10.80 |
+| 보존 버전 부분 복구와 중단 후 재개 | 6 | 3 | 0.85 | 2 | 7.65 |
+| 별도 키로 구간 발급과 분할 운송·검증 | 5 | 3 | 0.80 | 2 | 6.00 |
+| 운영 객체별 암호화와 버킷 기본 키 적용 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 외부 본문 회수와 별도 장치 복구 | 6 | 3 | 0.60 | 4 | 2.70 |
+
+[실측과 남은 차이](adoption.md#조건부-변경과-구간-복구)를 기준으로 다음에는 운영 본문에 객체별 키를 적용하는 경로와 버전·복사·멀티파트·복구 시의 키 수명을 검증한다. 복구 파일 암호화는 S3 버킷 기본 암호화 API 성공 개수에 포함하지 않는다.

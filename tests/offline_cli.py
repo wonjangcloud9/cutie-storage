@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -76,13 +77,51 @@ def isolated_version(root, archive, original, version, data):
                                     "--extract-version", target, pin["sealed_sha256"]))
         assert receipt["legal_hold"] and receipt["sha256"] == hashlib.sha256(data).hexdigest()
         assert docker(*worker, "--entrypoint", "/bin/cat", server, "/data/extract/body") == data
+        bounds = "bytes=1048573-1048585"
+        result = json.loads(docker(*secured, "-e", "CUTIE_DATA=/data/segment", server,
+                                   "--seal-version-range", "/data/" + source.name, digest,
+                                   "/data/first.json", bounds))
+        segment = root / result["file"]
+        segment.write_bytes(docker(*worker, "--entrypoint", "/bin/cat", server, "/data/segment/" + result["file"]))
+        recovered = json.loads(docker(*secured, "-e", "CUTIE_DATA=/data/suffix", server,
+                                      "--recover-version", target, pin["sealed_sha256"], "bytes=-17"))
+        assert recovered["sha256"] == hashlib.sha256(data[-17:]).hexdigest()
+        assert docker(*worker, "--entrypoint", "/bin/cat", server, "/data/suffix/range") == data[-17:]
+        parts = json.loads(docker(*secured, "-e", "CUTIE_DATA=/data/split", server,
+                                  "--split-version", "/data/" + source.name, digest, "/data/first.json", "1"))
+        assert parts["parts"] == 3
+        transit = root / "transit"
+        transit.mkdir(mode=0o700)
+        manifest = docker(*worker, "--entrypoint", "/bin/cat", server, "/data/split/parts/manifest.json")
+        assert hashlib.sha256(manifest).hexdigest() == parts["manifest_sha256"]
+        (transit / "manifest.json").write_bytes(manifest)
+        for entry in json.loads(manifest):
+            part_name = entry["file"]
+            assert re.fullmatch(r"[a-f0-9]{48}\.cr1", part_name)
+            (transit / part_name).write_bytes(docker(*worker, "--entrypoint", "/bin/cat", server,
+                                                    "/data/split/parts/" + part_name))
         returned = root / pin["file"]
         returned.write_bytes(docker(*worker, "--entrypoint", "/bin/cat", server, target))
     settings = dict(archive.env, CUTIE_SECURITY_FILE=str(rotated))
     record = json.loads(subprocess.check_output(
         [binary, "--inspect-sealed-version", returned, pin["sealed_sha256"]], env=settings, timeout=30))
     assert record["selection"]["version_id"] == version and record["sha256"] == receipt["sha256"]
-    print("Native sealed version, isolated Linux rekey and extraction, native verification passed")
+    subset = json.loads(subprocess.check_output(
+        [binary, "--recover-version", segment, result["sealed_sha256"]],
+        env=dict(settings, CUTIE_DATA=str(root / "received")), timeout=30))
+    assert subset["parent_sealed_sha256"] == digest and subset["offset"] == 1048573 and subset["legal_hold"]
+    assert subset["object_sha256"] == record["sha256"]
+    assert (root / "received" / "range").read_bytes() == data[1048573:1048586]
+    _, destination = key("joined-key")
+    joined = root / "joined"
+    package = json.loads(subprocess.check_output(
+        [binary, "--join-version", transit, parts["manifest_sha256"], rotated],
+        env=dict(settings, CUTIE_DATA=str(joined), CUTIE_SECURITY_FILE=str(destination)), timeout=30))
+    restored = json.loads(subprocess.check_output(
+        [binary, "--inspect-sealed-version", joined / package["file"], package["sealed_sha256"]],
+        env=dict(settings, CUTIE_SECURITY_FILE=str(destination)), timeout=30))
+    assert restored == record
+    print("Isolated Linux rekey, encrypted segment, suffix, three-part split and native reassembly passed")
 
 
 def host_snapshot(root, key):
@@ -120,7 +159,11 @@ def host_snapshot(root, key):
         s3.put_bucket_abac(Bucket="evidence", AbacStatus={"Status": "Enabled"})
         frozen = dict(rule, Resource="arn:aws:s3:::evidence/frozen/*",
                       Condition={"StringEquals": {"s3:BucketTag/phase": "sealed"}})
-        s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(dict(Version="2012-10-17", Statement=[rule, frozen])))
+        create_only = dict(rule, Resource="arn:aws:s3:::evidence/create/*",
+                           Condition={"Null": {"s3:if-none-match": "true"},
+                                      "Bool": {"s3:ObjectCreationOperation": "true"}})
+        s3.put_bucket_policy(Bucket="evidence", Policy=json.dumps(
+            dict(Version="2012-10-17", Statement=[rule, frozen, create_only])))
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(recovery)), primary=primary)
         s3.abort_multipart_upload(**pending, UploadId=upload["UploadId"])
         s3.put_object(**original, Body=b"later", Tagging="state=accepted")
@@ -144,6 +187,14 @@ def verify_point(aws, shared, point):
     require_denial(aws, ["s3api", "put-object", *bucket, "--key", "frozen/item", "--body", "/client/ca",
                          "--tagging", "state=accepted"])
     aws("s3api", "put-object", *bucket, "--key", "active/item", "--body", "/client/ca", "--tagging", "state=accepted")
+    guarded = ["s3api", "put-object", *bucket, "--key", "create/receipt", "--body", "/client/ca",
+               "--tagging", "state=accepted"]
+    require_denial(aws, guarded)
+    guarded.extend(["--if-none-match", "*"])
+    created = json.loads(aws(*guarded))
+    require_denial(aws, guarded)
+    metadata = json.loads(aws("s3api", "head-object", *bucket, "--key", "create/receipt"))
+    assert metadata["VersionId"] == created["VersionId"]
     selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
     target = ["--bucket", "evidence", "--key", "pending"]
     aws("s3api", "complete-multipart-upload", *target, "--upload-id", upload,
@@ -564,8 +615,9 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
     assert any(e["request"]["operation"] == "CompleteMultipartUpload" and e["status"] == 200 for e in events)
     if options.restore_point:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
-        assert failures == [("DeleteObject", 403), ("PutObject", 403), ("PutObject", 403)], failures
-        print("Native to Linux restore preserved historical bytes, legal hold, bucket ABAC, required tags and pending upload")
+        assert failures == [("DeleteObject", 403), ("PutObject", 403), ("PutObject", 403),
+                            ("PutObject", 403), ("PutObject", 412)], failures
+        print("Native to Linux restore preserved historical bytes, legal hold, bucket ABAC, conditional policy, required tags and pending upload")
     if options.upgrade_from:
         failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 400]
         assert failures == [("GetObject", 403), ("DeleteObject", 403), ("CompleteMultipartUpload", 403)], failures

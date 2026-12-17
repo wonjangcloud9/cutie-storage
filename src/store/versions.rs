@@ -506,16 +506,11 @@ pub(super) fn delete_one(
     i: DeleteObjectInput,
 ) -> S3Result<DeleteObjectOutput> {
     let (b, k) = (&i.bucket, &i.key);
-    policy::check(
-        tx,
-        b,
-        k,
-        if i.version_id.is_some() {
-            "s3:DeleteObjectVersion"
-        } else {
-            "s3:DeleteObject"
-        },
-    )?;
+    if i.version_id.is_some() {
+        policy::check(tx, b, k, "s3:DeleteObjectVersion")?;
+    } else {
+        policy::delete_object(tx, b, k, i.if_match.as_ref())?;
+    }
     if i.bypass_governance_retention == Some(true) {
         policy::check(tx, b, k, "s3:BypassGovernanceRetention")?;
     }

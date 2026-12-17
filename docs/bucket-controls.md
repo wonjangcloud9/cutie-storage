@@ -95,6 +95,43 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 - 이 서버는 복사 시 실제 전달할 태그를 검사한다. COPY는 원본에서 가져오며 REPLACE는 새 태그만 사용한다. 멀티파트의 PutObject 검사는 시작 시 받은 태그를 파트 업로드·파트 복사·완료 시점의 정책과 대조한다. 중간에 정책이 변경되면 기존 파트는 보존하고 쓰기를 거절할 수 있다. 중단 후 재개 또는 취소 여부를 결정한다.
 - 태그 없는 내부 알림, 인벤토리, 로그 전달이나 주석 쓰기도 PutObject 제한에 걸릴 수 있다. 별도 버킷이나 접두사를 사용한다. 위 정책은 태그 값 사이의 상태 전환을 통제하지 않는다. 승인 담당자 분리에는 별도 버킷 권한을 사용한다. 이 동작은 AWS 전체 IAM 조건과 동등하다고 가정하지 않는다.
 
+## 조건부 쓰기와 삭제 요구
+
+여러 클라이언트가 같은 키를 갱신할 때 한쪽이 읽은 뒤 다른 쪽이 쓴 내용을 덮어쓰지 않도록 서버에서 조건을 요구할 수 있다. 아래 예시는 finance 버킷의 records/에 새로 쓰거나 교체할 때 조건이 없으면 거부한다. 현재 객체를 삭제할 때는 구체적인 ETag가 필요하다. 적용 전 기존 정책과 합치고 시험 버킷에서 모든 쓰기 경로를 점검한다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny", "Principal": "*", "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::finance/records/*",
+      "Condition": {
+        "Null": {"s3:if-match": "true", "s3:if-none-match": "true"},
+        "Bool": {"s3:ObjectCreationOperation": "true"}
+      }
+    },
+    {
+      "Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::finance/records/*",
+      "Condition": {"Null": {"s3:if-match": "true"}}
+    },
+    {
+      "Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject",
+      "Resource": "arn:aws:s3:::finance/records/*",
+      "Condition": {"StringEquals": {"s3:if-match": "*"}}
+    }
+  ]
+}
+```
+
+- 첫 규칙은 두 조건이 모두 없을 때 거부한다. 신규 생성만 허용하려면 Null에서 `s3:if-match`를 제거하고 클라이언트에 `IfNoneMatch="*"`를 지정한다. 현재 객체가 있으면 412다. 삭제 마커가 최신이면 새 버전을 쓸 수 있다.
+- 교체할 때는 기존 객체에서 읽은 ETag를 `IfMatch`로 전달한다. 조건을 비교한 뒤 같은 트랜잭션에서 쓰기를 확정한다. 첫 규칙은 `IfMatch="*"`도 허용한다. 존재 확인만으로 덮어쓰는 것을 막으려면 세 번째 규칙을 같은 리소스의 `s3:PutObject`에도 추가한다. 오래된 ETag로 412가 나오면 최신 버전을 확인하고 충돌을 해결한다.
+- 복사는 대상의 IfMatch·IfNoneMatch가 적용된다. 원본 보호용 CopySourceIfMatch로는 대상 조건을 충족할 수 없다. 멀티파트 개시·파트 전송·파트 복사는 생성 작업 값이 false다. 완료 시에는 true이며, 시작 후 바뀐 정책도 적용한다. Bool을 생략하면 헤더가 없는 준비 단계부터 차단될 수 있다.
+- 단일 삭제의 IfMatch와 일괄 삭제 각 항목의 ETag를 같은 방식으로 판정한다. 일괄 응답은 HTTP 200이라도 Errors를 확인한다. 특정 버전 삭제는 별도의 `s3:DeleteObjectVersion` 거부와 Object Lock으로 보호한다. 현재 버전 조건만으로 이전 버전 삭제를 막을 수 없다.
+- 지원하는 값은 Null 및 Bool의 문자열 `"true"`·`"false"`와 StringEquals·StringNotEquals의 단일 리터럴 `"*"`이다. 조건 키 철자를 그대로 사용한다. 태그 조건과 조합하면 같은 문장의 조건을 모두 충족할 때 거부한다. 허용 정책과 임의의 ETag 문자열을 정책에 넣는 방식은 지원하지 않는다.
+- 내부 알림, 접근 로그, 인벤토리 전달과 주석 쓰기는 대상 조건 헤더가 없다. 그 경로까지 제한하면 내부 쓰기도 막힐 수 있다. 대상 버킷이나 접두사를 분리한다. 정책을 적용한 DB는 이를 모르는 이전 바이너리로 열지 않는다.
+
 ## 버킷 태그로 객체 접근 제한
 
 일반 버킷의 ABAC를 켜면 관리자가 부서나 업무 상태 태그로 기존 권한을 더 좁힐 수 있다. 다음은 테스트용 finance 버킷에서 승인 대기 중인 문서의 현재 버전과 과거 버전 읽기를 차단하는 예다. PutBucketPolicy는 기존 정책을 교체하므로 운영에서는 기존 거부 규칙을 함께 유지한다. 버전 목록 등 별도 작업은 그대로 남는다.

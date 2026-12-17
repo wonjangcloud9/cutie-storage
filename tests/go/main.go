@@ -153,11 +153,14 @@ func checkControls(ctx context.Context, client *s3.Client, bucket, key *string, 
 	require(len(tags) == 1 && aws.ToString(tags[0].Value) == "storage", "bucket tags")
 	must(client.PutBucketAbac(ctx, &s3.PutBucketAbacInput{Bucket: bucket, AbacStatus: &types.AbacStatus{Status: "Enabled"}}))
 	require(must(client.GetBucketAbac(ctx, &s3.GetBucketAbacInput{Bucket: bucket})).AbacStatus.Status == "Enabled", "ABAC enabled")
-	bucketRule := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:BucketTag/team":"storage"}}}]}`
+	bucketRule := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::` + *bucket + `/*","Condition":{"StringEquals":{"s3:BucketTag/team":"storage"},"Null":{"s3:if-match":"true"}}}]}`
 	must(client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: bucket, Policy: &bucketRule}))
+	guarded := aws.String("abac-denied")
+	guardedPut := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: guarded, IfNoneMatch: aws.String("*"), Body: bytes.NewReader([]byte("protected"))}))
 	_, abacErr := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String("abac-denied")})
 	var abacAPI smithy.APIError
 	require(errors.As(abacErr, &abacAPI) && abacAPI.ErrorCode() == "AccessDenied", "bucket tag policy")
+	must(client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: guarded, IfMatch: guardedPut.ETag}))
 	must(client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: bucket}))
 	must(client.PutBucketAbac(ctx, &s3.PutBucketAbacInput{Bucket: bucket, AbacStatus: &types.AbacStatus{Status: "Disabled"}}))
 	must(client.DeleteBucketTagging(ctx, &s3.DeleteBucketTaggingInput{Bucket: bucket}))

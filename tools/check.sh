@@ -36,6 +36,7 @@ cargo build --locked --release
 .venv/bin/python tests/lock_integrity.py
 .venv/bin/python tests/lock_policy.py
 .venv/bin/python tests/tag_policy.py
+.venv/bin/python tests/conditional_policy.py
 .venv/bin/python tests/bucket_abac.py
 .venv/bin/python tests/snapshot.py
 .venv/bin/python tests/recovery_space.py

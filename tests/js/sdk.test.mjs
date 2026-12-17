@@ -105,9 +105,11 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     await assert.rejects(s3.deleteBucketTagging({ Bucket }), { name: "InvalidRequest" });
     await s3.putBucketPolicy({ Bucket, Policy: JSON.stringify({ Version: "2012-10-17", Statement: [
       { Principal: "*", Effect: "Deny", Action: "s3:DeleteObject", Resource: "arn:aws:s3:::" + Bucket + "/*",
-        Condition: { StringEquals: { "s3:BucketTag/team": "storage" } } }
+        Condition: { StringEquals: { "s3:BucketTag/team": "storage" }, Null: { "s3:if-match": "true" } } }
     ] }) });
+    const guarded = await s3.putObject({ Bucket, Key: "abac-denied", Body: "protected", IfNoneMatch: "*" });
     await assert.rejects(s3.deleteObject({ Bucket, Key: "abac-denied" }), { name: "AccessDenied" });
+    await s3.deleteObject({ Bucket, Key: "abac-denied", IfMatch: guarded.ETag });
     await s3.deleteBucketPolicy({ Bucket });
     await s3.putBucketAbac({ Bucket, AbacStatus: { Status: "Disabled" } });
     await s3.deleteBucketTagging({ Bucket });
