@@ -89,7 +89,7 @@ restic, DuckDB, PyIceberg 시험은 비어 있는 버전 관리 미사용 버킷
 
 ## 단일 PUT 용량과 rclone 복구
 
-기본 단일 PUT 한도는 32 MiB다. 서버의 `CUTIE_PUT_MIB`를 정수 32~256으로 설정할 수 있다. rclone 1.76.1의 S3 Other 기본 전송 방식을 유지하려면 여유 메모리와 디스크를 확인하고 서버에 `CUTIE_PUT_MIB=200`을 지정한다. 작은 서버는 기본값을 유지하고 rclone에서 `--s3-upload-cutoff 32Mi`를 쓸 수 있다. [메모리와 동시성](security.md#큰-단일-put)을 확인한다.
+기본 단일 PUT 한도는 32 MiB다. 서버의 `CUTIE_PUT_MIB`를 정수 32~768로 설정할 수 있다. rclone 1.76.1의 S3 Other 기본 전송 방식을 유지하려면 여유 메모리와 디스크를 확인하고 서버에 `CUTIE_PUT_MIB=200`을 지정한다. 작은 서버는 기본값을 유지하고 rclone에서 `--s3-upload-cutoff 32Mi`를 쓸 수 있다. [메모리와 동시성](security.md#큰-단일-put)을 확인한다.
 
 ```sh
 # 임시 서버, 사설 CA와 테스트 키만 사용한다. 실제 백업 경로와 프로필은 사용하지 않는다.
@@ -106,7 +106,7 @@ CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/part_recovery.py --extended
 
 ## 멀티파트 용량 설정
 
-서버를 시작할 때 `CUTIE_MULTIPART_MIB`에 32~768 사이의 정수 MiB를 지정한다. 생략하면 512다. 범위를 벗어난 값은 기동 시 거부한다. 개별 파트 한도는 `CUTIE_PART_MIB`로 지정한다. 기본값은 32이고 정수 32~64를 허용한다. 단일 PUT 한도는 별도로 적용한다.
+서버를 시작할 때 `CUTIE_MULTIPART_MIB`에 32~768 사이의 정수 MiB를 지정한다. 생략하면 512다. 범위를 벗어난 값은 기동 시 거부한다. 개별 파트 한도는 `CUTIE_PART_MIB`로 지정한다. 기본값은 32이고 정수 32~768을 허용한다. 단일 PUT 한도는 별도로 적용한다.
 
 - `CUTIE_COPY_PART_MIB`는 UploadPartCopy 한도다. 생략하면 `CUTIE_PART_MIB`를 따른다. 32~768의 정수 MiB로 설정하며 합계 한도를 넘을 수 없다. 원본 전체를 검증한 뒤 선택한 범위를 256 KiB 단위로 기록한다. 네트워크로 받는 본문 한도는 그대로다.
 - [복사 복구 시험](../tests/part_recovery.py)의 `--copy`는 65 MiB 보존 버전에서 한 파트를 복사한다. `--copy --large`는 32 MiB 네 파트를 이어 만든 128 MiB 버전으로 같은 절차를 실행한다. 같은 크기의 네트워크 업로드 거절, 키 교체, 독립 키 복원, 기본 한도에서 GetPart·완료·삭제 차단을 확인한다. `CUTIE_PRE_WIDE_BIN`으로 b60cff7에서 시작한 세션을 검증했다. cbd9a7a의 GetPart는 64 MiB 초과 파트를 지원하지 않는다.
@@ -282,3 +282,31 @@ CUTIE_REQUIRE_HYBRID_PYTHON=1 .venv/bin/python tests/multipart_pressure.py --par
 ```
 
 macOS ARM64에서 8 MiB 파트 4개씩 두 건을 전송할 때 서버 RSS의 최대 표본은 60.6 MiB, 16개씩은 62.8 MiB였다. 0.1초마다 ps로 확인했다. 서버 RSS에는 시험 클라이언트의 메모리를 포함하지 않는다. 위 명령에는 하이브리드 TLS를 지원하는 Python 환경이 필요하다. 실제 회선 단절과 장시간 반복하는 재시도 부하는 별도 검증 대상이다.
+
+## 대형 요청의 수신과 복원
+
+새로 설정할 수 있는 최대 단일 PUT과 네트워크 파트는 각각 768 MiB다. 두 기본값은 32 MiB로 유지한다. 768 MiB 파트를 받으려면 `CUTIE_PART_MIB=768`과 `CUTIE_MULTIPART_MIB=768`을 함께 설정한다. 후자는 보관하는 파트의 합계 한도이며 기본값은 512 MiB다. `CUTIE_PUT_MIB`는 단일 PUT에만 적용한다. 32 MiB를 초과하는 수신은 한 번에 한 건이며, [임시 파일과 WAL 공간](security.md#큰-단일-put)을 함께 확인한다.
+
+- 768 MiB 단일 PUT을 계획하면 `--check-write`에 805306368바이트를 지정한다. 임시 파일 예상량은 인증 태그를 합쳐 805355520바이트다. 실제 DB와 WAL의 여유 공간은 추가로 필요하다. 임시 데이터는 수신 요청의 수명 동안만 필요하다. 연결이 불안정하거나 전체 HTTP 처리 시간 120초 안에 전송하기 어려우면 더 작은 파트로 나눈다.
+- [수신 시험](../tests/streamed_upload.py)은 임시 SQLCipher DB의 기존 법적 보존 버전을 유지한다. 단일 PUT은 조건부 교체를, 파트는 진행 중인 업로드의 1번 파트 교체와 재기동 후 GetPart 및 완료를 확인한다. 두 경로 모두 기본 한도로 다시 기동해 SHA256과 보존 상태를 대조한다. 선택 인자 `--previous`에는 신뢰하는 이전 바이너리의 경로만 지정한다. 예시는 한 번에 한 명령씩 여유 공간 8 GiB 이상인 시험 호스트에서 실행한다. 128 MiB는 해당 시험의 RSS 표본 기준이다.
+- bd8891c와 기존 DB 형식은 같다. 이 바이너리로 원본을 만들고 새 버전에서 대형 본문을 쓴 뒤 bd8891c와 새 버전 양쪽에서 조회 및 삭제 거부를 확인했다. 이전 실행 파일에 새 한도 설정을 전달하면 기동하지 못한다. 롤백 전 단일 PUT 설정은 256 MiB, 네트워크 파트 설정은 64 MiB 이하로 되돌린다. 전체 멀티파트 용량은 진행 중인 업로드 크기 이상으로 유지한다.
+
+```sh
+export CUTIE_REQUIRE_HYBRID_PYTHON=1
+.venv/bin/python tests/streamed_upload.py --mib 768 --max-rss-mib 128 --previous /opt/test/previous/cutie-storage
+.venv/bin/python tests/streamed_upload.py --part --mib 768 --max-rss-mib 128 --previous /opt/test/previous/cutie-storage
+.venv/bin/python tests/streamed_js.py
+CUTIE_STREAMED_SDK=1 .venv/bin/python tests/go_hybrid.py
+CUTIE_STREAMED_SDK=1 .venv/bin/python tests/java_hybrid.py
+```
+
+| 로컬 하이브리드 TLS 시험 | 단일 PUT과 네트워크 파트 | 검증한 경로 |
+| --- | ---: | --- |
+| Boto3 | 768 MiB | 이전 실행 파일과 교차 조회, SHA256, 미완료 파트 재개, 법적 보존 |
+| JavaScript | 96 MiB | 8 KiB 프레임, SHA256 트레일러, 초과 요청 거부와 기존 객체·파트 유지 |
+| Java 동기 클라이언트 | 33 MiB | CRC32 단일 PUT, SHA256 파트, 완료와 GET |
+| Go | 33 MiB | CRC32 단일 PUT, SHA256 파트, 조건 충돌 후 완료와 GET |
+
+서버 설정에 따른 시험 크기다. SDK별 최대 전송량은 별도로 검증해야 한다. Windows 파일 삭제 동작, 실제 NAS와 장시간 업로드, 768 MiB 초과 객체는 검증 범위 밖이다.
+
+멀티파트 완료 응답 시점에는 WAL에 커밋한 데이터를 DB 파일로 옮기는 작업이 남아 있을 수 있다. 768 MiB 파트의 완료 직후 동시에 다른 시험이 실행되던 환경에서 12초 종료 대기가 한 번 만료됐다. 운영 서버의 종료 유예 기간은 대표 데이터와 실제 디스크에서 측정한다. 쓰기를 중단하고 프로세스 종료를 확인한 뒤 백업하며, WAL을 임의로 지우지 않는다.

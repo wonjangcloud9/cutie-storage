@@ -5,12 +5,12 @@ import { Readable } from "node:stream";
 import { S3 } from "@aws-sdk/client-s3";
 import assert from "node:assert/strict";
 
-const { endpoint, secretAccessKey, hybridOnly } = JSON.parse(readFileSync(0, "utf8"));
+const { endpoint, secretAccessKey, hybridOnly, accessKeyId = "admin", sizeMiB = 32 } = JSON.parse(readFileSync(0, "utf8"));
 const s3 = new S3({ endpoint, region: "us-east-1", forcePathStyle: true, maxAttempts: 1,
-  credentials: { accessKeyId: "admin", secretAccessKey } });
+  credentials: { accessKeyId, secretAccessKey } });
 const Bucket = hybridOnly ? "hybrid-boundary" : "tls-boundary";
 const obj = { Bucket, Key: "stream" };
-const limit = 32 * 1024 * 1024;
+const limit = sizeMiB * 1024 * 1024;
 const data = randomBytes(limit + 1);
 const expected = createHash("sha256").update(data.subarray(0, limit)).digest("base64");
 
@@ -49,7 +49,7 @@ try {
   await s3.abortMultipartUpload(session);
   await s3.deleteObject(obj);
   await s3.deleteBucket({ Bucket });
-  console.log(Bucket, "JavaScript SDK 32 MiB PUT, GET, part and oversize preservation passed");
+  console.log(Bucket, `JavaScript SDK ${sizeMiB} MiB PUT, GET, part and oversize preservation passed`);
 } finally {
   s3.destroy();
 }

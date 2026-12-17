@@ -1,4 +1,4 @@
-"""Shared native and Linux container acceptance for the maximum single PUT."""
+"""Shared native and Linux container acceptance for a 256 MiB single PUT."""
 
 import base64
 import hashlib

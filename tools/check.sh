@@ -45,6 +45,10 @@ cargo build --locked --release
 .venv/bin/python tests/write_reserve.py
 .venv/bin/python tests/multipart_capacity.py
 .venv/bin/python tests/large_put.py
+.venv/bin/python tests/streamed_upload.py --part
+if [ "${CUTIE_REQUIRE_HYBRID_PYTHON:-0}" = 1 ]; then
+  .venv/bin/python tests/streamed_js.py
+fi
 .venv/bin/python tests/downloads.py
 .venv/bin/python tests/verified_download.py
 .venv/bin/python tests/backlog.py

@@ -237,7 +237,8 @@ class Hybrid {
         var bucket = "java-hybrid";
         var key = "archive + 1.bin";
         boolean virtual = args.length == 3 && args[2].equals("virtual");
-        var data = new byte[virtual ? 0 : 32 * 1024 * 1024];
+        int sizeMiB = args.length == 3 && args[2].equals("streamed") ? 33 : 32;
+        var data = new byte[virtual ? 0 : sizeMiB * 1024 * 1024];
         new SecureRandom().nextBytes(data);
         try (var s3 = S3Client.builder().endpointOverride(URI.create(args[0]))
                 .forcePathStyle(!virtual).region(Region.US_EAST_1)

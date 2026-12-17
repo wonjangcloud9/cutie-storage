@@ -13,7 +13,7 @@ from recovery import server
 
 
 @contextmanager
-def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None, domain=None, successes=None):
+def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verify=None, domain=None, successes=None, streamed=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         cert = root / "cert"
@@ -35,6 +35,9 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
             prepare(root)
         log = root / "audit"
         env = {"CUTIE_S3_DOMAIN": domain, "CUTIE_INVENTORY_BUCKET": "reports"} if domain else {}
+        if streamed:
+            env.update(CUTIE_PUT_MIB="33", CUTIE_PART_MIB="33")
+            runtime += " 33 MiB"
         with (
             patch.dict(os.environ, env),
             log.open("wb") as out,

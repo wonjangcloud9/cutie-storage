@@ -71,7 +71,7 @@ impl Source {
         span: &std::ops::Range<usize>,
         algorithm: Option<&str>,
     ) -> S3Result<PartDigest> {
-        if span.len() > MAX_COPY_PART {
+        if span.len() > MAX_BODY {
             return Err(s3_error!(EntityTooLarge));
         }
         let table = if self.version.is_some() {

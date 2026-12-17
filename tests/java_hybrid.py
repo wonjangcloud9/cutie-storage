@@ -100,13 +100,14 @@ with tempfile.TemporaryDirectory() as directory:
         ("AsyncHybrid", writer_secret, dict(expected_errors=[412, 403, 403], partial_reads=10,
                                             prepare=prepare_writer, verify=check_writer)),
     ]:
-        with hybrid_server("Java " + name, successes=successes, **options) as (endpoint, cert):
+        streamed = name == "Hybrid" and os.getenv("CUTIE_STREAMED_SDK") == "1"
+        with hybrid_server("Java " + name, successes=successes, streamed=streamed, **options) as (endpoint, cert):
             trust = root / (name + ".p12")
             subprocess.run(["keytool", "-importcert", "-noprompt", "-file", cert, "-keystore", trust,
                             "-storepass", "changeit"], check=True, timeout=15)
             subprocess.run(["java", "-Djavax.net.ssl.trustStore=" + str(trust),
                             "-Djavax.net.ssl.trustStorePassword=changeit", "-cp", cp,
-                            f"tests/java/{name}.java", endpoint, cert.parent / "digests"],
+                            f"tests/java/{name}.java", endpoint, cert.parent / "digests", *(["streamed"] if streamed else [])],
                            input=credential + "\n", env=env, text=True, check=True, timeout=90)
 
     with virtual_server("Java", successes) as (endpoint, cert):

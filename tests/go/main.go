@@ -348,7 +348,11 @@ func main() {
 		return
 	}
 	bucket, key := aws.String("go-hybrid"), aws.String("archive + 1.bin")
-	data := make([]byte, 32<<20)
+	sizeMiB := 32
+	if len(os.Args) == 4 && os.Args[3] == "streamed" {
+		sizeMiB = 33
+	}
+	data := make([]byte, sizeMiB<<20)
 	must(rand.Read(data))
 	must(client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: bucket}))
 	checkRetention(ctx, client)

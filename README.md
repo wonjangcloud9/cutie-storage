@@ -6,7 +6,7 @@ Cutie Storage는 온프레미스(On-premises) 환경에서 자체 서버에 설�
 하나의 Rust 실행 파일 안에 S3 API, SQLite, 조회 콘솔이 들어 있습니다. 실행 중 외부 서비스나 인터넷 연결이 필요 없습니다.
 
 **0.1.0 개발 프리뷰** · 한 운영 주체가 관리하는 소규모 파일에 맞췄습니다.
-단일 PUT은 [기본 32 MiB, 설정 시 최대 256 MiB](docs/adoption.md#단일-put-용량과-rclone-복구), 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
+단일 PUT은 [기본 32 MiB, 설정 시 최대 768 MiB](docs/adoption.md#단일-put-용량과-rclone-복구), 멀티파트 업로드는 [기본 512 MiB, 설정 시 최대 768 MiB](docs/adoption.md#멀티파트-용량-설정)이며, 기본 모드에서는 관리자 키 한 쌍을 사용합니다.
 [시나리오별 도입 점검표](docs/adoption.md)에서 검증된 범위와 남은 제약을 확인할 수 있습니다. 운영 환경에 도입하기 전에 사용하는 SDK와의 호환성, 예상 부하, 백업 복구 절차와 보안 요구사항을 확인하세요.
 
 [보안 문제 비공개 신고](https://github.com/wonjangcloud9/cutie-storage/blob/main/SECURITY.md) · [기여 가이드](https://github.com/wonjangcloud9/cutie-storage/blob/main/CONTRIBUTING.md) · [Linux 검사 결과](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml)
@@ -124,7 +124,7 @@ CopyObject로 같은 서버의 다른 키에 복사하거나 과거 버전을 �
 
 [감사 로그의 TLS 그룹](docs/security.md#실제-sdk-연결의-키-교환-확인)으로 실제 SDK가 하이브리드 키 교환을 사용했는지 확인할 수 있습니다.
 
-boto3의 HTTPS PutObject와 UploadPart에서 SHA256 트레일러를 포함해 본문 32 MiB까지 확인했습니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 기본 32 MiB + 64 KiB입니다. 전송 한도는 단일 PUT과 파트 설정 중 큰 값에 64 KiB를 더합니다. 디코딩 후에는 각 한도를 따로 적용합니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
+Boto3의 HTTPS PutObject와 UploadPart에서 각각 [768 MiB까지 확인했습니다](docs/adoption.md#대형-요청의-수신과-복원). 32 MiB를 초과하는 업로드에는 데이터 볼륨의 [암호화 임시 공간](docs/security.md#큰-단일-put)이 필요합니다. `Content-Encoding: aws-chunked`와 `x-amz-trailer`를 사용하는 PUT의 인코딩된 본문은 기본 32 MiB + 64 KiB입니다. 전송 한도는 단일 PUT과 파트 설정 중 큰 값에 프레임 여유분을 더합니다. 여유분은 64 KiB와 8 KiB당 8바이트에 1 KiB를 더한 값 중 큰 값입니다. 디코딩 후에는 각 한도를 따로 적용합니다. 작은 청크를 많이 사용하면 이 한도에 먼저 도달할 수 있습니다.
 
 AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파트 완료를 확인했습니다. [초기화 방식과 합성 체크섬 검증 범위](docs/security.md#go-sdk-검증-범위)를 참고하세요.
 
@@ -173,7 +173,7 @@ console.log((await upload.done()).ETag);
 기본 설정에서는 SDK가 실패한 멀티파트 업로드를 중단하려고 시도합니다. 수동 복구를 위해 `leavePartsOnError: true`를 선택하면 실패 시 `upload.uploadId`를 기록하세요. 412가 발생하면 다른 쓰기가 있었는지 확인하고 덮어쓰기가 허용될 때만 기존 파트로 완료를 재시도하세요. 사용하지 않을 파트는 직접 정리해야 합니다.
 
 - 이 버전에서 완료한 멀티파트 객체는 GetObject와 HeadObject의 `PartNumber`로 파트별 본문과 크기, 전체 파트 수를 조회할 수 있습니다. 이전 버전에서 완료해 경계 정보가 없는 객체는 파트 조회 시 501을 반환합니다. 전체 GET과 Range는 계속 사용할 수 있습니다. 전환 전에 [`--check-parts`로 이전 버전까지 점검](docs/versions.md#업그레이드-전-파트-점검)하세요. 구형 Go 전송 관리자에서 파트 크기가 다르면 다운로드 성공 후에도 파일이 손상될 수 있어 `--require-fixed-stride` 옵션을 권장합니다.
-- 파트 번호는 1~10,000입니다. 네트워크 업로드는 파트당 기본 32 MiB(서버의 `CUTIE_PART_MIB`로 최대 64 MiB), 한 업로드에 보관하는 파트의 합계는 기본 512 MiB입니다. 서버 환경 변수 `CUTIE_MULTIPART_MIB`로 32~768 MiB 범위에서 조정할 수 있습니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
+- 파트 번호는 1~10,000입니다. 네트워크 업로드는 파트당 기본 32 MiB(서버의 `CUTIE_PART_MIB`로 최대 768 MiB), 한 업로드에 보관하는 파트의 합계는 기본 512 MiB입니다. 서버 환경 변수 `CUTIE_MULTIPART_MIB`로 32~768 MiB 범위에서 조정할 수 있습니다. 마지막을 제외한 파트는 완료 시 최소 5 MiB여야 합니다.
 - 같은 번호를 다시 올리면 그 파트를 교체합니다. 완료 요청에는 최신 ETag를 번호 순으로 보냅니다. 체크섬 알고리즘을 지정하면 1부터 연속 번호를 사용하세요. CRC64NVME는 FULL_OBJECT, SHA256은 COMPOSITE를 지원합니다. CRC32와 CRC32C는 두 방식을 지원하며 기본값은 COMPOSITE입니다. [업그레이드와 복구 절차](docs/adoption.md#체크섬-형식과-업그레이드)를 확인하세요.
 - 수동 재개 시 버킷, 키, UploadId를 보관하고 ListParts로 확인하세요. 완료 전까지 이전 객체가 유지됩니다. 커밋 전 실패하면 이전 객체와 파트가 유지됩니다. 완료 응답이 유실된 경우 아래 절차로 확인하세요.
 - 기본값에서는 미완료 업로드가 만료되지 않습니다. [수명주기 규칙](docs/bucket-controls.md#미완료-업로드-정리)을 설정하면 자동으로 중단할 수 있습니다. ListMultipartUploads로 확인한 뒤 중단할 업로드만 AbortMultipartUpload로 정리하세요. 미완료 업로드가 있는 버킷은 삭제할 수 없습니다. 목록은 prefix와 마커를 지원하며 delimiter와 encoding-type은 지원하지 않습니다.

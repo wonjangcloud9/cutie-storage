@@ -101,6 +101,19 @@ fn lock_directory(
     Ok(guard)
 }
 
+fn upload_bytes(name: &str, default: usize) -> Result<usize, String> {
+    let Some(raw) = env::var_os(name) else {
+        return Ok(default);
+    };
+    let mib = 1024 * 1024;
+    let max = store::MAX_BODY / mib;
+    raw.to_str()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (32..=max).contains(n))
+        .map(|n| n * mib)
+        .ok_or_else(|| format!("{name} must be an integer from 32 to {max}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(env::args_os().skip(1)).await
@@ -308,47 +321,13 @@ async fn run(
     {
         return Err("expected an administrator-only inventory destination".into());
     }
-    let put_limit = match env::var_os("CUTIE_PUT_MIB") {
-        None => store::LIMIT,
-        Some(raw) => {
-            raw.to_str()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| (32..=256).contains(n))
-                .ok_or("CUTIE_PUT_MIB must be an integer from 32 to 256")?
-                * 1024
-                * 1024
-        }
-    };
-    let part_limit = match env::var_os("CUTIE_PART_MIB") {
-        None => store::LIMIT,
-        Some(raw) => {
-            raw.to_str()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| (32..=store::MAX_PART / (1024 * 1024)).contains(n))
-                .ok_or("CUTIE_PART_MIB must be an integer from 32 to 64")?
-                * 1024
-                * 1024
-        }
-    };
-    let copy_part_limit = match env::var_os("CUTIE_COPY_PART_MIB") {
-        None => part_limit,
-        Some(raw) => {
-            raw.to_str()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| (32..=store::MAX_COPY_PART / (1024 * 1024)).contains(n))
-                .ok_or("CUTIE_COPY_PART_MIB must be an integer from 32 to 768")?
-                * 1024
-                * 1024
-        }
-    };
-    let multipart_mib = match env::var_os("CUTIE_MULTIPART_MIB") {
-        None => store::DEFAULT_MULTIPART_MIB,
-        Some(raw) => raw
-            .to_str()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|n| (32..=768).contains(n))
-            .ok_or("CUTIE_MULTIPART_MIB must be an integer from 32 to 768")?,
-    };
+    let put_limit = upload_bytes("CUTIE_PUT_MIB", store::LIMIT)?;
+    let part_limit = upload_bytes("CUTIE_PART_MIB", store::LIMIT)?;
+    let copy_part_limit = upload_bytes("CUTIE_COPY_PART_MIB", part_limit)?;
+    let multipart_limit = upload_bytes(
+        "CUTIE_MULTIPART_MIB",
+        store::DEFAULT_MULTIPART_MIB as usize * 1024 * 1024,
+    )?;
     let mut db = if let Some(expected) = archive {
         let db_key = db_key.ok_or("security profile required")?;
         // Resolve platform aliases such as macOS /var before SQLite NOFOLLOW.
@@ -363,7 +342,7 @@ async fn run(
     db.part_limit = part_limit;
     db.copy_part_limit = copy_part_limit;
     db.put_limit = put_limit;
-    db.multipart_limit = multipart_mib * 1024 * 1024;
+    db.multipart_limit = multipart_limit as i64;
     db.inventory_target = target.map(Into::into);
     let mut builder = S3ServiceBuilder::new(db.clone());
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
@@ -552,7 +531,9 @@ async fn run(
                                 .get("content-encoding")
                                 .is_some_and(|v| v == "aws-chunked")
                         {
-                            64 * 1024
+                            // JS SDK streams may add an 8-byte envelope per
+                            // 8 KiB chunk. Leave room for the checksum trailer.
+                            (64 * 1024).max(put_limit.max(part_limit).div_ceil(8192) * 8 + 1024)
                         } else {
                             0
                         };

@@ -178,7 +178,29 @@ pub(super) async fn upload_part(
         input.checksum_algorithm = p.checksum_algorithm;
         input
     });
-    let (i, data, etag, permit) = admitted_body(req, store.part_limit).await?;
+    if let Some(n) = req
+        .input
+        .content_length
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > LIMIT && n <= store.part_limit)
+    {
+        let (b, k, upload, actor) = (
+            req.input.bucket.clone(),
+            req.input.key.clone(),
+            id.clone(),
+            owner.clone(),
+        );
+        let space = reserve.clone();
+        store
+            .snapshot(move |db| {
+                session(&db, &upload, &b, &k, actor.as_deref())?;
+                policy::write(&db, &b, &k, "s3:PutObject", &tags::staged(&db, &upload)?)?;
+                check_capacity(&db, &upload, number, n, limit)?;
+                space.stage(&db, None, n as u64)
+            })
+            .await?;
+    }
+    let (i, data, etag, permit) = admitted_body(store, req, store.part_limit, false).await?;
     store
         .run(move |db| {
             let _admission = permit;
@@ -208,7 +230,7 @@ pub(super) async fn upload_part(
             }
             check_capacity(&tx, &id, number, data.len(), limit)?;
             reserve.body(&tx, None, data.len() as u64)?;
-            save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), &data)?;
+            save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), data)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
@@ -243,7 +265,7 @@ fn save_part(
     number: i32,
     etag: &str,
     (crc, sha): (&Option<Crc>, &Option<String>),
-    data: &[u8],
+    data: ingest::Body,
 ) -> S3Result<i64> {
     if data.len() > download::CHUNK {
         let updated = tx.query_row(
@@ -251,14 +273,14 @@ fn save_part(
             params![id, number, etag, crc, sha, data.len() as i64],
             |r| r.get(0),
         ).map_err(write_error)?;
-        fill_large_blob(tx, "upload_parts", data)?;
+        data.fill(tx, "upload_parts")?;
         return Ok(updated);
     }
     let updated = tx
         .query_row(
             "INSERT OR REPLACE INTO upload_parts
  VALUES(?,?,unixepoch(),?,?,?,?) RETURNING updated",
-            params![id, number, etag, crc, sha, data],
+            params![id, number, etag, crc, sha, data.into_memory()?],
             |r| r.get(0),
         )
         .map_err(write_error)?;

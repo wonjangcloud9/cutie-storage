@@ -53,6 +53,32 @@ impl Reserve {
         Ok(())
     }
 
+    // Before receiving an opt-in large request. The separate write-time
+    // check sees the temporary file already consuming its space.
+    pub(super) fn stage(
+        &self,
+        db: &Connection,
+        destination: Option<&str>,
+        bytes: u64,
+    ) -> S3Result<()> {
+        #[cfg(not(unix))]
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let history = destination
+            .map(|b| versions::enabled(db, b))
+            .transpose()?
+            .unwrap_or(false);
+        let space = Space::read(db).map_err(internal)?;
+        let scratch = ingest::scratch_bytes(bytes);
+        let required = if self.bytes == 0 {
+            scratch
+        } else {
+            scratch.saturating_add(space.body_required(bytes, history, self))
+        };
+        self.admit(&space, required)
+    }
+
     // Called inside the immediate write transaction after access checks.
     // Staged parts have no history copy until completion.
     pub(super) fn body(
@@ -224,12 +250,15 @@ pub fn check_write(
     bucket(&db, name)?;
     let history = versions::enabled(&db, name)?;
     let space = Space::read(&db)?;
-    let required = space.body_required(bytes, history, &reserve);
+    let scratch = ingest::scratch_bytes(bytes);
+    let required = space
+        .body_required(bytes, history, &reserve)
+        .saturating_add(scratch);
     let enough = required <= space.available_bytes;
     println!(
         "{}",
         serde_json::json!({
-            "bucket":name, "versioned":history, "object_bytes":bytes,
+            "bucket":name, "versioned":history, "object_bytes":bytes, "scratch_bytes":scratch,
             "reserve_bytes":reserve.bytes, "space":space,
             "estimated_required_bytes":required, "sufficient":enough,
             "shortfall_bytes":required.saturating_sub(space.available_bytes)

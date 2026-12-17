@@ -25,6 +25,7 @@ use crc::Crc;
 mod config_xml;
 pub(crate) mod cors;
 pub(crate) mod download;
+mod ingest;
 mod inventory;
 mod lifecycle;
 mod metrics;
@@ -37,10 +38,9 @@ mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
-pub const MAX_COPY_PART: usize = 768 * 1024 * 1024;
-pub const MAX_PART: usize = 64 * 1024 * 1024;
+pub const MAX_BODY: usize = 768 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
-// One large allocation at a time, including any queued blocking transaction.
+// One large upload at a time, including any queued blocking transaction.
 // A client disconnect must not free this slot while its detached write runs.
 static LARGE_PUT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -995,18 +995,27 @@ impl S3 for Store {
     ) -> S3Result<S3Response<PutObjectOutput>> {
         let tags = tags::parse(r.input.tagging.as_deref())?;
         let reserve = self.reserve.clone();
-        let (mut i, data, etag, large) = admitted_body(r, self.put_limit).await?;
+        if let Some(n) = r
+            .input
+            .content_length
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > LIMIT && n <= self.put_limit)
+        {
+            let b = r.input.bucket.clone();
+            let k = r.input.key.clone();
+            let incoming = tags.clone();
+            let space = reserve.clone();
+            self.snapshot(move |db| {
+                bucket(&db, &b)?;
+                policy::write(&db, &b, &k, "s3:PutObject", &incoming)?;
+                tags::check_new(&db, &b, &k, &incoming)?;
+                space.stage(&db, Some(&b), n as u64)
+            })
+            .await?;
+        }
+        let (i, data, etag, large) = admitted_body(self, r, self.put_limit, true).await?;
         self.run(move |db| {
             let _admission = large;
-            // A server-generated digest protects subsequent reads and copies. It
-            // cannot validate what the sender intended to transmit.
-            if i.checksum_crc32.is_none()
-                && i.checksum_crc32c.is_none()
-                && i.checksum_crc64nvme.is_none()
-                && i.checksum_sha256.is_none()
-            {
-                i.checksum_crc64nvme = Some(crc::nvme(&data));
-            }
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1024,15 +1033,21 @@ impl S3 for Store {
                 )
                 .map_err(write_error)?;
                 size_object(&tx, data.len())?;
-                fill_large_blob(&tx, "objects", &data)?;
+                data.fill(&tx, "objects")?;
             } else {
                 tx.execute(
                     "INSERT OR REPLACE INTO objects VALUES(?,?,unixepoch(),?,?,?,?)",
-                    params![i.bucket, i.key, etag, i.content_type, metadata, data],
+                    params![
+                        i.bucket,
+                        i.key,
+                        etag,
+                        i.content_type,
+                        metadata,
+                        data.into_memory()?
+                    ],
                 )
                 .map_err(write_error)?;
             }
-            drop(data);
             // REPLACE cascades deletion of the previous object's checksum row.
             let crc = Crc::from_wire(
                 i.checksum_crc32.as_deref(),
@@ -1530,28 +1545,6 @@ fn size_object(tx: &rusqlite::Transaction<'_>, size: usize) -> S3Result<i64> {
     Ok(row)
 }
 
-// Called immediately after inserting a zeroblob, inside the same transaction.
-fn fill_large_blob(tx: &Connection, table: &str, data: &[u8]) -> S3Result<()> {
-    let mut output = tx
-        .blob_open("main", table, "data", tx.last_insert_rowid(), false)
-        .map_err(write_error)?;
-    for (index, chunk) in data.chunks(download::CHUNK).enumerate() {
-        output
-            .write_at(chunk, index * download::CHUNK)
-            .map_err(write_error)?;
-        #[cfg(test)]
-        if index == 0 {
-            crate::recovery::interrupt(if table == "objects" {
-                "large-put"
-            } else {
-                "large-part"
-            });
-        }
-    }
-    output.close().map_err(write_error)?;
-    Ok(())
-}
-
 type LargePermit = Option<tokio::sync::SemaphorePermit<'static>>;
 
 fn admit_write(size: usize, cap: usize) -> S3Result<LargePermit> {
@@ -1567,21 +1560,25 @@ fn admit_write(size: usize, cap: usize) -> S3Result<LargePermit> {
 }
 
 async fn admitted_body(
+    store: &Store,
     r: S3Request<PutObjectInput>,
     cap: usize,
-) -> S3Result<(PutObjectInput, Vec<u8>, String, LargePermit)> {
+    default_crc: bool,
+) -> S3Result<(PutObjectInput, ingest::Body, String, LargePermit)> {
     let size = usize::try_from(r.input.content_length.unwrap_or_default())
         .map_err(|_| s3_error!(InvalidArgument))?;
     let permit = admit_write(size, cap)?;
     // An unknown length cannot opt in to a larger allocation.
-    let (i, data, etag) = bounded_body(r, size.max(LIMIT)).await?;
+    let (i, data, etag) = bounded_body(store, r, size.max(LIMIT), default_crc).await?;
     Ok((i, data, etag, permit))
 }
 
 async fn bounded_body(
+    store: &Store,
     r: S3Request<PutObjectInput>,
     limit: usize,
-) -> S3Result<(PutObjectInput, Vec<u8>, String)> {
+    default_crc: bool,
+) -> S3Result<(PutObjectInput, ingest::Body, String)> {
     let mut i = r.input;
     let trailer = r
         .headers
@@ -1692,39 +1689,7 @@ async fn bounded_body(
     {
         return Err(s3_error!(NotImplemented));
     }
-    let mut data = Vec::new();
-    if limit > LIMIT {
-        data.try_reserve_exact(limit)
-            .map_err(|_| s3_error!(SlowDown))?;
-    }
-    if let Some(mut stream) = i.body.take() {
-        while let Some(part) = stream
-            .try_next()
-            .await
-            .map_err(|_| s3_error!(IncompleteBody))?
-        {
-            if data.len() + part.len() > limit {
-                return Err(s3_error!(EntityTooLarge));
-            }
-            // Grow small requests normally. Once a full chunk has arrived,
-            // avoid doubling a partly filled Vec past the declared length.
-            if data.len() < download::CHUNK
-                && data.len() + part.len() >= download::CHUNK
-                && limit <= LIMIT
-                && let Some(len) = i.content_length.and_then(|n| usize::try_from(n).ok())
-                && len > download::CHUNK
-                && len <= limit
-                && len >= data.len() + part.len()
-            {
-                data.try_reserve_exact(len - data.len())
-                    .map_err(|_| s3_error!(SlowDown))?;
-            }
-            data.extend_from_slice(&part)
-        }
-    }
-    if i.content_length.is_some_and(|n| n != data.len() as i64) {
-        return Err(s3_error!(IncompleteBody));
-    }
+    let (data, hashes) = ingest::receive(store, &mut i, limit, algorithm).await?;
     // The decoder exposes trailers only after the entire body has been consumed.
     if let Some(name) = trailer {
         let headers = r
@@ -1749,45 +1714,33 @@ async fn bounded_body(
             i.checksum_sha256 = Some(value);
         }
     }
-    // Hash large buffers away from the async worker pool. Keep ownership
-    // of the allocation and its admission permit together through cancellation.
-    let large = data.len() > LIMIT;
-    let verify = || {
-        let md5 = Md5::digest(&data);
-        let sha = sha2::Sha256::digest(&data);
-        if i.content_md5
+    let md5 = hashes.md5.finalize();
+    let sha = hashes.sha.finalize();
+    let (crc32, crc32c, nvme) = Crc::fields(hashes.crc.map(crc::Stream::finish));
+    if i.content_md5
+        .as_ref()
+        .is_some_and(|v| v != &STANDARD.encode(md5))
+        || (i.checksum_crc32.is_some() && i.checksum_crc32 != crc32)
+        || (i.checksum_crc32c.is_some() && i.checksum_crc32c != crc32c)
+        || (i.checksum_crc64nvme.is_some() && i.checksum_crc64nvme != nvme)
+        || i.checksum_sha256
             .as_ref()
-            .is_some_and(|v| v != &STANDARD.encode(md5))
-            || i.checksum_crc32c
-                .as_ref()
-                .is_some_and(|v| *v != crc::castagnoli(&data))
-            || i.checksum_crc64nvme
-                .as_ref()
-                .is_some_and(|v| *v != crc::nvme(&data))
-            || i.checksum_crc32
-                .as_ref()
-                .is_some_and(|v| v != &STANDARD.encode(crc32fast::hash(&data).to_be_bytes()))
-            || i.checksum_sha256
-                .as_ref()
-                .is_some_and(|v| v != &STANDARD.encode(sha))
-        {
-            return Err(s3_error!(BadDigest));
-        }
-        if let Some(h) = r.headers.get("x-amz-content-sha256")
-            && trailer.is_none()
-            && h != "UNSIGNED-PAYLOAD"
-            && h.as_bytes() != format!("{sha:x}").as_bytes()
-        {
-            return Err(s3_error!(BadDigest));
-        }
-        let etag = format!("{md5:x}");
-        Ok((i, data, etag))
-    };
-    if large {
-        tokio::task::block_in_place(verify)
-    } else {
-        verify()
+            .is_some_and(|v| v != &STANDARD.encode(sha))
+    {
+        return Err(s3_error!(BadDigest));
     }
+    if let Some(h) = r.headers.get("x-amz-content-sha256")
+        && trailer.is_none()
+        && h != "UNSIGNED-PAYLOAD"
+        && h.as_bytes() != format!("{sha:x}").as_bytes()
+    {
+        return Err(s3_error!(BadDigest));
+    }
+    // A generated checksum protects storage, not the sender's intent.
+    if default_crc && algorithm.is_none() {
+        i.checksum_crc64nvme = nvme;
+    }
+    Ok((i, data, format!("{md5:x}")))
 }
 // s3s cannot serialize extra XML fields on S3Error. Mark only a failed
 // destination create so a copy-source failure is never reported as a collision.

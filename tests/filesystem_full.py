@@ -216,6 +216,96 @@ def exercise(folder, security=None):
     print("Filesystem full during WAL write, crash, retry and restart passed")
 
 
+def stage_full(folder, security):
+    """After 100 Continue, consume space on this isolated volume only."""
+    import select
+    import socket
+    import ssl
+    from urllib.parse import urlsplit
+
+    obj = dict(Bucket="frames", Key="retained")
+    with patch.dict(os.environ, CUTIE_PUT_MIB="33", CUTIE_RESERVE_MIB="0"), server(
+        folder, security=security, error_log=subprocess.DEVNULL
+    ) as (client, _):
+        client.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
+        prior = client.put_object(**obj, Body=b"previous", ObjectLockLegalHoldStatus="ON")
+        url = urlsplit(client.generate_presigned_url("put_object", Params=obj))
+        raw = socket.create_connection((url.hostname, url.port), timeout=10)
+        ctx = ssl.create_default_context(cafile=str(security / "cert"))
+        with ctx.wrap_socket(raw, server_hostname=url.hostname) as conn, conn.makefile("rb") as stream:
+            conn.sendall((f"PUT {url.path}?{url.query} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                          f"Content-Length: {33*MIB}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").encode())
+            assert stream.readline().split()[1] == b"100"
+            while stream.readline() not in (b"\r\n", b""):
+                pass
+            with tempfile.TemporaryFile(dir=folder) as reserve:
+                block = b"R" * MIB
+                for _ in range(64):
+                    if available(folder) < 2 * MIB:
+                        break
+                    reserve.write(block)
+                    reserve.flush()
+                os.fsync(reserve.fileno())
+                assert 0 < available(folder) <= 2 * MIB
+                for _ in range(20):
+                    conn.sendall(block[:MIB // 4])
+                    if select.select([conn], [], [], 0.1)[0]:
+                        break
+                assert stream.readline().split()[1] == b"503"
+        assert not list(folder.glob(".upload-*"))
+        saved = client.get_object(**obj)
+        assert saved["VersionId"] == prior["VersionId"]
+        assert saved["ObjectLockLegalHoldStatus"] == "ON"
+        assert saved["Body"].read() == b"previous"
+        client.put_object(**obj, Body=b"retry")
+    with server(folder, security=security, error_log=subprocess.DEVNULL) as (client, _):
+        assert client.get_object(**obj)["Body"].read() == b"retry"
+        assert client.get_object(**obj, VersionId=prior["VersionId"])["Body"].read() == b"previous"
+    print("Temporary upload exhaustion after admission, encrypted hold, retry and restart passed")
+
+
+def lock_full(folder, security):
+    """A failed metadata rewrite must leave both original protections in place."""
+    from datetime import UTC, datetime, timedelta
+
+    obj = dict(Bucket="protected", Key="evidence")
+    payload = secrets.token_bytes(6 * MIB + 1)
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+    launch = partial(server, security=security)
+    with launch(folder) as (client, _):
+        client.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
+        held = client.put_object(**obj, Body=payload, ObjectLockLegalHoldStatus="ON",
+                                 ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=until)
+    target = dict(**obj, VersionId=held["VersionId"])
+
+    def verify(status):
+        saved = client.get_object(**target)
+        assert saved["ObjectLockLegalHoldStatus"] == status
+        assert saved["ObjectLockMode"] == "COMPLIANCE"
+        assert saved["ObjectLockRetainUntilDate"] == until
+        assert saved["Body"].read() == payload
+
+    with tempfile.TemporaryFile(dir=folder) as reserve, launch(folder, capture_errors=True) as (client, proc):
+        verify("ON")
+        for _ in range(64):
+            if available(folder) < 3 * MIB:
+                break
+            reserve.write(b"Q" * MIB)
+            reserve.flush()
+        os.fsync(reserve.fileno())
+        assert 0 < available(folder) <= 3 * MIB
+        expect_full(client.put_object_legal_hold, **target, LegalHold={"Status":"OFF"})
+        proc.kill()
+        proc.wait(timeout=10)
+        assert "SQLITE_FULL" in proc.stderr.read()
+    with launch(folder) as (client, _):
+        verify("ON")
+        for status in ("OFF", "ON"):
+            client.put_object_legal_hold(**target, LegalHold={"Status":status})
+            verify(status)
+    print("Legal hold WAL exhaustion, process kill, COMPLIANCE preservation and retry passed")
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1]).resolve(strict=True)
     info = os.statvfs(root)
@@ -245,4 +335,8 @@ if __name__ == "__main__":
             write_guard(Path(isolated), security)
         with tempfile.TemporaryDirectory(dir=root) as isolated:
             exhaust_after_check(Path(isolated), security)
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            stage_full(Path(isolated), security)
+        with tempfile.TemporaryDirectory(dir=root) as isolated:
+            lock_full(Path(isolated), security)
         exercise(Path(directory), security)

@@ -276,7 +276,8 @@ pub(super) async fn put(
         input.content_md5 = i.content_md5;
         input
     });
-    let (i, data, tag) = bounded_body(req, 1024 * 1024).await?;
+    let (i, data, tag) = bounded_body(store, req, 1024 * 1024, false).await?;
+    let data = data.into_memory()?;
     if data.is_empty() {
         return Err(s3_error!(InvalidRequest));
     }
