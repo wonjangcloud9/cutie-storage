@@ -373,6 +373,7 @@ pub(crate) fn validate_copy(
     legacy: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = snapshot(path, key)?;
+    sealed_parts::check(&db, key.is_some())?;
     if legacy {
         for table in ["object_parts", "history_parts", "completed_parts"] {
             if db.table_exists(Some("main"), table)? {
@@ -386,6 +387,7 @@ pub(crate) fn validate_copy(
     if ok != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
         return Err("database failed integrity check".into());
     }
+    let mut pending_parts = 0;
     let mut skipped = 0;
     let mut list = db.prepare("SELECT name FROM buckets")?;
     let mut rows = list.query([])?;
@@ -399,6 +401,7 @@ pub(crate) fn validate_copy(
             + report.history.verified_bytes
             + report.pending.verified_bytes;
         uploads += report.pending.uploads;
+        pending_parts += report.pending.parts;
     }
     if legacy {
         if skipped == 0 {
@@ -408,11 +411,14 @@ pub(crate) fn validate_copy(
     }
     let verified = failed == 0;
     if report {
-        println!(
-            "{}",
-            serde_json::json!({"verified":verified,"buckets":buckets,"failed_buckets":failed,
-        "verified_bytes":verified_bytes,"pending_uploads":uploads})
-        );
+        let mut summary = serde_json::json!({
+            "verified":verified, "buckets":buckets, "failed_buckets":failed,
+            "verified_bytes":verified_bytes, "pending_uploads":uploads
+        });
+        if sealed_parts::enabled(&db)? {
+            summary["sealed_parts_v1"] = pending_parts.into();
+        }
+        println!("{summary}");
     }
     if !verified {
         return Err("body verification incomplete or inconsistent".into());

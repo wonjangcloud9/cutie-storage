@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import re
 import secrets
 import subprocess
@@ -146,8 +147,11 @@ def host_snapshot(root, key):
     original = dict(Bucket="evidence", Key="original")
     pending = dict(Bucket="evidence", Key="pending")
     data = secrets.token_bytes(2 * 1024**2 + 33)
-    with (root / "audit").open("wb") as log, live_server(
-            source, security=primary.parent, error_log=log) as (s3, _):
+    with (
+        patch.dict(os.environ, CUTIE_SEAL_PARTS="1"),
+        (root / "audit").open("wb") as log,
+        live_server(source, security=primary.parent, error_log=log) as (s3, _),
+    ):
         s3.create_bucket(Bucket="evidence", ObjectLockEnabledForBucket=True)
         version = s3.put_object(**original, Body=data, ObjectLockLegalHoldStatus="ON", Tagging="state=sealed")
         upload = s3.create_multipart_upload(**pending, Tagging="state=sealed", ChecksumAlgorithm="SHA256")
@@ -197,10 +201,15 @@ def verify_point(aws, shared, point):
     assert metadata["VersionId"] == created["VersionId"]
     selection = dict(PartNumber=1, ETag=part["ETag"], ChecksumSHA256=part["ChecksumSHA256"])
     target = ["--bucket", "evidence", "--key", "pending"]
+    staged = json.loads(aws("s3api", "get-part", *target, "--upload-id", upload, "--part-number", "1",
+                            "--checksum-mode", "ENABLED", "/client/before"))
+    assert staged["MultipartUploadStatus"] == "IN_PROGRESS" and staged["ChecksumSHA256"] == part["ChecksumSHA256"]
+    assert (shared / "before").read_bytes() == b"staged"
     aws("s3api", "complete-multipart-upload", *target, "--upload-id", upload,
         "--multipart-upload", json.dumps(dict(Parts=[selection])))
     aws("s3api", "get-object", *target, "/client/pending")
     assert (shared / "pending").read_bytes() == b"staged"
+    print("Linux CLI authenticated pending part and completed the host-encrypted upload")
 
 
 def copy_part(aws, shared):
@@ -390,6 +399,9 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         storage.extend(["-e", "CUTIE_PUT_MIB=256", "-e", "CUTIE_RESERVE_MIB=512"])
         if options.parallel:
             storage.extend(["-e", "CUTIE_LARGE_WRITES=4", "-e", "CUTIE_PART_MIB=64"])
+
+    if options.copy_part or options.disk_full:
+        storage.extend(["-e", "CUTIE_SEAL_PARTS=1"])
 
     def launch(image):
         cid = (
@@ -637,7 +649,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                        for e in session_events[1:])
         print("Offline STS session and role, reader access, denied deletion and audit correlation passed")
     reads = [e["status"] for e in events if e["request"]["operation"] == "GetPart"]
-    expected = [200, 206]
+    expected = [200, 200, 206] if options.restore_point else [200, 206]
     if options.copy_part:
         expected.extend([200, 206])
     if options.disk_full:

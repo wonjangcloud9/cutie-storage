@@ -1,6 +1,5 @@
 """Independent CRC32 and CRC32C reference for both multipart modes."""
 
-import base64
 import os
 from unittest.mock import patch
 from pathlib import Path
@@ -8,27 +7,8 @@ import tempfile
 import zlib
 
 from botocore.exceptions import ClientError
+from crc_reference import crc32c, encode
 from local_store import start
-
-
-def entry(value):
-    for _ in range(8):
-        value = (value >> 1) ^ (0x82F63B78 if value & 1 else 0)
-    return value
-
-
-table = tuple(map(entry, range(256)))
-
-
-def crc32c(data):
-    value = 0xFFFFFFFF
-    for byte in data:
-        value = table[(value ^ byte) & 255] ^ (value >> 8)
-    return value ^ 0xFFFFFFFF
-
-
-def encode(value):
-    return base64.b64encode(value.to_bytes(4, "big")).decode()
 
 
 body = b"123456789"

@@ -12,6 +12,7 @@ pub(super) fn prepare(db: &Connection) -> Result<(), Error> {
     db.execute_batch(
         "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=OFF; PRAGMA secure_delete=ON",
     )?;
+    crate::store::sealed_parts::register(db)?;
     db.create_scalar_function(
         "cutie_history_writer",
         0,

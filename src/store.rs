@@ -33,6 +33,7 @@ mod multipart;
 mod notifications;
 pub(crate) mod part;
 mod policy;
+pub(crate) mod sealed_parts;
 mod tags;
 mod versions;
 
@@ -106,6 +107,7 @@ impl Store {
         );")?;
         db.execute_batch(inventory::SCHEMA)?;
         db.execute_batch(cors::SCHEMA)?;
+        sealed_parts::register(&db)?;
         db.execute_batch(controls::SCHEMA)?;
         db.execute_batch(access_log::SCHEMA)?;
         db.execute_batch(notifications::SCHEMA)?;
@@ -132,6 +134,7 @@ impl Store {
         }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
+        sealed_parts::configure(&db, key.is_some())?;
         db.create_scalar_function(
             "cutie_history_writer",
             0,

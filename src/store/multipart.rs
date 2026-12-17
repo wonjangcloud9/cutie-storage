@@ -248,6 +248,7 @@ pub(super) async fn upload_part(
             check_capacity(&tx, &id, number, data.len(), limit)?;
             reserve.publish(&tx, None, data.len() as u64, permit.as_ref())?;
             save_part(&tx, &id, number, &etag, (&crc, &i.checksum_sha256), data)?;
+            sealed_parts::seal(&tx, tx.last_insert_rowid()).map_err(write_error)?;
             tx.commit().map_err(write_error)?;
             Ok(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
@@ -407,6 +408,7 @@ pub(super) async fn upload_part_copy(
                 |r| r.get::<_,i64>(0),
             ).map_err(write_error)?;
             source.fill_part(&tx,range,tx.last_insert_rowid())?;
+            sealed_parts::seal(&tx, tx.last_insert_rowid()).map_err(write_error)?;
             #[cfg(test)]
             crate::recovery::interrupt("part-copy");
             tx.commit().map_err(write_error)?;
@@ -778,8 +780,7 @@ pub(super) async fn complete_multipart_upload(
                 // completion request supplies only ETags. Roll back on any mismatch.
                 let mut buf = vec![0; 256 * 1024];
                 for (part, (_, _, size, crc, sha, part_row)) in parts.into_iter().zip(&mut layout) {
-                    let input = tx
-                        .blob_open("main", "upload_parts", "data", *part_row, true)
+                    let input = sealed_parts::Reader::open(&tx, "upload_parts", *part_row)
                         .map_err(internal)?;
                     let mut md5 = Md5::new();
                     let mut crc_hash = if generate {

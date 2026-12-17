@@ -769,7 +769,13 @@ pub fn verify_copy(
     if source.canonicalize()? == dest.canonicalize()? {
         return Err("expected two different database paths".into());
     }
-    compare::verify(source, source_key, dest, key, true)?;
+    compare::verify(
+        source,
+        source_key,
+        dest,
+        key,
+        compare::Mode::AllowHistoryRepack,
+    )?;
     println!("Logical copy verified");
     Ok(())
 }
@@ -804,15 +810,61 @@ pub fn rotate_key(
     dest: &std::path::Path,
     key: DbKey,
 ) -> Result<(), Error> {
+    rotate_copy(source, source_key, dest, key, Export::Rotate)
+}
+
+fn distinct_source(source_key: Option<DbKey>, key: &DbKey) -> Result<DbKey, Error> {
     use subtle::ConstantTimeEq;
     let old = source_key.ok_or("source security profile required")?;
     if bool::from(old.as_bytes().ct_eq(key.as_bytes())) {
         return Err("key rotation requires a different database key".into());
     }
+    Ok(old)
+}
+
+pub fn verify_part_rotation(
+    source: &std::path::Path,
+    old: Option<DbKey>,
+    dest: &std::path::Path,
+    key: Option<DbKey>,
+) -> Result<(), Error> {
+    let key = key.ok_or("target security profile required")?;
+    let old = distinct_source(old, &key)?;
+    compare::verify(
+        source,
+        Some(&old),
+        dest,
+        Some(&key),
+        compare::Mode::PartKeys,
+    )?;
+    println!(
+        "{}",
+        serde_json::json!({"verified":true,"part_key_rotation":true})
+    );
+    Ok(())
+}
+
+pub fn rotate_part_keys(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+) -> Result<(), Error> {
+    rotate_copy(source, source_key, dest, key, Export::PartKeys)
+}
+
+fn rotate_copy(
+    source: &std::path::Path,
+    source_key: Option<DbKey>,
+    dest: &std::path::Path,
+    key: DbKey,
+    mode: Export<'_>,
+) -> Result<(), Error> {
+    let old = distinct_source(source_key, &key)?;
     let path = source.canonicalize()?;
     #[cfg(unix)]
     let _lock = crate::lock_directory(path.parent().ok_or("missing source directory")?)?;
-    export(&path, Some(&old), dest, &key, Export::Rotate)
+    export(&path, Some(&old), dest, &key, mode)
 }
 
 pub fn repack_copy(
@@ -830,6 +882,7 @@ pub fn repack_copy(
 }
 
 enum Export<'a> {
+    PartKeys,
     Rotate,
     Legacy,
     Repack,
@@ -918,9 +971,37 @@ fn export(
         }
     }
     if !online {
-        compare::verify(&path, source_key, &staging, Some(key), repack)?;
+        compare::verify(
+            &path,
+            source_key,
+            &staging,
+            Some(key),
+            if repack {
+                compare::Mode::AllowHistoryRepack
+            } else {
+                compare::Mode::Exact
+            },
+        )?;
     }
-    if online || matches!(mode, Export::Rotate) {
+    if matches!(mode, Export::PartKeys) {
+        crate::store::bodies::validate_all(&staging, Some(key), false)?;
+        let copy = Connection::open_with_flags(&staging, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        unlock(&copy, Some(key))?;
+        copy.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL")?;
+        snapshot::watch_export(None, &staging, &copy, || {
+            crate::store::sealed_parts::rotate(&copy)?;
+            Ok(())
+        })?;
+        drop(copy);
+        compare::verify(
+            &path,
+            source_key,
+            &staging,
+            Some(key),
+            compare::Mode::PartKeys,
+        )?;
+    }
+    if online || matches!(mode, Export::Rotate | Export::PartKeys) {
         snapshot::finish(&staging, dest, key, None)
     } else {
         crate::store::bodies::validate_copy(

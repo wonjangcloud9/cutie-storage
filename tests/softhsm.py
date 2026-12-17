@@ -6,6 +6,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 import pkcs11
 from botocore.exceptions import ClientError
@@ -68,11 +69,17 @@ with tempfile.TemporaryDirectory() as directory:
     source, copy = root / "data", root / "restored"
     target = dict(Bucket="hsm-fixture", Key="sample")
     configure(old_cmd)
-    with (root / "audit").open("wb") as log, server(source, security=root, error_log=log) as (client, _):
+    with (
+        patch.dict(os.environ, CUTIE_SEAL_PARTS="1"),
+        (root / "audit").open("wb") as log,
+        server(source, security=root, error_log=log) as (client, _),
+    ):
         client.create_bucket(Bucket=target["Bucket"], ObjectLockEnabledForBucket=True)
         version = client.put_object(**target, Body=b"sealed", ObjectLockLegalHoldStatus="ON")["VersionId"]
         held = dict(**target, VersionId=version)
         client.put_object(**target, Body=b"latest")
+        session = dict(**target, UploadId=client.create_multipart_upload(**target)["UploadId"])
+        client.upload_part(**session, PartNumber=1, Body=b"pending")
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(offline),
                                                CUTIE_RECOVERY_RESERVE_MIB="1"))
         client.put_object(**target, Body=b"after checkpoint")
@@ -113,6 +120,12 @@ with tempfile.TemporaryDirectory() as directory:
     result = subprocess.run(rotate, env=rotation_env, capture_output=True, timeout=30, check=True)
     status, receipt = map(json.loads, result.stdout.splitlines())
     assert status["verified"] and receipt["bytes"] == (rekeyed / "cutie.db").stat().st_size
+    renewed = root / "part-keys"
+    subprocess.run([binary, "--rotate-part-keys", source / "cutie.db", original],
+                   env=dict(rotation_env, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
+    with server(renewed, security=root, error_log=subprocess.DEVNULL) as (client, _):
+        assert client.get_part(**session, PartNumber=1)["Body"].read() == b"pending"
+    print("SoftHSM pending part key rotation and GetPart passed")
     configure(command("wrapping", damaged))
     archive.extract_version(root / "bad-version", refuse=True)
     archive.check_bucket(refuse=True)
@@ -136,6 +149,7 @@ with tempfile.TemporaryDirectory() as directory:
         configure(cmd)
         with (root / "audit").open("ab") as log, server(store, security=root, error_log=log) as (client, _):
             expected = b"latest" if store == copy else b"after checkpoint"
+            assert client.get_part(**session, PartNumber=1)["Body"].read() == b"pending"
             assert client.get_object(**target)["Body"].read() == expected
             assert client.get_object(**held)["Body"].read() == b"sealed"
             assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"

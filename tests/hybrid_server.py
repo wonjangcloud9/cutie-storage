@@ -35,6 +35,7 @@ def hybrid_server(runtime, expected_errors, partial_reads=1, prepare=None, verif
             prepare(root)
         log = root / "audit"
         env = {"CUTIE_S3_DOMAIN": domain, "CUTIE_INVENTORY_BUCKET": "reports"} if domain else {}
+        env["CUTIE_SEAL_PARTS"] = "1"
         if streamed:
             env.update(CUTIE_PUT_MIB="33", CUTIE_PART_MIB="33")
             runtime += " 33 MiB"

@@ -2,9 +2,16 @@
 //! renumber implicit rowids, so order by declared keys and stream each BLOB
 //! using the rowid in its own database.
 use super::{DbKey, Error, unlock};
+use crate::store::sealed_parts;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use std::path::Path;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Exact,
+    AllowHistoryRepack,
+    PartKeys,
+}
 fn open(path: &Path, key: Option<&DbKey>) -> Result<Connection, Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     unlock(&db, key)?;
@@ -55,6 +62,7 @@ fn compare_table(
     b: View<'_>,
     table: &str,
     buffers: &mut [Vec<u8>; 2],
+    mode: Mode,
 ) -> Result<(), Error> {
     let mut columns = Vec::new();
     let mut order = Vec::new();
@@ -130,8 +138,19 @@ fn compare_table(
             ValueRef::Text(b"blob") => (),
             _ => return Err("invalid body type".into()),
         }
-        let first = a.db.blob_open(a.name, table, "data", x.get(0)?, true)?;
-        let second = b.db.blob_open(b.name, table, "data", y.get(0)?, true)?;
+        let (first, second) = if mode == Mode::PartKeys && table == "upload_parts" {
+            let first = sealed_parts::Reader::open(a.db, table, x.get(0)?)?;
+            let second = sealed_parts::Reader::open(b.db, table, y.get(0)?)?;
+            if !second.key_changed(&first) {
+                return Err("pending part key was not rotated".into());
+            }
+            (first, second)
+        } else {
+            (
+                sealed_parts::Reader::raw(a.db, a.name, table, x.get(0)?)?,
+                sealed_parts::Reader::raw(b.db, b.name, table, y.get(0)?)?,
+            )
+        };
         let [l, r] = buffers;
         for offset in (0..first.len()).step_by(l.len()) {
             let n = l.len().min(first.len() - offset);
@@ -150,7 +169,7 @@ pub(super) fn verify(
     source_key: Option<&DbKey>,
     dest: &Path,
     key: Option<&DbKey>,
-    allow_repack: bool,
+    mode: Mode,
 ) -> Result<(), Error> {
     let a = open(source, source_key)?;
     let b = open(dest, key)?;
@@ -163,7 +182,7 @@ pub(super) fn verify(
             db: &b,
             name: "main",
         },
-        allow_repack,
+        mode,
     )
 }
 
@@ -174,17 +193,28 @@ pub(super) fn attached(db: &Connection) -> Result<(), Error> {
             name: "original",
         },
         View { db, name: "main" },
-        false,
+        Mode::Exact,
     )
 }
 
-fn views(a: View<'_>, b: View<'_>, allow_repack: bool) -> Result<(), Error> {
-    let tables = schema(a)?;
-    let target = schema(b)?;
+fn views(a: View<'_>, b: View<'_>, mode: Mode) -> Result<(), Error> {
+    let mut tables = schema(a)?;
+    let mut target = schema(b)?;
+    if mode == Mode::PartKeys {
+        // Compare the pending ciphertext through its authenticated plaintext.
+        // Only the exact v1 metadata table and guards may differ by design.
+        sealed_parts::check(a.db, true)?;
+        sealed_parts::check(b.db, true)?;
+        if !sealed_parts::enabled(b.db)? {
+            return Err("target has no sealed part support".into());
+        }
+        tables.retain(|(_, _, sql)| !sealed_parts::is_definition(sql));
+        target.retain(|(_, _, sql)| !sealed_parts::is_definition(sql));
+    }
     if tables.len() != target.len()
         || tables.iter().zip(&target).any(|(left, right)| {
             left != right
-                && !(allow_repack
+                && !(mode == Mode::AllowHistoryRepack
                     && left.0 == "table"
                     && right.0 == "table"
                     && left.1 == "history"
@@ -224,7 +254,7 @@ fn views(a: View<'_>, b: View<'_>, allow_repack: bool) -> Result<(), Error> {
     let mut buffers = [vec![0; 256 * 1024], vec![0; 256 * 1024]];
     for (kind, name, _) in tables {
         if kind == "table" {
-            compare_table(a, b, &name, &mut buffers)?;
+            compare_table(a, b, &name, &mut buffers, mode)?;
         }
     }
     Ok(())

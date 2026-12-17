@@ -1376,3 +1376,20 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 1,000건을 넘는 버킷의 다중 묶음 대조 | 5 | 2 | 0.65 | 3 | 2.17 |
 
 다음 보안 과제는 운영 경로에서 키가 다른 파트의 검증과 완료, 이전 사본 복원, 복사 대상의 독립 키 발급이다. 별도 백업 파일의 키 분리는 S3 서버 측 암호화 지원 수에 더하지 않는다.
+
+## 2026-12-17 · 113차 미완료 멀티파트의 키 수명
+
+2026-12-17에 [AWS UploadPart](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPart.html), [UploadPartCopy](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html), [멀티파트 운영 안내](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html)와 [rclone의 체크섬 실패 사례 5956](https://github.com/rclone/rclone/issues/5956)을 확인했다. 같은 번호의 파트를 재시도하거나 복사하더라도 클라이언트가 확인할 ETag와 체크섬은 원래 내용에 대응해야 한다. 재시도 때마다 저장용 키를 새로 만들고, 복호화한 원문으로 체크섬과 복구 결과를 대조했다.
+
+[NIST SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)의 GCM 사용 조건과 [SQLCipher 내보내기·키 교체 문서](https://www.zetetic.net/sqlcipher/sqlcipher-api/)를 확인했다. DB 키만 바뀌는 경우와 파트 키도 바뀌는 경우를 별도로 시험했다. [AWS SSE-S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingServerSideEncryption.html)는 저장 객체에 대한 동작이므로 이번 미완료 파트 변경을 API 신규 통과 건수에 넣지 않는다.
+
+RICE는 분기당 평가 팀 10곳과 인주 단위 노력을 가정한 우선순위다. [임시 데이터 실측](adoption.md#미완료-파트의-키-수명)과 구분한다.
+
+| 작업 | 도달 | 영향 | 확신 | 노력 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 미완료 파트 인증과 교체 실패 복구 | 7 | 3 | 0.85 | 2 | 8.93 |
+| 구형 파트 전환과 DB·파트 키 교체 대조 | 6 | 3 | 0.85 | 2 | 7.65 |
+| 완료 객체와 버전의 독립 키 및 복사 | 8 | 3 | 0.70 | 6 | 2.80 |
+| 1,000건 초과 보존 이력의 다중 묶음 대조 | 5 | 2 | 0.65 | 3 | 2.17 |
+
+다음은 완성 객체·이력의 키 분리와 복사 대상 키 재발급이다. 버전 사이의 독립성, Range 읽기, 기존 이력 복구, 키 교체와 Object Lock을 함께 검증한다. 운영 DB 키를 가진 주체에 대한 별도 접근 통제와 독립 호스트 장애 전환은 남아 있다.

@@ -617,9 +617,7 @@ pub(super) fn transfer(
     sizes: Option<&[download::StoredPart]>,
     required: (Option<&str>, bool),
 ) -> S3Result<(Digests, Option<Digests>)> {
-    let input = db
-        .blob_open("main", table, "data", row, true)
-        .map_err(internal)?;
+    let input = sealed_parts::Reader::open(db, table, row).map_err(internal)?;
     let mut output = match &destination {
         Some(Output::Object(writer, dest)) => Some(
             writer

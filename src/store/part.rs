@@ -299,9 +299,7 @@ fn read(db: Connection, i: Input) -> S3Result<(S3Response<Body>, download::Pendi
     if p.size > MAX_BODY {
         return Err(s3_error!(InternalError));
     }
-    let blob = db
-        .blob_open("main", p.table, "data", p.row, true)
-        .map_err(internal)?;
+    let blob = sealed_parts::Reader::open(&db, p.table, p.row).map_err(internal)?;
     if p.start > blob.len() || p.size > blob.len() - p.start {
         return Err(s3_error!(InternalError));
     }

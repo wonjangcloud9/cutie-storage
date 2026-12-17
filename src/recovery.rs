@@ -89,6 +89,7 @@ fn version_interruption() {
         point.as_str(),
         "version-staged"
             | "set-staged"
+            | "part-keys"
             | "set-published"
             | "body-staged"
             | "range-prefix"
@@ -100,6 +101,7 @@ fn version_interruption() {
         args[0].as_str(),
         "--rekey-version-set"
             | "--extract-version"
+            | "--rotate-part-keys"
             | "--recover-version"
             | "--split-version"
             | "--join-version"

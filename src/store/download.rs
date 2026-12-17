@@ -518,9 +518,7 @@ pub(super) fn stream_blob(
     if end - start <= CHUNK {
         let mut bytes = vec![0; end - start];
         if !bytes.is_empty() {
-            let blob = db
-                .blob_open("main", table, "data", row, true)
-                .map_err(internal)?;
+            let blob = sealed_parts::Reader::open(&db, table, row).map_err(internal)?;
             blob.read_at_exact(&mut bytes, start).map_err(internal)?;
         }
         return Ok(PendingBody::Complete(bytes.into()));
@@ -528,7 +526,7 @@ pub(super) fn stream_blob(
     let (tx, rx) = mpsc::channel(1);
     tokio::task::spawn_blocking(move || {
         let produce = || -> rusqlite::Result<()> {
-            let blob = db.blob_open("main", table, "data", row, true)?;
+            let blob = sealed_parts::Reader::open(&db, table, row)?;
             for pos in (start..end).step_by(CHUNK) {
                 if tx.is_closed() {
                     break;

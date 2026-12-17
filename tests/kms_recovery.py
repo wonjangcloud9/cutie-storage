@@ -98,7 +98,11 @@ def exercise(root, kms, hybrid):
     source, copy = root / "source", root / "copy"
     obj = dict(Bucket="archive", Key="held")
     payload = secrets.token_bytes(65537)
-    with (root / "audit").open("wb") as log, server(source, security=root, error_log=log) as (client, _):
+    with (
+        patch.dict(os.environ, CUTIE_SEAL_PARTS="1"),
+        (root / "audit").open("wb") as log,
+        server(source, security=root, error_log=log) as (client, _),
+    ):
         client.create_bucket(Bucket=obj["Bucket"], ObjectLockEnabledForBucket=True)
         version = client.put_object(**obj, Body=payload)["VersionId"]
         held = dict(**obj, VersionId=version)
@@ -142,7 +146,21 @@ def exercise(root, kms, hybrid):
     status, receipt = map(json.loads, result.stdout.splitlines())
     assert status["verified"] and status["pending_uploads"] == 1
     assert receipt["snapshot_sha256"] == hashlib.sha256((replacement / "cutie.db").read_bytes()).hexdigest()
+    renewed = root / "renewed"
+    subprocess.run([release, "--rotate-part-keys", source / "cutie.db", original_profile],
+                   env=dict(offline, CUTIE_DATA=str(renewed)), capture_output=True, timeout=30, check=True)
     kms.enabled = set()
+    isolated = root / "local"
+    isolated.mkdir()
+    config = json.loads(profile.read_text())
+    del config["db_key_command"]
+    config["db_key_file"] = str(new_file)
+    (isolated / "profile.json").write_text(json.dumps(config))
+    shutil.copyfile(cert, isolated / "cert")
+    with server(renewed, security=isolated, error_log=subprocess.DEVNULL) as (client, _):
+        assert client.get_part(**session, PartNumber=1)["Body"].read() == payload
+        assert client.get_object_legal_hold(**held)["LegalHold"]["Status"] == "ON"
+    print("KMS to local part key rotation and provider-free GetPart passed")
     restored = root / "independent"
     subprocess.run([release, "--restore-snapshot", replacement / "cutie.db", receipt["snapshot_sha256"]],
                    env=dict(offline, CUTIE_DATA=str(restored)), check=True, capture_output=True, timeout=30)
@@ -177,7 +195,7 @@ def exercise(root, kms, hybrid):
     scan = subprocess.run([release, "--check-all"], env=verify_env, capture_output=True, timeout=15)
     assert scan.returncode == 0
     assert json.loads(scan.stdout) == dict(verified=True, buckets=1, failed_buckets=0,
-                                           pending_uploads=1, verified_bytes=2*len(payload) + 12)
+                                           pending_uploads=1, sealed_parts_v1=1, verified_bytes=2*len(payload) + 12)
     for key, path, context in [(old, first, "site-a"), (new, second, "wrong"), (new, first, "site-a")]:
         configure(key, path, context)
         env = dict(os.environ, CUTIE_DATA=str(copy), CUTIE_SECURITY_FILE=str(profile),

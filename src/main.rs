@@ -243,10 +243,15 @@ async fn run(
             }
             return store::capacity::report(&path, db_key.as_ref(), &name);
         }
-        if arg == "--rotate-key" && args.len() != 2 {
-            return Err("expected --rotate-key SOURCE_DB SOURCE_PROFILE".into());
+        let verify_parts = arg == "--verify-part-rotation";
+        let part_keys = arg == "--rotate-part-keys" || verify_parts;
+        if (part_keys || arg == "--rotate-key") && args.len() != 2 {
+            return Err(
+                "expected --rotate-key, --rotate-part-keys or --verify-part-rotation SOURCE_DB SOURCE_PROFILE".into(),
+            );
         }
-        if (arg != "--rotate-key"
+        if (!part_keys
+            && arg != "--rotate-key"
             && arg != "--repack-copy"
             && arg != "--encrypt-copy"
             && arg != "--encrypt-legacy-copy"
@@ -258,8 +263,8 @@ async fn run(
             );
         }
         let source = std::path::PathBuf::from(args.next().unwrap());
-        if arg != "--verify-copy" {
-            let operation = if arg == "--repack-copy" {
+        if !verify_parts && arg != "--verify-copy" {
+            let operation = if part_keys || arg == "--repack-copy" {
                 "repack"
             } else {
                 "encrypt"
@@ -271,6 +276,9 @@ async fn run(
             Some(p) => Some(security::offline_key(p.into()).await?),
             None => None,
         };
+        if verify_parts {
+            return security::verify_part_rotation(&source, previous, &path, db_key);
+        }
         if arg == "--verify-copy" {
             return security::verify_copy(&source, previous.as_ref(), &path, db_key.as_ref());
         }
@@ -278,7 +286,9 @@ async fn run(
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         let _lock = lock_directory(&dir)?;
-        let copy = if arg == "--rotate-key" {
+        let copy = if part_keys {
+            security::rotate_part_keys
+        } else if arg == "--rotate-key" {
             security::rotate_key
         } else if arg == "--encrypt-legacy-copy" {
             security::encrypt_legacy_copy
