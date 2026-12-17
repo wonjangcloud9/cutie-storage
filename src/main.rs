@@ -4,6 +4,7 @@ mod console;
 #[cfg(test)]
 mod recovery;
 mod security;
+mod signed_chunks;
 mod store;
 mod tls_diagnostics;
 trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -584,19 +585,18 @@ async fn run(
                         if req.method() == "OPTIONS" {
                             return Ok(store::cors::preflight(&db, browser).await);
                         }
-                        let mut req = req.map(Body::from);
-                        // The decoder consumes framing and the checksum trailer from
-                        // this stream. bounded_body still caps decoded objects and parts.
-                        let overhead = if req.method() == "PUT"
-                            && req.headers().contains_key("x-amz-trailer")
-                            && req
-                                .headers()
-                                .get("content-encoding")
-                                .is_some_and(|v| v == "aws-chunked")
+                        let mut req = if req
+                            .headers()
+                            .get("x-amz-content-sha256")
+                            .is_some_and(|v| v == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
                         {
-                            // JS SDK streams may add an 8-byte envelope per
-                            // 8 KiB chunk. Leave room for the checksum trailer.
-                            (64 * 1024).max(put_limit.max(part_limit).div_ceil(8192) * 8 + 1024)
+                            req.map(signed_chunks::wrap)
+                        } else {
+                            req.map(Body::from)
+                        };
+                        let overhead = if req.method() == "PUT" {
+                            store::representation::fold_transport(req.headers_mut());
+                            store::representation::framing(req.headers(), put_limit.max(part_limit))
                         } else {
                             0
                         };

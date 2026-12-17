@@ -341,3 +341,11 @@ export CUTIE_DATA=/srv/cutie-new CUTIE_SECURITY_FILE=/secure/new.json
 `ListObjects`, `ListObjectsV2`, `ListObjectVersions`에서 저장된 체크섬이 있으면 `ChecksumAlgorithm`과 `ChecksumType`을 반환한다. 같은 키의 과거 버전은 각각의 기록을 따른다. `FULL_OBJECT`와 `COMPOSITE`의 구분에 ETag를 사용하지 않는다. 실제 체크섬 값은 `GetObjectAttributes`에서 조회한다. 목록 조회만으로 본문 무결성을 확인할 수는 없다.
 
 세 작업에서 `OptionalObjectAttributes=["RestoreStatus"]`를 지정할 수 있다. 현재 지원하는 STANDARD 객체에는 복원 작업이 없어 해당 필드를 생략한다. 장기 보관 클래스와 `RestoreObject`는 미지원이다. 삭제 마커 뒤의 보존 버전을 찾으려면 `ListObjectVersions`의 다음 키와 버전 ID를 함께 이어 받는다. boto3에서는 `get_paginator("list_object_versions")`를 사용할 수 있다.
+
+## 응답 헤더와 이전 버전 호환성
+
+PUT, 멀티파트 시작, 메타데이터를 교체하는 복사에서 Content-Encoding, Content-Language, Expires를 저장한다. 일반 복사는 원본 버전의 값을 이어받는다. REPLACE에서 누락한 값은 사라진다. 멀티파트는 시작할 때 정한 메타데이터를 사용한다. Expires는 HTTP 캐시 만료일이며 본문을 삭제하거나 보존 기간을 바꾸지 않는다.
+
+- 세 헤더가 모두 없는 새 쓰기는 종전의 JSON 맵, null 또는 3개 항목 배열을 유지한다. 세 헤더 중 하나라도 저장하면 배열의 네 번째 항목에 확장 값을 기록한다. 전송에만 사용하는 aws-chunked는 저장하지 않는다. 기존에 저장하지 않은 값을 복구할 수는 없다.
+- 이전 서버로 전환하기 전 쓰기를 중지하고 새 실행 파일로 `--check-all`을 수행한다. JSON의 `extended_metadata` 아래에 확장 형식을 쓴 현재 객체(`objects`), 보존 이력(`history`), 진행 중 업로드(`uploads`) 행 수가 표시된다. 0인 항목은 생략한다. 버전 관리 버킷의 현재 본문은 두 테이블에 동시에 있을 수 있어 행 수를 더해 객체 수로 해석하면 안 된다.
+- **하나라도 있으면 23a1c2e로 직접 내리지 않는다.** 해당 버전의 읽기 전용 서버는 확장 헤더가 있는 버전에 HEAD 500을 반환했다. 이전 실행 파일과 키로 복구할 수 있는 업그레이드 전 사본을 보존하고 이후 쓰기와 보존 이력을 대조한다. 현재 버전만 다시 복사해도 과거 버전과 미완료 업로드는 바뀌지 않는다. 호환성을 위해 보존 이력이나 원본 DB를 직접 편집하지 않는다.

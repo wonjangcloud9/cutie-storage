@@ -1,3 +1,4 @@
+use super::representation::{StoredMetadata, decode};
 use super::*;
 use hyper::body::Bytes;
 use tokio::sync::mpsc;
@@ -442,8 +443,8 @@ impl Store {
                     None
                 };
             let (crc32, crc32c, crc64nvme) = Crc::fields(crc32);
-            let StoredMetadata(metadata, cache_control, content_disposition) =
-                decode_metadata(&metadata)?;
+            let StoredMetadata(metadata, cache_control, content_disposition, extra) =
+                decode(&metadata)?;
             let output = GetObjectOutput {
                 tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
@@ -466,6 +467,9 @@ impl Store {
                 metadata,
                 cache_control,
                 content_disposition,
+                content_encoding: extra.encoding,
+                content_language: extra.language,
+                expires: extra.expires,
                 ..Default::default()
             };
             Ok((output, payload))

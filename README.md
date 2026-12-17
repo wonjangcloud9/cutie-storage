@@ -109,7 +109,7 @@ curl -fsS http://127.0.0.1:9000/_health
 | 객체 | PutObject, GetObject, HeadObject, GetObjectAttributes, CopyObject, DeleteObject, DeleteObjects, 단일 Range 읽기 |
 | 멀티파트 | CreateMultipartUpload, UploadPart, UploadPartCopy, [GetPart](docs/versions.md#getpart), ListParts, ListMultipartUploads, CompleteMultipartUpload, AbortMultipartUpload |
 | 목록 | ListObjects(V1)와 marker, ListObjectsV2, prefix, delimiter, start-after, 연속 토큰, 페이지당 최대 1,000개 |
-| 속성 | Content-Type, Cache-Control, Content-Disposition, 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·CRC32C·CRC64NVME·SHA256 헤더 검증 |
+| 속성 | [Content-Type, Cache-Control, Content-Disposition, Content-Encoding, Content-Language, Expires](docs/adoption.md#첨부파일-헤더와-서명된-스트림), 사용자 메타데이터, MD5 기반 ETag, 업로드 시 Content-MD5 및 CRC32·CRC32C·CRC64NVME·SHA256 헤더 검증 |
 | 인증 | 서명 요청 및 사전 서명 GET 검증, 콘솔은 HTTP Basic |
 
 GetObject와 HeadObject에서 저장해 둔 ETag를 `If-None-Match`로 보내면 내용이 그대로일 때 304를 받습니다. boto3와 JavaScript SDK에서는 예외의 HTTP 상태를 확인해 캐시를 재사용하세요. 분할 다운로드 중에는 각 Range 요청에 같은 `If-Match`를 지정하세요. 412가 오면 기존 조각을 버리고 새 ETag로 다시 시작하세요.
@@ -137,6 +137,8 @@ AWS SDK for Go v2의 S3 모듈 v1.119.1에서 32 MiB PUT과 조건부 멀티파�
 AWS SDK for Java 2.61.1에서 동기 PUT과 비동기 멀티파트 전송을 확인했습니다. 하이브리드 TLS 전용 서버에 연결한 `S3AsyncClient`에서 `multipartEnabled(true)`를 켜면 길이를 모르는 입력도 분할 전송할 수 있습니다. [검증 범위와 실행 환경](docs/security.md#java-sdk-검증-범위)을 참고하세요.
 
 길이를 지정한 JavaScript SDK의 단일 PutObject 스트림에서 aws-chunked CRC32, CRC32C, CRC64NVME, SHA256 트레일러를 검증합니다. 체크섬 없이 단일 PUT을 보내면 서버가 CRC64NVME를 계산합니다. 체크섬은 객체와 같은 트랜잭션에서 저장하며 ChecksumMode=ENABLED를 요청한 전체 GET과 HEAD에서 반환합니다. 범위 요청과 기존 체크섬이 없는 데이터에는 전체 객체 체크섬을 붙이지 않습니다.
+
+길이를 명시하고 각 청크에 SigV4 서명을 붙이는 PutObject와 UploadPart도 지원합니다. gzip 등 실제 본문 인코딩은 보존합니다. 새 헤더를 저장한 뒤 이전 서버로 돌아가려면 먼저 [DB 호환성](docs/versions.md#응답-헤더와-이전-버전-호환성)을 확인하세요.
 
 길이를 알 수 없는 단일 PutObject 스트림, 다른 트레일러 알고리즘, 버전 관리 중지, MFA Delete, SSE-KMS, SSE-C, 전체 IAM 정책 문법, S3 실시간 복제는 지원하지 않습니다. 모든 선택 인자를 검증하지는 않으므로 표에 없는 옵션에 의존하지 마세요.
 버전 관리가 꺼져 있으면 같은 키에 쓴 내용과 메타데이터가 이전 값을 대체합니다. 삭제한 본문은 백업에서 복구해야 합니다. 버전 관리가 켜진 버킷에서는 버전 ID 없이 삭제하면 삭제 마커가 생깁니다. [버전 목록](docs/versions.md#보존-이력과-체크섬-조회)에서 남아 있는 과거 버전을 확인하세요.

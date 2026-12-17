@@ -268,9 +268,6 @@ pub(super) fn execute(
         .as_ref()
         .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || i.bucket_key_enabled.is_some()
-        || i.content_encoding.is_some()
-        || i.content_language.is_some()
-        || i.expires.is_some()
         || i.grant_full_control.is_some()
         || i.grant_read.is_some()
         || i.grant_read_acp.is_some()
@@ -352,7 +349,12 @@ pub(super) fn execute(
     }
     if replace {
         mime = i.content_type;
-        metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
+        metadata = representation::Extra {
+            encoding: representation::encoding(i.content_encoding, false)?,
+            language: i.content_language,
+            expires: i.expires,
+        }
+        .encode(&i.metadata, &i.cache_control, &i.content_disposition)?;
     }
     let algorithm = i
         .checksum_algorithm

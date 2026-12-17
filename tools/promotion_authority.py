@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from audit_log import private_file
@@ -62,8 +63,14 @@ def append(fd, current, previous=None, challenge=None, proof=None):
     # Never replace an existing grant. A torn final record blocks new grants.
     record = dict(state=current, prior_sha256=previous, challenge=challenge, proof=proof)
     filename = f"{current['generation']:020d}.json"
+    raw = encode(record)
+    write_once(fd, filename, raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_once(fd, filename, raw):
     with private_file(filename, dir_fd=fd, append=True, exclusive=True) as handle:
-        handle.write(encode(record))
+        require(handle.write(raw) == len(raw), "short receipt write")
         handle.flush()
         os.fsync(handle.fileno())
     os.fsync(fd)
@@ -160,7 +167,18 @@ def challenge(old, new, nonce):
     )
 
 
-def authorize(args, fd, old, head):
+def publish_pair(fd, mirror, current, previous=None, challenge=None, proof=None):
+    # Never roll back the first append on error. A mismatch blocks the next grant.
+    head = append(fd, current, previous, challenge, proof)
+    require(append(mirror, current, previous, challenge, proof) == head, "receipt mismatch")
+    # Read back the exact bytes durably written before exposing a signature.
+    filename = f"{current['generation']:020d}.json"
+    for directory in (fd, mirror):
+        with private_file(filename, dir_fd=directory) as handle:
+            require(hashlib.sha256(handle.read(2049)).hexdigest() == head, "unreadable receipt")
+
+
+def authorize(args, fd, mirror, old, head):
     require(head == args.prior_sha256, "unexpected ledger head")
     raw = sys.stdin.buffer.read(1025)
     new = state(
@@ -204,7 +222,7 @@ def authorize(args, fd, old, head):
         require(len(proof) == 64, "invalid signature length")
         verify_receipt(args.openssl, new["public"], raw, proof)
         # Lost replies consume the epoch too. Never automatically reissue a proof.
-        append(fd, new, head, expected, proof.hex())
+        publish_pair(fd, mirror, new, head, expected, proof.hex())
         sys.stdout.buffer.write(proof)
         sys.stdout.buffer.flush()
 
@@ -217,10 +235,14 @@ def main():
     issue = modes.add_parser("authorize")
     status = modes.add_parser("status")
     verify = modes.add_parser("verify")
-    verify.add_argument("--public-key-hex", required=True)
-    verify.add_argument("--ledger-sha256", required=True)
-    verify.add_argument("--openssl", type=Path, required=True)
-    for mode in (init, issue, status, verify):
+    copy = modes.add_parser("copy-ledger", help="verify a pinned ledger and copy to a new private directory")
+    for mode in (verify, copy):
+        mode.add_argument("--public-key-hex", required=True)
+        mode.add_argument("--ledger-sha256", required=True)
+        mode.add_argument("--openssl", type=Path, required=True)
+    for mode in (init, issue, verify, copy):
+        mode.add_argument("--mirror", type=Path, required=mode is not verify)
+    for mode in (init, issue, status, verify, copy):
         mode.add_argument("--ledger", type=Path, required=True)
     for mode in (init, issue):
         mode.add_argument("--stream", type=name, required=True)
@@ -236,18 +258,37 @@ def main():
     issue.add_argument("--fence-check", nargs=argparse.REMAINDER, required=True)
     args = parser.parse_args()
     require(args.ledger.is_absolute(), "absolute ledger required")
+    mirror_path = getattr(args, "mirror", None)
+    if mirror_path is not None:
+        require(mirror_path.is_absolute(), "absolute mirror path required")
+        left, right = args.ledger.resolve(), mirror_path.resolve()
+        require(not left.is_relative_to(right) and not right.is_relative_to(left), "overlapping ledgers")
     if args.action == "init":
         initial = state(args.stream, args.writer, args.writer_generation, public_key(args))
-        args.ledger.mkdir(mode=0o700)
-        sync_dir(args.ledger.parent)
-    with exclusive(archive_root(args.ledger)) as fd:
+        for path in (args.ledger, mirror_path):
+            path.mkdir(mode=0o700)
+            sync_dir(path.parent)
+    with ExitStack() as stack:
+        fd = stack.enter_context(exclusive(archive_root(args.ledger)))
         if args.action == "init":
-            append(fd, initial)
+            mirror = stack.enter_context(exclusive(archive_root(mirror_path)))
+            publish_pair(fd, mirror, initial)
         old, head = read_state(fd, getattr(args, "openssl", None))
-        if args.action == "verify":
+        if args.action in ("verify", "copy-ledger"):
             require(old["public"] == args.public_key_hex and head == args.ledger_sha256, "wrong receipt")
+        if args.action == "copy-ledger":
+            mirror_path.mkdir(mode=0o700)
+            sync_dir(mirror_path.parent)
+        if mirror_path is not None and args.action != "init":
+            mirror = stack.enter_context(exclusive(archive_root(mirror_path)))
+            require(not os.path.samestat(os.fstat(fd), os.fstat(mirror)), "same ledger")
+            if args.action == "copy-ledger":
+                for filename in sorted(os.listdir(fd)):
+                    with private_file(filename, dir_fd=fd) as handle:
+                        write_once(mirror, filename, handle.read(2049))
+            require(read_state(mirror, args.openssl) == (old, head), "ledger disagreement")
         if args.action == "authorize":
-            authorize(args, fd, old, head)
+            authorize(args, fd, mirror, old, head)
         else:
             print(json.dumps(dict(old, ledger_sha256=head), sort_keys=True))
 

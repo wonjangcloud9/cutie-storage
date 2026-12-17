@@ -92,7 +92,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert json.loads(cli("s3api", "get-bucket-cors", "--bucket", "archive")) == cors
         cli("s3api", "delete-bucket-cors", "--bucket", "archive")
         cli("s3", "sync", str(source), "s3://archive/docs/", "--acl", "bucket-owner-full-control", "--cache-control", "private",
-            "--content-disposition", 'attachment; filename="document"')
+            "--content-disposition", 'attachment; filename="document"', "--content-language", "ko-KR",
+            "--content-encoding", "identity", "--expires", "2030-01-01T00:00:00Z")
         tags = {"TagSet": [{"Key": "team", "Value": "reports"}]}
         cli("s3api", "put-object-tagging", "--bucket", "archive", "--key", "docs/note.txt",
             "--tagging", json.dumps(tags))
@@ -120,10 +121,13 @@ with tempfile.TemporaryDirectory() as folder:
             assert preserved
         cli("s3", "cp", "s3://archive/docs/large.bin", "s3://archive/big-copy",
             "--metadata-directive", "REPLACE", "--cache-control", "private",
-            "--content-disposition", 'attachment; filename="document"')
+            "--content-disposition", 'attachment; filename="document"', "--content-language", "ko-KR",
+            "--content-encoding", "identity", "--expires", "2030-01-01T00:00:00Z")
         for key in ("docs/note.txt", "docs/large.bin", "copy", "big-copy"):
             head = s3.head_object(Bucket="archive", Key=key)
             assert head["CacheControl"] == "private" and head["ContentDisposition"] == 'attachment; filename="document"'
+            assert head["ContentLanguage"] == "ko-KR" and head["ContentEncoding"] == "identity"
+            assert head["Expires"].year == 2030
         page = json.loads(cli("s3api", "list-objects", "--bucket", "archive", "--page-size", "1"))
         assert len(page["Contents"]) == 4
         cli("s3api", "get-bucket-location", "--bucket", "archive")

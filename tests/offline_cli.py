@@ -545,10 +545,15 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             active = json.loads(aws("s3api", "get-bucket-encryption", *bucket))
             assert active["ServerSideEncryptionConfiguration"]["Rules"][0]["BucketKeyEnabled"] is False
             assert json.loads(aws("s3api", "head-object", *bucket, "--key", "copy"))["ServerSideEncryption"] == "AES256"
-            aws("s3", "cp", "/client/input/small", "s3://archive/explicit", "--sse", "AES256")
+            aws("s3", "cp", "/client/input/small", "s3://archive/explicit", "--sse", "AES256",
+                "--content-encoding", "identity", "--content-language", "ko-KR", "--expires", "2030-01-01T00:00:00Z")
             aws("s3", "cp", "s3://archive/explicit", "s3://archive/second", "--sse", "AES256")
             obj = [*bucket, "--key", "second"]
-            assert json.loads(aws("s3api", "get-object", *obj, "/client/aes"))["ServerSideEncryption"] == "AES256"
+            reply = json.loads(aws("s3api", "get-object", *obj, "/client/aes"))
+            assert reply["ServerSideEncryption"] == "AES256"
+            assert reply["ContentLanguage"] == "ko-KR" and reply["ContentEncoding"] == "identity"
+            assert "2030" in reply["Expires"]
+            print("Offline CLI representation headers survived encrypted server-side copy")
             assert (shared / "aes").read_bytes() == b"123456789"
             if options.session:
                 policy = {"Version":"2012-10-17","Statement":[{

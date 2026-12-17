@@ -220,13 +220,13 @@ python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
 
 ### 승인 서버 준비
 
-후보와 분리된 신뢰 호스트 한 곳에서 전용 계정, 로컬 파일시스템, Python 3.11 이상과 Ed25519를 지원하는 OpenSSL 3 이상을 사용한다. 오프라인 패키지의 tools 디렉터리를 함께 설치한다. 승인 서버에 검증된 전송 보관소와 전송 인증 키가 필요하다. DB 복호화 키는 필요 없다. 아래 예시는 기존 site-a의 쓰기 세대가 1인 경우다. 전용 키 경로와 원장 디렉터리는 처음 한 번만 만든다.
+후보와 분리된 신뢰 호스트 한 곳에서 전용 계정, 로컬 파일시스템, Python 3.11 이상과 Ed25519를 지원하는 OpenSSL 3 이상을 사용한다. 오프라인 패키지의 tools 디렉터리를 함께 설치한다. 승인 서버에 검증된 전송 보관소와 전송 인증 키가 필요하다. DB 복호화 키는 필요 없다. 아래 예시는 기존 site-a의 쓰기 세대가 1인 경우다. 전용 키 경로와 두 원장 디렉터리는 처음 한 번만 만든다. /witness-backup에는 장애 영역이 다른 전용 볼륨을 미리 마운트한다. 두 경로가 실제로 다른 장치인지는 운영자가 확인한다. 기존 원장이 있으면 [이전 절차](#승인-원장-이전과-불일치-복구)를 먼저 따른다.
 
 ```sh
 umask 077
 mkdir /secure/cold-witness || exit 1
 /usr/bin/openssl genpkey -algorithm ED25519 -out /secure/cold-witness/sign.pem || exit 1
-python3 tools/promotion_authority.py init --ledger /secure/cold-witness/history \
+python3 tools/promotion_authority.py init --ledger /secure/cold-witness/history --mirror /witness-backup/history \
   --stream records --writer site-a --writer-generation 1 \
   --openssl /usr/bin/openssl --signing-key /secure/cold-witness/sign.pem
 ```
@@ -241,7 +241,7 @@ python3 tools/promotion_authority.py init --ledger /secure/cold-witness/history 
 4. 승인 서버에 아래 인자를 고정한다. `PRIOR`는 별도 보존한 직전 원장 해시, `GEN`과 `TIP`은 발신 측에서 확인한 최신 세대와 DB 해시다. 후보가 지정한 명령·인자·환경을 받아 실행하면 안 된다. 인증된 후보 한 곳의 전용 연결만 허용하고 표준 입력과 출력을 그대로 전달한다.
 
 ```sh
-python3 tools/promotion_authority.py authorize --ledger /secure/cold-witness/history \
+python3 tools/promotion_authority.py authorize --ledger /secure/cold-witness/history --mirror /witness-backup/history \
   --prior-sha256 "$PRIOR" --stream records --writer site-b --writer-generation 2 \
   --root /vault/records --key-file /secure/transfer.key --generation "$GEN" --sha256 "$TIP" \
   --openssl /usr/bin/openssl --signing-key /secure/cold-witness/sign.pem \
@@ -272,11 +272,11 @@ python3 tools/promotion_authority.py authorize --ledger /secure/cold-witness/his
 }
 ```
 
-6. 승인 서버는 원장의 모든 이전 서명과 세대 연결, 전송 사본 전체의 MAC과 해시, 마지막 승격 사본이 같은 이력에 있는지와 최신 세대를 검사한다. 차단 확인 후 새 영수증 파일과 디렉터리를 동기화하고 서명을 돌려준다. 후보가 기동하면 쓰기 개방 전에 이전 서버가 여전히 차단됐는지 확인한다.
+6. 승인 서버는 원장의 모든 이전 서명과 세대 연결, 전송 사본 전체의 MAC과 해시, 마지막 승격 사본이 같은 이력에 있는지와 최신 세대를 검사한다. 두 원장의 해시와 모든 서명이 일치해야 차단을 확인한다. 양쪽에 영수증을 새 파일로 만들고 각 파일과 상위 디렉터리를 동기화한 뒤 다시 읽어 대조하고 서명을 돌려준다. 후보가 기동하면 쓰기 개방 전에 이전 서버가 여전히 차단됐는지 확인한다.
 7. 승인 서버에서 `python3 tools/promotion_authority.py status --ledger /secure/cold-witness/history`로 마지막 상태를 조회한다. 이 명령은 기록 구조와 해시 연결을 확인한다. 새 파일의 해시를 독립적으로 대조해 외부에 남기고, 서명과 외부 기준값을 다음과 같이 검증한다. 개인 키 없이 별도 감사 호스트에 원장 사본만 두고 실행할 수 있다.
 
 ```sh
-python3 tools/promotion_authority.py verify --ledger /secure/cold-witness/history \
+python3 tools/promotion_authority.py verify --ledger /secure/cold-witness/history --mirror /witness-backup/history \
   --openssl /usr/bin/openssl --public-key-hex "$PUBLIC" --ledger-sha256 "$EXPECTED_HEAD"
 ```
 
@@ -289,3 +289,21 @@ python3 tools/promotion_authority.py verify --ledger /secure/cold-witness/histor
 1. 원본과 모든 후보를 차단하고 재기동을 막는다. 독립적으로 보관한 원장 해시, 승인 기록과 실제 서버의 쓰기·감사 기록을 확인한다. 어떤 쓰기가 마지막인지 확정할 수 없다면 복구를 중단하고 사본과 WAL을 보존한다.
 2. [격리 시험](adoption.md#외부-서명과-복귀-시험)에서는 후보가 쓰기 포트를 열기 전에 응답을 버렸고 DB가 고정한 복원본과 같았다. 이 조건에서는 정지한 사본에 `--rotate-key`를 사용해 새 키로 전체 사본을 만들고 이전 세대 해시를 `send --previous`에 지정했다. 새 DB 키로 보관소에 수신한다. 변경된 DB가 있으면 반드시 해당 쓰기와 보존 이력까지 대조한 최신 사본을 사용한다.
 3. 마지막 원장에 기록된 후보를 이전 쓰기 서버로 지정한다. 다른 서버에 새 쓰기 세대, 새 전송 세대와 해시를 설정하고 외부 승인을 다시 받는다. 전체 검증과 복귀 시험 전까지 두 DB 키와 사본을 모두 보존한다.
+
+
+### 승인 원장 이전과 불일치 복구
+
+23a1c2e에서 쓰던 원장 형식은 유지한다. 새 도구는 `init`과 `authorize`에서 `--mirror`를 요구한다. 기존 단일 원장 인자만 넘기는 강제 명령은 실패하므로 전환 전에 승인 서버 설정을 갱신한다. 예전 도구로 승인하는 경로도 닫는다.
+
+1. 승인 발급과 후보 재기동을 중지한다. 모든 관련 서버의 쓰기 차단을 유지한다. 원장 파일을 삭제하거나 덮어쓰지 않는다. 각 원장에 `status --ledger 경로`를 실행해 마지막 기록을 확인한다.
+2. 독립적으로 보존한 공개 키와 최신 원장 해시로 각각 `verify`를 실행한다. 이때는 `--mirror`를 생략해 단일 원장을 검증한다. 최초 이전 시에도 이 단계가 필요하다. 두 기록이 다르면 서명 응답이 전달되지 않았어도 새 권한이 발급됐을 수 있다. 최신 세대를 확정할 수 없으면 복구를 보류한다. 더 짧은 원장에 맞춰 세대를 낮추지 않는다.
+3. 다음 명령은 신뢰하는 원장 전체의 서명과 마지막 해시를 검증한 뒤 **존재하지 않는 새 경로**에 복사한다. 원본과 대상은 서로 포함되지 않는 절대 경로여야 한다. 키 파일은 필요 없다. 중간에 실패한 디렉터리는 조사용으로 남기고 다음 시도에 새 경로를 사용한다.
+
+```sh
+python3 tools/promotion_authority.py copy-ledger --ledger "$VERIFIED_SOURCE" --mirror "$FRESH_PATH" \
+  --public-key-hex "$PUBLIC" --ledger-sha256 "$EXPECTED_HEAD" --openssl /usr/bin/openssl
+python3 tools/promotion_authority.py verify --ledger "$VERIFIED_SOURCE" --mirror "$FRESH_PATH" \
+  --public-key-hex "$PUBLIC" --ledger-sha256 "$EXPECTED_HEAD" --openssl /usr/bin/openssl
+```
+
+4. 재검증 뒤 승인 서버의 두 경로를 갱신하고 새 세대와 고정 해시를 사용한다. 복사는 쓰기 권한을 발급하거나 기존 세대를 재사용하지 않는다. 두 디렉터리와 외부 기준값을 함께 과거로 되돌리면 이 검사로 탐지할 수 없다. 이 절차에는 자동 선출이나 분산 합의가 없다.

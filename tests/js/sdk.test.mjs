@@ -339,7 +339,9 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const ContentDisposition = 'attachment; filename="file.txt"';
     const location = await s3.getBucketLocation({ Bucket });
     assert.ok(!location.LocationConstraint);
-    await s3.putObject({ ...source, Body: "data", CacheControl, ContentDisposition });
+    const Expires = new Date("2030-01-01T00:00:00Z");
+    await s3.putObject({ ...source, Body: "data", CacheControl, ContentDisposition,
+      ContentLanguage: "ko-KR", ContentEncoding: "identity", Expires });
     await s3.copyObject({ ...dest, CopySource: Bucket + "/" + source.Key });
     const page = await s3.listObjects({ Bucket, Prefix: "docs/", Delimiter: "/", MaxKeys: 1 });
     assert.equal(page.NextMarker, "docs/folder/");
@@ -348,6 +350,9 @@ test("S3 checksums with the default AWS JavaScript SDK", { timeout: 30000 }, asy
     const head = await s3.headObject(dest);
     assert.equal(head.CacheControl, CacheControl);
     assert.equal(head.ContentDisposition, ContentDisposition);
+    assert.equal(head.ContentEncoding, "identity");
+    assert.equal(head.ContentLanguage, "ko-KR");
+    assert.equal(head.Expires.getTime(), Expires.getTime());
     await s3.deleteObject(source);
     await s3.deleteObject(dest);
   });

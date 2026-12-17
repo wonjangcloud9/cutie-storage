@@ -81,7 +81,10 @@ def main(root):
     signing.chmod(0o600)
     ledger = root / "ledger"
     authority = [py, str(Path("tools/promotion_authority.py").resolve())]
+    mirror = root / "mirror"
     common = [
+        "--mirror",
+        str(mirror),
         "--ledger",
         str(ledger),
         "--stream",
@@ -285,6 +288,9 @@ def main(root):
     signing.chmod(0o644)
     assert b"refused or unavailable" in refuse(data, folder)
     signing.chmod(0o600)
+    from witness_faults import exercise
+
+    exercise(root, command, initial["public"], digests[-1])
     assert status() == initial
     assert hashlib.sha256((data / "cutie.db").read_bytes()).hexdigest() == digests[-1]
 
@@ -478,6 +484,7 @@ def main(root):
     resumed = status()
     assert resumed["generation"] == 5 and resumed["snapshot_sha256"] == digests[-1]
     print("Fenced the unconfirmed writer, verified a rekeyed full copy and resumed at epoch five")
+    assert json.loads(run([*audit, resumed["ledger_sha256"], "--mirror", mirror])) == resumed
     signing.unlink()
     assert json.loads(run([*audit, resumed["ledger_sha256"]])) == resumed
     (ledger / "00000000000000000005.json").unlink()

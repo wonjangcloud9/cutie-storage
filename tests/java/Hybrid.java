@@ -312,7 +312,9 @@ class Hybrid {
             require("123456789".equals(checked.asUtf8String()) &&
                     nvme.checksumCRC64NVME().equals(checked.response().checksumCRC64NVME()), "NVME GET");
             checkCopies(s3, bucket, key);
-            var put = s3.putObject(b -> b.bucket(bucket).key(key).acl("bucket-owner-full-control"), RequestBody.fromBytes(data));
+            var expires = java.time.Instant.parse("2030-01-01T00:00:00Z");
+            var put = s3.putObject(b -> b.bucket(bucket).key(key).acl("bucket-owner-full-control")
+                    .contentLanguage("ko-KR").contentEncoding("identity").expires(expires), RequestBody.fromBytes(data));
             require(put.checksumCRC32() != null, "missing default CRC32");
             var bucketTag = Tag.builder().key("team").value("storage").build();
             s3.putBucketTagging(b -> b.bucket(bucket).tagging(t -> t.tagSet(bucketTag)));
@@ -358,6 +360,8 @@ class Hybrid {
             var acl = s3.getObjectAcl(b -> b.bucket(bucket).key(key));
             require(acl.owner().equals(s3.getBucketAcl(b -> b.bucket(bucket)).owner()) && acl.grants().size() == 1, "ACL");
             var get = s3.getObjectAsBytes(b -> b.bucket(bucket).key(key).checksumMode(ChecksumMode.ENABLED));
+            require("ko-KR".equals(get.response().contentLanguage()) && "identity".equals(get.response().contentEncoding())
+                    && expires.equals(get.response().expires()), "stored representation headers");
             require(put.checksumCRC32().equals(get.response().checksumCRC32()), "CRC32 mismatch");
             require(Arrays.equals(data, get.asByteArray()), "GET mismatch");
             try {

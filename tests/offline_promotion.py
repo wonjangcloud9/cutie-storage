@@ -22,7 +22,18 @@ def drill(docker, image, flags, credentials, env, cleanup, install, old, standby
         run(openssl, "genpkey", "-algorithm", "Ed25519", "-out", signing)
         signing.chmod(0o600)
         authority = [sys.executable, "tools/promotion_authority.py"]
-        common = ["--ledger", ledger, "--openssl", openssl, "--stream", "drill", "--signing-key", signing]
+        common = [
+            "--ledger",
+            ledger,
+            "--mirror",
+            root / "mirror",
+            "--openssl",
+            openssl,
+            "--stream",
+            "drill",
+            "--signing-key",
+            signing,
+        ]
         initial = json.loads(run(*authority, "init", *common, "--writer", "one", "--writer-generation", "1"))
         # The encrypted transfer was already restored and checked by the Linux image.
         # Build the witness's isolated copy from an authenticated full transfer.
@@ -204,6 +215,8 @@ cat /data/approved"""
             openssl,
             "--public-key-hex",
             initial["public"],
+            "--mirror",
+            root / "mirror",
             "--ledger-sha256",
             status["ledger_sha256"],
         )

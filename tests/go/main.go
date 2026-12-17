@@ -404,7 +404,9 @@ func main() {
 	checked.Body.Close()
 	require(string(nvmeData) == "123456789" && aws.ToString(checked.ChecksumCRC64NVME) == "rosUhgp5mIg=", "NVME GET")
 	verifyChecksumCopies(ctx, client, bucket, key)
-	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl, Body: bytes.NewReader(data)}))
+	expires := time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+	put := must(client.PutObject(ctx, &s3.PutObjectInput{Bucket: bucket, Key: key, ACL: types.ObjectCannedACLBucketOwnerFullControl,
+		ContentEncoding: aws.String("identity"), ContentLanguage: aws.String("ko-KR"), Expires: &expires, Body: bytes.NewReader(data)}))
 	expected := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(data)))
 	checkControls(ctx, client, bucket, key, len(data))
 	require(aws.ToString(put.ChecksumCRC32) == expected, "default CRC32")
@@ -441,6 +443,8 @@ func main() {
 		ResponseCacheControl: aws.String("no-store"), ResponseContentDisposition: aws.String("attachment")}))
 	require(aws.ToString(preview.CacheControl) == "no-store" && aws.ToString(preview.ContentDisposition) == "attachment", "HEAD overrides")
 	original := must(client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: bucket, Key: key}))
+	require(aws.ToString(original.ContentEncoding) == "identity" && aws.ToString(original.ContentLanguage) == "ko-KR" &&
+		aws.ToTime(original.Expires).Equal(expires), "stored representation headers")
 	require(original.CacheControl == nil && original.ContentDisposition == nil, "persisted overrides")
 	require(aws.ToString(original.ETag) == aws.ToString(put.ETag), "old object replaced")
 	listed := must(client.ListParts(ctx, &s3.ListPartsInput{Bucket: bucket, Key: key, UploadId: upload.UploadId}))

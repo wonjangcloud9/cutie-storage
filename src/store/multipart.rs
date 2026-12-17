@@ -70,6 +70,7 @@ pub(super) async fn create_multipart_upload(
     let server_side_encryption = store.sse();
     let owner = principal(store, &r)?;
     crate::security::fields::Fields::initiate(&mut r)?;
+    representation::unique(&r.headers)?;
     let i = r.input;
     let mode = Mode::select(i.checksum_algorithm.as_ref(), i.checksum_type.as_ref())?;
     let kind = mode.map(Mode::kind);
@@ -78,12 +79,9 @@ pub(super) async fn create_multipart_upload(
         .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
         || store.unsupported_sse(i.server_side_encryption.as_ref())
         || i.sse_customer_algorithm.is_some()
-        || i.content_encoding.is_some()
         || i.storage_class
             .as_ref()
             .is_some_and(|c| c.as_str() != "STANDARD")
-        || i.content_language.is_some()
-        || i.expires.is_some()
         || r.headers
             .keys()
             .any(|k| k.as_str().starts_with("x-amz-grant-"))
@@ -127,7 +125,16 @@ pub(super) async fn create_multipart_upload(
                         i.bucket,
                         i.key,
                         i.content_type,
-                        encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?,
+                        representation::Extra {
+                            encoding: representation::encoding(i.content_encoding, false)?,
+                            language: i.content_language,
+                            expires: i.expires,
+                        }
+                        .encode(
+                            &i.metadata,
+                            &i.cache_control,
+                            &i.content_disposition
+                        )?,
                         mode
                     ],
                     |r| r.get(0),

@@ -424,6 +424,7 @@ pub(crate) fn validate_copy(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db = snapshot(path, key)?;
     sealed_parts::check(&db, key.is_some())?;
+    let extended = representation::check(&db)?;
     if legacy {
         for table in ["object_parts", "history_parts", "completed_parts"] {
             if db.table_exists(Some("main"), table)? {
@@ -465,6 +466,9 @@ pub(crate) fn validate_copy(
             "verified":verified, "buckets":buckets, "failed_buckets":failed,
             "verified_bytes":verified_bytes, "pending_uploads":uploads
         });
+        if !extended.is_empty() {
+            summary["extended_metadata"] = extended.into();
+        }
         if sealed_parts::enabled(&db)? {
             summary["sealed_parts_v1"] = pending_parts.into();
         }

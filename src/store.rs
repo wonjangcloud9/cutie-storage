@@ -33,6 +33,7 @@ mod multipart;
 mod notifications;
 pub(crate) mod part;
 mod policy;
+pub(crate) mod representation;
 pub(crate) mod sealed_parts;
 mod tags;
 mod versions;
@@ -1082,6 +1083,7 @@ impl S3 for Store {
         &self,
         r: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
+        representation::unique(&r.headers)?;
         if r.headers
             .get_all("x-amz-object-annotation-directive")
             .iter()
@@ -1118,6 +1120,11 @@ impl S3 for Store {
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         crate::security::fields::Fields::put(&mut r)?;
+        representation::unique(&r.headers)?;
+        let encoding = representation::encoding(
+            r.input.content_encoding.take(),
+            r.trailing_headers.is_some(),
+        )?;
         let server_side_encryption = self.sse();
         let preconditions =
             policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref())
@@ -1161,7 +1168,12 @@ impl S3 for Store {
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
-            let metadata = encode_metadata(&i.metadata, &i.cache_control, &i.content_disposition)?;
+            let metadata = representation::Extra {
+                encoding,
+                language: i.content_language,
+                expires: i.expires,
+            }
+            .encode(&i.metadata, &i.cache_control, &i.content_disposition)?;
             reserve.publish(&tx, Some(&i.bucket), data.len() as u64, large.as_ref())?;
             if data.len() > download::CHUNK {
                 tx.execute(
@@ -1559,21 +1571,6 @@ fn encode_metadata(
     }
 }
 
-#[derive(serde::Deserialize)]
-struct StoredMetadata(Option<Metadata>, Option<String>, Option<String>);
-
-fn decode_metadata(value: &str) -> S3Result<StoredMetadata> {
-    if value.starts_with('[') {
-        serde_json::from_str(value).map_err(internal)
-    } else {
-        Ok(StoredMetadata(
-            serde_json::from_str(value).map_err(internal)?,
-            None,
-            None,
-        ))
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct XmlBody(pub hyper::body::Bytes);
 
@@ -1873,6 +1870,14 @@ async fn bounded_body(
     {
         return Err(s3_error!(NotImplemented));
     }
+    // The SigV4 decoder installs a handle only for a transformed stream.
+    // In signed, trailer-free mode the header is a protocol marker, not a
+    // hex digest. receive() must exhaust and authenticate the terminal frame.
+    let signed_chunks = r.trailing_headers.is_some()
+        && trailer.is_none()
+        && r.headers
+            .get("x-amz-content-sha256")
+            .is_some_and(|h| h == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
     let (data, hashes) = ingest::receive(store, &mut i, limit, algorithm).await?;
     // The decoder exposes trailers only after the entire body has been consumed.
     if let Some(name) = trailer {
@@ -1915,6 +1920,7 @@ async fn bounded_body(
     }
     if let Some(h) = r.headers.get("x-amz-content-sha256")
         && trailer.is_none()
+        && !signed_chunks
         && h != "UNSIGNED-PAYLOAD"
         && h.as_bytes() != format!("{sha:x}").as_bytes()
     {
