@@ -46,6 +46,31 @@ class ProviderArchive:
         assert json.loads(result.stdout)["snapshot_sha256"] == sha
         return sha
 
+    def seal_version(self, obj, version, data, *, destination_profile=None):
+        folder = self.archive.parent / "sealed"
+        selection = dict(bucket=obj["Bucket"], key=obj["Key"], version_id=version)
+        reply = subprocess.check_output(
+            [binary, "--seal-version", self.archive / "0000000000000001" / "cutie.db",
+             self.first, self.env["CUTIE_SECURITY_FILE"]],
+            env=dict(self.env, CUTIE_DATA=str(folder),
+                     CUTIE_SECURITY_FILE=str(destination_profile or self.env["CUTIE_SECURITY_FILE"])),
+            input=json.dumps(selection).encode(), timeout=40)
+        receipt = json.loads(reply)
+        assert receipt["sha256"] == hashlib.sha256(data).hexdigest()
+        self.version = (folder / receipt["file"], receipt["sealed_sha256"])
+        self.expected = data
+
+    def extract_version(self, dest, *, refuse=False):
+        result = subprocess.run(
+            [binary, "--extract-version", *self.version],
+            env=dict(self.env, CUTIE_DATA=str(dest)), capture_output=True, timeout=40)
+        if refuse:
+            assert result.returncode and not dest.exists()
+        else:
+            assert result.returncode == 0 and json.loads(result.stdout)["legal_hold"]
+            assert (dest / "body").read_bytes() == self.expected
+            print("Provider-backed held version decrypted after wrapping key change")
+
     def advance(self, source, *, incremental=False):
         self.latest = self.capture(source, 2, incremental)
         assert self.latest != self.first

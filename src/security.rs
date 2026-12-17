@@ -6,6 +6,7 @@ mod compare;
 mod incremental;
 pub(crate) mod recovery_space;
 mod repack;
+pub(crate) mod sealed_version;
 pub mod snapshot;
 mod writer_guard;
 use s3s::{

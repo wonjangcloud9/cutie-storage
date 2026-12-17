@@ -79,6 +79,37 @@ fn estimate(operation: &str, source: u64, wal: u64, base: u64, floor: u64) -> Re
     Ok((work + u128::from(4 * MIB) + u128::from(floor)).try_into()?)
 }
 
+pub(super) fn version_set(dest: &Path, bytes: u64, count: u64, report: bool) -> Result<(), Error> {
+    let floor = reserve()?;
+    if report || floor.is_some() {
+        let have = volume(dest)?;
+        // SQLCipher header, schema and manifest allowance per version.
+        let need = estimate("encrypt", bytes, 0, 0, floor.unwrap_or(0))?
+            .checked_add(count * 128 * 1024)
+            .ok_or("version set too large")?;
+        if report {
+            println!(
+                "{}",
+                serde_json::json!({"versions":count,"bytes":bytes,"reserve_bytes":floor.unwrap_or(0),"available_bytes":have,"estimated_required_bytes":need,"shortfall_bytes":need.saturating_sub(have),"sufficient":have>=need})
+            );
+        }
+        if have < need {
+            return Err("insufficient recovery space".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_version(dest: &Path, bytes: u64, plaintext: bool) -> Result<(), Error> {
+    if let Some(floor) = reserve()? {
+        let op = if plaintext { "restore" } else { "encrypt" };
+        if estimate(op, bytes, 0, 0, floor)? > volume(dest)? {
+            return Err("insufficient recovery space".into());
+        }
+    }
+    Ok(())
+}
+
 fn plan(
     dest: &Path,
     operation: &'static str,

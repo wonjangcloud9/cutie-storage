@@ -80,3 +80,24 @@ pub(super) fn pause_checkpoint() {
         panic!("test did not release checkpoint");
     }
 }
+
+#[test]
+#[ignore = "invoked only by the private sealed-version interruption fixture"]
+fn version_interruption() {
+    let point = env::var("CUTIE_TEST_FAULT").unwrap();
+    assert!(matches!(
+        point.as_str(),
+        "version-staged" | "set-staged" | "set-published" | "body-staged"
+    ));
+    let args: Vec<String> =
+        serde_json::from_str(&env::var("CUTIE_TEST_VERSION_ARGS").unwrap()).unwrap();
+    assert!(matches!(
+        args[0].as_str(),
+        "--rekey-version-set" | "--extract-version"
+    ));
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::run(args.into_iter().map(Into::into)))
+        .unwrap();
+    panic!("expected interruption");
+}

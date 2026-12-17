@@ -3,7 +3,7 @@ use super::{DbKey, Error, export, publish_copy, recovery_space};
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::Path};
 
-fn fresh(dest: &Path) -> Result<(), Error> {
+pub(super) fn fresh(dest: &Path) -> Result<(), Error> {
     let dir = dest.parent().ok_or("missing snapshot directory")?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -22,7 +22,7 @@ fn fresh(dest: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn fingerprint(path: &Path) -> Result<(String, u64), Error> {
+pub(super) fn fingerprint(path: &Path) -> Result<(String, u64), Error> {
     let mut hash = Sha256::new();
     let bytes = io::copy(&mut fs::File::open(path)?, &mut hash)?;
     Ok((format!("{:x}", hash.finalize()), bytes))

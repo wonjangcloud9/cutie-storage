@@ -41,6 +41,50 @@ def require_denial(aws, command):
         raise AssertionError("unexpected CLI success")
 
 
+def isolated_version(root, archive, original, version, data):
+    """Only a per-export master and ciphertext travel to this isolated worker."""
+    from local_store import binary
+
+    def key(name):
+        material = secrets.token_bytes(32)
+        (root / name).write_bytes(material)
+        config = root / f"{name}.json"
+        config.write_text(json.dumps({"db_key_file": str(root / name)}))
+        return material, config
+
+    first, initial = key("first")
+    second, rotated = key("second")
+    archive.seal_version(original, version, data, destination_profile=initial)
+    source, digest = archive.version
+    with ExitStack() as cleanup:
+        name = docker("volume", "create").decode().strip()
+        cleanup.callback(docker, "volume", "rm", name)
+        worker = ["run", "--rm", *flags, "--network=none", "-v", f"{name}:/data"]
+        for path, body in [
+            (source.name, source.read_bytes()), ("first", first), ("second", second),
+            ("first.json", b'{"db_key_file":"/data/first"}'),
+            ("second.json", b'{"db_key_file":"/data/second"}'),
+        ]:
+            docker(*worker, "-i", "--entrypoint", "/bin/bash", server, "-ec",
+                   'umask 077; set -C; cat > "/data/$1"', "install", path, data=body)
+        secured = [*worker, "-e", "CUTIE_SECURITY_FILE=/data/second.json",
+                   "-e", "CUTIE_RECOVERY_RESERVE_MIB=1"]
+        pin = json.loads(docker(*secured, "-e", "CUTIE_DATA=/data/export", server,
+                                "--rekey-version", "/data/" + source.name, digest, "/data/first.json"))
+        target = "/data/export/" + pin["file"]
+        receipt = json.loads(docker(*secured, "-e", "CUTIE_DATA=/data/extract", server,
+                                    "--extract-version", target, pin["sealed_sha256"]))
+        assert receipt["legal_hold"] and receipt["sha256"] == hashlib.sha256(data).hexdigest()
+        assert docker(*worker, "--entrypoint", "/bin/cat", server, "/data/extract/body") == data
+        returned = root / pin["file"]
+        returned.write_bytes(docker(*worker, "--entrypoint", "/bin/cat", server, target))
+    settings = dict(archive.env, CUTIE_SECURITY_FILE=str(rotated))
+    record = json.loads(subprocess.check_output(
+        [binary, "--inspect-sealed-version", returned, pin["sealed_sha256"]], env=settings, timeout=30))
+    assert record["selection"]["version_id"] == version and record["sha256"] == receipt["sha256"]
+    print("Native sealed version, isolated Linux rekey and extraction, native verification passed")
+
+
 def host_snapshot(root, key):
     """Send an encrypted full generation and a delta, then recover the earlier state."""
     from provider_archive import ProviderArchive
@@ -78,6 +122,7 @@ def host_snapshot(root, key):
         s3.put_object(**original, Body=b"later", Tagging="state=accepted")
         archive.advance(source, incremental=True)
     archive.restore(root / "isolated", earlier=True)
+    isolated_version(root, archive, original, version["VersionId"], data)
     return version["VersionId"], data, upload["UploadId"], part
 
 

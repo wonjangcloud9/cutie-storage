@@ -76,6 +76,7 @@ with tempfile.TemporaryDirectory() as directory:
         archive = ProviderArchive(root, source, dict(os.environ, CUTIE_SECURITY_FILE=str(offline),
                                                CUTIE_RECOVERY_RESERVE_MIB="1"))
         client.put_object(**target, Body=b"after checkpoint")
+    archive.seal_version(target, version, b"sealed")
     archive.advance(source)
     damaged = root / "damaged"
     damaged.write_bytes(ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
@@ -94,10 +95,12 @@ with tempfile.TemporaryDirectory() as directory:
     assert wrapped.read_bytes() == ciphertext and rotated.read_bytes() == saved
 
     configure(command("wrapping", damaged))
+    archive.extract_version(root / "bad-version", refuse=True)
     archive.restore(root / "bad-archive", refuse=True)
     archive.restore(root / "bad-point", refuse=True, earlier=True)
     configure(new_cmd)
     wrapped.rename(root / "offline-wrapped")
+    archive.extract_version(root / "version")
     archive.restore(root / "tip")
     archive.restore(copy, earlier=True)
     (root / "offline-wrapped").rename(wrapped)

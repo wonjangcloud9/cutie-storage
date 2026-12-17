@@ -1,4 +1,5 @@
 """Temporary S3 version history, delete recovery and retention tests."""
+from email.utils import parsedate_to_datetime
 import os
 import json
 import subprocess
@@ -75,8 +76,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert removed["DeleteMarker"]
         marker = removed["VersionId"]
         assert "Versioned</small></td><td>2</td><td>585.9 KiB</td><td>1</td>" in overview(console)
-        assert reject(404, s3.get_object, **obj)["x-amz-delete-marker"] == "true"
-        assert reject(405, s3.get_object, **obj, VersionId=marker)["x-amz-delete-marker"] == "true"
+        for operation in (s3.get_object, s3.head_object):
+            current = reject(404, operation, **obj)
+            explicit = reject(405, operation, **obj, VersionId=marker)
+            for headers in (current, explicit):
+                assert headers["x-amz-delete-marker"] == "true"
+                assert headers["x-amz-version-id"] == marker
+            modified = parsedate_to_datetime(explicit["last-modified"])
+            assert modified.tzinfo is not None
+            assert s3.head_object(**obj, VersionId=second)["VersionId"] == second
         reject(404, s3.get_object, **obj, VersionId="absent")
         assert not s3.list_objects_v2(**bucket).get("Contents")
         reject(409, s3.delete_bucket, **bucket)
@@ -84,6 +92,7 @@ with tempfile.TemporaryDirectory() as folder:
             **bucket, Prefix="docs/", PaginationConfig={"PageSize": 1}))
         assert len(pages) == 3, pages
         assert pages[0]["DeleteMarkers"][0]["IsLatest"]
+        assert pages[0]["DeleteMarkers"][0]["LastModified"].replace(microsecond=0) == modified
         assert [page["Versions"][0]["VersionId"] for page in pages[1:]] == [second, "null"]
         assert s3.list_object_versions(**bucket, Delimiter="/")["CommonPrefixes"] == [{"Prefix": "docs/"}]
     if os.getenv("CUTIE_PREVIOUS_BIN"):

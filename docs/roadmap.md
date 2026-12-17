@@ -1270,3 +1270,21 @@ STS는 S3 작업 수에 합산하지 않는다. 119개 중 직접 성공은 Pyth
 | 외부 본문 회수와 대용량 복원 | 6 | 3 | 0.6 | 4 | 2.7 |
 
 실측은 [복구 계정과 공간 부족 시험](adoption.md#복구-계정과-공간-부족)에 기록했다. 25% 가산과 4 MiB 고정 비용은 초기 추정 규칙이다. 후속 검증에서는 실제 납품 대상 볼륨에서 세대별 최대 할당량과 복원 시간을 측정하고, 중복 쓰기 차단과 별도 호스트 인계를 확인한다.
+
+## 2026-12-17 · 107차 지정 버전의 암호화 내보내기와 키 교체
+
+[AWS Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html)은 버전별로 적용되며 덮어쓰기나 삭제 마커 추가 후에도 보존 버전이 존재할 수 있다. [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)와 [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)에서 명시적으로 지정한 삭제 마커의 405와 수정 시각을 회귀 시험에 포함했다. [AWS SSE-S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingServerSideEncryption.html)는 객체별 고유 키를 사용한다. 이번 구현은 복구 파일마다 키를 분리한다. 운영 S3 쓰기의 객체별 키와 버킷 기본 암호화는 별도 과제다.
+
+[restic 공개 논의 4817](https://github.com/restic/restic/issues/4817)은 기존 파일을 덮어쓸 때의 선택지를 다뤘다. [복구 오류 보고 3439](https://github.com/restic/restic/issues/3439)는 파일 복구 도중 예기치 않은 EOF를 보고했다. 두 사례를 근거로 격리된 새 경로, 중단 후 원본 유지, 최종 파일 공개 전 재검증을 인수 조건으로 정했다. 현재 버전의 결함률을 추정하지 않았다. [SQLCipher 키 설정](https://www.zetetic.net/sqlcipher/sqlcipher-api/)과 [SQLite 증분 BLOB 입출력](https://www.sqlite.org/c3ref/blob_open.html)을 참고했다. 모두 2026-12-17에 확인했다.
+
+분기 예상 적용처 수 × 영향 × 확신 ÷ 인일이다. 값은 우선순위 가정이며 실제 수요나 개발 시간 측정치가 아니다.
+
+| 과제 | 도달 | 영향 | 확신 | 인일 | RICE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 보존 버전 선택과 독립 키로 격리 복구 | 7 | 3 | 0.9 | 2 | 9.45 |
+| 묶음 사전 점검, 매니페스트 대조와 중단 복구 | 6 | 3 | 0.85 | 2 | 7.65 |
+| 파일별 키 교체와 두 공급자의 복구 시험 | 6 | 3 | 0.8 | 2 | 7.2 |
+| 버킷 기본 암호화와 운영 객체의 키 수명 관리 | 8 | 3 | 0.7 | 6 | 2.8 |
+| 외부 본문 회수와 대용량 복원 | 6 | 3 | 0.6 | 4 | 2.7 |
+
+[실측 결과](adoption.md#지정-버전의-분리-복구)와 [운영 절차](sealed-versions.md)를 분리했다. 다음 검증은 대형 본문의 범위 읽기, 교체 중 보존 이력·파트 일관성과 별도 장치의 장기 복구다. 새로운 보관 파일은 운영 DB 크기와 단일 노드 한도를 바꾸지 않는다.

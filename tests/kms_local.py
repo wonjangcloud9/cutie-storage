@@ -51,6 +51,7 @@ with tempfile.TemporaryDirectory() as directory, make_server(
         offline.write_text(json.dumps({"db_key_command": cmd, "db_key_timeout_seconds": 8}))
         if n:
             Path(wrapped[0]).unlink()
+            archive.extract_version(root / "item")
             archive.restore(root / "latest")
             archive.restore(root / "restored", earlier=True)
             env["CUTIE_DATA"] = str(root / "restored")
@@ -77,10 +78,12 @@ with tempfile.TemporaryDirectory() as directory, make_server(
             proc.terminate()
             proc.wait(timeout=12)
         if not n:
+            archive.seal_version(obj, version, data)
             archive.advance(root / "data")
     server.shutdown()
     thread.join(timeout=5)
     server.server_close()
+    archive.extract_version(root / "unavailable", refuse=True)
     archive.restore(root / "offline", refuse=True)
     archive.restore(root / "expired", refuse=True, earlier=True)
     failure = subprocess.run([binary], env=env, capture_output=True, timeout=15)
