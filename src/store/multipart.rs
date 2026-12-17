@@ -68,6 +68,7 @@ pub(super) async fn create_multipart_upload(
     mut r: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<CreateMultipartUploadOutput> {
     let server_side_encryption = store.sse();
+    let replica = r.extensions.get::<crate::security::Replica>().copied();
     let owner = principal(store, &r)?;
     crate::security::fields::Fields::initiate(&mut r)?;
     representation::unique(&r.headers)?;
@@ -97,6 +98,15 @@ pub(super) async fn create_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
+            if replica.is_some() {
+                versions::require_lock(&tx, &i.bucket)?;
+                if mode != Some(Mode::Sha256)
+                    || server_side_encryption.is_none()
+                    || i.server_side_encryption.is_none()
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
+            }
             let explicit = i.server_side_encryption.is_some();
             let tags = tags::parse(i.tagging.as_deref())?;
             policy::put_object(
@@ -163,6 +173,9 @@ pub(super) async fn create_multipart_upload(
                 i.object_lock_retain_until_date,
                 i.object_lock_legal_hold_status,
             )? {
+                if let Some(scope) = replica {
+                    lock.check_bounded_retention(&tx, &i.bucket, scope.0)?;
+                }
                 lock.stage(&tx, &i.bucket, &id)?;
             }
             tx.commit().map_err(write_error)?;
@@ -660,6 +673,7 @@ pub(super) async fn complete_multipart_upload(
     let server_side_encryption = store.sse();
     let reserve = store.reserve.clone();
     let limit = store.multipart_limit;
+    let replica = r.extensions.get::<crate::security::Replica>().copied();
     let owner = principal(store, &r)?;
     let i = r.input;
     if r.headers.keys().any(|h| {
@@ -708,6 +722,15 @@ pub(super) async fn complete_multipart_upload(
             let mut layout = Vec::new();
             tags::check_new(&tx,&i.bucket,&i.key,&staged_tags)?;
             let lock = versions::Lock::staged(&tx, &i.upload_id)?;
+            if let Some(scope) = replica {
+                versions::require_lock(&tx, &i.bucket)?;
+                if mode != Some(Mode::Sha256) || !explicit || server_side_encryption.is_none() {
+                    return Err(s3_error!(AccessDenied));
+                }
+                if let Some(value) = &lock {
+                    value.check_bounded_retention(&tx, &i.bucket, scope.0)?;
+                }
+            }
             if let Some(staged) = &lock {
                 if staged.hold {
                     policy::check(&tx, &i.bucket, &i.key, "s3:PutObjectLegalHold")?;

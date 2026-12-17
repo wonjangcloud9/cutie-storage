@@ -99,7 +99,7 @@ def exercise(root):
         assert not invoke("--verify-only")["advanced"]
         state = (journal / "versions.json").read_bytes()
         excess = source.put_object(Bucket="archive", Key="test/overflow", Body=part * 8 + b"x")
-        invoke(reason=b"body exceeds")
+        invoke(reason=b"destination PUT limit exceeded")
         source.delete_object(Bucket="archive", Key="test/overflow", VersionId=excess["VersionId"])
         for _ in range(897):
             source.delete_object(Bucket="archive", Key="test/before")

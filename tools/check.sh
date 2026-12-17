@@ -49,6 +49,7 @@ cargo build --locked --release
 .venv/bin/python tests/promotion.py
 .venv/bin/python tests/evidence_capacity.py
 .venv/bin/python tests/replicate_versions.py
+.venv/bin/python tests/replica_multipart.py
 .venv/bin/python tests/representation.py
 CUTIE_TEST_UNKNOWN_JS="${CUTIE_REQUIRE_HYBRID_PYTHON:-0}" .venv/bin/python tests/unknown_length.py
 .venv/bin/python tests/signed_chunks.py

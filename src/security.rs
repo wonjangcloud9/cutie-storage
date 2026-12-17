@@ -73,6 +73,8 @@ pub struct Profile {
     pub(crate) evidence_limits: Option<EvidenceLimits>,
     #[serde(default, deserialize_with = "expiry::configured")]
     replica_max_retention_days: Option<std::num::NonZeroU16>,
+    #[serde(default)]
+    replica_multipart: bool,
 }
 
 // Never accept this reduced profile on a network listener. Preserve
@@ -191,6 +193,7 @@ pub struct Policy {
     protected: HashSet<String>,
     evidence_limits: Option<EvidenceLimits>,
     replica_max_retention_days: Option<std::num::NonZeroU16>,
+    replica_multipart: bool,
 }
 
 impl Policy {
@@ -373,6 +376,7 @@ impl Profile {
             protected: self.protected_buckets,
             evidence_limits: self.evidence_limits,
             replica_max_retention_days: self.replica_max_retention_days,
+            replica_multipart: self.replica_multipart,
         })
     }
 }
@@ -609,7 +613,18 @@ impl S3Access for Policy {
                 | "GetObjectLegalHold"
                 | "GetObjectTagging"
                 | "ListObjectAnnotations" => (),
-                "PutObject" | "DeleteObject" if matches!(user.role, Role::ReplicaWriter) => {
+                "PutObject"
+                | "DeleteObject"
+                | "CreateMultipartUpload"
+                | "UploadPart"
+                | "ListParts"
+                | "ListMultipartUploads"
+                | "CompleteMultipartUpload"
+                | "AbortMultipartUpload"
+                    if matches!(user.role, Role::ReplicaWriter)
+                        && (self.replica_multipart
+                            || matches!(op, "PutObject" | "DeleteObject")) =>
+                {
                     // Replication uses header authentication, not bearer URLs. A
                     // write can only append to a locked, versioned destination.
                     let headers = cx.headers();
@@ -631,12 +646,22 @@ impl S3Access for Policy {
                             return Err(s3_error!(AccessDenied));
                         }
                     }
-                    if op == "PutObject"
-                        && (!headers.contains_key("x-amz-checksum-sha256")
-                            || !headers.contains_key("x-amz-server-side-encryption")
-                            || headers.contains_key("if-match")
-                                == headers.contains_key("if-none-match"))
-                    {
+                    let conditional =
+                        headers.contains_key("if-match") != headers.contains_key("if-none-match");
+                    let checksum = headers.contains_key("x-amz-checksum-sha256");
+                    let encrypted = headers.contains_key("x-amz-server-side-encryption");
+                    if !match op {
+                        "PutObject" => checksum && encrypted && conditional,
+                        "CreateMultipartUpload" => {
+                            encrypted
+                                && headers
+                                    .get("x-amz-checksum-algorithm")
+                                    .is_some_and(|v| v == "SHA256")
+                        }
+                        "UploadPart" => checksum,
+                        "CompleteMultipartUpload" => conditional && checksum,
+                        _ => true,
+                    } {
                         return Err(s3_error!(AccessDenied));
                     }
                 }
@@ -889,15 +914,11 @@ impl S3Access for Policy {
         self.check_copy_source(req, &req.input.copy_source)
     }
     async fn put_object(&self, req: &mut S3Request<PutObjectInput>) -> S3Result<()> {
-        if req.extensions.get::<Replica>().is_some()
-            && !matches!(
-                (&req.input.if_match, &req.input.if_none_match),
-                (Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))), None)
-                    | (None, Some(ETagCondition::Any))
-            )
-        {
-            return Err(s3_error!(AccessDenied));
-        }
+        Self::replica_condition(
+            &req.extensions,
+            &req.input.if_match,
+            &req.input.if_none_match,
+        )?;
         if let Some(publisher) = req.extensions.get::<EvidencePublisher>() {
             let i = &req.input;
             let explicit =
@@ -925,10 +946,32 @@ impl S3Access for Policy {
         &self,
         req: &mut S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<()> {
+        Self::replica_condition(
+            &req.extensions,
+            &req.input.if_match,
+            &req.input.if_none_match,
+        )?;
         self.require_create(&req.input.bucket, req.input.if_none_match.as_ref())
     }
 }
 impl Policy {
+    fn replica_condition(
+        extensions: &hyper::http::Extensions,
+        matched: &Option<ETagCondition>,
+        absent: &Option<ETagCondition>,
+    ) -> S3Result<()> {
+        if extensions.get::<Replica>().is_some()
+            && !matches!(
+                (matched, absent),
+                (Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))), None)
+                    | (None, Some(ETagCondition::Any))
+            )
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        Ok(())
+    }
+
     fn check_copy_source<T>(&self, req: &S3Request<T>, source: &CopySource) -> S3Result<()> {
         let CopySource::Bucket {
             bucket, version_id, ..
