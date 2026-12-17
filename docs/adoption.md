@@ -194,17 +194,19 @@ Linux 서버에는 복원된 암호화 DB와 복구 키, 새 서비스 자격증
 
 ### 용량 경계와 쓰기 실패
 
-아래 추가 시험은 각각 새 컨테이너에서 실행한다. 서버 이미지 이름을 실제 반입한 태그로 바꾸고 여유 디스크 4 GiB 이상을 확보한다. Python 3.11 이상을 사용한다. 세 시험은 기본 동기화와 GetPart 회귀도 실행한다.
+아래 추가 시험은 각각 새 컨테이너에서 실행한다. 서버 이미지 이름을 실제 반입한 태그로 바꾸고 여유 디스크 4 GiB 이상을 확보한다. Python 3.11 이상을 사용한다. 각 시험은 기본 동기화와 GetPart 회귀도 실행한다.
 
 ```sh
-.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --disk-full
-.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --large-put
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --disk-full
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --large-put
+.venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --large-put --parallel
 .venv/bin/python tests/offline_cli.py cutie-storage:0.1.0 public.ecr.aws/aws-cli/aws-cli:2.44.1 --classic --copy-part
 ```
 
-- `--disk-full`은 전용 384 MiB tmpfs에 한해 여유 공간을 줄인다. 36 MiB PUT·객체 복사·파트 복사에서 의도한 세 InternalError, 감사 상태 500과 SQLITE_FULL, 기존 버전과 미완료 파트 보존, 공간 반환 후 재시도와 본문을 확인한다.
+- `--disk-full`은 전용 384 MiB tmpfs에 한해 여유 공간을 줄인다. 20 MiB를 남기고 36 MiB PUT이 임시 공간 부족으로 503을 반환하는지 확인한다. 객체 복사, 파트 복사와 32 MiB PUT은 DB 쓰기에서 500과 SQLITE_FULL을 확인한다. 각 실패 뒤 보존 버전을 검사하고 기존 파트 및 공간 반환 후 재시도한 본문을 대조한다.
 - `--copy-part`는 PUT과 서버 복사 파트 한도를 각각 128 MiB로 조정한다. 기본 클래스 STANDARD를 확인하고 태그 정책으로 101 MiB 복사를 거부한 뒤 파트가 없는지 확인한다. 정책 제거 후 같은 세션에서 복사하고 완료 전 SHA256과 완료 후 64 MiB 경계를 가로지르는 범위를 대조한다.
-- `--large-put`은 단일 PUT 한도를 256 MiB로 올린다. 최대 크기의 파일을 업로드하고 원본 ETag를 지정해 복사한다. 양쪽의 법적 보존과 내려받은 복사본의 SHA256을 대조한다.
+- `--large-put`은 단일 PUT 한도를 256 MiB로 올린다. 클라이언트와 서버 볼륨에 각각 5 GiB 이상의 여유 공간이 필요하다. 최대 크기의 파일을 업로드하고 원본 ETag를 지정해 복사한다. 양쪽의 법적 보존과 내려받은 복사본의 SHA256을 대조한다.
+- `--classic --large-put --parallel`은 64 MiB 파트 네 개로 같은 파일을 추가 전송한다. 한 번의 시도에서 파트 네 건의 200 응답과 5xx 부재, 완료 객체의 SHA256 및 법적 보존을 확인한다. 전송 수신과 조회가 모두 서버 컨테이너의 루프백에서 이뤄진다.
 
 ## 체크섬 형식과 업그레이드
 

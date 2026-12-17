@@ -26,7 +26,10 @@ capacity.add_argument("--large-put", action="store_true", help="exercise a 256 M
 capacity.add_argument("--copy-part", action="store_true", help="exercise a 101 MiB policy-controlled part copy")
 capacity.add_argument("--upgrade-from", metavar="IMAGE", help="seed an encrypted volume with an earlier image")
 capacity.add_argument("--restore-point", action="store_true", help="recover a native host snapshot inside Linux")
+parser.add_argument("--parallel", action="store_true", help="also transfer four 64 MiB parts with --large-put --classic")
 options = parser.parse_args()
+if options.parallel and not (options.large_put and options.classic):
+    parser.error("--parallel requires --large-put and --classic")
 
 
 def require_denial(aws, command):
@@ -167,7 +170,11 @@ def full_disk(aws, cid, shared):
         raise RuntimeError("unexpected scratch capacity")
     reserve = (available - 20 * 1024) * 1024
     inside(f"set -C; head -c {reserve} /dev/zero >/limited/reserve")
-    for args in (put, copy, staged):
+    # The 36 MiB request fails before receiving the body. A 32 MiB
+    # request stays in memory and reaches the database write instead.
+    (shared / "in-memory").write_bytes(payload[:32 * 1024**2])
+    small_put = ["s3api", "put-object", *dest, "--body", "/client/in-memory", *hold]
+    for args in (put, copy, staged, small_put):
         try:
             aws(*args)
         except subprocess.CalledProcessError as error:
@@ -276,6 +283,8 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         storage.extend(["-e", "CUTIE_COPY_PART_MIB=128", "-e", "CUTIE_PUT_MIB=128"])
     elif options.large_put:
         storage.extend(["-e", "CUTIE_PUT_MIB=256", "-e", "CUTIE_RESERVE_MIB=512"])
+        if options.parallel:
+            storage.extend(["-e", "CUTIE_LARGE_WRITES=4", "-e", "CUTIE_PART_MIB=64"])
 
     def launch(image):
         cid = (
@@ -339,7 +348,7 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             "AWS_DEFAULT_REGION=us-east-1",
             "-e",
             "AWS_EC2_METADATA_DISABLED=true",
-            *(["-e", "AWS_MAX_ATTEMPTS=1"] if options.disk_full else []),
+            *(["-e", "AWS_MAX_ATTEMPTS=1"] if options.disk_full or options.parallel else []),
             "-e",
             "HOME=/tmp",
             cli,
@@ -466,7 +475,18 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         elif options.large_put:
             stat = docker("exec", cid, "df", "-kP", "/data").splitlines()[-1].split()
             preflight(shared, int(stat[3]) * 1024)
-            large_put(aws, shared)
+            digest = large_put(aws, shared)
+            if options.parallel:
+                with (shared / "config").open("a") as cfg:
+                    cfg.write("    max_concurrent_requests = 4\n    multipart_threshold = 64MB\n"
+                              "    multipart_chunksize = 64MB\n")
+                aws("s3", "cp", "/client/single", "s3://retained/parallel", "--no-progress")
+                item = ["--bucket", "retained", "--key", "parallel"]
+                aws("s3api", "put-object-legal-hold", *item, "--legal-hold", '{"Status":"ON"}')
+                result = json.loads(aws("s3api", "get-object", *item, "/client/parallel"))
+                assert result["ETag"].endswith('-4"') and result["ObjectLockLegalHoldStatus"] == "ON"
+                with (shared / "parallel").open("rb") as stream:
+                    assert hashlib.file_digest(stream, "sha256").digest() == digest
         elif options.copy_part:
             copy_part(aws, shared)
     finally:
@@ -522,9 +542,17 @@ with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         assert copies[-2:] == [403, 200], copies
         print("101 MiB copy denial, retry, staged SHA256 and completed range passed")
     if options.disk_full:
-        assert [e["request"]["operation"] for e in events if e["status"] == 500] == ["PutObject", "CopyObject", "UploadPartCopy"]
+        failures = [(e["request"]["operation"], e["status"]) for e in events if e["status"] >= 500]
+        assert failures == [("PutObject", 503), ("CopyObject", 500),
+                            ("UploadPartCopy", 500), ("PutObject", 500)], failures
         assert sum("SQLITE_FULL" in line for line in lines) >= 3
         print("Isolated disk exhaustion preserved the staged part and both held versions after retry")
+    if options.parallel:
+        assert not any(e["status"] >= 500 for e in events)
+        parts = [e["status"] for e in events if e["request"]["operation"] == "UploadPart"
+                 and e["request"]["bucket"] == "retained"]
+        assert parts == [200] * 4, parts
+        print("Offline classic 4 x 64 MiB, SHA256 and legal hold passed without retries")
     if options.large_put:
         print("256 MiB PUT, conditional copy, SHA256 and both legal holds passed")
     print("Offline hybrid CLI round trip and GetPart passed", len(events))
