@@ -41,6 +41,7 @@ cargo build --locked --release
 .venv/bin/python tests/bucket_abac.py
 .venv/bin/python tests/snapshot.py
 .venv/bin/python tests/standby_resume.py
+.venv/bin/python tests/drill_age.py
 .venv/bin/python tests/recovery_space.py
 .venv/bin/python tests/sealed_version.py
 .venv/bin/python tests/writer_guard.py

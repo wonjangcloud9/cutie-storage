@@ -29,16 +29,21 @@ class ProviderArchive:
         snapshot = self.archive.parent / f"snapshot-{number}"
         settings = dict(self.env, CUTIE_DATA=str(snapshot))
         base = self.archive.parent / "snapshot-1" / "cutie.db"
-        source_args = [base, self.first] if incremental else []
-        receipt = subprocess.check_output(
-            [binary, "--snapshot", source / "cutie.db", self.primary, *source_args],
-            env=settings, timeout=40)
-        manifest = json.loads(receipt.splitlines()[-1])
-        sha = manifest["snapshot_sha256"]
-        pin = ["--generation", str(number), "--sha256", sha]
         previous = [] if number == 1 else ["--previous", self.first]
         if incremental:
             previous.extend(["--base", base])
+        drill = [sys.executable, "tools/recovery_drill.py", *self.tool[2:]]
+        point = self.archive.parent / f"capture-{number}.json"
+        receipt = subprocess.check_output(
+            [*drill, "capture", "--source", source / "cutie.db", "--source-profile", self.primary,
+             "--binary", binary, "--dest", snapshot, "--generation", str(number), *previous],
+            env=settings, timeout=40)
+        point.write_bytes(receipt)
+        point.chmod(0o600)
+        manifest = json.loads(receipt)
+        sha = manifest["snapshot_sha256"]
+        assert manifest["generation"] == number and not manifest["idle"]
+        pin = ["--generation", str(number), "--sha256", sha]
         sender = [*self.tool, "send", snapshot / "cutie.db", *pin, *previous]
         packet = subprocess.check_output(sender, env=settings, timeout=15)
         receiver = [*self.tool, "receive", "--root", self.archive, "--binary", binary,
@@ -59,6 +64,12 @@ class ProviderArchive:
                                 check=True, stdout=subprocess.PIPE, timeout=40)
         assert json.loads(result.stdout)["snapshot_sha256"] == sha
         if self.resume:
+            proof_path = self.archive.parent / f"restore-{number}.json"
+            evidence = subprocess.check_output(
+                [*drill, "drill", *pin, "--capture-file", point, "--root", self.archive, "--binary", binary,
+                 "--dest", self.archive.parent / f"trial-{number}"], env=settings, timeout=45)
+            proof_path.write_bytes(evidence)
+            proof_path.chmod(0o600)
             nonce = secrets.token_hex(32)
             proof = subprocess.check_output(
                 [*self.tool, "receipt", "--root", self.archive, "--challenge", nonce], env=settings, timeout=30)
@@ -66,6 +77,15 @@ class ProviderArchive:
                 [*self.tool, "check-receipt", *pin, "--challenge", nonce], env=settings, input=proof, timeout=15)
             assert json.loads(checked)["status"] == "current"
             print("Verified receiver receipt for generation", number)
+            nonce = secrets.token_hex(32)
+            proof = subprocess.check_output(
+                [*self.tool, "receipt", "--root", self.archive, "--challenge", nonce], env=settings, timeout=30)
+            health = subprocess.check_output(
+                [*drill, "check", *pin, "--challenge", nonce, "--capture-file", point, "--drill-file", proof_path,
+                 "--max-point-age", "900", "--max-drill-age", "300", "--max-restore", "60"],
+                env=settings, input=proof, timeout=15)
+            assert json.loads(health)["healthy"]
+            print("Verified recovery age and restore time for generation", number)
         return sha
 
     def seal_version(self, obj, version, data, *, destination_profile=None):

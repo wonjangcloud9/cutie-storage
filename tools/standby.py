@@ -159,7 +159,7 @@ def receipt(args, key, stream):
         sys.stdout.buffer.write(payload + hmac.digest(key, payload, "sha256"))
 
 
-def check_receipt(args, key, stream):
+def read_receipt(args, key, stream):
     nonce = digest(args.challenge)
     expected = digest(args.sha256)
     require(nonce != ZERO and 0 < args.generation < 10**16, "invalid receipt reference")
@@ -180,9 +180,14 @@ def check_receipt(args, key, stream):
         status = "pending"
     else:
         status = "current"
-    print(json.dumps(dict(status=status, verified_generations=count, snapshot_sha256=latest.hex(),
-                          pending=bool(pending), generation_gap=args.generation - count)))
-    if status != "current":
+    return dict(status=status, verified_generations=count, snapshot_sha256=latest.hex(),
+                pending=bool(pending), generation_gap=args.generation - count)
+
+
+def check_receipt(args, key, stream):
+    report = read_receipt(args, key, stream)
+    print(json.dumps(report))
+    if report["status"] != "current":
         raise SystemExit(3)
 
 

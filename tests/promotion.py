@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -36,6 +37,8 @@ if __name__ == "__main__" and sys.argv[1:]:
         assert json.loads(run([*guard_tool, sys.argv[2], "check"])) == dict(
             writer="isolated", generation=int(sys.argv[3])
         )
+        if len(sys.argv) == 5:
+            Path(sys.argv[4]).write_bytes(b"proof removed during fencing")
         print("FENCED", hashlib.sha256(request).hexdigest())
     sys.exit(0)
 
@@ -139,6 +142,8 @@ def main(root):
     transfer = [py, "tools/standby.py", "--stream", "site", "--key-file", key]
     helper = [py, str(Path(__file__).resolve())]
     probe = [*helper, "probe", str(source_lock), "2"]
+    evidence = [py, "tools/recovery_drill.py", *transfer[2:]]
+    capture, tested = root / "capture.json", root / "restore.json"
     digests = []
     files = []
 
@@ -147,17 +152,64 @@ def main(root):
         dest = root / ("snapshot" + number)
         parent = [files[-1], digests[-1]] if files and target == backup else []
         mode = "--snapshot" if target == backup else "--rotate-key"
-        digest = call(dest, target, mode, data / "cutie.db", config, *parent)["snapshot_sha256"]
         db = dest / "cutie.db"
         delta = ["--previous", digests[-1]] if files else []
         if parent:
             delta.extend(["--base", files[-1]])
+        if number == "2":
+            capture.write_bytes(
+                run(
+                    [
+                        *evidence,
+                        "capture",
+                        "--binary",
+                        release,
+                        "--source",
+                        data / "cutie.db",
+                        "--source-profile",
+                        config,
+                        "--dest",
+                        dest,
+                        "--generation",
+                        number,
+                        *delta,
+                    ],
+                    env=dict(os.environ, CUTIE_SECURITY_FILE=str(target)),
+                )
+            )
+            capture.chmod(0o600)
+            digest = json.loads(capture.read_bytes())["snapshot_sha256"]
+        else:
+            digest = call(dest, target, mode, data / "cutie.db", config, *parent)["snapshot_sha256"]
         packet = run([*transfer, "send", db, "--generation", number, "--sha256", digest, *delta])
         run(
             [*transfer, "receive", "--root", vault, "--binary", release, "--max-bytes", str(2**26)],
             input=packet,
             env=dict(os.environ, CUTIE_SECURITY_FILE=str(target)),
         )
+        if number == "2":
+            tested.write_bytes(
+                run(
+                    [
+                        *evidence,
+                        "drill",
+                        "--binary",
+                        release,
+                        "--root",
+                        vault,
+                        "--dest",
+                        root / "trial",
+                        "--capture-file",
+                        capture,
+                        "--generation",
+                        number,
+                        "--sha256",
+                        digest,
+                    ],
+                    env=dict(os.environ, CUTIE_SECURITY_FILE=str(target)),
+                )
+            )
+            tested.chmod(0o600)
         files.append(db)
         digests.append(digest)
 
@@ -181,6 +233,7 @@ def main(root):
             writer,
             "--writer-generation",
             str(epoch),
+            *(["--require-drill", str(capture), str(tested), "900", "600", "60"] if number == 2 else []),
             "--fence-check",
             *fence,
         ]
@@ -285,6 +338,24 @@ def main(root):
     assert b"refused or unavailable" in refuse(data, folder)
     assert status() == initial
     partial.rmdir()
+    evidence_bytes = tested.read_bytes()
+    configure(folder, backup.parent, dict(grant, promotion=dict(original, command=[*command, str(tested)])))
+    assert b"refused or unavailable" in refuse(data, folder)
+    assert tested.read_bytes() == b"proof removed during fencing"
+    assert status() == initial
+    configure(folder, backup.parent, grant)
+    tested.write_bytes(capture.read_bytes())
+    assert b"refused or unavailable" in refuse(data, folder)
+    tested.write_bytes(evidence_bytes)
+    stale_command = list(command)
+    stale_command[stale_command.index("--require-drill") + 3] = "1"
+    assert json.loads(evidence_bytes)["started_ns"] > 0
+    time.sleep(1.05)
+    configure(folder, backup.parent, dict(grant, promotion=dict(original, command=stale_command)))
+    assert b"refused or unavailable" in refuse(data, folder)
+    configure(folder, backup.parent, grant)
+    assert status() == initial
+    print("Stale and swapped restore proofs blocked promotion without advancing the ledgers")
     first = vault / "0000000000000001" / "cutie.db"
     saved = first.read_bytes()
     first.write_bytes(bytes(len(saved)))

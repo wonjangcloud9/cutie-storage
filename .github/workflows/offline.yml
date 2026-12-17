@@ -22,8 +22,10 @@ on:
       - 'tests/provider_archive.py'
       - 'tests/recovery.py'
       - 'tests/offline_cli.py'
+      - 'tests/drill_age.py'
       - 'tests/cli_capacity.py'
       - 'tools/standby.py'
+      - 'tools/recovery_drill.py'
       - 'tools/writer_guard.py'
       - 'tools/promotion_authority.py'
       - 'tools/verified_download.py'
@@ -83,6 +85,7 @@ jobs:
           PYTHONPATH=tests .venv/bin/python -c 'import provider_archive, recovery'
           .venv/bin/python tools/kms_key.py --help
           .venv/bin/python tools/audit_log.py --help
+          .venv/bin/python tools/recovery_drill.py check --help
           CUTIE_CONFIG_DIR="$PWD" docker compose -f compose.yaml -f compose.secure.yaml config --quiet
           .venv/bin/python tests/offline.py --standby "$image"
       - name: Reject a damaged bundle

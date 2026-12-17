@@ -169,6 +169,62 @@ python3 tools/standby.py --key-file /secure/transfer.key --stream site-a \
 
 번호가 다르면 두 이력의 공통 조상은 확정할 수 없다. `pending` 필드는 번호 차이와 별도로 `.incoming-resume` 경로 존재 여부를 표시한다. 결과는 서명 시점에 한정된다. 호출 측이 난수를 재사용하면 과거 영수증을 구분할 수 없다. 응답 기한을 정하고 성공과 실패를 포함해 한 번 사용한 난수는 폐기한다. 경과 시간과 마지막 복원 시점은 외부 운영 기록과 대조한다.
 
+### 복원 시점과 시험 경과 시간 점검
+
+[복원 시험 도구](../tools/recovery_drill.py)는 Unix에서 실행한다. 원본의 사본 생성 기록, 대기 서버의 실제 복원 기록과 새 수신 영수증을 대조한다. 기존 전송 방식은 그대로 쓸 수 있다. 기존 DB 파일의 수정 시각을 신뢰해 사후에 기록을 만들지는 않는다.
+
+**원본에서 사본 만들기**
+
+전용 계정의 새 작업 경로에서 아래 명령을 실행한다. `CUTIE_SECURITY_FILE`에는 복구 키용 프로필을, `--source-profile`에는 원본 키용 프로필을 지정한다. 두 프로필과 전송 키는 각각 관리한다. 아래와 이후 예시에서 출력 파일과 대상 디렉터리는 매번 새 경로를 사용한다. 명령이 실패하면 해당 출력을 사용하지 않는다.
+
+```sh
+umask 077
+set -C
+CUTIE_SECURITY_FILE=/secure/dr.json CUTIE_RECOVERY_RESERVE_MIB=1024 \
+  python3 tools/recovery_drill.py --key-file /secure/transfer.key --stream site-a \
+  capture --binary ./cutie-storage --source /srv/live/cutie.db \
+  --source-profile /secure/live.json --generation 1 --dest /backup/g1 > capture.json
+```
+
+1. 원본에서 `generation`과 `snapshot_sha256`을 별도 보관한다. 예시에서는 이 값을 `GEN`과 `PIN`에 설정한다. 외부 승인에 쓰는 기준값은 대기 측이 보내온 파일에서 읽지 않는다.
+2. [인증된 전송](#2-인증된-전송과-수신)으로 사본을 보낸다. `capture.json`은 별도 인증 경로로 전달한다. 아카이브 루트 바깥에 보관하고 파일의 그룹·기타 권한을 제거한다.
+3. 다음 세대에서는 `--generation 2 --previous "$PIN"`을 지정한다. 증분 생성에는 `--base /backup/g1/cutie.db`도 추가한다. 실제 읽기 결과가 직전 해시와 같으면 `idle=true`와 직전 번호를 반환한다. 같은 사본을 다시 보내지 않는다. 새 생성 기록으로 점검하려면 다시 복원 시험을 실행한다.
+
+**대기 측에서 복원 시험하기**
+
+```sh
+umask 077
+set -C
+CUTIE_SECURITY_FILE=/secure/dr.json CUTIE_RECOVERY_RESERVE_MIB=1024 \
+  python3 tools/recovery_drill.py --key-file /secure/transfer.key --stream site-a \
+  drill --root /vault/site-a --generation "$GEN" --sha256 "$PIN" \
+  --capture-file capture.json --binary ./cutie-storage --dest /dr-tests/run-001 > restore.json
+```
+
+이 명령은 전수 검사, 현재 세대와 부모 해시 대조, 실제 복원, 복원 DB의 길이와 SHA256 재검사를 수행한다. 수신 중인 사본이 있거나 복구 키를 사용할 수 없으면 성공 기록을 발급하지 않는다. 시험 DB는 자동 삭제하지 않는다. 격리 상태에서 보존 중인 객체의 읽기, 삭제 거부와 애플리케이션 복구를 확인하고 현장 보존 절차를 적용한다.
+
+**기준값을 보관하는 측에서 점검하기**
+
+`restore.json`을 인증 경로로 받고 매번 [새 난수로 영수증](#수신-영수증과-세대-차이)을 요청한다. 작업 기한을 별도로 정한다. 다음은 현장 요구사항에 맞춰 바꾸는 예시 값이다.
+
+```sh
+python3 tools/recovery_drill.py --key-file /secure/transfer.key --stream site-a \
+  check --generation "$GEN" --sha256 "$PIN" --challenge "$CHALLENGE" \
+  --capture-file capture.json --drill-file restore.json \
+  --max-point-age 86400 --max-drill-age 7200 --max-restore 900 < receipt.bin
+```
+
+| 경보 | 초 단위 측정 범위 |
+| --- | --- |
+| `point_age` | 원본의 사본 생성 명령 시작부터 현재까지. 실제 DB 읽기 시점보다 이르게 잡은 보수적 값이다. |
+| `drill_age` | 해당 생성 기록과 일치하는 복원 시험 완료부터 현재까지 |
+| `restore` | 아카이브 잠금 획득 시도부터 복원 후 바이트 대조까지 단조 시계로 측정한 시간 |
+
+- 종료 0은 세대와 해시가 일치하고 세 한도를 모두 충족한 경우다. 종료 3은 유효한 기록의 시간 초과나 `archive_pending`, `archive_behind`, `archive_ahead`, `archive_diverged` 경보다. 다른 오류는 판정 불가로 처리한다. 증거가 없거나 시각 순서가 뒤집힌 경우도 경보 대상으로 둔다.
+- `--prometheus`를 추가하면 텍스트 형식으로 출력한다. 한 스트림의 한 작업이 관리하는 전용 파일을 쓴다. 종료 0 또는 3에서만 같은 파일시스템의 임시 파일을 원자적으로 교체한다. 이전 출력이 남을 수 있으므로 `cutie_recovery_healthy == 0` 외에 점검 중단도 감시한다. 예를 들어 5분 주기로 점검하면 `time() - cutie_recovery_checked_timestamp_seconds > 900`과 수집 대상별 지표 누락을 확인한다. 원본과 복원 기준 시각은 `cutie_recovery_point_timestamp_seconds`, `cutie_recovery_drill_timestamp_seconds`다.
+- 원본, 대기 측과 검사 호스트의 시계를 동기화한다. 시간 기준은 DB 사본과 시험 절차에 한정된다. 원본에서 누락된 쓰기 수, 실시간 복제 지연, 트래픽 전환과 애플리케이션 기동 시간은 포함하지 않는다.
+- 세대와 해시가 같아도 생성 기록이 바뀌면 이전 복원 기록은 재사용할 수 없다. 전송 키를 교체하면 새 키로 생성과 복원 시험을 다시 진행한다.
+
 ### 전송 인증 키의 계획 교체
 
 기존 전송 인증 키와 전체 세대를 계속 신뢰할 수 있을 때만 사용한다. 수신을 중단하고 별도로 보관한 최신 세대 번호와 SHA256을 준비한다. DB 암호화 키와 전송 인증 키는 각각 독립적으로 보관한다. 새 디렉터리의 상위 경로는 운영자만 변경할 수 있어야 하고, 원본 전체를 복사할 여유 공간이 필요하다.
@@ -353,6 +409,18 @@ python3 tools/promotion_authority.py verify --ledger /secure/cold-witness/histor
 ```
 
 **중단과 복귀**　서명 응답 유실이나 후보 기동 실패도 승인 세대를 소비할 수 있다. 응답이 없으면 두 호스트의 쓰기를 막고 원장·현장 차단·DB와 감사 기록을 먼저 대조한다. 원장을 지우거나 예전 값으로 되돌리지 않는다. 과거 승인 명령도 비활성화한다. 원장 전체와 외부 기준값을 함께 되돌리면 이 도구로 탐지할 수 없다. 승격 뒤 바뀐 DB는 같은 프로필로 재시작할 수 없다. 지속 운영에 필요한 재시작 절차를 별도 승인하고 검증하기 전에는 실서비스에 사용하지 않는다. 복귀는 변경된 DB의 새 사본을 같은 전송 계보에 추가하고, 이전 후보까지 차단한 뒤 쓰기 세대 3과 새 대상 프로필로 진행한다.
+
+### 복원 시험을 승인 조건으로 사용하기
+
+승인 서버에서 고정한 `authorize` 명령에 다음 인자를 추가한다. 위치는 `--fence-check` 앞이다. 두 파일 경로는 절대 경로로 지정한다.
+
+```text
+--require-drill /secure/proofs/capture.json /secure/proofs/restore.json 86400 7200 900
+```
+
+세 숫자는 각각 [사본 경과 시간, 복원 시험 경과 시간, 복원 소요 시간](#복원-시점과-시험-경과-시간-점검)의 상한 초다. 원장과 아카이브를 잠근 상태에서 현장 차단 확인 전과 승인 원장 기록 직전에 검사한다. 중간에 파일이 손상되거나 기한을 넘기면 서명을 전달하지 않는다. 기존 승인 원장은 그대로 유지한다. 이때도 원본의 물리적 차단은 이미 완료됐을 수 있으므로 실제 장치 상태를 독립적으로 확인한다.
+
+기존 명령은 이 옵션 없이도 동작한다. 이 조건이 필요한 현장에서는 승인 서버의 강제 명령을 고정하고 후보 서버가 인자를 생략하거나 파일을 교체하지 못하게 한다. 전송 키를 보유한 주체가 두 기록을 만들 수 있다. 차단 장치와 승인 서명 키를 별도로 보호한다.
 
 ### 승인이 전달되지 않았을 때
 

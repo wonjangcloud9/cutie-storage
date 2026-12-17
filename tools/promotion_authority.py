@@ -178,6 +178,28 @@ def publish_pair(fd, mirror, current, previous=None, challenge=None, proof=None)
             require(hashlib.sha256(handle.read(2049)).hexdigest() == head, "unreadable receipt")
 
 
+def check_drill(args, key, stream):
+    if args.require_drill is None:
+        return
+    from recovery_drill import evaluate
+
+    capture, proof, age, tested, elapsed = args.require_drill
+    limits = argparse.Namespace(
+        generation=args.generation,
+        sha256=args.sha256,
+        capture_file=Path(capture),
+        drill_file=Path(proof),
+        max_point_age=int(age),
+        max_drill_age=int(tested),
+        max_restore=int(elapsed),
+    )
+    require(
+        limits.capture_file.is_absolute() and limits.drill_file.is_absolute(),
+        "absolute evidence paths required",
+    )
+    require(not evaluate(limits, key, stream)["alarms"], "restore evidence outside limits")
+
+
 def authorize(args, fd, mirror, old, head):
     require(head == args.prior_sha256, "unexpected ledger head")
     raw = sys.stdin.buffer.read(1025)
@@ -190,9 +212,10 @@ def authorize(args, fd, mirror, old, head):
     root = archive_root(args.root)
     with private_file(root / ".lock"):
         require(not os.path.lexists(root / PARTIAL), "pending transfer blocks promotion")
-        count, latest, seen, _ = check_chain(
-            root, transfer_key(args.key_file), hashlib.sha256(args.stream.encode()).digest(), scrub=True
-        )
+        key = transfer_key(args.key_file)
+        stream = hashlib.sha256(args.stream.encode()).digest()
+        count, latest, seen, _ = check_chain(root, key, stream, scrub=True)
+        check_drill(args, key, stream)
         require(count == args.generation and latest.hex() == args.sha256, "not the verified tip")
         if old["snapshot_generation"]:
             require(seen.get(digest(old["snapshot_sha256"])) == old["snapshot_generation"], "fork")
@@ -222,6 +245,8 @@ def authorize(args, fd, mirror, old, head):
             )
         require(len(proof) == 64, "invalid signature length")
         verify_receipt(args.openssl, new["public"], raw, proof)
+        # Fencing may have taken the evidence beyond its allowed age.
+        check_drill(args, key, stream)
         # Lost replies consume the epoch too. Never automatically reissue a proof.
         publish_pair(fd, mirror, new, head, expected, proof.hex())
         sys.stdout.buffer.write(proof)
@@ -256,6 +281,9 @@ def main():
     issue.add_argument("--key-file", type=Path, required=True)
     issue.add_argument("--generation", type=int, required=True)
     issue.add_argument("--sha256", required=True)
+    issue.add_argument(
+        "--require-drill", nargs=5, metavar=("CAPTURE", "RESTORE", "POINT_S", "DRILL_S", "RESTORE_S")
+    )
     issue.add_argument("--fence-check", nargs=argparse.REMAINDER, required=True)
     args = parser.parse_args()
     require(args.ledger.is_absolute(), "absolute ledger required")
