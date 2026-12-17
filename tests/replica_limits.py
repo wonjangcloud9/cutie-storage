@@ -1,5 +1,6 @@
 """Optional isolated replay boundary test. Run after building the release binary."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ from recovery import server
 MIB = 1024**2
 
 
-def exercise(root):
+def exercise(root, extended):
     left, right = root / "origin", root / "target"
     reader = profile(left, "replica_reader")
     writer = profile(right, "replica_writer")
@@ -56,13 +57,13 @@ def exercise(root):
             journal,
         ]
 
-        def invoke(*args, reason=None):
+        def invoke(*args, reason=None, code=0):
             started = time.monotonic()
-            result = subprocess.run([*command, *args], env=env, capture_output=True, check=False, timeout=300)
+            result = subprocess.run([*command, *args], env=env, capture_output=True, check=False, timeout=600)
             if reason:
                 assert result.returncode == 1 and not result.stdout and reason in result.stderr, result.stderr
                 return None
-            assert result.returncode == 0, result.stderr
+            assert result.returncode == code, result.stderr
             report = json.loads(result.stdout)
             print(report["scope"], "elapsed seconds", round(time.monotonic() - started, 2))
             return report
@@ -111,10 +112,38 @@ def exercise(root):
             "128 versions, 64 MiB multipart and 127 consecutive markers verified. 64 MiB + 1 and 1025 rows refused without advancing"
         )
 
+        if extended:
+            for _ in range(1023):
+                source.delete_object(Bucket="archive", Key="test/before")
+            invoke("--history-limit", "2049", reason=b"invalid history limit")
+            command.extend(["--history-limit", "2048"])
+            plan = invoke("--plan")
+            assert plan["pending"] == 1920 and plan["batch"] == 1024
+            assert len(plan["capacity"]["sizes"]) == 1024
+            first = invoke("--plan-sha256", plan["plan_sha256"], code=3)
+            assert first["remaining"] == 896 and first["verified"] == 1152
+            points = root / "points"
+            points.mkdir(mode=0o700)
+            finished = invoke("--follow-seconds", "1", "--passes", "1", "--points-dir", points)
+            assert finished["verified"] == 2048 and finished["markers"] == 2047
+            pin = finished["checkpoint_sha256"]
+            assert invoke("--verify-only")["checkpoint_sha256"] == pin
+            recovered = invoke("--replica-only", "--checkpoint-sha256", pin, "--state-dir", points / pin)
+            assert recovered["confirmed_history_sha256"] == finished["confirmed_history_sha256"]
+            source.delete_object(Bucket="archive", Key="test/before")
+            invoke(reason=b"excessive history")
+            assert (journal / "versions.json").read_bytes() == (points / pin / "versions.json").read_bytes()
+            print(
+                "Extended 2048 rows verified across bounded plan and follow passes, restored point matched, 2049 refused"
+            )
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--extended", action="store_true")
+    args = parser.parse_args()
     with (
         tempfile.TemporaryDirectory() as tmp,
         patch.dict(os.environ, CUTIE_SEAL_BODIES="1", CUTIE_PUT_MIB="65"),
     ):
-        exercise(Path(tmp))
+        exercise(Path(tmp), args.extended)

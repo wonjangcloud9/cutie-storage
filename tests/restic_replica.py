@@ -1,5 +1,6 @@
 """Optional restic backup, increment, prune and read-only recovery on an isolated replica."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -48,7 +49,7 @@ def variables(creds, prefix="AWS_"):
     return {prefix + key: value for key, value in creds.items()}
 
 
-def exercise(root):
+def exercise(root, follow):
     origin, receiver = root / "source", root / "receiver"
     reader = profile(origin, "replica_reader")
     writer = profile(receiver, "replica_writer")
@@ -63,6 +64,8 @@ def exercise(root):
     first = digest(folder)
     journal = root / "checkpoint"
     journal.mkdir(mode=0o700)
+    points = root / "points"
+    points.mkdir(mode=0o700)
     base = dict(
         PATH=os.environ["PATH"],
         HOME=str(root),
@@ -109,7 +112,10 @@ def exercise(root):
             command.extend(
                 ["--endpoint", source.meta.endpoint_url, "--ca", origin / "cert", "--bucket", "archive"]
             )
-        return json.loads(subprocess.check_output(command, env=env, timeout=120))
+        output = subprocess.check_output(command, env=env, timeout=120)
+        if "--follow-seconds" in args:
+            return [json.loads(line) for line in output.splitlines()]
+        return json.loads(output)
 
     with server(root / "target-db", security=receiver, error_log=subprocess.DEVNULL) as (target, _):
         target.create_bucket(Bucket="archive", ObjectLockEnabledForBucket=True)
@@ -120,8 +126,34 @@ def exercise(root):
             token = login(source, origin, "backup", backup)
             credentials = login(source, origin, "replica_reader", reader)
 
-            def copy():
+            def copy(anchor=None):
                 plan = replay(target, sink, "--plan", source=source, creds=credentials)
+                if follow:
+                    passes = (plan["pending"] + 2) // 3
+                    results = replay(
+                        target,
+                        sink,
+                        "--follow-seconds",
+                        "1",
+                        "--passes",
+                        str(passes),
+                        "--limit",
+                        "3",
+                        "--points-dir",
+                        points,
+                        *(["--resume-from", anchor] if anchor else []),
+                        source=source,
+                        creds=credentials,
+                    )
+                    report = results[-1]
+                    assert len(results) == passes and report["checkpoint_sha256"]
+                    assert all(r["remaining"] and not r["checkpoint_sha256"] for r in results[:-1])
+                    assert sum(r["advanced"] for r in results) == plan["pending"] and not report["remaining"]
+                    assert (points / report["checkpoint_sha256"] / "versions.json").read_bytes() == (
+                        journal / "versions.json"
+                    ).read_bytes()
+                    print("restic follow", passes, "passes for", report["verified"], "versions")
+                    return report
                 report = replay(
                     target, sink, "--plan-sha256", plan["plan_sha256"], source=source, creds=credentials
                 )
@@ -137,7 +169,7 @@ def exercise(root):
             (folder / "new.bin").write_bytes(os.urandom(1024**2))
             second = digest(folder)
             restic(source, origin, token, "backup", ".", "--tag", "second")
-            updated = copy()
+            updated = copy(initial["checkpoint_sha256"])
             assert updated["verified"] > initial["verified"]
             view = login(target, receiver, "reader", readonly)
             for tag, expected in (("initial", first), ("second", second)):
@@ -157,9 +189,12 @@ def exercise(root):
             snapshots = json.loads(restic(source, origin, token, "snapshots", "--json"))
             obsolete = next(s["id"] for s in snapshots if s["tags"] == ["initial"])
             restic(source, origin, token, "forget", obsolete, "--prune")
-            pruned = copy()
+            pruned = copy(updated["checkpoint_sha256"])
             assert pruned["markers"] > updated["markers"]
             assert not replay(target, sink, source=source, creds=credentials)["advanced"]
+    if follow:
+        assert len(list(points.iterdir())) == 3
+        journal = points / pruned["checkpoint_sha256"]
     with server(root / "target-db", security=receiver, error_log=subprocess.DEVNULL) as (cold, _):
         audit = login(cold, receiver, "replica_reader", auditor)
         report = replay(cold, audit, "--replica-only", "--checkpoint-sha256", pruned["checkpoint_sha256"])
@@ -176,5 +211,8 @@ def exercise(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--follow", action="store_true")
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUTIE_SEAL_BODIES="1"):
-        exercise(Path(tmp))
+        exercise(Path(tmp), options.follow)

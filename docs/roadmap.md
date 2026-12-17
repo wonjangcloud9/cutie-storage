@@ -1767,3 +1767,21 @@ AWS [객체 메타데이터](https://docs.aws.amazon.com/AmazonS3/latest/usergui
 앞선 RICE의 복구 지점 측정 과제에서 [읽기 전용 대조](replication.md#복사가-얼마나-밀렸는지-확인하기)를 구현했다. 응답이 유실된 버전은 실제 수신 여부와 관계없이 이력에 확정하기 전까지 미확정으로 취급한다. [측정 결과](adoption.md#수신-공간과-파트-경합)에서 미확정 개수, 마커, 본문 바이트와 원본 종료 후 확정 해시를 대조했다. 다음으로 장기 실행 중 원본이 바뀐 경우의 재시도와 복구 시점 기록 보관을 검증한다. 원본 쓰기를 계속 허용하는 복제와 자동 승격은 남아 있다.
 
 **CI 회귀**　[이전 SDK 작업](https://github.com/wonjangcloud9/cutie-storage/actions/runs/50078987090)은 Python·JavaScript·Java 단계를 통과한 뒤 Go 검사 중 20분 제한으로 취소됐다. 마지막 Linux 파일 시스템 복구 시험은 실행되지 않았다. 2026-12-18 [워크플로 시간 제한](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes)과 [Cargo 프로필](https://doc.rust-lang.org/cargo/reference/profiles.html)을 확인했다. 기존 10단계와 읽기 권한을 유지하고 일회성 빌드의 증분 캐시 및 개발·테스트 디버그 정보를 끄고 제한을 30분으로 변경했다. 실제 소요 시간과 비용 절감 여부는 다음 실행에서 확인한다.
+
+### 2026-12-18 · 새 버전을 계속 받는 원본과 대기 서버
+
+**조사**　2026-12-18 확인. [AWS의 복제 범위](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-what-is-isnot-replicated.html)와 [삭제 마커 처리](https://docs.aws.amazon.com/AmazonS3/latest/userguide/delete-marker-replication.html)는 버전의 영구 삭제와 마커 복제를 구분한다. [AWS 복제 지표](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-metrics.html)는 지연과 미처리 작업을 따로 다룬다. [rclone copy](https://rclone.org/commands/rclone_copy/)는 수신 쪽의 추가 파일을 지우지 않는다. [공개 이슈 #9557](https://github.com/rclone/rclone/issues/9557)은 목록 작성 후 전송 전에 원본이 삭제되는 경우를 다룬다. 보존용 사본에서는 이런 누락을 건너뛰지 않고 중단한다.
+
+[AWS ListObjectVersions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)의 키·버전 커서를 함께 검사한다. [Boto3 반환 형식](https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/s3/client/list_object_versions.html)에서 삭제 마커와 본문은 별도 배열이다. 한 페이지에서 같은 키에 두 종류가 섞이면 그 부분만 한 건씩 다시 조회한다. 시간이나 버전 ID로 순서를 추측하지 않는다.
+
+**RICE 가정**　도달은 가상의 온프레미스 도입 검토 10건 중 건수, 영향은 0.5~3점, 확신은 0~1, 노력은 인주다. 점수는 도달 × 영향 × 확신 ÷ 노력이다. 고객 조사 결과는 없다.
+
+| 과제 | 도달 | 영향 | 확신 | 노력 | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 변경 중 누락 방지와 검증된 이력 보관 | 8 | 3 | 0.85 | 2 | 10.2 |
+| 목록 조회 절감과 순서 검증 | 6 | 2 | 0.8 | 1 | 9.6 |
+| 반복 작업 중 임시 키 교체 | 5 | 2 | 0.85 | 1 | 8.5 |
+| 복제 지연 경보와 백업·확정 해시 자동 대조 | 7 | 2 | 0.8 | 2 | 5.6 |
+| S3 복제 규칙 실행과 장애 후 재처리 | 6 | 3 | 0.6 | 6 | 1.8 |
+
+**실측과 다음 단계**　[추가 쓰기와 복구 시험](adoption.md#새-버전-추적과-복구-기록)에서 앞의 네 과제를 로컬 프로세스와 독립 검사 명령으로 확인했다. 단발 복사와 DB 형식을 유지했다. 다음은 별도 호스트에서 서명된 검사 결과를 수집하고 장기 중단 뒤 재처리하는 시험이다. 서버가 S3 복제 규칙을 실행하고 원격 장애에 대응하는 단계는 별도로 남았다.

@@ -613,11 +613,22 @@ def exercise(root, mib, previous, cli):
                     response = source.upload_part(**session, PartNumber=number, Body=data)
                     parts.append(dict(PartNumber=number, ETag=response["ETag"]))
                 source.complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
-            assert invoke(*flags, "--part-limit", "2", code=3)["remaining"] == 2
+            points = root / "points"
+            points.mkdir(mode=0o700)
+            watch = [*flags, "--follow-seconds", "1", "--passes", "1", "--points-dir", points]
+            partial = invoke(*watch, "--part-limit", "2", code=3)
+            assert partial["remaining"] == 2 and partial["checkpoint_sha256"] is None
+            assert not list(points.iterdir())
             assert invoke(*flags, "--plan")["multipart_parts"] == 10
-            assert invoke(*flags, "--part-limit", "3", code=3)["advanced"] == 1
+            assert invoke(*watch, "--part-limit", "3", code=3)["advanced"] == 1
+            assert not list(points.iterdir())
             assert not target.list_multipart_uploads(Bucket="archive").get("Uploads")
-            assert invoke(*flags)["advanced"] == 1
+            boundary = invoke(*watch)
+            assert boundary["advanced"] == 1 and boundary["verified"] == 4
+            assert (
+                points / boundary["checkpoint_sha256"] / "versions.json"
+            ).read_bytes() == path.read_bytes()
+            print("Multipart follow held publication until all four versions passed verification")
             assert target.head_object(**obj)["Metadata"] == {"n": "1"}
             total += 2
         verified = invoke("--verify-only")

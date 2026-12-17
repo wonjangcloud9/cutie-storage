@@ -30,6 +30,8 @@ on:
       - 'tools/writer_guard.py'
       - 'tools/promotion_authority.py'
       - 'tools/evidence_vault.py'
+      - 'tools/replicate_versions.py'
+      - 'tools/replica_health.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
       - 'tests/offline.py'
@@ -82,6 +84,10 @@ jobs:
           .venv/bin/python tools/standby.py --help
           grep -q "  tools/promotion_authority.py$" SHA256SUMS
           grep -q "  tools/evidence_vault.py$" SHA256SUMS
+          grep -q "  tools/replicate_versions.py$" SHA256SUMS
+          grep -q "  tools/replica_health.py$" SHA256SUMS
+          .venv/bin/python tools/replicate_versions.py --help
+          .venv/bin/python tools/replica_health.py --help
           .venv/bin/python tools/evidence_vault.py plan --help
           .venv/bin/python tools/evidence_vault.py publish --help
           .venv/bin/python tools/evidence_vault.py check --help

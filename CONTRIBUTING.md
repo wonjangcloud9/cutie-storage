@@ -130,6 +130,9 @@ export CUTIE_BIN="$PWD/target/release/cutie-storage"
 .venv/bin/python tests/replica_multipart.py --mib 300
 .venv/bin/python tests/replica_multipart.py --mib 512
 .venv/bin/python tests/replica_multipart.py --mib 768
-.venv/bin/python tests/replica_limits.py
+.venv/bin/python tests/replica_follow.py
+.venv/bin/python tests/replica_pages.py
+.venv/bin/python tests/replica_limits.py --extended
 .venv/bin/python tests/restic_replica.py
+.venv/bin/python tests/restic_replica.py --follow
 ```

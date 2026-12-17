@@ -84,12 +84,13 @@ def verify(args, body, root):
     return not grants or any(report[k] for k in ("missing", "multiple", "unpaired_receipt_sha256"))
 
 
-def connect(args, *, prefix="AWS_", read_timeout=30):
+def connect(args, *, prefix="AWS_", read_timeout=30, credentials=None):
     import boto3
     from botocore.config import Config
 
+    identity = os.environ if credentials is None else credentials
     require(
-        os.environ.get(prefix + "ACCESS_KEY_ID") and os.environ.get(prefix + "SECRET_ACCESS_KEY"),
+        identity.get(prefix + "ACCESS_KEY_ID") and identity.get(prefix + "SECRET_ACCESS_KEY"),
         "explicit credentials required",
     )
     endpoint = urlsplit(args.endpoint)
@@ -117,9 +118,9 @@ def connect(args, *, prefix="AWS_", read_timeout=30):
         endpoint_url=args.endpoint,
         verify=args.ca or True,
         region_name=args.region,
-        aws_access_key_id=os.environ[prefix + "ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ[prefix + "SECRET_ACCESS_KEY"],
-        aws_session_token=os.getenv(prefix + "SESSION_TOKEN"),
+        aws_access_key_id=identity[prefix + "ACCESS_KEY_ID"],
+        aws_secret_access_key=identity[prefix + "SECRET_ACCESS_KEY"],
+        aws_session_token=identity.get(prefix + "SESSION_TOKEN"),
         config=config,
     )
 
