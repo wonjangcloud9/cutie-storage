@@ -20,6 +20,7 @@ from standby import (
     available_bytes,
     check_chain,
     check_remaining,
+    check_space,
     digest,
     estimate,
     require,
@@ -129,7 +130,7 @@ def verify_receipt(openssl, public, raw, signature):
         )
 
 
-def read_state(fd, openssl, source=None):
+def read_state(fd, openssl, source=None, grants=None):
     matched = False
     old = head = None
     for filename in sorted(os.listdir(fd)):
@@ -169,6 +170,8 @@ def read_state(fd, openssl, source=None):
                 matched = True
             if openssl:
                 verify_receipt(openssl, current["public"], wire(expected), bytes.fromhex(proof))
+            if grants is not None:
+                grants[hashlib.sha256(wire(expected)).hexdigest()] = current
         head = hashlib.sha256(raw).hexdigest()
         old = current
     require(old is not None, "empty ledger")
@@ -407,6 +410,10 @@ def recorded_source(args):
             and hashlib.sha256(raw).digest() == digest(pin),
             "unexpected receipt file",
         )
+    return parse_source(raw, args.openssl, public)
+
+
+def parse_source(raw, openssl, public):
     record = json.loads(raw)
     request, signature = record["request"], record["signature"]
     require(raw == wire({"request": request, "signature": signature}), "invalid source receipt")
@@ -421,8 +428,107 @@ def recorded_source(args):
         expected == wire(request) and len(signature) == 128 and bytes.fromhex(signature).hex() == signature,
         "invalid source signature record",
     )
-    verify_receipt(args.openssl, public, expected, bytes.fromhex(signature))
+    verify_receipt(openssl, public, expected, bytes.fromhex(signature))
     return request
+
+
+def inventory(args, fd, grants, tip):
+    public = args.inspector_public_hex
+    require(any(digest(public)) and public != args.public_key_hex, "expected separate inspector")
+    start = args.from_writer_generation
+    generations = {item["generation"] for item in grants.values()}
+    require(
+        start in generations or (not generations and start == tip["generation"] + 1),
+        "expected first covered writer generation",
+    )
+    matched, unpaired, retries, files, seen = set(), [], set(), {}, set()
+    for filename in sorted(os.listdir(fd)):
+        with private_file(filename, dir_fd=fd) as handle:
+            require(os.fstat(handle.fileno()).st_nlink == 1, "linked receipt")
+            raw = handle.read(2049)
+        sha = hashlib.sha256(raw).hexdigest()
+        require(len(raw) <= 2048 and sha not in seen, "invalid or duplicated receipt")
+        seen.add(sha)
+        request = parse_source(raw, args.openssl, public)
+        require(request["stream"] == tip["stream"], "foreign receipt")
+        digest(request["snapshot_sha256"])
+        files[filename] = sha
+        grant = grants.get(request["grant_sha256"])
+        if grant is None:
+            unpaired.append(sha)
+            continue
+        require(
+            all(grant[k] == request[k] for k in ("snapshot_generation", "snapshot_sha256")),
+            "source receipt mismatch",
+        )
+        generation = grant["generation"]
+        if generation in matched:
+            retries.add(generation)
+        matched.add(generation)
+    scope = {g for g in generations if g >= start}
+    manifest = {
+        "protocol": "cutie-source-inventory-v1",
+        "inspector": public,
+        "authority": args.public_key_hex,
+        "head": args.ledger_sha256,
+        "from_writer_generation": start,
+        "files": files,
+    }
+    return {
+        "inventory_sha256": hashlib.sha256(wire(manifest)).hexdigest(),
+        "receipt_count": len(files),
+        "grant_count": len(scope),
+        "covered": sorted(scope & matched),
+        "missing": sorted(scope - matched),
+        "multiple": sorted(retries),
+        "unpaired_receipt_sha256": sorted(unpaired),
+    }, files
+
+
+def audit_sources(args, stack, grants, tip, primary, mirror):
+    require(args.receipts.is_absolute(), "absolute receipt directory required")
+    directory = archive_root(args.receipts)
+    protected = [args.ledger.resolve(), args.mirror.resolve()]
+    target = getattr(args, "destination", None)
+    for path in [directory, target] if target else [directory]:
+        require(path.is_absolute() and path == path.resolve(), "expected canonical path")
+        for other in protected:
+            require(not path.is_relative_to(other) and not other.is_relative_to(path), "overlapping paths")
+        protected.append(path)
+    fd = stack.enter_context(exclusive(directory))
+    report, files = inventory(args, fd, grants, tip)
+    pinned = args.inventory_sha256 is not None
+    if pinned:
+        require(report["inventory_sha256"] == args.inventory_sha256, "unexpected inventory")
+    if target:
+        require(pinned and args.reserve_mib >= 0, "expected pinned inventory and reserve")
+        check_space(target.parent, len(files) * 2048, len(files), args.reserve_mib)
+        target.mkdir(mode=0o700)
+        sync_dir(target.parent)
+        out = stack.enter_context(exclusive(archive_root(target)))
+        for filename, sha in files.items():
+            with private_file(filename, dir_fd=fd) as handle:
+                raw = handle.read(2049)
+            require(hashlib.sha256(raw).hexdigest() == sha, "receipt changed")
+            write_once(out, filename, raw)
+            check_remaining(target, args.reserve_mib)
+        require(inventory(args, out, grants, tip) == (report, files), "copy verification failed")
+        still_locked(target, out)
+    still_locked(directory, fd)
+    for path, locked in ((args.ledger, primary), (args.mirror, mirror)):
+        still_locked(path, locked)
+        require(
+            read_state(locked, args.openssl) == (tip, args.ledger_sha256), "ledger changed during audit"
+        )
+    require(inventory(args, fd, grants, tip) == (report, files), "receipt set changed during audit")
+    review = (
+        not grants
+        or not pinned
+        or any(report[k] for k in ("missing", "multiple", "unpaired_receipt_sha256"))
+    )
+    print(json.dumps(dict(report, pinned=pinned, copy_verified=bool(target), review_required=review)))
+    if review:
+        raise SystemExit(3)
 
 
 def receipt_target(args, root, stack):
@@ -560,13 +666,22 @@ def main():
     copy = modes.add_parser(
         "copy-ledger", help="verify a pinned ledger and copy to a new private directory"
     )
-    for mode in (verify, copy):
+    audit = modes.add_parser("audit-sources", help="compare signed source receipts with both ledgers")
+    backup = modes.add_parser("copy-sources", help="copy and reverify a pinned receipt inventory")
+    backup.add_argument("--destination", type=Path, required=True)
+    backup.add_argument("--reserve-mib", type=int, required=True)
+    for mode in (audit, backup):
+        mode.add_argument("--receipts", type=Path, required=True)
+        mode.add_argument("--inspector-public-hex", required=True)
+        mode.add_argument("--from-writer-generation", type=int, required=True)
+        mode.add_argument("--inventory-sha256", required=mode is backup)
+    for mode in (verify, copy, audit, backup):
         mode.add_argument("--public-key-hex", required=True)
         mode.add_argument("--ledger-sha256", required=True)
         mode.add_argument("--openssl", type=Path, required=True)
-    for mode in (init, issue, verify, copy):
+    for mode in (init, issue, verify, copy, audit, backup):
         mode.add_argument("--mirror", type=Path, required=mode is not verify)
-    for mode in (init, issue, status, verify, copy):
+    for mode in (init, issue, status, verify, copy, audit, backup):
         mode.add_argument("--ledger", type=Path, required=True)
     for mode in (init, issue):
         mode.add_argument("--stream", type=name, required=True)
@@ -641,8 +756,9 @@ def main():
             mirror = stack.enter_context(exclusive(archive_root(mirror_path)))
             publish_pair(fd, mirror, initial)
         source = recorded_source(args) if getattr(args, "source_receipt", None) else None
-        old, head = read_state(fd, getattr(args, "openssl", None), source)
-        if args.action in ("verify", "copy-ledger"):
+        grants = {} if args.action in ("audit-sources", "copy-sources") else None
+        old, head = read_state(fd, getattr(args, "openssl", None), source, grants)
+        if grants is not None or args.action in ("verify", "copy-ledger"):
             require(old["public"] == args.public_key_hex and head == args.ledger_sha256, "wrong receipt")
         if args.action == "copy-ledger":
             mirror_path.mkdir(mode=0o700)
@@ -655,6 +771,8 @@ def main():
                     with private_file(filename, dir_fd=fd) as handle:
                         write_once(mirror, filename, handle.read(2049))
             require(read_state(mirror, args.openssl) == (old, head), "ledger disagreement")
+        if grants is not None:
+            return audit_sources(args, stack, grants, old, fd, mirror)
         if args.action == "authorize":
             authorize(args, fd, mirror, old, head)
         else:
@@ -667,5 +785,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, RecursionError):
         sys.exit("promotion refused")

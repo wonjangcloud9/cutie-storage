@@ -245,6 +245,23 @@ def separate_verifier(root, command, raw, pin):
     exchange(delegated, raw, False)
     assert receipt.read_bytes() == b"existing receipt"
     receipt.unlink()
+
+    def interrupt(message):
+        result = subprocess.run(
+            [delegated[0], Path(__file__).with_name("witness_faults.py"), "2", *delegated[1:]],
+            input=message,
+            check=False,
+            capture_output=True,
+            timeout=20,
+        )
+        assert result.returncode == 71 and not result.stdout, result.stderr
+        saved = receipt.read_bytes()
+        receipt.unlink()
+        return saved
+
+    alternate = dict(json.loads(raw), nonce=secrets.token_hex(32))
+    unpaired = interrupt((json.dumps(alternate, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    repeated = interrupt(raw)
     proof = exchange(delegated, raw, True)
     assert proof != signed
     exchange(delegated, raw, False)
@@ -292,10 +309,103 @@ def separate_verifier(root, command, raw, pin):
     check(stored, False)
     check(receipt.read_bytes(), False)
     receipt.write_bytes(stored)
+
+    def batch(options=(), code=3, output=None, source=dest, reserve=0):
+        action = "copy-sources" if output else "audit-sources"
+        args = [
+            *audit[:2],
+            action,
+            *audit[3:-3],
+            "--receipts",
+            source,
+            "--inspector-public-hex",
+            inspector,
+            "--from-writer-generation",
+            "2",
+            *options,
+        ]
+        if output:
+            args += ["--destination", output, "--reserve-mib", str(reserve)]
+        if code == 71:
+            args = [args[0], Path(__file__).with_name("witness_faults.py"), "3", *args[1:]]
+        r = subprocess.run(args, check=False, capture_output=True, timeout=15)
+        assert r.returncode == code, (r.returncode, r.stderr)
+        if code in (1, 71):
+            assert not r.stdout
+            return
+        report = json.loads(r.stdout)
+        assert report["review_required"] == (code == 3)
+        assert report["copy_verified"] == bool(output)
+        return report
+
+    first = batch()
+    assert first["covered"] == [2] and first["receipt_count"] == 1 and not first["pinned"]
+    pinned = ["--inventory-sha256", first["inventory_sha256"]]
+    backup = root / "proof-backup"
+    batch(pinned, 1, backup, reserve=10**12)
+    assert not backup.exists()
+    batch(["--inspector-public-hex", witness], 1)
+    batch(["--inspector-public-hex", secrets.token_hex(32)], 1)
+    batch(["--from-writer-generation", "3"], 1)
+    batch(pinned, 0, backup)
+    batch(pinned, 1, backup)
+    batch(pinned, 1, dest / "nested")
+    batch(pinned, 1, ledger / "nested")
+    batch(pinned, 0, source=backup)
+    interrupted = dest / "interrupted"
+    receipt.rename(interrupted)
+    batch(pinned, 1)
+    interrupted.rename(receipt)
+    os.link(receipt, interrupted)
+    batch(code=1)
+    interrupted.unlink()
+    interrupted.symlink_to(receipt)
+    batch(code=1)
+    interrupted.unlink()
+    interrupted.write_bytes(stored)
+    interrupted.chmod(0o600)
+    batch(code=1)
+    interrupted.write_bytes(b"{")
+    batch(code=1)
+    interrupted.write_bytes(unpaired)
+    receipt.unlink()
+    missing = batch()
+    assert missing["missing"] == [2] and not missing["covered"]
+    receipt.write_bytes(stored)
+    receipt.chmod(0o600)
+    retry = dest / "retry"
+    retry.write_bytes(repeated)
+    retry.chmod(0o600)
+    batch(pinned, 1)
+    mixed = batch()
+    assert mixed["multiple"] == [2] and mixed["covered"] == [2]
+    assert mixed["unpaired_receipt_sha256"] == [hashlib.sha256(unpaired).hexdigest()]
+    pin_set = ["--inventory-sha256", mixed["inventory_sha256"]]
+    partial = root / "partial-receipts"
+    batch(pin_set, 71, partial)
+    assert len(list(partial.iterdir())) == 1
+    batch(pin_set, 1, source=partial)
+    batch(pin_set, 1, partial)
+    retained = root / "retained"
+    batch(pin_set, 3, retained)
+    assert batch(pin_set, source=retained)["receipt_count"] == 3
+    (retained / "interrupted").unlink()
+    batch(pin_set, 1, source=retained)
+    latest = mirror / "00000000000000000002.json"
+    latest.rename(root / "isolated")
+    batch(pin_set, 1)
+    (root / "isolated").rename(latest)
+    batch(pin_set)
+    print(
+        "Source inventory recovered after interrupted receipts, missing, repeated and unpaired evidence distinguished"
+    )
     audit[audit.index(ledger)] = root / "ledger"
     audit[audit.index(mirror)] = root / "mirror"
     audit[audit.index(head)] = opt("--prior-sha256")
     check(stored, False)
+    before = batch()
+    assert before["grant_count"] == 0 and len(before["unpaired_receipt_sha256"]) == 3
+    batch(["--inventory-sha256", before["inventory_sha256"]])
     print("Pinned source receipt verified without inspector key, tamper and unrelated ledger refused")
     print(
         "Independent source signature passed, stale nonce, lost reply, key reuse and foreign grants refused"

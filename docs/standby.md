@@ -552,3 +552,35 @@ python3 tools/promotion_authority.py verify \
 ```
 
 검증에는 두 개인 키와 DB 키가 필요 없다. 성공하면 `source_grant_sha256`은 검사 서명이 가리킨 후보 요청의 해시다. 원장 헤드가 이후에 진행됐더라도 전체 서명 이력 중 일치한 요청을 찾는다. 파일 해시, 검사 서명, 스트림·사본 번호·사본 해시와 원장 속 요청을 대조한다. 검증 실패 시 인수 근거로 사용하지 않는다. 일치는 해당 요청에 대한 두 서명을 확인해 준다. 실제 차단 장치의 상태, 현장 시각과 두 서명의 발급 순서는 별도 운영 기록으로 확인한다.
+
+### 검사 기록 일괄 감사와 복구
+
+원본 검사 기록을 쓰기 승인과 구분하려면 먼저 두 원장과 검사 기록 디렉터리의 변경을 중지한다. 동일한 검사 키와 스트림에 속한 파일만 전용 디렉터리에 모은다. 파일명도 보존한다. 디렉터리는 소유자만 접근 가능한 절대 경로로 지정한다. 경로에 심볼릭 링크를 쓰지 않는다. 감사 중에는 승인 도구와 같은 잠금을 사용하므로 새 전환이 거부될 수 있다.
+
+아래 예시에서 첫 원장 항목은 쓰기 세대 1이고 세대 2부터 모든 전환에 별도 검사 기록이 필요하다고 가정한다. 사본 번호와 쓰기 세대는 다를 수 있다. 두 공개 키와 원장 헤드는 운영자가 별도 보관한 값을 사용한다.
+
+```sh
+set -- --ledger /secure/cold-witness/history --mirror /witness-backup/history \
+  --public-key-hex "$PUBLIC" --ledger-sha256 "$EXPECTED_HEAD" --openssl /usr/bin/openssl \
+  --inspector-public-hex "$INSPECTOR_PUBLIC" --from-writer-generation 2
+python3 tools/promotion_authority.py audit-sources "$@" --receipts /secure/source-checks
+```
+
+첫 조회는 종료 코드 3으로 검토를 요청한다. `covered`는 원장과 연결된 세대, `missing`은 해당 서명이 없는 세대다. `multiple`은 한 요청에 서로 다른 검사 기록이 있는 세대다. 재시도 중 어느 검사가 승인 직전에 수행됐는지 단정할 수 없다. `unpaired_receipt_sha256`은 두 원장에서 요청을 찾지 못한 파일의 SHA256이다. 최초 승인 전에도 초기 세대의 다음 번호를 지정해 미연결 기록을 찾을 수 있다. 승인된 세대가 하나도 없으면 항상 검토가 필요하다.
+
+운영 기록 및 파일별 해시와 대조한 후 `inventory_sha256`을 별도 신뢰 저장소에 보존한다. 이 값은 파일명과 내용 해시, 두 공개 키, 원장 헤드와 시작 세대를 묶는다. 최초 대조 이전의 유실은 목록만으로 알아낼 수 없다. 원장이나 파일이 추가되면 이전 시점의 원장과 목록을 함께 보존하고 새 목록을 다시 대조한다.
+
+```sh
+python3 tools/promotion_authority.py copy-sources "$@" --receipts /secure/source-checks \
+  --inventory-sha256 "$EXPECTED_INVENTORY" --destination /vault/checks-0001 --reserve-mib 512
+python3 tools/promotion_authority.py audit-sources "$@" --receipts /vault/checks-0001 \
+  --inventory-sha256 "$EXPECTED_INVENTORY"
+```
+
+| 종료 코드 | 운영 판단 |
+| --- | --- |
+| 0 | 고정한 목록과 두 원장이 일치하고 지정한 구간의 모든 승인에 검사 기록이 하나씩 있다. |
+| 3 | 신뢰 기준 미지정 또는 추가 조사 필요. `copy_verified=true`이면 미연결 기록까지 보존하고 재검증했다. |
+| 1 | 서명 또는 목록 불일치, 한쪽 원장만 갱신됨, 링크·중복 파일, 공간 부족 등의 실패. 원본을 보존하고 양쪽 원장을 별도로 조사한다. |
+
+복구할 때는 동일한 시점의 두 원장과 검사 기록 사본을 대조한다. 새 위치에 복원하려면 검증된 사본을 입력으로 다시 `copy-sources`를 실행한다. 복사 도중 중단된 경로는 격리하고 다른 새 경로로 재시도한다. 이 도구는 전환을 승인하거나 차단을 해제하지 않는다. 실제 장치 상태와 기존 서버의 쓰기 차단 여부를 따로 확인한다.

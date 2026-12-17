@@ -84,6 +84,8 @@ jobs:
           .venv/bin/python tools/promotion_authority.py plan-source --help
           .venv/bin/python tools/promotion_authority.py verify-source --help
           .venv/bin/python tools/promotion_authority.py attest-source --help
+          .venv/bin/python tools/promotion_authority.py audit-sources --help
+          .venv/bin/python tools/promotion_authority.py copy-sources --help
           grep -q "  tools/session_credentials.py$" SHA256SUMS
           .venv/bin/python tools/session_credentials.py --help
           PYTHONPATH=tests .venv/bin/python -c 'import provider_archive, recovery'
