@@ -1,17 +1,20 @@
 //! Cooperative, single-host write exclusion across distinct data directories.
 //! The operator owns the lock directory and publishes the next authorization
 //! only after taking the same exclusive lock. No network lease or election.
+mod promotion;
 use super::Error;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Guard {
+pub(crate) struct Guard {
     directory: PathBuf,
     data_directory: PathBuf,
     writer: String,
     generation: u64,
+    #[serde(default, deserialize_with = "promotion::configured")]
+    promotion: Option<promotion::Promotion>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +30,13 @@ pub(super) fn configured<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<Guard>, D::Error> {
     Guard::deserialize(d).map(Some)
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
 impl Guard {
@@ -45,11 +55,7 @@ impl Guard {
         if !self.directory.is_absolute()
             || !self.data_directory.is_absolute()
             || self.generation == 0
-            || !(1..=64).contains(&self.writer.len())
-            || !self
-                .writer
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || !valid_name(&self.writer)
         {
             return Err("invalid writer guard configuration".into());
         }

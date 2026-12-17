@@ -158,6 +158,9 @@ def encrypted_drill(image, source, primary, standby, flags, env, cleanup, size):
         raise RuntimeError("Standby could not open a read-only volume")
     docker("stop", readonly)
     print("Read-only snapshot listener on a read-only volume passed")
+    from offline_promotion import drill
+    drill(docker, image, flags, credentials, env, cleanup, install, cid, standby, payload,
+          manifest["snapshot_sha256"])
 
 
 def run(image, standby=False):

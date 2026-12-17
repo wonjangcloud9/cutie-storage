@@ -319,7 +319,7 @@ async fn run(
         };
         return copy(&source, previous, &path, target_key);
     }
-    let profile = env::var_os("CUTIE_SECURITY_FILE")
+    let mut profile = env::var_os("CUTIE_SECURITY_FILE")
         .map(|p| security::Profile::load(p.into()))
         .transpose()?;
     let reserve = if !read_only {
@@ -327,9 +327,10 @@ async fn run(
     } else {
         store::capacity::Reserve::default()
     };
-    if !read_only && let Some(p) = &profile {
-        p.claim_writer(&path)?;
-    }
+    let guard = match &mut profile {
+        Some(p) if !read_only => p.claim_writer(&path)?,
+        _ => None,
+    };
     let key = env::var("CUTIE_ACCESS_KEY")?;
     let secret = env::var("CUTIE_SECRET_KEY")?;
     if !valid_credentials(&key, &secret) {
@@ -393,6 +394,11 @@ async fn run(
         eprintln!("Read-only snapshot {expected}");
         store::Store::archive(path, db_key)?
     } else {
+        if let Some(guard) = guard {
+            guard
+                .promote(&path, db_key.as_ref().ok_or("writer requires encryption")?)
+                .await?;
+        }
         store::Store::open(path, db_key)?
     };
     db.reserve = reserve;

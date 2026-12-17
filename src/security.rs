@@ -148,11 +148,14 @@ impl Policy {
 }
 
 impl Profile {
-    pub fn claim_writer(&self, database: &std::path::Path) -> Result<(), Error> {
+    pub fn claim_writer(
+        &mut self,
+        database: &std::path::Path,
+    ) -> Result<Option<writer_guard::Guard>, Error> {
         if let Some(guard) = &self.writer_guard {
             guard.acquire(database)?;
         }
-        Ok(())
+        Ok(self.writer_guard.take())
     }
 
     pub fn load(path: PathBuf) -> Result<Self, Error> {

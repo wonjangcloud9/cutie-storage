@@ -24,9 +24,12 @@ on:
       - 'tests/offline_cli.py'
       - 'tests/cli_capacity.py'
       - 'tools/standby.py'
+      - 'tools/writer_guard.py'
+      - 'tools/promotion_authority.py'
       - 'tools/verified_download.py'
       - 'tools/receive_events.py'
       - 'tests/offline.py'
+      - 'tests/offline_promotion.py'
       - 'tests/import_image.py'
       - '.github/workflows/offline.yml'
   workflow_dispatch:
@@ -72,6 +75,8 @@ jobs:
           .venv/bin/python tools/receive_events.py --help
           grep -q "  tools/standby.py$" SHA256SUMS
           .venv/bin/python tools/standby.py --help
+          grep -q "  tools/promotion_authority.py$" SHA256SUMS
+          .venv/bin/python tools/promotion_authority.py verify --help
           grep -q "  tools/session_credentials.py$" SHA256SUMS
           .venv/bin/python tools/session_credentials.py --help
           PYTHONPATH=tests .venv/bin/python -c 'import provider_archive, recovery'
