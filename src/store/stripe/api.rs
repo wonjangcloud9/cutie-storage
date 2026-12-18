@@ -1,6 +1,85 @@
+mod delivery;
 use super::*;
 use crate::security::fields::Fields;
 use base64::Engine as _;
+mod events;
+mod governance;
+mod history;
+mod notes;
+pub(super) mod reports;
+mod route;
+mod tiering;
+use history::*;
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct Features {
+    #[serde(default)]
+    delivery: events::Delivery,
+    #[serde(default)]
+    inventory: BTreeMap<String, delivery::Job>,
+    #[serde(default)]
+    inventory_receipt: Option<String>,
+    #[serde(default)]
+    directory: Option<u64>,
+    #[serde(default)]
+    renames: BTreeMap<String, (String, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule: Option<tiering::Rule>,
+    #[serde(default)]
+    lifecycle: Option<LifecycleRules>,
+    #[serde(default)]
+    website: Option<String>,
+    #[serde(default)]
+    aes: bool,
+    #[serde(default)]
+    governance: governance::Settings,
+    versioned: bool,
+    locked: bool,
+    defaults: Option<(String, Option<i32>, Option<i32>)>,
+    history: BTreeMap<String, Vec<Entry>>,
+    tags: BTreeMap<String, String>,
+}
+impl Catalog {
+    pub(super) fn expire(&mut self) {
+        if let Some(rules) = &self.features.lifecycle {
+            let current = now();
+            self.uploads.retain(|_, u| {
+                u.created == 0
+                    || !lifecycle::due(rules, &u.key, current.saturating_sub(u.created) as i64)
+            });
+        }
+    }
+}
+impl Features {
+    pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.history.values().flatten()
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(super) struct Info {
+    #[serde(default)]
+    upload: Option<String>,
+    #[serde(default)]
+    numbers: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<tiering::Clock>,
+    #[serde(default)]
+    notes: BTreeMap<String, notes::Note>,
+    version: Option<String>,
+    marker: bool,
+    hold: Option<bool>,
+    retention: Option<(String, i64)>,
+    tags: BTreeMap<String, String>,
+}
+macro_rules! info {
+    ($i:ident) => {
+        Info::parse(
+            $i.object_lock_mode,
+            $i.object_lock_retain_until_date,
+            $i.object_lock_legal_hold_status,
+            $i.tagging.as_deref(),
+        )?
+    };
+}
 fn aes() -> Option<ServerSideEncryption> {
     Some(ServerSideEncryption::from_static("AES256"))
 }
@@ -30,14 +109,12 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
     representation::unique(h)?;
     if h.keys().any(|k| {
         let s = k.as_str();
-        s.starts_with("x-amz-object-lock")
-            || s.starts_with("x-amz-grant-")
+        s.starts_with("x-amz-grant-")
             || s.starts_with("x-amz-server-side-encryption-")
             || s.starts_with("x-amz-copy-source")
             || matches!(
                 s,
                 "x-amz-acl"
-                    | "x-amz-tagging"
                     | "x-amz-cutie-transform-token"
                     | "x-amz-bypass-governance-retention"
                     | "expires"
@@ -54,11 +131,7 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
 }
 macro_rules! headers {
     ($i:ident) => {{
-        if $i.object_lock_mode.is_some()
-            || $i.object_lock_legal_hold_status.is_some()
-            || $i.object_lock_retain_until_date.is_some()
-            || $i.tagging.is_some()
-            || $i.acl.is_some()
+        if $i.acl.is_some()
             || $i.expires.is_some()
             || $i
                 .storage_class
@@ -85,26 +158,49 @@ impl Engine {
         conditions: download::Conditions,
         range: Option<Range>,
     ) -> S3Result<(Entry, std::ops::Range<u64>, Option<String>)> {
-        if conditions.part_number.is_some() || conditions.version_id.is_some() {
-            return Err(s3_error!(NotImplemented));
-        }
+        let version = conditions.version_id.clone();
+        let session = conditions.directory.clone();
+        let part = conditions.part_number;
         let entry = self
             .task(move |l| {
                 l.bucket(&b, false, |c| {
-                    c.objects
-                        .get(&k)
-                        .cloned()
-                        .ok_or_else(|| s3_error!(NoSuchKey))
+                    if session.as_ref().is_some_and(|s| {
+                        s.generation != c.generation
+                            || s.bucket != b
+                            || c.features.directory.is_none()
+                    }) {
+                        return Err(s3_error!(AccessDenied));
+                    }
+                    governance::check_read(c, &k, version.as_deref())?;
+                    let entry = lookup(c, &k, version.as_deref())?;
+                    l.check_entry_key(entry)
+                        .map_err(|_| s3_error!(AccessDenied))?;
+                    Ok(entry.clone())
                 })
             })
             .await?;
         let n = entry.len();
         conditions.check(&ETag::Strong(entry.etag.clone()), &entry.modified())?;
-        let span = match &range {
-            Some(r) => download::byte_span(r, n)?,
-            None => 0..n,
+        let span = if let Some(number) = part {
+            if range.is_some() || number <= 0 {
+                return Err(s3_error!(InvalidArgument));
+            }
+            let idx = number as usize - 1;
+            let size = entry
+                .parts
+                .get(idx)
+                .ok_or_else(|| s3_error!(InvalidRange))?
+                .size;
+            let start: u64 = entry.parts[..idx].iter().map(|p| p.size).sum();
+            start..start + size
+        } else {
+            match &range {
+                Some(r) => download::byte_span(r, n)?,
+                None => 0..n,
+            }
         };
-        let value = range.map(|_| format!("bytes {}-{}/{n}", span.start, span.end - 1));
+        let value = ((range.is_some() || part.is_some()) && !span.is_empty())
+            .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
         Ok((entry, span, value))
     }
 }
@@ -117,7 +213,10 @@ macro_rules! fetch {
                 i.bucket,
                 i.key,
                 download::Conditions {
-                    directory: None,
+                    directory: $r
+                        .extensions
+                        .get::<crate::security::sts::Directory>()
+                        .cloned(),
                     event_only: false,
                     lock_info: false,
                     part_number: i.part_number,
@@ -130,7 +229,33 @@ macro_rules! fetch {
                 i.range,
             )
             .await?;
+        let admin = matches!(
+            $r.extensions.get::<crate::security::Principal>(),
+            Some(crate::security::Principal::Admin)
+        );
+        let kms = e.kms_arn().map_err(internal)?;
+        let verified = if i.checksum_mode.is_some()
+            && content_range.is_none()
+            && !e.etag.contains('-')
+            && e.parts.len() == 1
+        {
+            e.parts.first()
+        } else {
+            None
+        };
         let result = $output {
+            checksum_sha256: verified.and_then(|part| part.sha.clone()),
+            checksum_crc32: verified.and_then(|part| part.crc.clone()),
+            storage_class: e
+                .info
+                .clock
+                .as_ref()
+                .map(|_| StorageClass::from_static(e.info.class())),
+            version_id: e.info.version.clone(),
+            parts_count: i.part_number.map(|_| e.parts.len() as i32),
+            object_lock_legal_hold_status: if admin { e.info.legal() } else { None },
+            object_lock_mode: if admin { e.info.mode() } else { None },
+            object_lock_retain_until_date: if admin { e.info.date() } else { None },
             last_modified: Some(e.modified()),
             e_tag: Some(ETag::Strong(e.etag.clone())),
             content_length: Some((span.end - span.start) as i64),
@@ -142,35 +267,1055 @@ macro_rules! fetch {
             content_disposition: e.headers.disposition.clone(),
             content_encoding: e.headers.encoding.clone(),
             content_language: e.headers.language.clone(),
-            server_side_encryption: aes(),
+            server_side_encryption: if kms.is_some() {
+                Some(ServerSideEncryption::from_static("aws:kms"))
+            } else {
+                aes()
+            },
+            ssekms_key_id: kms,
             ..Default::default()
         };
         (result, e, span)
     }};
 }
 #[async_trait::async_trait]
+impl crate::store::cors::Rules for Engine {
+    async fn rules(&self, bucket: String) -> S3Result<CORSRules> {
+        self.task(move |l| {
+            l.bucket(&bucket, false, |c| {
+                c.cors_rules
+                    .take()
+                    .ok_or_else(|| s3_error!(NoSuchCORSConfiguration))
+            })
+        })
+        .await
+    }
+}
+
+#[async_trait::async_trait]
 impl S3 for Engine {
+    async fn put_bucket_inventory_configuration(
+        &self,
+        r: S3Request<PutBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketInventoryConfigurationOutput>> {
+        delivery::put(self, r).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_inventory_configuration(
+        &self,
+        r: S3Request<GetBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketInventoryConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let job = c
+                    .features
+                    .inventory
+                    .get(&i.id)
+                    .ok_or_else(controls::missing_config)?;
+                Ok(S3Response::new(GetBucketInventoryConfigurationOutput {
+                    inventory_configuration: Some(job.dto(i.id)),
+                }))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_inventory_configuration(
+        &self,
+        r: S3Request<DeleteBucketInventoryConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketInventoryConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                c.features
+                    .inventory
+                    .remove(&i.id)
+                    .ok_or_else(controls::missing_config)?;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn list_bucket_inventory_configurations(
+        &self,
+        r: S3Request<ListBucketInventoryConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketInventoryConfigurationsOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket.clone(), false, |c| {
+                delivery::list(c, i).map(S3Response::new)
+            })
+        })
+        .await
+    }
+
+    async fn put_bucket_metrics_configuration(
+        &self,
+        r: S3Request<PutBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketMetricsConfigurationOutput>> {
+        config_xml::verify(&r, "MetricsConfiguration")?;
+        let i = r.input;
+        let input = i.metrics_configuration;
+        if !controls::valid_config_id(&i.id) || input.id != i.id {
+            return Err(s3_error!(InvalidArgument));
+        }
+
+        let filter = match input.filter {
+            None => None,
+            Some(MetricsFilter::Prefix(p)) => Some(p),
+            _ => return Err(s3_error!(NotImplemented)),
+        };
+        if !metrics::valid(&i.id, filter.as_deref()) {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                let rules = &mut c.metric_rules;
+                if rules.len() >= 1000 && !rules.contains_key(&i.id) {
+                    return Err(controls::too_many_configs());
+                }
+                rules.insert(i.id, filter);
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn get_bucket_metrics_configuration(
+        &self,
+        r: S3Request<GetBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetricsConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let filter = c
+                    .metric_rules
+                    .get(&i.id)
+                    .ok_or_else(controls::missing_config)?
+                    .clone();
+                Ok(S3Response::new(GetBucketMetricsConfigurationOutput {
+                    metrics_configuration: Some(metrics::dto(i.id, filter)),
+                }))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_metrics_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetricsConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetricsConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                c.metric_rules
+                    .remove(&i.id)
+                    .ok_or_else(controls::missing_config)?;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn list_bucket_metrics_configurations(
+        &self,
+        r: S3Request<ListBucketMetricsConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketMetricsConfigurationsOutput>> {
+        let i = r.input;
+        let cursor = if let Some(token) = &i.continuation_token {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(token)
+                .map_err(|_| s3_error!(InvalidArgument))?;
+            let (kind, bucket, id): (String, String, String) =
+                serde_json::from_slice(&bytes).map_err(|_| s3_error!(InvalidArgument))?;
+            if kind != "metrics" || bucket != i.bucket || !controls::valid_config_id(&id) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            id
+        } else {
+            String::new()
+        };
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let mut rows = c.metric_rules.iter().filter(|(id, _)| **id > cursor);
+                let results: Vec<_> = rows
+                    .by_ref()
+                    .take(100)
+                    .map(|(id, f)| metrics::dto(id.clone(), f.clone()))
+                    .collect();
+                let next = if rows.next().is_some() {
+                    Some(
+                        URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&("metrics", &i.bucket, &results[99].id))
+                                .map_err(internal)?,
+                        ),
+                    )
+                } else {
+                    None
+                };
+                Ok(S3Response::new(ListBucketMetricsConfigurationsOutput {
+                    metrics_configuration_list: Some(results),
+                    continuation_token: i.continuation_token,
+                    is_truncated: Some(next.is_some()),
+                    next_continuation_token: next,
+                }))
+            })
+        })
+        .await
+    }
+
+    async fn get_bucket_notification_configuration(
+        &self,
+        r: S3Request<GetBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                Ok(S3Response::new(c.features.delivery.notifications()))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_notification_configuration(
+        &self,
+        r: S3Request<PutBucketNotificationConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketNotificationConfigurationOutput>> {
+        config_xml::verify_optional_checksum(&r)?;
+        notifications::validate_xml(
+            &r.extensions
+                .get::<XmlBody>()
+                .ok_or_else(|| s3_error!(InvalidRequest))?
+                .0,
+        )?;
+        self.task(move |l| l.configure_notifications(r.input))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_logging(
+        &self,
+        r: S3Request<GetBucketLoggingInput>,
+    ) -> S3Result<S3Response<GetBucketLoggingOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                Ok(S3Response::new(GetBucketLoggingOutput {
+                    logging_enabled: c.features.delivery.logging(),
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_logging(
+        &self,
+        r: S3Request<PutBucketLoggingInput>,
+    ) -> S3Result<S3Response<PutBucketLoggingOutput>> {
+        verify_xml(&r)?;
+        self.task(move |l| l.configure_logging(r.input)).await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_object_encryption(
+        &self,
+        r: S3Request<UpdateObjectEncryptionInput>,
+    ) -> S3Result<S3Response<UpdateObjectEncryptionOutput>> {
+        if !matches!(
+            r.extensions.get::<crate::security::Principal>(),
+            Some(crate::security::Principal::Admin)
+        ) || !r.headers.contains_key("authorization")
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        config_xml::verify(&r, "ObjectEncryption")?;
+        let i = r.input;
+        let ObjectEncryption::SSEKMS(input) = i.object_encryption else {
+            return Err(s3_error!(NotImplemented));
+        };
+        if i.version_id.is_some() || i.request_payer.is_some() || input.bucket_key_enabled.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let arn = input.kms_key_arn;
+        sealed_parts::kms::kek(&arn).map_err(|_| s3_error!(AccessDenied))?;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if c.features.versioned || c.features.directory.is_some() {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                governance::check_read(c, &i.key, None)?;
+                governance::check(c, &i.key, "s3:PutObject")?;
+                governance::check(c, &i.key, "s3:UpdateObjectEncryption")?;
+                let entry = lookup(c, &i.key, None)?;
+                if entry.info.clock.is_some() {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                l.update_key(entry, &arn).map_err(internal)?;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_analytics_configuration(
+        &self,
+        r: S3Request<PutBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketAnalyticsConfigurationOutput>> {
+        config_xml::verify(&r, "AnalyticsConfiguration")?;
+        let i = r.input;
+        let input = i.analytics_configuration;
+        if !controls::valid_config_id(&i.id) || input.id != i.id {
+            return Err(s3_error!(InvalidArgument));
+        }
+        if input.storage_class_analysis.data_export.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        let filter = match input.filter {
+            None => None,
+            Some(AnalyticsFilter::Prefix(p)) => Some(p),
+            _ => return Err(s3_error!(NotImplemented)),
+        };
+        let plan = analytics::Plan {
+            filter,
+            prefix: None,
+        };
+        plan.validate(None)?;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                let rules = &mut c.reports.analytics;
+                if rules.len() >= 1000 && !rules.contains_key(&i.id) {
+                    return Err(controls::too_many_configs());
+                }
+                rules.insert(i.id, plan.filter);
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn get_bucket_analytics_configuration(
+        &self,
+        r: S3Request<GetBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketAnalyticsConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let filter = c
+                    .reports
+                    .analytics
+                    .get(&i.id)
+                    .ok_or_else(controls::missing_config)?
+                    .clone();
+                Ok(S3Response::new(GetBucketAnalyticsConfigurationOutput {
+                    analytics_configuration: Some(
+                        analytics::Plan {
+                            filter,
+                            prefix: None,
+                        }
+                        .dto(i.id, None),
+                    ),
+                }))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_analytics_configuration(
+        &self,
+        r: S3Request<DeleteBucketAnalyticsConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketAnalyticsConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                c.reports
+                    .analytics
+                    .remove(&i.id)
+                    .ok_or_else(controls::missing_config)?;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn list_bucket_analytics_configurations(
+        &self,
+        r: S3Request<ListBucketAnalyticsConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketAnalyticsConfigurationsOutput>> {
+        let i = r.input;
+        let cursor = if let Some(token) = &i.continuation_token {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(token)
+                .map_err(|_| s3_error!(InvalidArgument))?;
+            let (kind, bucket, id): (String, String, String) =
+                serde_json::from_slice(&bytes).map_err(|_| s3_error!(InvalidArgument))?;
+            if kind != "analytics" || bucket != i.bucket || !controls::valid_config_id(&id) {
+                return Err(s3_error!(InvalidArgument));
+            }
+            id
+        } else {
+            String::new()
+        };
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let mut rows = c.reports.analytics.iter().filter(|(id, _)| **id > cursor);
+                let results: Vec<_> = rows
+                    .by_ref()
+                    .take(100)
+                    .map(|(id, f)| {
+                        analytics::Plan {
+                            filter: f.clone(),
+                            prefix: None,
+                        }
+                        .dto(id.clone(), None)
+                    })
+                    .collect();
+                let next = if rows.next().is_some() {
+                    Some(
+                        URL_SAFE_NO_PAD.encode(
+                            serde_json::to_vec(&("analytics", &i.bucket, &results[99].id))
+                                .map_err(internal)?,
+                        ),
+                    )
+                } else {
+                    None
+                };
+                Ok(S3Response::new(ListBucketAnalyticsConfigurationsOutput {
+                    analytics_configuration_list: Some(results),
+                    continuation_token: i.continuation_token,
+                    is_truncated: Some(next.is_some()),
+                    next_continuation_token: next,
+                }))
+            })
+        })
+        .await
+    }
+
+    async fn get_bucket_abac(
+        &self,
+        r: S3Request<GetBucketAbacInput>,
+    ) -> S3Result<S3Response<GetBucketAbacOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let value = if c.features.governance.abac {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                };
+                Ok(S3Response::new(GetBucketAbacOutput {
+                    abac_status: Some(AbacStatus {
+                        status: Some(BucketAbacStatus::from_static(value)),
+                    }),
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_abac(
+        &self,
+        r: S3Request<PutBucketAbacInput>,
+    ) -> S3Result<S3Response<PutBucketAbacOutput>> {
+        config_xml::verify(&r, "AbacStatus")?;
+        let enabled = match r.input.abac_status.status.as_ref().map(|s| s.as_str()) {
+            Some("Enabled") => true,
+            Some("Disabled") => false,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                if enabled {
+                    controls::unique_keys(&wire_tags(&c.features.tags))?
+                } else if let Some((b, policy)) = &c.features.governance.policy
+                    && policy::uses_bucket_tags(b, policy)?
+                {
+                    return Err(s3_error!(InvalidRequest));
+                }
+                c.features.governance.abac = enabled;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<PutBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketIntelligentTieringConfigurationOutput>> {
+        config_xml::verify(&r, "IntelligentTieringConfiguration")?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                tiering::configure(c, i.id, Some(i.intelligent_tiering_configuration))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<GetBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketIntelligentTieringConfigurationOutput>> {
+        let i = r.input;
+        let config = self
+            .task(move |l| {
+                l.bucket(&i.bucket, false, |c| {
+                    c.features
+                        .rule
+                        .as_ref()
+                        .filter(|v| v.id == i.id)
+                        .map(|r| Some(r.output()))
+                        .ok_or_else(controls::missing_config)
+                })
+            })
+            .await?;
+        Ok(S3Response::new(
+            GetBucketIntelligentTieringConfigurationOutput {
+                intelligent_tiering_configuration: config,
+            },
+        ))
+    }
+    async fn list_bucket_intelligent_tiering_configurations(
+        &self,
+        r: S3Request<ListBucketIntelligentTieringConfigurationsInput>,
+    ) -> S3Result<S3Response<ListBucketIntelligentTieringConfigurationsOutput>> {
+        let i = r.input;
+        if i.continuation_token.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let config = self
+            .task(move |l| {
+                l.bucket(&i.bucket, false, |c| {
+                    Ok(c.features.rule.as_ref().map(tiering::Rule::output))
+                })
+            })
+            .await?;
+        Ok(S3Response::new(
+            ListBucketIntelligentTieringConfigurationsOutput {
+                intelligent_tiering_configuration_list: config.map(|v| vec![v]),
+                is_truncated: Some(false),
+                ..Default::default()
+            },
+        ))
+    }
+    async fn delete_bucket_intelligent_tiering_configuration(
+        &self,
+        r: S3Request<DeleteBucketIntelligentTieringConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketIntelligentTieringConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| l.bucket(&i.bucket, true, |c| tiering::configure(c, i.id, None)))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn restore_object(
+        &self,
+        r: S3Request<RestoreObjectInput>,
+    ) -> S3Result<S3Response<RestoreObjectOutput>> {
+        config_xml::verify(&r, "RestoreRequest")?;
+        let b = r.input.bucket.clone();
+        self.task(move |l| l.bucket(&b, true, |c| tiering::restore(c, r.input)))
+            .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn create_bucket_metadata_configuration(
+        &self,
+        r: S3Request<CreateBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<CreateBucketMetadataConfigurationOutput>> {
+        config_xml::verify(&r, "MetadataConfiguration")?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Create(r.input.metadata_configuration))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn create_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<CreateBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<CreateBucketMetadataTableConfigurationOutput>> {
+        config_xml::verify(&r, "MetadataTableConfiguration")?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Legacy(
+                    r.input.metadata_table_configuration,
+                ))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_metadata_configuration(
+        &self,
+        r: S3Request<GetBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetadataConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                metadata::render(&r.input.bucket, c.metadata_config(false)?.clone())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<GetBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketMetadataTableConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                metadata::render_legacy(&r.input.bucket, c.metadata_config(true)?.clone())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn delete_bucket_metadata_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetadataConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetadataConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Delete { legacy: false })
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn delete_bucket_metadata_table_configuration(
+        &self,
+        r: S3Request<DeleteBucketMetadataTableConfigurationInput>,
+    ) -> S3Result<S3Response<DeleteBucketMetadataTableConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Delete { legacy: true })
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_inventory_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataInventoryTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataInventoryTableConfigurationOutput>> {
+        config_xml::verify(&r, "InventoryTableConfiguration")?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Inventory(
+                    r.input.inventory_table_configuration,
+                ))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_annotation_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataAnnotationTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataAnnotationTableConfigurationOutput>> {
+        config_xml::verify(&r, "AnnotationTableConfiguration")?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Annotation(
+                    r.input.annotation_table_configuration,
+                ))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn update_bucket_metadata_journal_table_configuration(
+        &self,
+        r: S3Request<UpdateBucketMetadataJournalTableConfigurationInput>,
+    ) -> S3Result<S3Response<UpdateBucketMetadataJournalTableConfigurationOutput>> {
+        config_xml::verify(&r, "JournalTableConfiguration")?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.change_metadata(metadata::Change::Journal(
+                    r.input.journal_table_configuration,
+                ))
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn put_bucket_replication(
+        &self,
+        r: S3Request<PutBucketReplicationInput>,
+    ) -> S3Result<S3Response<PutBucketReplicationOutput>> {
+        config_xml::verify(&r, "ReplicationConfiguration")?;
+        let i = r.input;
+        if i.token.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        replication::validate(&i.replication_configuration)?;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if !c.features.versioned {
+                    return Err(s3_error!(InvalidRequest));
+                }
+                c.features.governance.replication = Some(i.replication_configuration);
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn get_bucket_replication(
+        &self,
+        r: S3Request<GetBucketReplicationInput>,
+    ) -> S3Result<S3Response<GetBucketReplicationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let config = c
+                    .features
+                    .governance
+                    .replication
+                    .take()
+                    .ok_or_else(|| s3_error!(ReplicationConfigurationNotFoundError))?;
+                replication::validate(&config)?;
+                Ok(S3Response::new(GetBucketReplicationOutput {
+                    replication_configuration: Some(config),
+                }))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_replication(
+        &self,
+        r: S3Request<DeleteBucketReplicationInput>,
+    ) -> S3Result<S3Response<DeleteBucketReplicationOutput>> {
+        self.change_settings(r.input.bucket, |p| p.replication = None)
+            .await
+    }
+    async fn put_bucket_policy(
+        &self,
+        r: S3Request<PutBucketPolicyInput>,
+    ) -> S3Result<S3Response<PutBucketPolicyOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                let tags = c
+                    .features
+                    .governance
+                    .abac
+                    .then(|| wire_tags(&c.features.tags));
+                policy::stripe_policy(&i.bucket, &i.policy, None, tags.as_deref())?;
+                c.features.governance.policy = Some((i.bucket.clone(), i.policy));
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn get_bucket_policy(
+        &self,
+        r: S3Request<GetBucketPolicyInput>,
+    ) -> S3Result<S3Response<GetBucketPolicyOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let (_, doc) = c
+                    .features
+                    .governance
+                    .policy
+                    .take()
+                    .ok_or_else(|| s3_error!(NoSuchBucketPolicy))?;
+                Ok(S3Response::new(GetBucketPolicyOutput { policy: Some(doc) }))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_policy(
+        &self,
+        r: S3Request<DeleteBucketPolicyInput>,
+    ) -> S3Result<S3Response<DeleteBucketPolicyOutput>> {
+        self.change_settings(r.input.bucket, |p| p.policy = None)
+            .await
+    }
+    async fn get_bucket_policy_status(
+        &self,
+        r: S3Request<GetBucketPolicyStatusInput>,
+    ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                if c.features.governance.policy.is_none() {
+                    return Err(s3_error!(NoSuchBucketPolicy));
+                }
+                Ok(S3Response::new(GetBucketPolicyStatusOutput {
+                    policy_status: Some(PolicyStatus {
+                        is_public: Some(false),
+                    }),
+                }))
+            })
+        })
+        .await
+    }
+
+    async fn get_bucket_ownership_controls(
+        &self,
+        r: S3Request<GetBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<GetBucketOwnershipControlsOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let mode = c
+                    .features
+                    .governance
+                    .ownership
+                    .take()
+                    .ok_or_else(|| s3_error!(OwnershipControlsNotFoundError))?;
+                Ok(S3Response::new(GetBucketOwnershipControlsOutput {
+                    ownership_controls: Some(OwnershipControls {
+                        rules: vec![OwnershipControlsRule {
+                            object_ownership: controls::ownership(mode.into())?.into(),
+                        }],
+                    }),
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_ownership_controls(
+        &self,
+        r: S3Request<PutBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<PutBucketOwnershipControlsOutput>> {
+        verify_xml(&r)?;
+        let mut rules = r.input.ownership_controls.rules;
+        if rules.len() != 1 {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let owner = controls::ownership(rules.remove(0).object_ownership)?;
+        self.change_settings(r.input.bucket, move |p| p.ownership = Some(owner))
+            .await
+    }
+    async fn delete_bucket_ownership_controls(
+        &self,
+        r: S3Request<DeleteBucketOwnershipControlsInput>,
+    ) -> S3Result<S3Response<DeleteBucketOwnershipControlsOutput>> {
+        self.change_settings(r.input.bucket, |p| p.ownership = None)
+            .await
+    }
+    async fn get_public_access_block(
+        &self,
+        r: S3Request<GetPublicAccessBlockInput>,
+    ) -> S3Result<S3Response<GetPublicAccessBlockOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let block = c.features.governance.public.take().ok_or_else(|| {
+                    let mut e = S3Error::new(s3s::S3ErrorCode::Custom(
+                        "NoSuchPublicAccessBlockConfiguration".into(),
+                    ));
+                    e.set_status_code(hyper::StatusCode::NOT_FOUND);
+                    e
+                })?;
+                Ok(S3Response::new(GetPublicAccessBlockOutput {
+                    public_access_block_configuration: Some(block),
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_public_access_block(
+        &self,
+        r: S3Request<PutPublicAccessBlockInput>,
+    ) -> S3Result<S3Response<PutPublicAccessBlockOutput>> {
+        verify_xml(&r)?;
+        let v = r.input.public_access_block_configuration;
+        if [
+            v.block_public_acls,
+            v.ignore_public_acls,
+            v.block_public_policy,
+            v.restrict_public_buckets,
+        ]
+        .iter()
+        .any(Option::is_none)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.change_settings(r.input.bucket, move |p| p.public = Some(v))
+            .await
+    }
+    async fn delete_public_access_block(
+        &self,
+        r: S3Request<DeletePublicAccessBlockInput>,
+    ) -> S3Result<S3Response<DeletePublicAccessBlockOutput>> {
+        self.change_settings(r.input.bucket, |p| p.public = None)
+            .await
+    }
+    async fn get_bucket_acl(
+        &self,
+        r: S3Request<GetBucketAclInput>,
+    ) -> S3Result<S3Response<GetBucketAclOutput>> {
+        let (owner, grants) = self.read_acl(r.input.bucket, None).await?;
+        Ok(S3Response::new(GetBucketAclOutput {
+            owner: Some(owner),
+            grants: Some(grants),
+        }))
+    }
+    async fn get_object_acl(
+        &self,
+        r: S3Request<GetObjectAclInput>,
+    ) -> S3Result<S3Response<GetObjectAclOutput>> {
+        let i = r.input;
+        let (owner, grants) = self.read_acl(i.bucket, Some((i.key, i.version_id))).await?;
+        Ok(S3Response::new(GetObjectAclOutput {
+            owner: Some(owner),
+            grants: Some(grants),
+            ..Default::default()
+        }))
+    }
+    async fn put_bucket_acl(
+        &self,
+        r: S3Request<PutBucketAclInput>,
+    ) -> S3Result<S3Response<PutBucketAclOutput>> {
+        private_acl::verify(&r)?;
+        let i = r.input;
+        self.write_acl(
+            i.bucket,
+            None,
+            i.acl.map(|a| a.as_str().to_owned()),
+            i.access_control_policy,
+        )
+        .await
+    }
+    async fn put_object_acl(
+        &self,
+        r: S3Request<PutObjectAclInput>,
+    ) -> S3Result<S3Response<PutObjectAclOutput>> {
+        private_acl::verify(&r)?;
+        let i = r.input;
+        self.write_acl(
+            i.bucket,
+            Some((i.key, i.version_id)),
+            i.acl.map(|a| a.as_str().to_owned()),
+            i.access_control_policy,
+        )
+        .await
+    }
+    async fn put_bucket_request_payment(
+        &self,
+        r: S3Request<PutBucketRequestPaymentInput>,
+    ) -> S3Result<S3Response<PutBucketRequestPaymentOutput>> {
+        config_xml::verify(&r, "RequestPaymentConfiguration")?;
+        match r.input.request_payment_configuration.payer.as_str() {
+            "BucketOwner" => {
+                self.task(move |l| {
+                    l.bucket(&r.input.bucket, false, |_| {
+                        Ok(S3Response::new(Default::default()))
+                    })
+                })
+                .await
+            }
+            "Requester" => Err(s3_error!(NotImplemented)),
+            _ => Err(s3_error!(InvalidArgument)),
+        }
+    }
+    async fn get_bucket_request_payment(
+        &self,
+        r: S3Request<GetBucketRequestPaymentInput>,
+    ) -> S3Result<S3Response<GetBucketRequestPaymentOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |_| {
+                Ok(S3Response::new(GetBucketRequestPaymentOutput {
+                    payer: Some(Payer::from_static("BucketOwner")),
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_accelerate_configuration(
+        &self,
+        r: S3Request<PutBucketAccelerateConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketAccelerateConfigurationOutput>> {
+        config_xml::verify(&r, "AccelerateConfiguration")?;
+        match r
+            .input
+            .accelerate_configuration
+            .status
+            .as_ref()
+            .map(|v| v.as_str())
+        {
+            Some("Suspended") => {
+                self.change_settings(r.input.bucket, |p| p.suspended = true)
+                    .await
+            }
+            Some("Enabled") => Err(s3_error!(NotImplemented)),
+            _ => Err(s3_error!(InvalidArgument)),
+        }
+    }
+    async fn get_bucket_accelerate_configuration(
+        &self,
+        r: S3Request<GetBucketAccelerateConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketAccelerateConfigurationOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, false, |c| {
+                Ok(S3Response::new(GetBucketAccelerateConfigurationOutput {
+                    status: c
+                        .features
+                        .governance
+                        .suspended
+                        .then(|| BucketAccelerateStatus::from_static("Suspended")),
+                    ..Default::default()
+                }))
+            })
+        })
+        .await
+    }
+
+    async fn get_bucket_cors(
+        &self,
+        r: S3Request<GetBucketCorsInput>,
+    ) -> S3Result<S3Response<GetBucketCorsOutput>> {
+        let rules = crate::store::cors::Rules::rules(self, r.input.bucket).await?;
+        Ok(S3Response::new(GetBucketCorsOutput {
+            cors_rules: Some(rules),
+        }))
+    }
+    async fn put_bucket_cors(
+        &self,
+        r: S3Request<PutBucketCorsInput>,
+    ) -> S3Result<S3Response<PutBucketCorsOutput>> {
+        let (bucket, rules) = crate::store::cors::validated(r)?;
+        self.task(move |l| {
+            l.bucket(&bucket, true, |c| {
+                c.cors_rules = Some(rules);
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
+    async fn delete_bucket_cors(
+        &self,
+        r: S3Request<DeleteBucketCorsInput>,
+    ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.cors_rules = None;
+                Ok(S3Response::new(Default::default()))
+            })
+        })
+        .await
+    }
     async fn create_bucket(
         &self,
         r: S3Request<CreateBucketInput>,
     ) -> S3Result<S3Response<CreateBucketOutput>> {
         reject_features(&r.headers)?;
-        if r.input.object_lock_enabled_for_bucket == Some(true)
-            || r.input.create_bucket_configuration.is_some()
-            || r.input.object_ownership.is_some()
+        let directory = directory::requested(&r.input)?;
+        if r.input
+            .create_bucket_configuration
+            .as_ref()
+            .is_some_and(|cfg| cfg.tags.is_some() || cfg.location_constraint.is_some())
         {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
             let name = bucket_file(&r.input.bucket)?;
             let _lock = l.gate.lock().map_err(internal)?;
-            let mut index: BTreeSet<String> = l.load("buckets").map_err(internal)?;
+            let (rev, mut index): (i64, BTreeSet<String>) =
+                l.revision("buckets").map_err(internal)?;
             if !index.insert(r.input.bucket) {
                 return Err(s3_error!(BucketAlreadyOwnedByYou));
             }
-            l.record(&name, &l.create_catalog().map_err(internal)?)
-                .map_err(internal)?;
-            l.record("buckets", &index).map_err(internal)?;
+            let mut catalog = l.create_catalog().map_err(internal)?;
+            if directory {
+                catalog.features.directory = Some(now());
+            }
+            catalog.features.governance.ownership = r
+                .input
+                .object_ownership
+                .map(controls::ownership)
+                .transpose()?;
+            if r.input.object_lock_enabled_for_bucket == Some(true) {
+                catalog.features.locked = true;
+                catalog.features.versioned = true;
+            }
+            l.publish(&name, &catalog, &index, rev)
+                .map_err(consensus::conflict)?;
             Ok(S3Response::new(CreateBucketOutput::default()))
         })
         .await
@@ -196,7 +1341,13 @@ impl S3 for Engine {
         }
         self.task(move |l| {
             let index: BTreeSet<String> = l.load("buckets").map_err(internal)?;
-            let buckets = index
+            let mut filtered = Vec::new();
+            for b in index {
+                if l.bucket(&b, false, |c| Ok(c.features.directory.is_none()))? {
+                    filtered.push(b);
+                }
+            }
+            let buckets = filtered
                 .into_iter()
                 .filter(|b| b.starts_with(i.prefix.as_deref().unwrap_or("")))
                 .map(|b| Bucket {
@@ -216,15 +1367,8 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketInput>,
     ) -> S3Result<S3Response<DeleteBucketOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, false, |c| {
-                if !c.objects.is_empty() || !c.uploads.is_empty() {
-                    return Err(s3_error!(BucketNotEmpty));
-                }
-                let mut index: BTreeSet<String> = l.load("buckets").map_err(internal)?;
-                index.remove(&r.input.bucket);
-                l.record("buckets", &index).map_err(internal)?;
-                Ok(S3Response::new(DeleteBucketOutput::default()))
-            })
+            l.remove_bucket(&r.input.bucket)?;
+            Ok(S3Response::new(DeleteBucketOutput::default()))
         })
         .await
     }
@@ -233,6 +1377,18 @@ impl S3 for Engine {
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
         Fields::put(&mut r)?;
+        let auto_archive = r
+            .input
+            .storage_class
+            .as_ref()
+            .is_some_and(|v| v.as_str() == crate::store::tiering::CLASS);
+        if auto_archive {
+            if r.headers.get_all("x-amz-storage-class").iter().count() != 1 {
+                return Err(s3_error!(InvalidArgument));
+            }
+            r.headers.remove("x-amz-storage-class");
+            r.input.storage_class = None;
+        }
         reject_features(&r.headers)?;
         let encoding = representation::encoding(
             r.input.content_encoding.take(),
@@ -244,6 +1400,7 @@ impl S3 for Engine {
             .await?;
         let (mut i, data, etag) = admitted_body(self, r, self.put_limit, true).await?;
         i.content_encoding = encoding;
+        let info = info!(i);
         let headers = headers!(i);
         self.task(move |l| {
             let part = l.stage(
@@ -257,16 +1414,19 @@ impl S3 for Engine {
                     return Err(s3_error!(NoSuchBucket));
                 }
                 check_write(c, &i.key, i.if_match, i.if_none_match)?;
-                c.objects.insert(
-                    i.key,
-                    Entry {
-                        headers,
-                        etag: etag.clone(),
-                        updated: now(),
-                        parts: vec![part],
-                    },
-                );
+                let mut entry = Entry {
+                    info,
+                    headers,
+                    etag: etag.clone(),
+                    updated: now(),
+                    parts: vec![part],
+                };
+                if auto_archive {
+                    entry.enroll(c)?
+                }
+                let version_id = publish(c, i.key, entry, Some("ObjectCreated:Put"))?;
                 Ok(S3Response::new(PutObjectOutput {
+                    version_id,
                     e_tag: Some(ETag::Strong(etag)),
                     server_side_encryption: aes(),
                     checksum_crc32: i.checksum_crc32,
@@ -283,7 +1443,12 @@ impl S3 for Engine {
         &self,
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        let (b, k) = (r.input.bucket.clone(), r.input.key.clone());
+        if let Some(result) = part::response::receive_for(None, Some(self), &r).await? {
+            return Ok(result);
+        }
         let (mut output, e, span) = fetch!(self, r, GetObjectOutput);
+        self.refresh(b, k, &e).await?;
         output.body = Some(self.layout.clone().stream(e, span).ready().await?);
         Ok(S3Response::new(output))
     }
@@ -291,7 +1456,12 @@ impl S3 for Engine {
         &self,
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        Ok(S3Response::new(fetch!(self, r, HeadObjectOutput).0))
+        let (mut output, e, _) = fetch!(self, r, HeadObjectOutput);
+        output.archive_status = e
+            .info
+            .archived()
+            .then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS"));
+        Ok(S3Response::new(output))
     }
     async fn delete_object(
         &self,
@@ -299,17 +1469,12 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         reject_features(&r.headers)?;
         let i = r.input;
-        if i.version_id.is_some()
-            || i.if_match_size.is_some()
-            || i.if_match_last_modified_time.is_some()
-        {
+        if i.if_match_size.is_some() || i.if_match_last_modified_time.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
             l.bucket(&i.bucket, true, |c| {
-                check_write(c, &i.key, i.if_match, None)?;
-                c.objects.remove(&i.key);
-                Ok(S3Response::new(DeleteObjectOutput::default()))
+                remove(c, &i.key, i.version_id, i.if_match).map(S3Response::new)
             })
         })
         .await
@@ -319,9 +1484,8 @@ impl S3 for Engine {
         r: S3Request<ListObjectsV2Input>,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
         let i = r.input;
-        if i.delimiter.is_some() || i.fetch_owner == Some(true) {
-            return Err(s3_error!(NotImplemented));
-        }
+        list_attributes(i.optional_object_attributes.as_ref())?;
+        let owner = i.fetch_owner.unwrap_or(false).then(|| self.layout.acl().0);
         let encode = list_encoder(i.encoding_type.as_ref())?;
         let max = i.max_keys.unwrap_or(1000).min(1000);
         if max < 0 {
@@ -338,30 +1502,57 @@ impl S3 for Engine {
         };
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
-                let mut entries = c.objects.iter().filter(|(k, _)| {
-                    k.as_str() > after.as_str() && k.starts_with(i.prefix.as_deref().unwrap_or(""))
-                });
-                let mut last = None;
-                let contents: Vec<_> = entries
-                    .by_ref()
-                    .take(max as usize)
-                    .map(|(k, e)| {
-                        last = Some(URL_SAFE_NO_PAD.encode(k));
-                        Object {
-                            key: Some(encode(k)),
-                            e_tag: Some(ETag::Strong(e.etag.clone())),
-                            last_modified: Some(e.modified()),
-                            size: Some(e.len() as i64),
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                let next = last.filter(|_| entries.next().is_some());
+                let mut contents = Vec::new();
+                let mut groups = Vec::new();
+                let prefix = i.prefix.as_deref().unwrap_or("");
+                let mut last = String::new();
+                let mut next = None;
+                for (k, e) in &c.objects {
+                    if max == 0 || k <= &after || !k.starts_with(prefix) {
+                        continue;
+                    }
+                    let group = i
+                        .delimiter
+                        .as_deref()
+                        .filter(|d| !d.is_empty())
+                        .and_then(|d| {
+                            k[prefix.len()..]
+                                .find(d)
+                                .map(|n| &k[..prefix.len() + n + d.len()])
+                        });
+                    if group.is_some_and(|g| g == last || g <= after.as_str()) {
+                        continue;
+                    }
+                    if contents.len() + groups.len() >= max as usize {
+                        next = Some(URL_SAFE_NO_PAD.encode(&last));
+                        break;
+                    }
+                    if let Some(g) = group {
+                        last = g.into();
+                        groups.push(CommonPrefix {
+                            prefix: Some(encode(g)),
+                        });
+                        continue;
+                    }
+                    last = k.clone();
+                    contents.push(Object {
+                        owner: owner.clone(),
+                        key: Some(encode(k)),
+                        e_tag: Some(ETag::Strong(e.etag.clone())),
+                        last_modified: Some(e.modified()),
+                        size: Some(e.len() as i64),
+                        storage_class: Some(ObjectStorageClass::from_static(e.info.class())),
+                        ..Default::default()
+                    });
+                }
                 Ok(S3Response::new(ListObjectsV2Output {
                     name: Some(i.bucket.clone()),
                     prefix: i.prefix.as_deref().map(encode),
                     max_keys: Some(max),
-                    key_count: Some(contents.len() as i32),
+                    key_count: Some((contents.len() + groups.len()) as i32),
+                    common_prefixes: Some(groups),
+                    delimiter: i.delimiter.as_deref().map(encode),
+                    start_after: i.start_after.as_deref().map(encode),
                     is_truncated: Some(next.is_some()),
                     continuation_token: i.continuation_token,
                     next_continuation_token: next,
@@ -377,6 +1568,7 @@ impl S3 for Engine {
         &self,
         mut r: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+        let owner = governance::principal(&r)?;
         Fields::initiate(&mut r)?;
         reject_features(&r.headers)?;
         let i = r.input;
@@ -388,13 +1580,19 @@ impl S3 for Engine {
         {
             return Err(s3_error!(NotImplemented));
         }
+        let info = info!(i);
         let headers = headers!(i);
         self.task(move |l| {
             l.bucket(&i.bucket, true, |c| {
+                governance::check_put(c, &i.key, &info)?;
+                info.check(c)?;
                 let id = id().map_err(internal)?;
                 c.uploads.insert(
                     id.clone(),
                     Upload {
+                        owner,
+                        created: now(),
+                        info,
                         key: i.key.clone(),
                         headers,
                         algorithm,
@@ -417,6 +1615,7 @@ impl S3 for Engine {
         &self,
         r: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
+        let owner = governance::principal(&r)?;
         reject_features(&r.headers)?;
         let number = r.input.part_number;
         if !(1..=10000).contains(&number) {
@@ -440,6 +1639,7 @@ impl S3 for Engine {
             input
         });
         Fields::put(&mut req)?;
+        let initial = owner.clone();
         let (bucket, key, session) = (
             req.input.bucket.clone(),
             req.input.key.clone(),
@@ -447,7 +1647,10 @@ impl S3 for Engine {
         );
         self.task(move |l| {
             l.bucket(&bucket, false, |c| {
-                if c.uploads.get(&session).is_none_or(|u| u.key != key) {
+                if c.uploads
+                    .get(&session)
+                    .is_none_or(|u| u.key != key || !u.visible(&initial))
+                {
                     return Err(s3_error!(NoSuchUpload));
                 }
                 Ok(())
@@ -466,10 +1669,11 @@ impl S3 for Engine {
                 i.checksum_sha256.clone(),
             )?;
             l.bucket(&i.bucket, true, |c| {
+                governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads
                     .get_mut(&upload)
-                    .filter(|u| u.key == i.key)
+                    .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
                 if matches!(u.algorithm.as_deref(), Some("CRC32")) && part.crc.is_none()
                     || matches!(u.algorithm.as_deref(), Some("SHA256")) && part.sha.is_none()
@@ -492,15 +1696,17 @@ impl S3 for Engine {
         &self,
         r: S3Request<AbortMultipartUploadInput>,
     ) -> S3Result<S3Response<AbortMultipartUploadOutput>> {
+        let owner = governance::principal(&r)?;
         let i = r.input;
         if i.if_match_initiated_time.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
             l.bucket(&i.bucket, true, |c| {
+                governance::check(c, &i.key, "s3:AbortMultipartUpload")?;
                 c.uploads
                     .remove(&i.upload_id)
-                    .filter(|u| u.key == i.key)
+                    .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
                 Ok(S3Response::new(AbortMultipartUploadOutput::default()))
             })
@@ -511,6 +1717,7 @@ impl S3 for Engine {
         &self,
         r: S3Request<ListPartsInput>,
     ) -> S3Result<S3Response<ListPartsOutput>> {
+        let owner = governance::principal(&r)?;
         let i = r.input;
         let after = i.part_number_marker.unwrap_or(0);
         let max = i.max_parts.unwrap_or(1000).min(1000);
@@ -519,10 +1726,11 @@ impl S3 for Engine {
         }
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
+                governance::check(c, &i.key, "s3:ListMultipartUploadParts")?;
                 let u = c
                     .uploads
                     .get(&i.upload_id)
-                    .filter(|u| u.key == i.key)
+                    .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
                 let mut entries = u.parts.iter().filter(|(n, _)| **n > after);
                 let parts: Vec<_> = entries
@@ -557,6 +1765,7 @@ impl S3 for Engine {
         &self,
         r: S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
+        let owner = governance::principal(&r)?;
         reject_features(&r.headers)?;
         if r.headers
             .keys()
@@ -576,8 +1785,9 @@ impl S3 for Engine {
                 let mut u = c
                     .uploads
                     .remove(&i.upload_id)
-                    .filter(|u| u.key == i.key)
+                    .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                u.info.upload = Some(i.upload_id.clone());
                 let mut parts = vec![];
                 let mut md5 = Md5::new();
                 let mut previous = 0;
@@ -609,10 +1819,12 @@ impl S3 for Engine {
                         return Err(s3_error!(EntityTooSmall));
                     }
                     md5.update(multipart::part_digest(&part.etag)?);
+                    u.info.numbers.push(n);
                     parts.push(part);
                 }
                 let etag = format!("{:x}-{}", md5.finalize(), parts.len());
                 let entry = Entry {
+                    info: u.info,
                     headers: u.headers,
                     updated: now(),
                     etag: etag.clone(),
@@ -621,8 +1833,14 @@ impl S3 for Engine {
                 if i.mpu_object_size.is_some_and(|n| n != entry.len() as i64) {
                     return Err(s3_error!(InvalidArgument));
                 }
-                c.objects.insert(i.key.clone(), entry);
+                let version_id = publish(
+                    c,
+                    i.key.clone(),
+                    entry,
+                    Some("ObjectCreated:CompleteMultipartUpload"),
+                )?;
                 Ok(S3Response::new(CompleteMultipartUploadOutput {
+                    version_id,
                     bucket: Some(i.bucket.clone()),
                     key: Some(i.key),
                     e_tag: Some(ETag::Strong(etag)),
@@ -632,5 +1850,1178 @@ impl S3 for Engine {
             })
         })
         .await
+    }
+    async fn get_bucket_location(
+        &self,
+        r: S3Request<GetBucketLocationInput>,
+    ) -> S3Result<S3Response<GetBucketLocationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let _ = c;
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_bucket_versioning(
+        &self,
+        r: S3Request<GetBucketVersioningInput>,
+    ) -> S3Result<S3Response<GetBucketVersioningOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                Ok(GetBucketVersioningOutput {
+                    status: c
+                        .features
+                        .versioned
+                        .then(|| BucketVersioningStatus::from_static("Enabled")),
+                    ..Default::default()
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_bucket_versioning(
+        &self,
+        r: S3Request<PutBucketVersioningInput>,
+    ) -> S3Result<S3Response<PutBucketVersioningOutput>> {
+        config_xml::verify(&r, "VersioningConfiguration")?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if c.features.directory.is_some() {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                let v = i.versioning_configuration;
+                if i.mfa.is_some()
+                    || v.mfa_delete.is_some()
+                    || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
+                {
+                    return Err(s3_error!(NotImplemented));
+                }
+                if c.objects
+                    .values()
+                    .any(|e| e.info.clock.is_some() || e.parts.iter().any(|p| p.material.is_some()))
+                {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                if !c.features.versioned {
+                    for e in c.objects.values_mut() {
+                        e.info.version = Some("null".into());
+                    }
+                    c.features.versioned = true;
+                }
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn list_object_versions(
+        &self,
+        r: S3Request<ListObjectVersionsInput>,
+    ) -> S3Result<S3Response<ListObjectVersionsOutput>> {
+        let i = r.input;
+        self.task(move |l| l.bucket(&i.bucket, false, |c| versions_page(c, &i)))
+            .await
+            .map(S3Response::new)
+    }
+    async fn get_object_lock_configuration(
+        &self,
+        r: S3Request<GetObjectLockConfigurationInput>,
+    ) -> S3Result<S3Response<GetObjectLockConfigurationOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                require_lock(c)?;
+                Ok(GetObjectLockConfigurationOutput {
+                    object_lock_configuration: Some(ObjectLockConfiguration {
+                        object_lock_enabled: Some(ObjectLockEnabled::from_static("Enabled")),
+                        rule: c
+                            .features
+                            .defaults
+                            .clone()
+                            .map(|(m, days, years)| ObjectLockRule {
+                                default_retention: Some(DefaultRetention {
+                                    mode: Some(m.into()),
+                                    days,
+                                    years,
+                                }),
+                            }),
+                    }),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_lock_configuration(
+        &self,
+        r: S3Request<PutObjectLockConfigurationInput>,
+    ) -> S3Result<S3Response<PutObjectLockConfigurationOutput>> {
+        config_xml::verify(&r, "ObjectLockConfiguration")?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if !c.features.versioned {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                let cfg = i
+                    .object_lock_configuration
+                    .ok_or_else(|| s3_error!(InvalidRequest))?;
+                if i.token.is_some()
+                    || cfg.object_lock_enabled.as_ref().map(|v| v.as_str()) != Some("Enabled")
+                {
+                    return Err(s3_error!(InvalidRequest));
+                }
+                c.features.defaults = if let Some(rule) = cfg.rule {
+                    let d = rule
+                        .default_retention
+                        .ok_or_else(|| s3_error!(InvalidRequest))?;
+                    if !matches!(
+                        (d.days, d.years),
+                        (Some(1..=36500), None) | (None, Some(1..=100))
+                    ) {
+                        return Err(s3_error!(InvalidArgument));
+                    }
+                    Some((
+                        lock_mode(d.mode.ok_or_else(|| s3_error!(InvalidRequest))?.as_str())?,
+                        d.days,
+                        d.years,
+                    ))
+                } else {
+                    None
+                };
+                c.features.locked = true;
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_object_legal_hold(
+        &self,
+        r: S3Request<GetObjectLegalHoldInput>,
+    ) -> S3Result<S3Response<GetObjectLegalHoldOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                require_lock(c)?;
+                governance::check(c, &i.key, "s3:GetObjectLegalHold")?;
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                Ok(GetObjectLegalHoldOutput {
+                    legal_hold: Some(ObjectLockLegalHold {
+                        status: Some(
+                            info.legal()
+                                .unwrap_or_else(|| ObjectLockLegalHoldStatus::from_static("OFF")),
+                        ),
+                    }),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_legal_hold(
+        &self,
+        r: S3Request<PutObjectLegalHoldInput>,
+    ) -> S3Result<S3Response<PutObjectLegalHoldOutput>> {
+        config_xml::verify(&r, "LegalHold")?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                require_lock(c)?;
+                governance::check(c, &i.key, "s3:PutObjectLegalHold")?;
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                info.hold = Some(hold(
+                    i.legal_hold
+                        .and_then(|h| h.status)
+                        .ok_or_else(|| s3_error!(InvalidRequest))?
+                        .as_str(),
+                )?);
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_object_retention(
+        &self,
+        r: S3Request<GetObjectRetentionInput>,
+    ) -> S3Result<S3Response<GetObjectRetentionOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                require_lock(c)?;
+                governance::check(c, &i.key, "s3:GetObjectRetention")?;
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                Ok(GetObjectRetentionOutput {
+                    retention: Some(ObjectLockRetention {
+                        mode: info.retention.as_ref().map(|r| r.0.clone().into()),
+                        retain_until_date: info.date(),
+                    }),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_retention(
+        &self,
+        r: S3Request<PutObjectRetentionInput>,
+    ) -> S3Result<S3Response<PutObjectRetentionOutput>> {
+        config_xml::verify(&r, "Retention")?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                require_lock(c)?;
+                governance::check(c, &i.key, "s3:PutObjectRetention")?;
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                if i.bypass_governance_retention == Some(true) {
+                    return Err(s3_error!(NotImplemented));
+                }
+                let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
+                let next = match (r.mode, r.retain_until_date) {
+                    (None, None) => None,
+                    (Some(mode), Some(date)) => {
+                        Some((lock_mode(mode.as_str())?, versions::deadline(date)?))
+                    }
+                    _ => return Err(s3_error!(InvalidRequest)),
+                };
+                if let Some((mode, time)) = &info.retention
+                    && *time > versions::now()
+                    && next.as_ref().is_none_or(|(m, t)| mode != m || t < time)
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
+                info.retention = next;
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_object_tagging(
+        &self,
+        r: S3Request<GetObjectTaggingInput>,
+    ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                governance::check(c, &i.key, "s3:GetObjectTagging")?;
+                if i.version_id.is_some() {
+                    governance::check(c, &i.key, "s3:GetObjectVersionTagging")?;
+                }
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                Ok(GetObjectTaggingOutput {
+                    tag_set: wire_tags(&info.tags),
+                    version_id: info.version.clone(),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_object_tagging(
+        &self,
+        r: S3Request<PutObjectTaggingInput>,
+    ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                governance::check(c, &i.key, "s3:PutObjectTagging")?;
+                if i.version_id.is_some() {
+                    governance::check(c, &i.key, "s3:PutObjectVersionTagging")?;
+                }
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                info.tags = parse_tags(i.tagging.tag_set, 10)?;
+                Ok(PutObjectTaggingOutput {
+                    version_id: info.version.clone(),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn delete_object_tagging(
+        &self,
+        r: S3Request<DeleteObjectTaggingInput>,
+    ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                governance::check(c, &i.key, "s3:DeleteObjectTagging")?;
+                if i.version_id.is_some() {
+                    governance::check(c, &i.key, "s3:DeleteObjectVersionTagging")?;
+                }
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
+                info.tags.clear();
+                Ok(DeleteObjectTaggingOutput {
+                    version_id: info.version.clone(),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn put_bucket_tagging(
+        &self,
+        r: S3Request<PutBucketTaggingInput>,
+    ) -> S3Result<S3Response<PutBucketTaggingOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if i.tagging.tag_set.is_empty() {
+                    return Err(s3_error!(InvalidTag));
+                }
+                if c.features.governance.abac {
+                    return Err(s3_error!(InvalidRequest));
+                }
+                c.features.tags = parse_tags(i.tagging.tag_set, 50)?;
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn get_bucket_tagging(
+        &self,
+        r: S3Request<GetBucketTaggingInput>,
+    ) -> S3Result<S3Response<GetBucketTaggingOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                if c.features.tags.is_empty() {
+                    return Err(s3_error!(NoSuchTagSet));
+                }
+                Ok(GetBucketTaggingOutput {
+                    tag_set: wire_tags(&c.features.tags),
+                })
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn delete_bucket_tagging(
+        &self,
+        r: S3Request<DeleteBucketTaggingInput>,
+    ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                if c.features.governance.abac {
+                    return Err(s3_error!(InvalidRequest));
+                }
+                c.features.tags.clear();
+                Ok(Default::default())
+            })
+        })
+        .await
+        .map(S3Response::new)
+    }
+    async fn delete_objects(
+        &self,
+        req: S3Request<DeleteObjectsInput>,
+    ) -> S3Result<S3Response<DeleteObjectsOutput>> {
+        let algorithm = verify_xml(&req)?;
+        batch::validate_document(&req)?;
+        let i = req.input;
+        if i.mfa.is_some() || i.request_payer.is_some() {
+            return Err(s3_error!(NotImplemented));
+        }
+        let count = i.delete.objects.len();
+        if !(1..=1000).contains(&count) {
+            return Err(s3_error!(MalformedXML));
+        }
+        for item in &i.delete.objects {
+            if item.key.is_empty()
+                || item.key.len() > 1024
+                || item.version_id.as_deref() == Some("")
+            {
+                return Err(s3_error!(InvalidArgument));
+            }
+            if item.size.is_some()
+                || item.last_modified_time.is_some()
+                || (item.version_id.is_some() && item.e_tag.is_some())
+            {
+                return Err(s3_error!(NotImplemented));
+            }
+        }
+
+        if i.bypass_governance_retention == Some(true) {
+            return Err(s3_error!(NotImplemented));
+        }
+        let result = self
+            .task(move |l| {
+                l.bucket(&i.bucket, true, |c| {
+                    let mut deleted = vec![];
+                    let mut errors = vec![];
+                    for item in i.delete.objects {
+                        let input = DeleteObjectInput {
+                            bucket: i.bucket.clone(),
+                            key: item.key.clone(),
+                            version_id: item.version_id.clone(),
+                            if_match: item.e_tag.map(|tag| match tag {
+                                ETag::Strong(value) if value == "*" => ETagCondition::Any,
+                                other => ETagCondition::ETag(other),
+                            }),
+                            bypass_governance_retention: i.bypass_governance_retention,
+                            ..Default::default()
+                        };
+                        match remove(c, &input.key, input.version_id, input.if_match) {
+                            Ok(out) if i.delete.quiet != Some(true) => {
+                                deleted.push(DeletedObject {
+                                    key: Some(item.key),
+                                    version_id: item.version_id,
+                                    delete_marker: out.delete_marker,
+                                    delete_marker_version_id: out.delete_marker.and(out.version_id),
+                                })
+                            }
+                            Ok(_) => (),
+                            Err(err) => {
+                                let code = err.code().as_str();
+                                let message = match code {
+                                    "AccessDenied" => "Access Denied",
+                                    "PreconditionFailed" => {
+                                        "The object did not match the supplied ETag"
+                                    }
+                                    "NoSuchVersion" => "No such version",
+                                    _ => return Err(err),
+                                };
+                                errors.push(Error {
+                                    key: Some(item.key),
+                                    version_id: item.version_id,
+                                    code: Some(code.into()),
+                                    message: Some(message.into()),
+                                });
+                            }
+                        }
+                    }
+                    Ok(DeleteObjectsOutput {
+                        deleted: (!deleted.is_empty()).then_some(deleted),
+                        errors: (!errors.is_empty()).then_some(errors),
+                        ..Default::default()
+                    })
+                })
+            })
+            .await?;
+        let failed = result.errors.as_ref().map_or(0, Vec::len);
+        let _ = crate::audit::CURRENT.try_with(|event| event.batch(count, failed, algorithm));
+        Ok(S3Response::new(result))
+    }
+    async fn list_objects(
+        &self,
+        r: S3Request<ListObjectsInput>,
+    ) -> S3Result<S3Response<ListObjectsOutput>> {
+        let page = self
+            .list_objects_v2(r.map_input(|i| ListObjectsV2Input {
+                bucket: i.bucket,
+                prefix: i.prefix,
+                delimiter: i.delimiter,
+                start_after: i.marker,
+                fetch_owner: Some(true),
+                max_keys: i.max_keys,
+                encoding_type: i.encoding_type,
+                optional_object_attributes: i.optional_object_attributes,
+                ..Default::default()
+            }))
+            .await?
+            .output;
+        let next_marker = page
+            .next_continuation_token
+            .map(|v| {
+                String::from_utf8(URL_SAFE_NO_PAD.decode(v).map_err(internal)?).map_err(internal)
+            })
+            .transpose()?;
+        let encode = list_encoder(page.encoding_type.as_ref())?;
+        Ok(S3Response::new(ListObjectsOutput {
+            name: page.name,
+            prefix: page.prefix,
+            marker: page.start_after,
+            next_marker: next_marker.as_deref().map(encode),
+            delimiter: page.delimiter,
+            max_keys: page.max_keys,
+            encoding_type: page.encoding_type,
+            is_truncated: page.is_truncated,
+            contents: page.contents,
+            common_prefixes: page.common_prefixes,
+            ..Default::default()
+        }))
+    }
+    async fn copy_object(
+        &self,
+        r: S3Request<CopyObjectInput>,
+    ) -> S3Result<S3Response<CopyObjectOutput>> {
+        representation::unique(&r.headers)?;
+        if r.headers.get_all("x-amz-copy-source").iter().count() != 1 {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if r.headers.contains_key("x-amz-copy-source-range")
+            || r.headers.contains_key("x-amz-object-annotation-directive")
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let i = r.input;
+        if i.checksum_algorithm.is_some()
+            || i.annotation_directive.is_some()
+            || i.bucket_key_enabled.is_some()
+            || i.request_payer.is_some()
+            || i.website_redirect_location.is_some()
+            || i.sse_customer_algorithm.is_some()
+            || i.copy_source_sse_customer_algorithm.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let CopySource::Bucket {
+            bucket,
+            key,
+            version_id,
+        } = i.copy_source
+        else {
+            return Err(s3_error!(NotImplemented));
+        };
+        let mut info = info!(i);
+        let headers = headers!(i);
+        let replace = match i.metadata_directive.as_ref().map(|v| v.as_str()) {
+            None | Some("COPY") => false,
+            Some("REPLACE") => true,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        let copy_tags = match i.tagging_directive.as_ref().map(|v| v.as_str()) {
+            None | Some("COPY") => true,
+            Some("REPLACE") => false,
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        self.task(move |l| {
+            let mut e = l.bucket(&bucket, false, |c| {
+                governance::check_read(c, &key, version_id.as_deref())?;
+                let entry = lookup(c, &key, version_id.as_deref())?;
+                if entry.kms_arn().map_err(internal)?.is_some() {
+                    return Err(s3_error!(NotImplemented));
+                }
+                entry.info.accessible()?;
+                Ok(entry.clone())
+            })?;
+            download::Conditions {
+                directory: None,
+                event_only: false,
+                lock_info: false,
+                part_number: None,
+                version_id: None,
+                if_match: i.copy_source_if_match,
+                if_none_match: i.copy_source_if_none_match,
+                if_modified_since: i.copy_source_if_modified_since,
+                if_unmodified_since: i.copy_source_if_unmodified_since,
+            }
+            .check_copy(&ETag::Strong(e.etag.clone()), &e.modified())?;
+            // Validate the immutable source graph before referencing it from a new key.
+            for part in &e.parts {
+                l.verify_part(part, &mut BTreeSet::new())
+                    .map_err(internal)?;
+            }
+            if replace {
+                e.headers = headers
+            }
+            if copy_tags {
+                info.tags = e.info.tags;
+            }
+            let copy_source_version_id = e.info.version;
+            info.notes = e.info.notes;
+            e.info = info;
+            e.updated = now();
+            let result = CopyObjectResult {
+                e_tag: Some(ETag::Strong(e.etag.clone())),
+                last_modified: Some(e.modified()),
+                ..Default::default()
+            };
+            l.bucket(&i.bucket, true, |c| {
+                check_write(c, &i.key, i.if_match, i.if_none_match)?;
+                let version_id = publish(c, i.key, e, Some("ObjectCreated:Copy"))?;
+                Ok(S3Response::new(CopyObjectOutput {
+                    version_id,
+                    copy_source_version_id,
+                    server_side_encryption: aes(),
+                    copy_object_result: Some(result),
+                    ..Default::default()
+                }))
+            })
+        })
+        .await
+    }
+    async fn list_multipart_uploads(
+        &self,
+        r: S3Request<ListMultipartUploadsInput>,
+    ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+        let owner = governance::principal(&r)?;
+        let i = r.input;
+        let encode = list_encoder(i.encoding_type.as_ref())?;
+        let max = i.max_uploads.unwrap_or(1000).min(1000);
+        if max <= 0 || i.key_marker.is_none() && i.upload_id_marker.is_some() {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let prefix = i.prefix.as_deref().unwrap_or("");
+                let marker = i.key_marker.as_deref().unwrap_or("");
+                let mut entries: Vec<_> = c
+                    .uploads
+                    .iter()
+                    .filter(|(_, u)| u.visible(&owner))
+                    .collect();
+                entries.sort_by_key(|(id, u)| (&u.key, *id));
+                let mut uploads = vec![];
+                let mut groups = vec![];
+                let mut last = String::new();
+                let mut last_id = None;
+                let mut more = false;
+                for (id, u) in entries {
+                    let key = &u.key;
+                    if key.as_str() < marker
+                        || key == marker && i.upload_id_marker.as_ref().is_none_or(|m| id <= m)
+                        || !key.starts_with(prefix)
+                    {
+                        continue;
+                    }
+                    let group = i
+                        .delimiter
+                        .as_deref()
+                        .filter(|d| !d.is_empty())
+                        .and_then(|d| {
+                            key[prefix.len()..]
+                                .find(d)
+                                .map(|pos| &key[..prefix.len() + pos + d.len()])
+                        });
+                    if group.is_some_and(|g| g == last || g <= marker) {
+                        continue;
+                    }
+                    if uploads.len() + groups.len() == max as usize {
+                        more = true;
+                        break;
+                    }
+                    if let Some(g) = group {
+                        last = g.into();
+                        last_id = None;
+                        groups.push(CommonPrefix {
+                            prefix: Some(encode(g)),
+                        });
+                        continue;
+                    }
+                    last = key.clone();
+                    last_id = Some(id.clone());
+                    uploads.push(MultipartUpload {
+                        initiated: (u.created != 0).then(|| time(u.created as i64)),
+                        key: Some(encode(key)),
+                        upload_id: last_id.clone(),
+                        storage_class: Some(StorageClass::from_static("STANDARD")),
+                        checksum_algorithm: u.algorithm.clone().map(Into::into),
+                        ..Default::default()
+                    });
+                }
+                Ok(S3Response::new(ListMultipartUploadsOutput {
+                    bucket: Some(i.bucket.clone()),
+                    delimiter: i.delimiter.as_deref().map(encode),
+                    prefix: Some(encode(prefix)),
+                    key_marker: i.key_marker.as_deref().map(encode),
+                    upload_id_marker: i.upload_id_marker,
+                    encoding_type: i.encoding_type,
+                    max_uploads: Some(max),
+                    is_truncated: Some(more),
+                    next_key_marker: more.then(|| encode(&last)),
+                    next_upload_id_marker: if more { last_id } else { None },
+                    uploads: Some(uploads),
+                    common_prefixes: Some(groups),
+                    ..Default::default()
+                }))
+            })
+        })
+        .await
+    }
+    async fn get_object_attributes(
+        &self,
+        r: S3Request<GetObjectAttributesInput>,
+    ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+        let i = r.input;
+        self.task(move |l| {
+            l.bucket(&i.bucket, false, |c| {
+                let names: Vec<_> = i
+                    .object_attributes
+                    .iter()
+                    .flat_map(|v| v.as_str().split(','))
+                    .map(str::trim)
+                    .collect();
+                let max = i.max_parts.unwrap_or(1000);
+                let marker = i.part_number_marker.unwrap_or(0);
+                if names.is_empty()
+                    || names.iter().any(|&v| {
+                        !matches!(
+                            v,
+                            "ETag" | "StorageClass" | "Checksum" | "ObjectSize" | "ObjectParts"
+                        )
+                    })
+                    || !(1..=1000).contains(&max)
+                    || !(0..=10000).contains(&marker)
+                {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                governance::check_read(c, &i.key, i.version_id.as_deref())?;
+                let e = lookup(c, &i.key, i.version_id.as_deref())?;
+                let wants = |s: &str| names.contains(&s);
+                let mut out = GetObjectAttributesOutput {
+                    last_modified: Some(e.modified()),
+                    version_id: e.info.version.clone(),
+                    object_size: wants("ObjectSize").then_some(e.len() as i64),
+                    storage_class: wants("StorageClass")
+                        .then(|| StorageClass::from_static(e.info.class())),
+                    e_tag: wants("ETag").then(|| ETag::Strong(e.etag.clone())),
+                    ..Default::default()
+                };
+                if wants("Checksum")
+                    && e.parts.len() == 1
+                    && let Some(p) = e.parts.first()
+                    && (p.crc.is_some() || p.sha.is_some())
+                {
+                    out.checksum = Some(Checksum {
+                        checksum_crc32: p.crc.clone(),
+                        checksum_sha256: p.sha.clone(),
+                        checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
+                        ..Default::default()
+                    })
+                }
+                if wants("ObjectParts") && e.etag.contains('-') {
+                    let parts = e
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .skip(marker as usize)
+                        .take(max as usize)
+                        .map(|(idx, p)| ObjectPart {
+                            part_number: Some(idx as i32 + 1),
+                            size: Some(p.size as i64),
+                            checksum_crc32: p.crc.clone(),
+                            checksum_sha256: p.sha.clone(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let more = marker + max < e.parts.len() as i32;
+                    out.object_parts = Some(GetObjectAttributesParts {
+                        is_truncated: Some(more),
+                        next_part_number_marker: more.then_some(marker + max),
+                        part_number_marker: Some(marker),
+                        max_parts: Some(max),
+                        total_parts_count: Some(e.parts.len() as i32),
+                        parts: Some(parts),
+                    });
+                }
+                Ok(S3Response::new(out))
+            })
+        })
+        .await
+    }
+    async fn upload_part_copy(
+        &self,
+        r: S3Request<UploadPartCopyInput>,
+    ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let owner = governance::principal(&r)?;
+        let i = r.input;
+        if !(1..=10000).contains(&i.part_number)
+            || r.headers.get_all("x-amz-copy-source").iter().count() != 1
+            || r.headers.get_all("x-amz-copy-source-range").iter().count() > 1
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        if i.request_payer.is_some()
+            || i.sse_customer_algorithm.is_some()
+            || i.copy_source_sse_customer_algorithm.is_some()
+            || r.headers.keys().any(|h| {
+                h.as_str().starts_with("x-amz-server-side-encryption")
+                    || h.as_str().starts_with("x-amz-object-lock-")
+            })
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let CopySource::Bucket {
+            bucket,
+            key,
+            version_id,
+        } = i.copy_source
+        else {
+            return Err(s3_error!(NotImplemented));
+        };
+        let initial = owner.clone();
+        let (dest, object, upload) = (i.bucket.clone(), i.key.clone(), i.upload_id.clone());
+        let (source, algorithm) = self
+            .task(move |l| {
+                let mode = l.bucket(&dest, false, |c| {
+                    c.uploads
+                        .get(&upload)
+                        .filter(|u| u.key == object && u.visible(&initial))
+                        .map(|u| u.algorithm.clone())
+                        .ok_or_else(|| s3_error!(NoSuchUpload))
+                })?;
+                let entry = l.bucket(&bucket, false, |c| {
+                    governance::check_read(c, &key, version_id.as_deref())?;
+                    let entry = lookup(c, &key, version_id.as_deref())?;
+                    if entry.kms_arn().map_err(internal)?.is_some() {
+                        return Err(s3_error!(NotImplemented));
+                    }
+                    entry.info.accessible()?;
+                    Ok(entry.clone())
+                })?;
+                Ok((entry, mode))
+            })
+            .await?;
+        download::Conditions {
+            directory: None,
+            event_only: false,
+            lock_info: false,
+            part_number: None,
+            version_id: None,
+            if_match: i.copy_source_if_match,
+            if_none_match: i.copy_source_if_none_match,
+            if_modified_since: i.copy_source_if_modified_since,
+            if_unmodified_since: i.copy_source_if_unmodified_since,
+        }
+        .check_copy(&ETag::Strong(source.etag.clone()), &source.modified())?;
+        let range = multipart::copy_range(
+            i.copy_source_range.as_deref(),
+            usize::try_from(source.len()).map_err(internal)?,
+        )?;
+        let size = range.len();
+        if size > self.part_limit {
+            return Err(s3_error!(EntityTooLarge));
+        }
+        let copy_source_version_id = source.info.version.clone();
+        let mut input = PutObjectInput::builder()
+            .bucket(i.bucket.clone())
+            .key(i.key.clone())
+            .build()
+            .map_err(internal)?;
+        input.content_length = Some(size as i64);
+        input.body = Some(
+            self.layout
+                .clone()
+                .stream(source, range.start as u64..range.end as u64)
+                .ready()
+                .await?,
+        );
+        let (data, hashes) = ingest::receive(self, &mut input, size, algorithm.as_deref()).await?;
+        if data.len() != size {
+            return Err(s3_error!(IncompleteBody));
+        }
+        let etag = format!("{:x}", hashes.md5.finalize());
+        let checksum_sha256 = (algorithm.as_deref() == Some("SHA256"))
+            .then(|| STANDARD.encode(hashes.sha.finalize()));
+        let checksum_crc32 = Crc::fields(hashes.crc.map(|h| h.finish())).0;
+        self.task(move |l| {
+            let part = l.stage(
+                data,
+                etag.clone(),
+                checksum_crc32.clone(),
+                checksum_sha256.clone(),
+            )?;
+            l.bucket(&i.bucket, true, |c| {
+                governance::check(c, &i.key, "s3:PutObject")?;
+                c.uploads
+                    .get_mut(&i.upload_id)
+                    .filter(|u| u.key == i.key && u.visible(&owner))
+                    .ok_or_else(|| s3_error!(NoSuchUpload))?
+                    .parts
+                    .insert(i.part_number, part);
+                Ok(S3Response::new(UploadPartCopyOutput {
+                    server_side_encryption: aes(),
+                    copy_source_version_id,
+                    copy_part_result: Some(CopyPartResult {
+                        e_tag: Some(ETag::Strong(etag)),
+                        last_modified: Some(time(now() as i64)),
+                        checksum_crc32,
+                        checksum_sha256,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            })
+        })
+        .await
+    }
+    async fn put_bucket_website(
+        &self,
+        r: S3Request<PutBucketWebsiteInput>,
+    ) -> S3Result<S3Response<PutBucketWebsiteOutput>> {
+        config_xml::verify(&r, "WebsiteConfiguration")?;
+        let index = r
+            .input
+            .website_configuration
+            .index_document
+            .ok_or_else(|| s3_error!(InvalidArgument))?;
+        let suffix = index.suffix;
+        if suffix.is_empty()
+            || suffix.len() > 1024
+            || matches!(suffix.as_str(), "." | "..")
+            || suffix.contains(['/', '\\'])
+            || suffix.chars().any(char::is_control)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.features.website = Some(suffix);
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_website(
+        &self,
+        r: S3Request<GetBucketWebsiteInput>,
+    ) -> S3Result<S3Response<GetBucketWebsiteOutput>> {
+        let suffix = self
+            .task(move |l| {
+                l.bucket(&r.input.bucket, false, |c| {
+                    c.features
+                        .website
+                        .clone()
+                        .ok_or_else(|| s3_error!(NoSuchWebsiteConfiguration))
+                })
+            })
+            .await?;
+        Ok(S3Response::new(GetBucketWebsiteOutput {
+            index_document: Some(IndexDocument { suffix }),
+            ..Default::default()
+        }))
+    }
+    async fn delete_bucket_website(
+        &self,
+        r: S3Request<DeleteBucketWebsiteInput>,
+    ) -> S3Result<S3Response<DeleteBucketWebsiteOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.features.website = None;
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn put_bucket_encryption(
+        &self,
+        r: S3Request<PutBucketEncryptionInput>,
+    ) -> S3Result<S3Response<PutBucketEncryptionOutput>> {
+        aes().ok_or_else(|| s3_error!(NotImplemented))?;
+        config_xml::verify(&r, "ServerSideEncryptionConfiguration")?;
+        let [rule] = r
+            .input
+            .server_side_encryption_configuration
+            .rules
+            .as_slice()
+        else {
+            return Err(s3_error!(MalformedXML));
+        };
+        let default = rule
+            .apply_server_side_encryption_by_default
+            .as_ref()
+            .ok_or_else(|| s3_error!(MalformedXML))?;
+        if default.sse_algorithm.as_str() != "AES256"
+            || default.kms_master_key_id.is_some()
+            || rule.bucket_key_enabled == Some(true)
+            || rule.blocked_encryption_types.as_ref().is_some_and(|blocked| {
+                !matches!(blocked.encryption_type.as_deref(), Some([kind]) if kind.as_str() == EncryptionType::SSE_C)
+            })
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.features.aes = true;
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn delete_bucket_encryption(
+        &self,
+        r: S3Request<DeleteBucketEncryptionInput>,
+    ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
+        aes().ok_or_else(|| s3_error!(NotImplemented))?;
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.features.aes = false;
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+
+    async fn get_bucket_encryption(
+        &self,
+        r: S3Request<GetBucketEncryptionInput>,
+    ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
+        let algorithm = aes().ok_or_else(|| s3_error!(NotImplemented))?;
+        let explicit = self
+            .task(move |l| l.bucket(&r.input.bucket, false, |c| Ok(c.features.aes)))
+            .await?;
+        Ok(S3Response::new(GetBucketEncryptionOutput {
+            server_side_encryption_configuration: Some(ServerSideEncryptionConfiguration {
+                rules: vec![ServerSideEncryptionRule {
+                    bucket_key_enabled: explicit.then_some(false),
+                    blocked_encryption_types: Some(BlockedEncryptionTypes {
+                        encryption_type: Some(vec![EncryptionType::from_static(
+                            EncryptionType::SSE_C,
+                        )]),
+                    }),
+                    apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
+                        kms_master_key_id: None,
+                        sse_algorithm: algorithm,
+                    }),
+                }],
+            }),
+        }))
+    }
+    async fn put_bucket_lifecycle_configuration(
+        &self,
+        r: S3Request<PutBucketLifecycleConfigurationInput>,
+    ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
+        verify_xml(&r)?;
+        let i = r.input;
+        let rules = i
+            .lifecycle_configuration
+            .ok_or_else(|| s3_error!(MalformedXML))?
+            .rules;
+        lifecycle::validate(&rules)?;
+        self.task(move |l| {
+            l.bucket(&i.bucket, true, |c| {
+                c.features.lifecycle = Some(rules);
+                c.expire();
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_bucket_lifecycle_configuration(
+        &self,
+        r: S3Request<GetBucketLifecycleConfigurationInput>,
+    ) -> S3Result<S3Response<GetBucketLifecycleConfigurationOutput>> {
+        Ok(S3Response::new(GetBucketLifecycleConfigurationOutput {
+            rules: Some(
+                self.task(move |l| {
+                    l.bucket(&r.input.bucket, false, |c| {
+                        c.features
+                            .lifecycle
+                            .clone()
+                            .ok_or_else(|| s3_error!(NoSuchLifecycleConfiguration))
+                    })
+                })
+                .await?,
+            ),
+            ..Default::default()
+        }))
+    }
+    async fn delete_bucket_lifecycle(
+        &self,
+        r: S3Request<DeleteBucketLifecycleInput>,
+    ) -> S3Result<S3Response<DeleteBucketLifecycleOutput>> {
+        self.task(move |l| {
+            l.bucket(&r.input.bucket, true, |c| {
+                c.features.lifecycle = None;
+                Ok(())
+            })
+        })
+        .await?;
+        Ok(S3Response::new(Default::default()))
+    }
+    async fn get_object_torrent(
+        &self,
+        r: S3Request<GetObjectTorrentInput>,
+    ) -> S3Result<S3Response<GetObjectTorrentOutput>> {
+        derived::torrent(self, r).await.map(S3Response::new)
+    }
+    async fn select_object_content(
+        &self,
+        r: S3Request<SelectObjectContentInput>,
+    ) -> S3Result<S3Response<SelectObjectContentOutput>> {
+        derived::select(self, r).await.map(S3Response::new)
+    }
+    async fn get_object_annotation(
+        &self,
+        r: S3Request<GetObjectAnnotationInput>,
+    ) -> S3Result<S3Response<GetObjectAnnotationOutput>> {
+        notes::get(self, r).await.map(S3Response::new)
+    }
+    async fn list_object_annotations(
+        &self,
+        r: S3Request<ListObjectAnnotationsInput>,
+    ) -> S3Result<S3Response<ListObjectAnnotationsOutput>> {
+        notes::list(self, r).await.map(S3Response::new)
+    }
+    async fn put_object_annotation(
+        &self,
+        r: S3Request<PutObjectAnnotationInput>,
+    ) -> S3Result<S3Response<PutObjectAnnotationOutput>> {
+        notes::put(self, r).await.map(S3Response::new)
+    }
+    async fn delete_object_annotation(
+        &self,
+        r: S3Request<DeleteObjectAnnotationInput>,
+    ) -> S3Result<S3Response<DeleteObjectAnnotationOutput>> {
+        notes::delete(self, r).await.map(S3Response::new)
+    }
+    async fn create_session(
+        &self,
+        r: S3Request<CreateSessionInput>,
+    ) -> S3Result<S3Response<CreateSessionOutput>> {
+        let issuer = r
+            .extensions
+            .get::<crate::security::Policy>()
+            .ok_or_else(|| s3_error!(AccessDenied))?;
+        let i = r.input;
+        let name = i.bucket;
+        let bucket = name.clone();
+        let generation = self
+            .task(move |l| {
+                l.bucket(&name, false, |c| {
+                    if c.features.directory.is_none() {
+                        return Err(s3_error!(InvalidBucketState));
+                    }
+                    Ok(c.generation.clone())
+                })
+            })
+            .await?;
+        if i.session_mode.as_ref().map(|v| v.as_str()) != Some("ReadOnly")
+            || i.bucket_key_enabled.is_some()
+            || i.ssekms_encryption_context.is_some()
+            || i.ssekms_key_id.is_some()
+            || i.server_side_encryption.is_some()
+        {
+            return Err(s3_error!(NotImplemented));
+        }
+        let credentials =
+            issuer.issue_directory(crate::security::sts::Directory { bucket, generation })?;
+        let mut out = S3Response::new(CreateSessionOutput {
+            credentials,
+            bucket_key_enabled: None,
+            ssekms_encryption_context: None,
+            ssekms_key_id: None,
+            server_side_encryption: None,
+        });
+        out.headers.insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
+        Ok(out)
+    }
+    async fn rename_object(
+        &self,
+        r: S3Request<RenameObjectInput>,
+    ) -> S3Result<S3Response<RenameObjectOutput>> {
+        route::rename(self, r).await
     }
 }

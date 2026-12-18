@@ -1,0 +1,225 @@
+"""Run a gateway and three independent shard processes over loopback TCP."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from unittest.mock import patch
+
+from botocore.exceptions import ClientError
+from recovery import release, server
+from sealed_parts import setup
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=10)
+    process.stdout.close()
+
+
+def start_node(stack, directory, key, index, address="127.0.0.1:0"):
+    directory.mkdir(exist_ok=True)
+    env = dict(
+        os.environ,
+        CUTIE_NODE_BIND=address,
+        CUTIE_DATA=str(directory),
+        CUTIE_NODE_KEY_FILE=str(key),
+        CUTIE_NODE_INDEX=str(index),
+    )
+    proc = subprocess.Popen([release, "--stripe-node"], env=env, text=True, stdout=subprocess.PIPE)
+    stack.callback(stop, proc)
+    line = proc.stdout.readline().strip()
+    assert line.startswith(f"Stripe node {index} listening "), line
+    return proc, line.split()[-1]
+
+
+def denied(call, **params):
+    try:
+        call(**params)
+    except ClientError as e:
+        assert e.response["Error"]["Code"] == "InternalError", e
+    else:
+        raise AssertionError("unexpected success without two authenticated nodes")
+
+
+def soak(stack, s3, disk, key, address, process, duration):
+    """Keep two roles up and cycle the third while four clients transfer data."""
+    from concurrent.futures import ThreadPoolExecutor
+    import random
+    import shutil
+
+    if not 1 <= duration <= 86400:
+        raise ValueError("CUTIE_STRIPE_SOAK_SECONDS must be in 1..86400")
+    begin = time.monotonic()
+    deadline = begin + duration
+
+    def client(worker):
+        obj = dict(Bucket="network-data", Key=f"soak/{worker}")
+        rng = random.Random(worker)
+        total = count = 0
+        slowest = 0.0
+        while time.monotonic() < deadline:
+            if shutil.disk_usage(disk).free < 1024**3:
+                raise RuntimeError("insufficient temporary space, soak stopped")
+            # Keep a bounded payload and fixed set of keys. Physical duplicate
+            # shards persist until the test's temporary directory is removed.
+            data = rng.randbytes(rng.choice([4096, 16384, 32768]))
+            t = time.monotonic()
+            s3.put_object(**obj, Body=data)
+            actual = s3.get_object(**obj)["Body"].read()
+            assert actual == data, (worker, count)
+            slowest = max(slowest, time.monotonic() - t)
+            total += len(data)
+            count += 1
+            time.sleep(0.1)
+        return count, total, slowest
+
+    outages = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(client, i) for i in range(4)]
+        while time.monotonic() < deadline and not any(f.done() for f in jobs):
+            stop(process)
+            outages += 1
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+            process, _ = start_node(stack, disk, key, 2, address)
+            time.sleep(min(4, max(0, deadline - time.monotonic())))
+        stats = [job.result() for job in jobs]
+    assert all(n > 0 for n, _, _ in stats)
+    print(
+        json.dumps(
+            {
+                "seconds": round(time.monotonic() - begin, 2),
+                "workers": 4,
+                "forced_shutdowns": outages,
+                "put_get_pairs": sum(n for n, _, _ in stats),
+                "verified_bytes": sum(b for _, b, _ in stats),
+                "max_pair_seconds": round(max(t for _, _, t in stats), 4),
+            }
+        ),
+        flush=True,
+    )
+
+
+def main():
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), ExitStack() as stack:
+        for variable in (
+            "CUTIE_VOLUMES",
+            "CUTIE_ETCD_ENDPOINTS",
+            "CUTIE_ETCD_NAMESPACE",
+            "CUTIE_STRIPE_REPAIR_SECONDS",
+        ):
+            os.environ.pop(variable, None)
+        root = Path(folder).resolve()
+        key = root / "shard-key"
+        key.write_bytes(os.urandom(32))
+        profile = root / "tls"
+        setup(profile)
+        catalog = root / "catalog"
+        catalog.mkdir()
+        disks = [root / f"disk-{i}" for i in range(3)]
+        nodes, addresses = zip(*(start_node(stack, d, key, i) for i, d in enumerate(disks)))
+        os.environ.update(
+            CUTIE_ENGINE="stripe-v1",
+            CUTIE_DATA=str(catalog),
+            CUTIE_SECURITY_FILE=str(profile / "profile.json"),
+            CUTIE_STRIPE_NODES=json.dumps(addresses),
+            CUTIE_NODE_KEY_FILE=str(key),
+        )
+
+        def run(*args, fail=False, **changes):
+            result = subprocess.run(
+                [release, *args], env=dict(os.environ, **changes), capture_output=True, timeout=45
+            )
+            assert (result.returncode != 0) == fail, result.stderr[-500:]
+            return result.stdout
+
+        run("--init-stripes")
+        # A network catalog cannot be opened as a local volume set.
+        with patch.dict(os.environ):
+            del os.environ["CUTIE_STRIPE_NODES"]
+            run("--scrub-stripes", fail=True, CUTIE_VOLUMES=json.dumps(list(map(str, disks))))
+        obj = dict(Bucket="network-data", Key="payload")
+        data = os.urandom(4 * 1024 * 1024 + 24)
+        with server(catalog, security=profile) as (s3, _):
+            s3.create_bucket(Bucket=obj["Bucket"])
+            s3.put_object(**obj, Body=data)
+            for d in disks:
+                files = list(d.glob("*.shard"))
+                assert len(files) == 2
+                assert all(data[:128] not in f.read_bytes() for f in files)
+            largest = max(disks[2].glob("*.shard"), key=lambda f: f.stat().st_size)
+            original = largest.read_bytes()
+            largest.write_bytes(b"damaged")
+            assert s3.get_object(**obj)["Body"].read() == data
+            assert largest.read_bytes() == original
+            # Lose a process, including all its files, then write at quorum.
+            stop(nodes[0])
+            run(
+                "--stripe-node",
+                fail=True,
+                CUTIE_NODE_BIND="127.0.0.1:0",
+                CUTIE_NODE_INDEX="1",
+                CUTIE_DATA=str(disks[0]),
+            )
+            assert s3.get_object(**obj)["Body"].read() == data
+            s3.put_object(**obj, Body=data[::-1])
+            stop(nodes[1])
+            denied(s3.put_object, **obj, Body=b"not enough nodes")
+            denied(s3.get_object, **obj)
+            start_node(stack, disks[1], key, 1, addresses[1])
+            assert s3.get_object(**obj)["Body"].read() == data[::-1]
+        run("--scrub-stripes", fail=True)
+        run("--gc-stripes", fail=True)
+        replacement = root / "new-disk"
+        with patch.dict(os.environ, CUTIE_STRIPE_REPAIR_SECONDS="1"):
+            with server(catalog, security=profile) as (s3, _):
+                start_node(stack, replacement, key, 0, addresses[0])
+                # Rebuild without a client read on a fresh replacement node.
+                for _ in range(150):
+                    if len(list(replacement.glob("*.shard"))) == 2:
+                        break
+                    time.sleep(0.1)
+                assert len(list(replacement.glob("*.shard"))) == 2
+                stop(nodes[2])
+                assert s3.get_object(**obj)["Body"].read() == data[::-1]
+        restarted, _ = start_node(stack, disks[2], key, 2, addresses[2])
+        assert b"repaired=0" in run("--scrub-stripes")
+        # Add capacity to a role, forcing a live page onto the fourth
+        # process. No copy is removed from its original location.
+        extra = root / "fourth"
+        _, added = start_node(stack, extra, key, 0)
+        sample = next(replacement.glob("*.shard"))
+        offset = int(sample.stem[32:40], 16) % 2
+        pool = [addresses[0]]
+        pool.insert(offset, added)
+        expanded = [pool, *addresses[1:]]
+        with patch.dict(os.environ, CUTIE_STRIPE_NODES=json.dumps(expanded)):
+            run("--scrub-stripes")
+            assert (extra / sample.name).read_bytes() == sample.read_bytes()
+            assert b"repaired=0" in run("--scrub-stripes")
+            with server(catalog, security=profile) as (s3, _):
+                assert s3.get_object(**obj)["Body"].read() == data[::-1]
+        wrong = root / "wrong-key"
+        wrong.write_bytes(os.urandom(32))
+        with patch.dict(os.environ, CUTIE_NODE_KEY_FILE=str(wrong)):
+            with server(catalog, security=profile) as (s3, _):
+                denied(s3.put_object, **obj, Body=b"untrusted")
+                denied(s3.get_object, **obj)
+        with server(catalog, security=profile) as (s3, _):
+            assert s3.get_object(**obj)["Body"].read() == data[::-1]
+            if seconds := os.getenv("CUTIE_STRIPE_SOAK_SECONDS"):
+                soak(stack, s3, disks[2], key, addresses[2], restarted, int(seconds))
+        if os.getenv("CUTIE_STRIPE_SOAK_SECONDS"):
+            run("--scrub-stripes")
+            assert b"repaired=0" in run("--scrub-stripes")
+        print(
+            "Three TCP nodes, corruption repair, degraded write, lost quorum, replacement, scale out and wrong key refusal passed"
+        )
+
+
+if __name__ == "__main__":
+    main()

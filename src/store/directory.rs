@@ -60,8 +60,8 @@ pub(super) fn listing(method: &Method, uri: &Uri, h: &HeaderMap) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Page {
-    last: String,
-    max: i32,
+    pub(super) last: String,
+    pub(super) max: i32,
 }
 impl Page {
     pub(super) fn parse(uri: &Uri) -> S3Result<Self> {

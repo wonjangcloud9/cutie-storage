@@ -173,6 +173,9 @@ fn list(db: &Connection, b: &str) -> S3Result<S3Response<Body>> {
     bucket(db, b)?;
     let tags = controls::get::<TagSet>(db, b, "tags")?.unwrap_or_default();
     tags::validate(&tags, 50)?;
+    list_xml(tags)
+}
+fn list_xml(tags: TagSet) -> S3Result<S3Response<Body>> {
     let mut out = String::from("<ListTagsForResourceResult><Tags>");
     for tag in tags {
         let (Some(key), Some(value)) = (tag.key, tag.value) else {
@@ -234,4 +237,26 @@ pub(super) async fn call(store: &Store, input: Input) -> S3Result<S3Response<Bod
             Ok(response)
         })
         .await
+}
+
+pub(super) async fn stripe(engine: &stripe::Engine, input: Input) -> S3Result<S3Response<Body>> {
+    let listing = matches!(input.action, Action::List);
+    let tags = engine
+        .control_tags(input.bucket, !listing, move |tags| match input.action {
+            Action::Merge(new) => {
+                tags.retain(|old| !new.iter().any(|n| n.key == old.key));
+                tags.extend(new);
+            }
+            Action::Remove(keys) => {
+                tags.retain(|tag| !tag.key.as_ref().is_some_and(|k| keys.contains(k)))
+            }
+            Action::List => (),
+        })
+        .await?;
+    if listing {
+        return list_xml(tags);
+    }
+    let mut response = S3Response::new(Body::empty());
+    response.status = Some(hyper::StatusCode::NO_CONTENT);
+    Ok(response)
 }

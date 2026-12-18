@@ -69,7 +69,7 @@ pub(super) fn abac_tags(db: &Connection, b: &str) -> S3Result<Option<TagSet>> {
     Ok(Some(tags))
 }
 
-fn unique_keys(tags: &[Tag]) -> S3Result<()> {
+pub(super) fn unique_keys(tags: &[Tag]) -> S3Result<()> {
     let mut seen = std::collections::HashSet::new();
     if tags
         .iter()
@@ -198,6 +198,10 @@ pub(super) fn private_acl(db: &Connection) -> S3Result<(Owner, Grants)> {
             |row| row.get(0),
         )
         .map_err(internal)?;
+    Ok(owner_acl(id))
+}
+
+pub(super) fn owner_acl(id: String) -> (Owner, Grants) {
     let owner = Owner {
         id: Some(id.clone()),
         display_name: None,
@@ -212,7 +216,7 @@ pub(super) fn private_acl(db: &Connection) -> S3Result<(Owner, Grants)> {
         }),
         permission: Some(Permission::from_static("FULL_CONTROL")),
     };
-    Ok((owner, vec![grant]))
+    (owner, vec![grant])
 }
 
 pub(super) fn valid_config_id(id: &str) -> bool {

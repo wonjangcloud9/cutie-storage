@@ -33,7 +33,7 @@ pub(super) fn now() -> i64 {
 fn instant(ms: i64) -> Timestamp {
     (UNIX_EPOCH + Duration::from_millis(ms as u64)).into()
 }
-fn deadline(date: Timestamp) -> S3Result<i64> {
+pub(super) fn deadline(date: Timestamp) -> S3Result<i64> {
     let nanos = OffsetDateTime::from(date).unix_timestamp_nanos();
     let ms = i64::try_from((nanos + 999_999) / 1_000_000).map_err(internal)?;
     if ms <= now() || ms > 253_402_300_799_999 {
@@ -42,7 +42,7 @@ fn deadline(date: Timestamp) -> S3Result<i64> {
     Ok(ms)
 }
 // On leap day round forward to March 1 when the target year has no February 29.
-fn years_later(start: OffsetDateTime, years: i32) -> S3Result<i64> {
+pub(super) fn years_later(start: OffsetDateTime, years: i32) -> S3Result<i64> {
     let year = start
         .year()
         .checked_add(years)

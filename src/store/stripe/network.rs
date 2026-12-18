@@ -1,0 +1,348 @@
+//! Three shard roles, each served by an independent process. Gateways
+//! authenticate requests before nodes allocate shard buffers. The node's
+//! challenge prevents request replay and the gateway nonce prevents replay
+//! of a previous durable acknowledgement, even by a fake challenge server.
+use super::*;
+use std::{
+    env,
+    net::{SocketAddr, TcpStream},
+    time::Instant,
+};
+const MAX: usize = (PAGE + 28) / 2;
+const HEADER: usize = 1 + 32 + 32 + 32 + 4 + 32;
+const ACK: usize = 4 + 32;
+const TIME: Duration = Duration::from_secs(6);
+const PREFIX: &[u8] = b"cutie/stripe-node/v1";
+
+pub(super) struct Nodes {
+    addresses: [Vec<SocketAddr>; 3],
+    key: hmac::Key,
+}
+fn key() -> Result<hmac::Key, Failure> {
+    let p =
+        PathBuf::from(env::var_os("CUTIE_NODE_KEY_FILE").ok_or("CUTIE_NODE_KEY_FILE required")?);
+    if !p.is_absolute() {
+        return Err("absolute node key path required".into());
+    }
+    let bytes = zeroize::Zeroizing::new(read(&p, 32)?);
+    if bytes.len() != 32 {
+        return Err("32 byte node key required".into());
+    }
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &bytes))
+}
+fn transcript(role: u8, index: usize, challenge: &[u8], header: &[u8], ack: &[u8]) -> Vec<u8> {
+    [PREFIX, &[role, index as u8], challenge, header, ack].concat()
+}
+fn size(bytes: &[u8]) -> io::Result<usize> {
+    let n = u32::from_be_bytes(bytes.try_into().map_err(|_| invalid())?) as usize;
+    if n > MAX {
+        return Err(invalid());
+    }
+    Ok(n)
+}
+struct Peer {
+    socket: TcpStream,
+    until: Instant,
+}
+impl Peer {
+    fn new(socket: TcpStream) -> io::Result<Self> {
+        socket.set_nodelay(true)?;
+        Ok(Self {
+            socket,
+            until: Instant::now() + TIME,
+        })
+    }
+    fn remaining(&self) -> io::Result<Duration> {
+        self.until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+    fn send(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            self.socket.set_write_timeout(Some(self.remaining()?))?;
+            let n = self.socket.write(data)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+    fn get(&mut self, mut data: &mut [u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            self.socket.set_read_timeout(Some(self.remaining()?))?;
+            let n = self.socket.read(data)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            data = &mut data[n..];
+        }
+        Ok(())
+    }
+    fn payload(&mut self, info: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = vec![0; size(&info[..4])?];
+        self.get(&mut out)?;
+        if Sha256::digest(&out)[..] != info[4..] {
+            return Err(invalid());
+        }
+        Ok(out)
+    }
+}
+impl Nodes {
+    pub(super) fn binding(&self) -> String {
+        let mut data = PREFIX.to_vec();
+        data.extend_from_slice(b"/topology/");
+        for (i, pool) in self.addresses.iter().enumerate() {
+            data.push(i as u8);
+            for addr in pool {
+                data.extend_from_slice(addr.to_string().as_bytes());
+                data.push(0xff);
+            }
+        }
+        digest(hmac::sign(&self.key, &data).as_ref())
+    }
+    pub(super) fn configured() -> Result<Option<Self>, Failure> {
+        Self::from_var("CUTIE_STRIPE_NODES")
+    }
+    pub(super) fn expansion(&self) -> Result<Self, Failure> {
+        let expanded =
+            Self::from_var("CUTIE_NEXT_STRIPE_NODES")?.ok_or("new node pools required")?;
+        if self.addresses == expanded.addresses
+            || !self
+                .addresses
+                .iter()
+                .zip(&expanded.addresses)
+                .all(|(old, new)| new.starts_with(old))
+        {
+            return Err("only appending nodes to existing shard pools is supported".into());
+        }
+        Ok(expanded)
+    }
+    fn from_var(name: &str) -> Result<Option<Self>, Failure> {
+        let Some(paths) = env::var_os(name) else {
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Pool {
+            Single(SocketAddr),
+            Many(Vec<SocketAddr>),
+        }
+        let pools: [Pool; 3] = serde_json::from_str(paths.to_str().ok_or("invalid stripe nodes")?)?;
+        let addresses = pools.map(|pool| match pool {
+            Pool::Single(a) => vec![a],
+            Pool::Many(list) => list,
+        });
+        let mut distinct = BTreeSet::new();
+        if addresses.iter().any(|v| !(1..=4).contains(&v.len()))
+            || addresses
+                .iter()
+                .flatten()
+                .any(|a| !distinct.insert(*a) || a.ip().is_unspecified() || a.port() == 0)
+        {
+            return Err("three shard roles with 1..4 distinct node addresses each required".into());
+        }
+        Ok(Some(Self {
+            addresses,
+            key: key()?,
+        }))
+    }
+    // The page identifier is random. Rotate a role's pool by the first
+    // 32 bits. Keeping the old addresses in the pool allows online migration.
+    pub(super) fn exchange(
+        &self,
+        i: usize,
+        cluster: &str,
+        id: &str,
+        body: Option<&[u8]>,
+        primary_only: bool,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let pool = &self.addresses[i];
+        let start = u32::from_str_radix(id.get(..8).ok_or_else(invalid)?, 16)
+            .map_err(|_| invalid())? as usize;
+        let mut error = invalid();
+        for offset in 0..if primary_only { 1 } else { pool.len() } {
+            let addr = pool[(start + offset) % pool.len()];
+            match self.request(addr, i, cluster, id, body) {
+                Ok(bytes) => return Ok((bytes, offset > 0)),
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+    fn request(
+        &self,
+        address: SocketAddr,
+        i: usize,
+        cluster: &str,
+        id: &str,
+        body: Option<&[u8]>,
+    ) -> io::Result<Vec<u8>> {
+        let bytes = body.unwrap_or_default();
+        if cluster.len() != 32 || id.len() != 32 || bytes.len() > MAX {
+            return Err(invalid());
+        }
+        let mut header = [0; HEADER];
+        header[0] = u8::from(body.is_some());
+        header[1..33].copy_from_slice(cluster.as_bytes());
+        header[33..65].copy_from_slice(id.as_bytes());
+        header[65..97].copy_from_slice(&random::<32>()?);
+        header[97..101].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+        header[101..].copy_from_slice(&Sha256::digest(bytes));
+        let mut peer = Peer::new(TcpStream::connect_timeout(
+            &address,
+            Duration::from_millis(800),
+        )?)?;
+        let mut challenge = [0; 32];
+        peer.get(&mut challenge)?;
+        let tag = hmac::sign(&self.key, &transcript(0, i, &challenge, &header, &[]));
+        peer.send(&header)?;
+        peer.send(tag.as_ref())?;
+        peer.send(bytes)?;
+        let mut ack = [0; ACK];
+        let mut mac = [0; 32];
+        peer.get(&mut ack)?;
+        peer.get(&mut mac)?;
+        hmac::verify(
+            &self.key,
+            &transcript(1, i, &challenge, &header, &ack),
+            &mac,
+        )
+        .map_err(|_| invalid())?;
+        if body.is_some() && size(&ack[..4])? != 0 {
+            return Err(invalid());
+        }
+        peer.payload(&ack)
+    }
+}
+struct Node {
+    root: PathBuf,
+    index: usize,
+    key: hmac::Key,
+}
+impl Node {
+    fn check_marker(&self) -> io::Result<()> {
+        let bytes = read(&self.root.join("stripe-volume"), 32)?;
+        hmac::verify(&self.key, &transcript(2, self.index, &[], &[], &[]), &bytes)
+            .map_err(|_| invalid())
+    }
+    fn serve(&self, stream: TcpStream) -> io::Result<()> {
+        let mut peer = Peer::new(stream)?;
+        let challenge = random::<32>()?;
+        peer.send(&challenge)?;
+        let mut header = [0; HEADER];
+        let mut tag = [0; 32];
+        peer.get(&mut header)?;
+        peer.get(&mut tag)?;
+        hmac::verify(
+            &self.key,
+            &transcript(0, self.index, &challenge, &header, &[]),
+            &tag,
+        )
+        .map_err(|_| invalid())?;
+        if !header[1..65].iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid());
+        }
+        let name = std::str::from_utf8(&header[1..65]).map_err(|_| invalid())?;
+        let path = self.root.join(format!("{name}.shard"));
+        let data = peer.payload(&header[97..])?;
+        self.check_marker()?;
+        let result = match header[0] {
+            0 if data.is_empty() => read(&path, MAX)?,
+            1 if !data.is_empty() => {
+                atomic(&path, &data)?;
+                self.check_marker()?;
+                Vec::new()
+            }
+            _ => return Err(invalid()),
+        };
+        let mut ack = [0; ACK];
+        ack[..4].copy_from_slice(&(result.len() as u32).to_be_bytes());
+        ack[4..].copy_from_slice(&Sha256::digest(&result));
+        let tag = hmac::sign(
+            &self.key,
+            &transcript(1, self.index, &challenge, &header, &ack),
+        );
+        peer.send(&ack)?;
+        peer.send(tag.as_ref())?;
+        peer.send(&result)
+    }
+}
+pub(crate) async fn serve() -> Result<(), Failure> {
+    let root = PathBuf::from(env::var_os("CUTIE_DATA").ok_or("dedicated CUTIE_DATA required")?)
+        .canonicalize()?;
+    let index = env::var("CUTIE_NODE_INDEX")?.parse::<usize>()?;
+    if index >= 3 {
+        return Err("node index must be 0, 1 or 2".into());
+    }
+    let address: SocketAddr = env::var("CUTIE_NODE_BIND")?.parse()?;
+    let key = key()?;
+    #[cfg(unix)]
+    let _lock = crate::lock_directory(&root)?;
+    let marker = root.join("stripe-volume");
+    let expected = hmac::sign(&key, &transcript(2, index, &[], &[], &[]));
+    if root.read_dir()?.next().is_none() {
+        atomic(&marker, expected.as_ref())?
+    } else if read(&marker, 32)? != expected.as_ref() {
+        return Err("unexpected node directory, key or index".into());
+    }
+    let node = Arc::new(Node { root, index, key });
+    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    println!("Stripe node {index} listening {}", listener.local_addr()?);
+    let stop = crate::shutdown();
+    tokio::pin!(stop);
+    loop {
+        let (socket, _) = tokio::select! {_=&mut stop=>break,conn=listener.accept()=>conn?};
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let socket = socket.into_std()?;
+        socket.set_nonblocking(false)?;
+        let node = node.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            let _ = node.serve(socket);
+        });
+    }
+    let _all = slots.acquire_many(32).await?;
+    Ok(())
+}
+
+// The scanner only touches authenticated, immutable page IDs. A concurrent
+// catalog update may leave an orphan but can never be overwritten by a repair.
+impl Engine {
+    pub(crate) fn start_repair(&self) -> Result<(), Failure> {
+        let Some(value) = env::var_os("CUTIE_STRIPE_REPAIR_SECONDS") else {
+            return Ok(());
+        };
+        let seconds = value
+            .to_str()
+            .ok_or("expected scan interval")?
+            .parse::<u64>()?;
+        if !(1..=604800).contains(&seconds) || self.layout.nodes.is_none() {
+            return Err("CUTIE_STRIPE_REPAIR_SECONDS requires remote nodes and 1..604800".into());
+        }
+        let weak = Arc::downgrade(&self.layout);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                let Some(layout) = weak.upgrade() else { break };
+                // When the runtime cancels this task, the marker is dropped.
+                // The blocking scan exits between pages, including on large objects.
+                let marker = Arc::new(());
+                let running = Arc::downgrade(&marker);
+                let result = tokio::task::spawn_blocking(move || {
+                    layout.scan(false, || running.strong_count() > 0)
+                })
+                .await;
+                drop(marker);
+                if !matches!(result, Ok(Ok(()))) {
+                    eprintln!("network stripe scan incomplete, will retry");
+                }
+            }
+        });
+        Ok(())
+    }
+}

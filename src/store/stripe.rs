@@ -14,23 +14,30 @@ use std::{
     path::{Path, PathBuf},
 };
 mod api;
+mod consensus;
 mod disk;
 mod import;
+pub(crate) mod network;
+pub(crate) mod router;
 
 type Failure = Box<dyn std::error::Error>;
 const PAGE: usize = 4 * 1024 * 1024;
 const MAX_RECORD: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 pub(crate) struct Engine {
+    pub(crate) inventory_target: Option<Arc<str>>,
     layout: Arc<Layout>,
     put_limit: usize,
     part_limit: usize,
 }
 struct Layout {
+    raft: Option<consensus::Cluster>,
+    nodes: Option<network::Nodes>,
     root: PathBuf,
     volumes: [PathBuf; 3],
     id: String,
     key: LessSafeKey,
+    metrics: metrics::Index,
     gate: Mutex<()>,
     #[cfg(unix)]
     _locks: Vec<File>,
@@ -45,6 +52,14 @@ impl IngestTarget for Engine {
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Catalog {
+    #[serde(default)]
+    metric_rules: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    reports: api::reports::Reports,
+    #[serde(default)]
+    cors_rules: Option<CORSRules>,
+    #[serde(default)]
+    features: api::Features,
     generation: String,
     objects: BTreeMap<String, Entry>,
     uploads: BTreeMap<String, Upload>,
@@ -60,6 +75,8 @@ struct Headers {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Entry {
+    #[serde(default)]
+    info: api::Info,
     headers: Headers,
     etag: String,
     updated: u64,
@@ -75,6 +92,12 @@ impl Entry {
 }
 #[derive(Serialize, Deserialize)]
 struct Upload {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    created: u64,
+    #[serde(default)]
+    info: api::Info,
     algorithm: Option<String>,
     key: String,
     headers: Headers,
@@ -82,6 +105,8 @@ struct Upload {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct PartRef {
+    #[serde(default)]
+    material: Option<String>,
     id: String,
     size: u64,
     etag: String,
@@ -193,6 +218,24 @@ fn unseal(key: &LessSafeKey, aad: &str, mut data: Vec<u8>) -> io::Result<Vec<u8>
     Ok(data)
 }
 impl Engine {
+    pub(crate) fn probe(&self) -> access_log::Probe {
+        access_log::Probe::stripe(self.layout.metrics.clone())
+    }
+    pub(crate) fn request_metrics(&self) -> String {
+        let mut result = String::from("# TYPE cutie_s3_requests_total counter\n");
+        self.layout.metrics.render(&mut result);
+        result
+    }
+    pub(crate) fn report(
+        dir: &str,
+        key: &crate::security::DbKey,
+        bucket: &str,
+    ) -> Result<(), Failure> {
+        let engine = Self::open(dir, key, 0, 0)?;
+        let report = engine.layout.bucket(bucket, false, |c| Ok(c.report()))?;
+        println!("{}", serde_json::to_string(&report)?);
+        Ok(())
+    }
     pub(crate) fn maintenance(
         dir: &str,
         key: &crate::security::DbKey,
@@ -202,11 +245,85 @@ impl Engine {
         #[cfg(unix)]
         let _guard = crate::lock_directory(&root)?;
         match cmd.to_str() {
-            Some("--init-stripes") => {
+            Some("--upgrade-stripes") => {
+                if network::Nodes::configured()?.is_some()
+                    || consensus::Cluster::configured()?.is_some()
+                {
+                    return Err("upgrade only supports local v1 catalogs".into());
+                }
+                let key = cipher(key)?;
+                let generation = unseal(
+                    &key,
+                    "cutie/stripe-v1/id",
+                    read(&root.join("stripe-v1"), 128)?,
+                )?;
+                let id = String::from_utf8(generation.clone())?;
+                let volumes = Layout::paths(&root)?;
+                #[cfg(unix)]
+                let locks = volumes
+                    .iter()
+                    .map(crate::lock_directory)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let l = Layout {
+                    key,
+                    id,
+                    volumes,
+                    root: root.clone(),
+                    metrics: Default::default(),
+                    gate: Mutex::new(()),
+                    nodes: None,
+                    raft: None,
+                    #[cfg(unix)]
+                    _locks: locks,
+                };
+                l.check_volumes()?;
+                l.scrub(false)?;
+                atomic(
+                    &root.join("stripe-v1"),
+                    &seal(&l.key, marker(false), generation)?,
+                )?;
+                println!("Verified and upgraded local stripe catalog");
+            }
+            Some("--init-stripes" | "--join-stripes") => {
                 if root.read_dir()?.next().is_some() {
                     return Err("catalog directory must be empty".into());
                 }
-                let volumes = Layout::paths(&root)?;
+                let remote = network::Nodes::configured()?.is_some();
+                if remote && std::env::var_os("CUTIE_VOLUMES").is_some() {
+                    return Err("choose either local or network volumes".into());
+                }
+                if let Some(raft) = consensus::Cluster::configured()? {
+                    if !remote {
+                        return Err("etcd requires network volumes".into());
+                    }
+                    let key = cipher(key)?;
+                    let aad = raft.marker()?;
+                    let marker = if cmd == "--init-stripes" {
+                        let generation = id()?;
+                        let marker = seal(&key, &aad, generation.as_bytes().to_vec())?;
+                        let index = seal(&key, &format!("{generation}/buckets"), b"[]".to_vec())?;
+                        raft.commit(
+                            &[("id", 0), ("buckets", 0)],
+                            &[("id", Some(&marker)), ("buckets", Some(&index))],
+                        )?;
+                        marker
+                    } else {
+                        let (_, marker) = raft.read("id")?;
+                        unseal(&key, &aad, marker.clone())?;
+                        marker
+                    };
+                    atomic(&root.join("stripe-v1"), &marker)?;
+                    println!("Connected to stripe-v1 Raft metadata");
+                    return Ok(());
+                }
+                if cmd == "--join-stripes" {
+                    return Err("joining requires etcd".into());
+                }
+                let volumes = if remote {
+                    Vec::new()
+                } else {
+                    Layout::paths(&root)?.to_vec()
+                };
                 for v in &volumes {
                     if v.read_dir()?.next().is_some() {
                         return Err("each volume must be empty".into());
@@ -233,13 +350,26 @@ impl Engine {
                 )?;
                 atomic(
                     &root.join("stripe-v1"),
-                    &seal(&cipher(key)?, "cutie/stripe-v1/id", generation.into_bytes())?,
+                    &seal(&cipher(key)?, marker(remote), generation.into_bytes())?,
                 )?;
                 println!("Initialized stripe-v1 catalog and three volumes");
+            }
+            Some("--expand-stripes") => {
+                let engine = Self::open(dir, key, 0, 0)?;
+                let layout = &engine.layout;
+                let raft = layout.raft.as_ref().ok_or("expansion requires etcd")?;
+                layout.scrub(false)?;
+                raft.expand(layout)?;
+                println!(
+                    "Committed new topology. Restart using the expanded pools and rejoin other gateways."
+                );
             }
             Some("--scrub-stripes" | "--gc-stripes" | "--rebuild-stripe") => {
                 let engine = Self::open(dir, key, 0, 0)?;
                 let l = &engine.layout;
+                if l.nodes.is_some() && cmd != "--scrub-stripes" {
+                    return Err("network mode only supports scrub".into());
+                }
                 if cmd == "--rebuild-stripe" {
                     let i = l
                         .missing_volume()?
@@ -267,33 +397,56 @@ impl Engine {
         part_limit: usize,
     ) -> Result<Self, Failure> {
         let root = Path::new(dir).canonicalize()?;
+        let nodes = network::Nodes::configured()?;
         let key = cipher(key)?;
-        let id = String::from_utf8(unseal(
-            &key,
-            "cutie/stripe-v1/id",
-            read(&root.join("stripe-v1"), 128)?,
-        )?)?;
-        let volumes = Layout::paths(&root)?;
+        let mut raft = consensus::Cluster::configured()?;
+        let local = read(&root.join("stripe-v1"), 128)?;
+        if nodes.is_some() && std::env::var_os("CUTIE_VOLUMES").is_some() {
+            return Err("choose either local or network volumes".into());
+        }
+        let id = if let Some(cluster) = &mut raft {
+            if nodes.is_none() || cluster.pin(&local).is_err() {
+                return Err("etcd and local generation differ".into());
+            }
+            String::from_utf8(unseal(&key, &cluster.marker()?, local)?)?
+        } else {
+            String::from_utf8(unseal(&key,marker(nodes.is_some()),local).map_err(|_|"invalid stripe key or engine mode, original local catalogs require --upgrade-stripes")?)?
+        };
+        let volumes = if nodes.is_some() {
+            std::array::from_fn(|_| PathBuf::new())
+        } else {
+            Layout::paths(&root)?
+        };
         #[cfg(unix)]
         let locks = volumes
             .iter()
+            .filter(|_| nodes.is_none())
             .map(crate::lock_directory)
             .collect::<Result<Vec<_>, _>>()?;
         let layout = Layout {
+            raft,
+            nodes,
             #[cfg(unix)]
             _locks: locks,
             root,
             volumes,
             id,
             key,
+            metrics: Default::default(),
             gate: Mutex::new(()),
         };
         if let Some(i) = layout.missing_volume()? {
             eprintln!("stripe volume {i} unavailable, reads only");
         }
-        let _: BTreeSet<String> = layout.load("buckets")?;
+        let buckets: BTreeSet<String> = layout.load("buckets")?;
+        layout.check_object_keys()?;
+        for b in buckets {
+            let c: Catalog = layout.load(&bucket_file(&b)?)?;
+            layout.metrics.refresh(&b, &c.metric_rules)?;
+        }
         Ok(Self {
             layout: Arc::new(layout),
+            inventory_target: None,
             put_limit,
             part_limit,
         })
@@ -331,6 +484,9 @@ impl Layout {
         Ok(paths)
     }
     fn missing_volume(&self) -> io::Result<Option<usize>> {
+        if self.nodes.is_some() {
+            return Ok(None);
+        }
         let mut missing = None;
         for (i, p) in self.volumes.iter().enumerate() {
             match read(&p.join("stripe-volume"), 64) {
@@ -348,6 +504,9 @@ impl Layout {
         Ok(missing)
     }
     fn check_volumes(&self) -> io::Result<()> {
+        if self.nodes.is_some() {
+            return Ok(());
+        }
         for (i, p) in self.volumes.iter().enumerate() {
             if read(&p.join("stripe-volume"), 64)? != format!("{}/{i}", self.id).as_bytes() {
                 return Err(invalid());
@@ -361,24 +520,84 @@ impl Layout {
             ..Default::default()
         })
     }
-    fn record<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
-        self.check_volumes()?;
+    fn encode<T: Serialize>(&self, name: &str, v: &T) -> io::Result<Vec<u8>> {
         let data = serde_json::to_vec(v)?;
         if data.len() > MAX_RECORD {
             return Err(invalid());
         }
-        atomic(
-            &self.root.join(name),
-            &seal(&self.key, &format!("{}/{name}", self.id), data)?,
-        )
+        seal(&self.key, &format!("{}/{name}", self.id), data)
+    }
+    fn record<T: Serialize>(&self, name: &str, v: &T) -> io::Result<()> {
+        self.check_volumes()?;
+        let data = self.encode(name, v)?;
+        if let Some(raft) = &self.raft {
+            if !name.starts_with("part-") {
+                return Err(invalid());
+            }
+            return raft.commit(&[(name, 0)], &[(name, Some(&data))]);
+        }
+        atomic(&self.root.join(name), &data)
+    }
+    fn revision<T: DeserializeOwned>(&self, name: &str) -> io::Result<(i64, T)> {
+        let (rev, data) = if let Some(raft) = &self.raft {
+            raft.read(name)?
+        } else {
+            (0, read(&self.root.join(name), MAX_RECORD + 28)?)
+        };
+        let value =
+            serde_json::from_slice(&unseal(&self.key, &format!("{}/{name}", self.id), data)?)?;
+        Ok((rev, value))
     }
     fn load<T: DeserializeOwned>(&self, name: &str) -> io::Result<T> {
-        let data = read(&self.root.join(name), MAX_RECORD + 28)?;
-        Ok(serde_json::from_slice(&unseal(
-            &self.key,
-            &format!("{}/{name}", self.id),
-            data,
-        )?)?)
+        Ok(self.revision(name)?.1)
+    }
+    fn publish(
+        &self,
+        name: &str,
+        catalog: &Catalog,
+        index: &BTreeSet<String>,
+        rev: i64,
+    ) -> io::Result<()> {
+        if let Some(raft) = &self.raft {
+            let body = self.encode(name, catalog)?;
+            let buckets = self.encode("buckets", index)?;
+            return raft.commit(
+                &[("buckets", rev), (name, 0)],
+                &[(name, Some(&body)), ("buckets", Some(&buckets))],
+            );
+        }
+        self.record(name, catalog)?;
+        let _: Catalog = self.load(name)?;
+        self.record("buckets", index)
+    }
+    fn remove_bucket(&self, b: &str) -> S3Result<()> {
+        let name = bucket_file(b)?;
+        let _lock = self.gate.lock().map_err(internal)?;
+        let (rev, mut index): (i64, BTreeSet<String>) =
+            self.revision("buckets").map_err(internal)?;
+        if !index.remove(b) {
+            return Err(s3_error!(NoSuchBucket));
+        }
+        let (version, c): (i64, Catalog) = self.revision(&name).map_err(internal)?;
+        if !c.objects.is_empty()
+            || !c.uploads.is_empty()
+            || c.features.entries().next().is_some()
+            || c.features.has_pending_events()
+        {
+            return Err(s3_error!(BucketNotEmpty));
+        }
+        if let Some(raft) = &self.raft {
+            let bytes = self.encode("buckets", &index).map_err(internal)?;
+            raft.commit(
+                &[("buckets", rev), (&name, version)],
+                &[("buckets", Some(&bytes)), (&name, None)],
+            )
+            .map_err(consensus::conflict)?;
+        } else {
+            self.record("buckets", &index).map_err(internal)?;
+        }
+        self.metrics.remove(b);
+        Ok(())
     }
     fn bucket<T>(
         &self,
@@ -392,10 +611,29 @@ impl Layout {
         if !buckets.contains(b) {
             return Err(s3_error!(NoSuchBucket));
         }
-        let mut catalog: Catalog = self.load(&name).map_err(internal)?;
+        let (version, mut catalog): (i64, Catalog) = self.revision(&name).map_err(internal)?;
+        self.metrics
+            .refresh(b, &catalog.metric_rules)
+            .map_err(internal)?;
+        catalog.expire();
+        let before = catalog.capture(write);
         let result = f(&mut catalog)?;
+        if let Some(before) = before {
+            catalog.track(before)
+        }
         if write {
-            self.record(&name, &catalog).map_err(internal)?;
+            if let Some(raft) = &self.raft {
+                let data = self.encode(&name, &catalog).map_err(internal)?;
+                raft.commit(&[(&name, version)], &[(&name, Some(&data))])
+                    .map_err(consensus::conflict)?;
+            } else {
+                self.record(&name, &catalog).map_err(internal)?
+            }
+        }
+        if write {
+            self.metrics
+                .refresh(b, &catalog.metric_rules)
+                .map_err(internal)?;
         }
         Ok(result)
     }
@@ -405,4 +643,12 @@ fn bucket_file(b: &str) -> S3Result<String> {
         return Err(s3_error!(InvalidBucketName));
     }
     Ok(format!("bucket-{b}"))
+}
+
+fn marker(remote: bool) -> &'static str {
+    if remote {
+        "cutie/stripe-v1/network"
+    } else {
+        "cutie/stripe-v1/catalog-v2"
+    }
 }

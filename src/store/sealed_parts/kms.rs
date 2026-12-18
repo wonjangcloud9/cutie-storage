@@ -97,7 +97,7 @@ pub(crate) async fn configure() -> std::result::Result<(), Failure> {
     Ok(())
 }
 
-fn kek(arn: &str) -> Result<&'static LessSafeKey> {
+pub(in crate::store) fn kek(arn: &str) -> Result<&'static LessSafeKey> {
     KEYS.get()
         .and_then(|keys| keys.get(arn))
         .ok_or(Error::InvalidQuery)
@@ -109,14 +109,18 @@ fn context(arn: &str, aad: &[u8]) -> Vec<u8> {
     data.extend_from_slice(aad);
     data
 }
-fn fields(material: &str) -> Result<(&str, &str)> {
+pub(in crate::store) fn fields(material: &str) -> Result<(&str, &str)> {
     material
         .strip_prefix(PREFIX)
         .and_then(|v| v.rsplit_once(':'))
         .ok_or(Error::InvalidQuery)
 }
 
-pub(super) fn decode(material: &str, aad: &[u8], table: &str) -> Result<Zeroizing<Vec<u8>>> {
+pub(in crate::store) fn decode(
+    material: &str,
+    aad: &[u8],
+    table: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
     if !material.starts_with(PREFIX) {
         return STANDARD
             .decode(material)
@@ -138,7 +142,7 @@ pub(super) fn decode(material: &str, aad: &[u8], table: &str) -> Result<Zeroizin
         .map_err(|_| Error::InvalidQuery)?;
     Ok(Zeroizing::new(plain.to_vec()))
 }
-fn wrap(arn: &str, aad: &[u8], raw: &mut [u8]) -> Result<String> {
+pub(in crate::store) fn wrap(arn: &str, aad: &[u8], raw: &mut [u8]) -> Result<String> {
     if raw.len() != 32 {
         return Err(Error::InvalidQuery);
     }

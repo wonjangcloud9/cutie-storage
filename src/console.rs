@@ -4,7 +4,8 @@ use s3s::Body;
 use subtle::ConstantTimeEq;
 pub async fn render(
     req: Request<Incoming>,
-    db: Store,
+    db: Option<Store>,
+    stripe: Option<crate::store::stripe::Engine>,
     auth: &str,
     metrics_token: Option<&crate::security::MetricsTokens>,
     read_only: bool,
@@ -56,9 +57,16 @@ pub async fn render(
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .header("cache-control", "no-store")
             .header("x-content-type-options", "nosniff")
-            .body(Body::from(db.request_metrics().await))
+            .body(Body::from(match (&db, &stripe) {
+                (Some(db), _) => db.request_metrics().await,
+                (_, Some(engine)) => engine.request_metrics(),
+                _ => String::new(),
+            }))
             .unwrap();
     }
+    let Some(db) = db else {
+        return builder.status(404).body(Body::empty()).unwrap();
+    };
     let database_size = db
         .database_bytes()
         .map(|bytes| units(bytes as i64))

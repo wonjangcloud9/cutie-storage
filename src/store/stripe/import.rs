@@ -21,7 +21,7 @@ impl Engine {
         let engine = Self::open(dir, &key, 0, 0)?;
         let l = &engine.layout;
         l.check_volumes()?;
-        let mut index: BTreeSet<String> = l.load("buckets")?;
+        let (rev, mut index): (i64, BTreeSet<String>) = l.revision("buckets")?;
         if !index.insert(bucket.clone()) {
             return Err("destination bucket already exists".into());
         }
@@ -65,6 +65,7 @@ impl Engine {
             let id = id()?;
             l.record(&format!("part-{id}"), &pages)?;
             let part = PartRef {
+                material: None,
                 id,
                 size: reader.len() as u64,
                 etag: format!("{:x}", hash.finalize()),
@@ -76,6 +77,7 @@ impl Engine {
             catalog.objects.insert(
                 row.get(1)?,
                 Entry {
+                    info: Default::default(),
                     headers,
                     etag: row.get(3)?,
                     updated: row.get::<_, i64>(2)?.try_into()?,
@@ -83,9 +85,7 @@ impl Engine {
                 },
             );
         }
-        l.record(&name, &catalog)?;
-        let _: Catalog = l.load(&name)?;
-        l.record("buckets", &index)?;
+        l.publish(&name, &catalog, &index, rev)?;
         println!(
             "Imported {} objects and {bytes} bytes",
             catalog.objects.len()

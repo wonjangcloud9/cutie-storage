@@ -29,7 +29,7 @@ impl Plan {
         }
         Ok(())
     }
-    fn dto(self, id: String, target: Option<String>) -> AnalyticsConfiguration {
+    pub(super) fn dto(self, id: String, target: Option<String>) -> AnalyticsConfiguration {
         AnalyticsConfiguration {
             id,
             filter: self.filter.map(AnalyticsFilter::Prefix),

@@ -1,5 +1,15 @@
 # 기업 온프레미스 도입과 S3 호환성
 
+## 2026-12-18 · stripe-v1 분산 시험 이후
+
+[재현 절차](stripe-cluster.md)에서 Python SDK 작업 119종, 조건부 쓰기 경합과 프로세스 장애를 다룬다. 현장 검증 순서는 후보 10팀을 가정한 RICE 추정치다. 점수는 도달 팀 수 × 영향 × 확신도 ÷ 인주로 계산한다.
+
+| 과제 | 도달 | 영향 | 확신도 | 인주 | 점수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 물리 장비 3대 이상에서 장기 부하와 복원 대조 | 10 | 3 | 0.8 | 2 | 12 |
+| 분산 조각과 메타데이터의 안전한 공간 회수 | 10 | 3 | 0.8 | 4 | 6 |
+| 게이트웨이 장애 후 임시 자격 증명 유지 | 6 | 2 | 0.7 | 2 | 4.2 |
+
 ## 2026-12-18 · 고정 SDK 119개 작업 검증
 
 [호환성 시험](compatibility.md)에서 공통 직접 호출이 92개에서 115개로 늘었다. Python에서 구형 수명주기와 알림 메서드 4개도 직접 확인했다. 나머지 SDK의 변환 경로를 별도 집계한다. 신규 기능은 [메타데이터 설정](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucketMetadataConfiguration.html), [객체 이름 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_RenameObject.html), [암호화 변경](https://docs.aws.amazon.com/AmazonS3/latest/API/API_UpdateObjectEncryption.html), [CSV 조회](https://docs.aws.amazon.com/AmazonS3/latest/API/API_SelectObjectContent.html)의 요청·응답 형식을 참고했다. 현장 인수에서는 로컬 구현의 제약과 실제 업무에 필요한 옵션을 대조한다.

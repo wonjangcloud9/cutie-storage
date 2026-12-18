@@ -43,6 +43,24 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         assert (result.returncode != 0) == fail, result.stderr[-500:]
         return result.stdout
 
+    if prior := os.getenv("CUTIE_PRE_STRIPE_BIN"):
+        with tempfile.TemporaryDirectory(dir=root) as old, patch.dict(os.environ):
+            legacy = Path(old)
+            paths = [legacy / str(i) for i in range(4)]
+            for path in paths:
+                path.mkdir()
+            os.environ.update(CUTIE_DATA=str(paths[0]), CUTIE_VOLUMES=json.dumps(list(map(str, paths[1:]))))
+            item = dict(Bucket="upgrade-source", Key="archive")
+            subprocess.run([prior,"--init-stripes"],check=True,timeout=30)
+            with patch("recovery.release",Path(prior)), server(paths[0], security=profile) as (s3, _):
+                s3.create_bucket(Bucket=item["Bucket"])
+                s3.put_object(**item, Body=b"pre-upgrade")
+            run("--scrub-stripes",fail=True)
+            run("--upgrade-stripes")
+            with server(paths[0], security=profile) as (s3, _):
+                assert s3.get_object(**item)["Body"].read() == b"pre-upgrade"
+            assert subprocess.run([prior,"--scrub-stripes"], capture_output=True, timeout=30).returncode
+            print("Previous stripe marker upgraded, body intact, downgrade rejected")
     run("--init-stripes")
     run("--init-stripes", fail=True)
     run("--scrub-stripes", fail=True, CUTIE_VOLUMES=json.dumps(list(map(str, reversed(volumes)))))
@@ -62,7 +80,6 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         reject("NoSuchUpload", s3.list_parts, **aborted)
         assert s3.list_buckets()["Buckets"][0]["Name"] == bucket["Bucket"]
         s3.head_bucket(**bucket)
-        reject("NotImplemented", s3.create_bucket, Bucket="locked-store", ObjectLockEnabledForBucket=True)
         result = s3.put_object(**obj, Body=data, Metadata={"kind": "report"}, IfNoneMatch="*")
         assert result["ETag"] == '"' + hashlib.md5(data).hexdigest() + '"'
         assert s3.head_object(**obj)["Metadata"] == {"kind": "report"}
@@ -85,7 +102,8 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         with ThreadPoolExecutor(2) as pool:
             winner, = filter(None, pool.map(create, [b"one", b"two"]))
         assert s3.get_object(**race)["Body"].read() == winner
-        s3.delete_object(**race)
+        deleted = s3.delete_objects(**bucket, Delete={"Objects": [{"Key": race["Key"]}]})
+        assert deleted["Deleted"][0]["Key"] == race["Key"] and not deleted.get("Errors")
         proc.kill()
         proc.wait()
     run("--gc-stripes")

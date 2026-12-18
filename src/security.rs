@@ -68,6 +68,8 @@ pub struct Profile {
     users: Vec<User>,
     #[serde(default)]
     assume_roles: Vec<roles::Grant>,
+    #[serde(default)]
+    oidc_trusts: Vec<sts::Trust>,
     protected_buckets: HashSet<String>,
     #[serde(default, deserialize_with = "expiry::configured")]
     pub(crate) evidence_limits: Option<EvidenceLimits>,
@@ -202,6 +204,8 @@ pub struct Policy {
     users: HashMap<String, User>,
     sessions: sts::Sessions,
     roles: Arc<roles::Bindings>,
+    oidc: Arc<HashMap<String, sts::Trust>>,
+    stripe: bool,
     protected: HashSet<String>,
     evidence_limits: Option<EvidenceLimits>,
     replica_max_retention_days: Option<std::num::NonZeroU16>,
@@ -219,9 +223,22 @@ impl Policy {
 impl Profile {
     pub(crate) fn stripe_admin_only(&self) -> bool {
         self.users.is_empty()
+            && self.assume_roles.is_empty()
+            && self.oidc_trusts.is_empty()
+            && self.stripe_compatible()
+    }
+    pub(crate) fn stripe_compatible(&self) -> bool {
+        self.users.iter().all(|u| {
+            matches!(
+                u.role,
+                Role::Reader | Role::Writer | Role::ObjectManager | Role::Issuer
+            ) && u.buckets.iter().all(|b| s3s::path::check_bucket_name(b))
+        }) && self
+            .assume_roles
+            .iter()
+            .all(roles::Grant::stripe_compatible)
             && self.writer_guard.is_none()
             && self.protected_buckets.is_empty()
-            && self.assume_roles.is_empty()
             && self.evidence_limits.is_none()
             && !self.replica_multipart
             && self.replica_staging_limits.is_none()
@@ -393,13 +410,20 @@ impl Profile {
             }
             users.insert(user.access_key.clone(), user);
         }
-        let roles = Arc::new(roles::compile(
-            self.assume_roles,
+        let stripe = std::env::var_os("CUTIE_ENGINE").is_some_and(|v| v == "stripe-v1");
+        if !stripe && !self.oidc_trusts.is_empty() {
+            return Err("oidc_trusts requires stripe-v1".into());
+        }
+        let mut roles = roles::compile(self.assume_roles, self.bucket_owner_id.as_deref(), &users)?;
+        let oidc = sts::compile(
+            self.oidc_trusts,
             self.bucket_owner_id.as_deref(),
-            &users,
-        )?);
+            &mut roles,
+        )?;
         Ok(Policy {
-            roles,
+            stripe,
+            oidc: Arc::new(oidc),
+            roles: Arc::new(roles),
             sessions: sts::Sessions::default(),
             archive,
             admin,
@@ -675,6 +699,36 @@ impl S3Access for Policy {
         let Some(user) = user.filter(|u| bucket.is_some_and(|b| u.buckets.contains(b))) else {
             return Err(s3_error!(AccessDenied));
         };
+        // Keep any new operation administrator-only until the file engine
+        // implements its corresponding resource checks.
+        if self.stripe
+            && !matches!(
+                op,
+                "HeadBucket"
+                    | "GetBucketLocation"
+                    | "GetBucketVersioning"
+                    | "ListObjects"
+                    | "ListObjectsV2"
+                    | "HeadObject"
+                    | "GetObject"
+                    | "GetObjectTagging"
+                    | "GetObjectAttributes"
+                    | "PutObject"
+                    | "DeleteObject"
+                    | "PutObjectTagging"
+                    | "DeleteObjectTagging"
+                    | "CreateMultipartUpload"
+                    | "UploadPart"
+                    | "UploadPartCopy"
+                    | "ListParts"
+                    | "ListMultipartUploads"
+                    | "AbortMultipartUpload"
+                    | "CompleteMultipartUpload"
+                    | "CopyObject"
+            )
+        {
+            return Err(s3_error!(AccessDenied));
+        }
         if matches!(user.role, Role::ReplicaReader | Role::ReplicaWriter) {
             match op {
                 "GetBucketReplication" if matches!(user.role, Role::ReplicaReader) => (),

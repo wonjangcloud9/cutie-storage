@@ -120,13 +120,20 @@ pub(in crate::store) async fn receive(
     store: &Store,
     r: &S3Request<GetObjectInput>,
 ) -> S3Result<Option<S3Response<GetObjectOutput>>> {
+    receive_for(Some(store), None, r).await
+}
+pub(in crate::store) async fn receive_for(
+    store: Option<&Store>,
+    engine: Option<&stripe::Engine>,
+    r: &S3Request<GetObjectInput>,
+) -> S3Result<Option<S3Response<GetObjectOutput>>> {
     if !r.headers.contains_key(TOKEN) {
         return Ok(None);
     }
     if !matches!(
         r.extensions.get::<crate::security::Principal>(),
         Some(crate::security::Principal::Admin)
-    ) || store.key.is_none()
+    ) || (store.and_then(|s| s.key.as_ref()).is_none() && engine.is_none())
     {
         return Err(s3_error!(AccessDenied));
     }
@@ -150,17 +157,22 @@ pub(in crate::store) async fn receive(
     // snapshot while awaiting the independent processor.
     let b = i.bucket.clone();
     let k = i.key.clone();
-    store
-        .snapshot(move |db| {
-            bucket(&db, &b)?;
-            policy::read(&db, &b, &k, None)?;
-            tags::target(&db, &b, &k, None)?;
-            if tiering::state(&db, &b, &k)?.is_some_and(|s| s.1) {
-                return Err(s3_error!(InvalidObjectState));
-            }
-            Ok(())
-        })
-        .await?;
+    if let Some(engine) = engine {
+        engine.callback_source(b, k).await?
+    } else {
+        store
+            .ok_or_else(|| s3_error!(AccessDenied))?
+            .snapshot(move |db| {
+                bucket(&db, &b)?;
+                policy::read(&db, &b, &k, None)?;
+                tags::target(&db, &b, &k, None)?;
+                if tiering::state(&db, &b, &k)?.is_some_and(|s| s.1) {
+                    return Err(s3_error!(InvalidObjectState));
+                }
+                Ok(())
+            })
+            .await?;
+    }
     let (tx, rx) = oneshot::channel();
     {
         let mut map = REQUESTS.lock().map_err(internal)?;

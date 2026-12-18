@@ -4,9 +4,12 @@ fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 impl Layout {
     pub(super) fn write_page(&self, bytes: Vec<u8>) -> io::Result<Page> {
+        self.write_with(bytes, &self.key)
+    }
+    fn write_with(&self, bytes: Vec<u8>, key: &LessSafeKey) -> io::Result<Page> {
         let id = id()?;
         let len = bytes.len();
-        let mut data = seal(&self.key, &format!("{}/page/{id}", self.id), bytes)?;
+        let mut data = seal(key, &format!("{}/page/{id}", self.id), bytes)?;
         if !data.len().is_multiple_of(2) {
             data.push(0)
         }
@@ -14,12 +17,41 @@ impl Layout {
         let parity = xor(a, b);
         let shards = [a, b, &parity];
         let hashes = shards.map(digest);
-        for (dir, shard) in self.volumes.iter().zip(shards) {
-            atomic(&dir.join(format!("{id}.shard")), shard)?
+        if let Some(nodes) = &self.nodes {
+            let count = std::thread::scope(|scope| {
+                let tasks = shards
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, shard)| {
+                        let id = &id;
+                        scope.spawn(move || nodes.exchange(i, &self.id, id, Some(shard), false))
+                    })
+                    .collect::<Vec<_>>();
+                tasks
+                    .into_iter()
+                    .map(|t| t.join())
+                    .filter(|r| matches!(r, Ok(Ok(_))))
+                    .count()
+            });
+            if count < 2 {
+                return Err(io::Error::other("stripe write quorum unavailable"));
+            }
+            if count < 3 {
+                eprintln!("stripe write has two durable shards, repair pending")
+            }
+        } else {
+            for (dir, shard) in self.volumes.iter().zip(shards) {
+                atomic(&dir.join(format!("{id}.shard")), shard)?
+            }
         }
         Ok(Page { id, hashes, len })
     }
-    fn read_page(&self, page: &Page, strict: bool) -> io::Result<(Vec<u8>, bool)> {
+    fn read_page(
+        &self,
+        page: &Page,
+        strict: bool,
+        key: &LessSafeKey,
+    ) -> io::Result<(Vec<u8>, bool)> {
         if page.len == 0 || page.len > PAGE {
             return Err(invalid());
         }
@@ -27,9 +59,24 @@ impl Layout {
         let name = format!("{}.shard", page.id);
         let mut shards: [Vec<u8>; 3] = Default::default();
         let mut missing = None;
-        for (i, v) in self.volumes.iter().enumerate() {
-            match read(&v.join(&name), n) {
-                Ok(bytes) if bytes.len() == n && digest(&bytes) == page.hashes[i] => {
+        let mut relocate = [false; 3];
+        let results = if let Some(nodes) = &self.nodes {
+            std::thread::scope(|scope| {
+                [0, 1, 2]
+                    .map(|i| {
+                        scope.spawn(move || nodes.exchange(i, &self.id, &page.id, None, false))
+                    })
+                    .map(|task| task.join().unwrap_or_else(|_| Err(invalid())))
+            })
+        } else {
+            self.volumes
+                .each_ref()
+                .map(|v| read(&v.join(&name), n).map(|bytes| (bytes, false)))
+        };
+        for (i, result) in results.into_iter().enumerate() {
+            match result {
+                Ok((bytes, fallback)) if bytes.len() == n && digest(&bytes) == page.hashes[i] => {
+                    relocate[i] = fallback;
                     shards[i] = bytes
                 }
                 _ if missing.is_some() => return Err(invalid()),
@@ -45,19 +92,27 @@ impl Layout {
         }
         let mut data = [shards[0].as_slice(), shards[1].as_slice()].concat();
         data.truncate(page.len + 28);
-        let plain = unseal(&self.key, &format!("{}/page/{}", self.id, page.id), data)?;
-        if let Some(i) = missing
-            && let Err(e) = self
-                .check_volumes()
-                .and_then(|_| atomic(&self.volumes[i].join(name), &shards[i]))
-        {
-            if strict {
-                return Err(e);
+        let plain = unseal(key, &format!("{}/page/{}", self.id, page.id), data)?;
+        let mut repaired = false;
+        for (i, moved) in relocate.into_iter().enumerate() {
+            if !moved && missing != Some(i) {
+                continue;
             }
-            eprintln!("stripe read recovered from parity, repair deferred for volume {i}");
-            return Ok((plain, false));
+            let result = match &self.nodes {
+                Some(nodes) => nodes
+                    .exchange(i, &self.id, &page.id, Some(&shards[i]), true)
+                    .map(drop),
+                None => self
+                    .check_volumes()
+                    .and_then(|_| atomic(&self.volumes[i].join(&name), &shards[i])),
+            };
+            match result {
+                Ok(()) => repaired = true,
+                Err(e) if strict => return Err(e),
+                Err(_) => eprintln!("stripe read recovered, repair deferred for volume {i}"),
+            }
         }
-        Ok((plain, missing.is_some()))
+        Ok((plain, repaired))
     }
     pub(super) fn stage(
         &self,
@@ -87,6 +142,7 @@ impl Layout {
         self.record(&format!("part-{id}"), &pages)
             .map_err(internal)?;
         Ok(PartRef {
+            material: None,
             id,
             size,
             etag,
@@ -118,13 +174,15 @@ impl Layout {
                         pos += part.size;
                         continue;
                     }
+                    let key = self.part_cipher(&part)?;
                     for page in self.pages(&part)? {
                         if tx.is_closed() || pos >= range.end {
                             return Ok(());
                         }
                         let end = pos + page.len as u64;
                         if end > range.start {
-                            let (bytes, _) = self.read_page(&page, false)?;
+                            let (bytes, _) =
+                                self.read_page(&page, false, key.as_ref().unwrap_or(&self.key))?;
                             let start = range.start.saturating_sub(pos) as usize;
                             let stop = (range.end.min(end) - pos) as usize;
                             if tx
@@ -152,12 +210,24 @@ impl Layout {
         part: &PartRef,
         live: &mut BTreeSet<String>,
     ) -> io::Result<usize> {
+        self.inspect_part(part, live, &|| true)
+    }
+    fn inspect_part(
+        &self,
+        part: &PartRef,
+        live: &mut BTreeSet<String>,
+        running: &impl Fn() -> bool,
+    ) -> io::Result<usize> {
         let mut repaired = 0;
         live.insert(format!("part-{}", part.id));
         let mut hash = Md5::new();
+        let key = self.part_cipher(part)?;
         for p in self.pages(part)? {
+            if !running() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             live.insert(format!("{}.shard", p.id));
-            let (plain, fixed) = self.read_page(&p, true)?;
+            let (plain, fixed) = self.read_page(&p, true, key.as_ref().unwrap_or(&self.key))?;
             repaired += usize::from(fixed);
             hash.update(plain);
         }
@@ -167,16 +237,37 @@ impl Layout {
         Ok(repaired)
     }
     pub(super) fn scrub(&self, gc: bool) -> io::Result<()> {
+        self.scan(gc, || true)
+    }
+    pub(super) fn scan(&self, gc: bool, running: impl Fn() -> bool) -> io::Result<()> {
+        if self.nodes.is_some() && gc {
+            return Err(io::Error::other(
+                "network stripe GC requires distributed fencing",
+            ));
+        }
         let mut live = BTreeSet::new();
+        let mut checked = 0;
         let mut repaired = 0;
         let buckets: BTreeSet<String> = self.load("buckets")?;
         for b in buckets {
+            if !running() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let cat: Catalog = self.load(&format!("bucket-{b}"))?;
             let objects = cat.objects.values().flat_map(|e| &e.parts);
             let uploads = cat.uploads.values().flat_map(|u| u.parts.values());
-            for part in objects.chain(uploads) {
-                repaired += self.verify_part(part, &mut live)?;
+            let history = cat.features.entries().flat_map(|e| &e.parts);
+            for part in objects.chain(uploads).chain(history) {
+                repaired += self.inspect_part(part, &mut live, &running)?;
+                if self.nodes.is_some() {
+                    checked += live.len();
+                    live.clear();
+                }
             }
+        }
+        if self.nodes.is_some() {
+            println!("verified_files={checked} repaired={repaired} gc=false");
+            return Ok(());
         }
         // No deletion until the entire reachable graph has authenticated.
         let mut orphaned = 0;
@@ -210,6 +301,98 @@ impl Layout {
             "verified_files={} repaired={repaired} orphaned={orphaned} gc={gc}",
             live.len(),
         );
+        Ok(())
+    }
+}
+
+impl Entry {
+    pub(super) fn kms_arn(&self) -> io::Result<Option<String>> {
+        let mut key = None;
+        for (index, part) in self.parts.iter().enumerate() {
+            let current = part
+                .material
+                .as_deref()
+                .map(|m| {
+                    sealed_parts::kms::fields(m)
+                        .map(|v| v.0.to_owned())
+                        .map_err(|_| invalid())
+                })
+                .transpose()?;
+            if index != 0 && key != current {
+                return Err(invalid());
+            }
+            key = current;
+        }
+        Ok(key)
+    }
+}
+
+impl Layout {
+    fn binding(&self, id: &str) -> Vec<u8> {
+        format!("cutie/stripe-v1/{}/part/{id}", self.id).into_bytes()
+    }
+    fn part_cipher(&self, part: &PartRef) -> io::Result<Option<LessSafeKey>> {
+        let Some(value) = part.material.as_deref() else {
+            return Ok(None);
+        };
+        sealed_parts::kms::fields(value).map_err(|_| invalid())?;
+        let bytes = sealed_parts::kms::decode(value, &self.binding(&part.id), "objects")
+            .map_err(|_| invalid())?;
+        Ok(Some(LessSafeKey::new(
+            UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| invalid())?,
+        )))
+    }
+    pub(super) fn check_entry_key(&self, entry: &Entry) -> io::Result<()> {
+        if entry.kms_arn()?.is_some() {
+            for part in &entry.parts {
+                self.part_cipher(part)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check_object_keys(&self) -> io::Result<()> {
+        let buckets: BTreeSet<String> = self.load("buckets")?;
+        for bucket in buckets {
+            let c: Catalog = self.load(&format!("bucket-{bucket}"))?;
+            for entry in c.objects.values().chain(c.features.entries()) {
+                self.check_entry_key(entry)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn update_key(&self, entry: &mut Entry, arn: &str) -> io::Result<()> {
+        use sealed_parts::kms;
+        use zeroize::Zeroizing;
+        self.check_entry_key(entry)?;
+        if entry.parts.is_empty() {
+            return Err(invalid());
+        }
+        for part in &mut entry.parts {
+            if let Some(material) = part.material.as_ref() {
+                // Rewrap only the data key. The immutable stripe and its ID stay fixed.
+                let binding = self.binding(&part.id);
+                let mut raw = kms::decode(material, &binding, "objects").map_err(|_| invalid())?;
+                part.material = Some(kms::wrap(arn, &binding, &mut raw).map_err(|_| invalid())?);
+            } else {
+                // A copy can share direct-key ciphertext. Give this object new
+                // immutable pages so conversion never affects another key.
+                let mut raw = Zeroizing::new(random::<32>()?);
+                let dek = LessSafeKey::new(
+                    UnboundKey::new(&aead::AES_256_GCM, raw.as_ref()).map_err(|_| invalid())?,
+                );
+                let mut pages = vec![];
+                for p in self.pages(part)? {
+                    let (bytes, _) = self.read_page(&p, true, &self.key)?;
+                    pages.push(self.write_with(bytes, &dek)?);
+                }
+                part.id = id()?;
+                part.material = Some(
+                    kms::wrap(arn, &self.binding(&part.id), raw.as_mut()).map_err(|_| invalid())?,
+                );
+                self.record(&format!("part-{}", part.id), &pages)?;
+            }
+            self.verify_part(part, &mut BTreeSet::new())?;
+        }
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 """Record operation names and non-sensitive status codes in an isolated test."""
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -11,6 +12,8 @@ lock = Lock()
 
 
 def observe(http_response, parsed, model, **kwargs):
+    if os.environ.get("CUTIE_OBSERVE_STRIPE") == "1" and os.environ.get("CUTIE_ENGINE") != "stripe-v1":
+        return
     status = http_response.status_code
     if 200 <= status < 300:
         result = "success" if not ({"Error", "Errors"} & parsed.keys()) else "partial"

@@ -374,7 +374,7 @@ fn save_part(
     Ok(updated)
 }
 
-fn copy_range(range: Option<&str>, size: usize) -> S3Result<std::ops::Range<usize>> {
+pub(super) fn copy_range(range: Option<&str>, size: usize) -> S3Result<std::ops::Range<usize>> {
     let Some(range) = range else {
         return Ok(0..size);
     };

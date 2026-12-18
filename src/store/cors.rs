@@ -64,21 +64,38 @@ fn rule_matches(pattern: &str, value: &str) -> bool {
     }
 }
 
+#[async_trait::async_trait]
+pub(crate) trait Rules: Send + Sync {
+    async fn rules(&self, bucket: String) -> S3Result<CORSRules>;
+}
+
+#[async_trait::async_trait]
+impl Rules for Store {
+    async fn rules(&self, bucket: String) -> S3Result<CORSRules> {
+        self.cors_rules(bucket).await
+    }
+}
+
+pub(super) fn validated(req: S3Request<PutBucketCorsInput>) -> S3Result<(String, CORSRules)> {
+    super::verify_xml(&req)?;
+    let input = req.input;
+    let rules = input.cors_configuration.cors_rules;
+    if !(1..=100).contains(&rules.len()) || !rules.iter().all(valid) {
+        return Err(s3_error!(InvalidArgument));
+    }
+    Ok((input.bucket, rules))
+}
+
 impl Store {
     pub(super) async fn put_cors(&self, req: S3Request<PutBucketCorsInput>) -> S3Result<()> {
-        super::verify_xml(&req)?;
-        let input = req.input;
-        let rules = input.cors_configuration.cors_rules;
-        if !(1..=100).contains(&rules.len()) || !rules.iter().all(valid) {
-            return Err(s3_error!(InvalidArgument));
-        }
+        let (name, rules) = validated(req)?;
         let json = serde_json::to_string(&rules).map_err(internal)?;
         self.run(move |db| {
             let tx = versions::begin(db)?;
-            bucket(&tx, &input.bucket)?;
+            bucket(&tx, &name)?;
             tx.execute(
                 "INSERT OR REPLACE INTO bucket_cors VALUES(?,?)",
-                params![input.bucket, json],
+                params![name, json],
             )
             .map_err(write_error)?;
             tx.commit().map_err(write_error)
@@ -165,8 +182,8 @@ impl BrowserRequest {
         })
     }
 
-    async fn grant(self, db: &Store, headers: &mut HeaderMap, preflight: bool) -> Option<()> {
-        let rules = db.cors_rules(self.bucket).await.ok()?;
+    async fn grant(self, db: &dyn Rules, headers: &mut HeaderMap, preflight: bool) -> Option<()> {
+        let rules = db.rules(self.bucket).await.ok()?;
         for rule in rules {
             if !rule.allowed_methods.contains(&self.method) {
                 continue;
@@ -221,7 +238,7 @@ impl BrowserRequest {
     }
 }
 
-pub(crate) async fn preflight(db: &Store, browser: Option<BrowserRequest>) -> Response<Body> {
+pub(crate) async fn preflight(db: &dyn Rules, browser: Option<BrowserRequest>) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     response.headers_mut().insert(
         "vary",
@@ -247,7 +264,11 @@ pub(crate) async fn preflight(db: &Store, browser: Option<BrowserRequest>) -> Re
     response
 }
 
-pub(crate) async fn apply(db: &Store, browser: Option<BrowserRequest>, headers: &mut HeaderMap) {
+pub(crate) async fn apply(
+    db: &dyn Rules,
+    browser: Option<BrowserRequest>,
+    headers: &mut HeaderMap,
+) {
     headers.append("vary", HeaderValue::from_static("Origin"));
     if let Some(request) = browser {
         request.grant(db, headers, false).await;

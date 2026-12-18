@@ -17,13 +17,13 @@ CREATE TABLE IF NOT EXISTS annotations(
 CREATE INDEX IF NOT EXISTS annotations_live ON annotations(live,key);
 CREATE INDEX IF NOT EXISTS annotations_seq ON annotations(seq);";
 
-fn error(code: &'static str, status: hyper::StatusCode) -> S3Error {
+pub(super) fn error(code: &'static str, status: hyper::StatusCode) -> S3Error {
     let mut e = S3Error::new(s3s::S3ErrorCode::Custom(code.into()));
     e.set_status_code(status);
     e
 }
 
-fn validate(name: &str, prefix: bool) -> S3Result<()> {
+pub(super) fn validate(name: &str, prefix: bool) -> S3Result<()> {
     use hyper::StatusCode;
     if name.len() > 512 {
         return Err(error(
@@ -55,7 +55,7 @@ fn validate(name: &str, prefix: bool) -> S3Result<()> {
     Ok(())
 }
 
-fn options<T>(r: &S3Request<T>, version: Option<&str>, payer: bool) -> S3Result<()> {
+pub(super) fn options<T>(r: &S3Request<T>, version: Option<&str>, payer: bool) -> S3Result<()> {
     if version.is_some()
         && r.extensions.get::<crate::security::Replica>().is_none()
         && matches!(r.extensions.get::<Principal>(), Some(Principal::User(_)))
@@ -236,7 +236,7 @@ pub(super) fn copy(
     Ok(())
 }
 
-fn digest(algorithm: &str, bytes: &[u8]) -> S3Result<String> {
+pub(super) fn digest(algorithm: &str, bytes: &[u8]) -> S3Result<String> {
     match algorithm {
         "CRC32" => Ok(STANDARD.encode(crc32fast::hash(bytes).to_be_bytes())),
         "CRC32C" => Ok(crc::castagnoli(bytes)),
@@ -404,7 +404,7 @@ pub(super) async fn get(
         .await
 }
 
-fn valid_body(bytes: &[u8], tag: &str, alg: &str, checksum: &str) -> bool {
+pub(super) fn valid_body(bytes: &[u8], tag: &str, alg: &str, checksum: &str) -> bool {
     (1..=1024 * 1024).contains(&bytes.len())
         && format!("{:x}", Md5::digest(bytes)) == tag
         && digest(alg, bytes).is_ok_and(|d| d == checksum)

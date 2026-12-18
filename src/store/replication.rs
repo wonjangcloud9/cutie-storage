@@ -19,7 +19,7 @@ fn valid_role(arn: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_+=,.@-".contains(&c))
 }
 
-fn validate(c: &ReplicationConfiguration) -> S3Result<()> {
+pub(super) fn validate(c: &ReplicationConfiguration) -> S3Result<()> {
     let [rule] = c.rules.as_slice() else {
         return Err(s3_error!(InvalidArgument));
     };

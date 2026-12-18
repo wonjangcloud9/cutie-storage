@@ -161,6 +161,12 @@ pub(super) struct Body {
 }
 
 impl Body {
+    pub(super) fn memory(memory: Vec<u8>) -> Self {
+        Self {
+            memory,
+            scratch: None,
+        }
+    }
     pub fn len(&self) -> usize {
         self.scratch
             .as_ref()

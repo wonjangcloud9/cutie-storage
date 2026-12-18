@@ -32,18 +32,19 @@ impl Index {
 
 #[derive(Clone)]
 pub(crate) struct Probe {
+    stripe: bool,
     routes: Index,
     metrics: metrics::Index,
     matches: Arc<OnceLock<Vec<Arc<metrics::Counters>>>>,
-    record: Arc<OnceLock<Record>>,
+    pub(super) record: Arc<OnceLock<Record>>,
 }
-struct Record {
-    timestamp: ::time::OffsetDateTime,
-    source: String,
-    revision: String,
-    operation: String,
-    actor: String,
-    key: String,
+pub(super) struct Record {
+    pub(super) timestamp: ::time::OffsetDateTime,
+    pub(super) source: String,
+    pub(super) revision: String,
+    pub(super) operation: String,
+    pub(super) actor: String,
+    pub(super) key: String,
 }
 
 pub(crate) fn capture(cx: &mut S3AccessContext<'_>) {
@@ -76,11 +77,15 @@ pub(crate) fn capture_operation(
         .matches
         .get_or_init(|| probe.metrics.matching(source, key));
     let routes = probe.routes.0.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(revision) = routes.get(source) {
+    if let Some(revision) = routes
+        .get(source)
+        .map(String::as_str)
+        .or_else(|| probe.stripe.then_some(""))
+    {
         let _ = probe.record.set(Record {
             timestamp: ::time::OffsetDateTime::now_utc(),
             source: source.to_owned(),
-            revision: revision.clone(),
+            revision: revision.to_owned(),
             operation: operation.to_owned(),
             actor: format!("{:x}", Sha256::digest(access_key.as_bytes())),
             key: key
@@ -195,6 +200,7 @@ impl Store {
             return None;
         }
         Some(Probe {
+            stripe: false,
             routes: self.logs.clone(),
             metrics: self.metrics.clone(),
             matches: Arc::default(),
@@ -231,6 +237,16 @@ impl Store {
 }
 
 impl Probe {
+    pub(super) fn stripe(metrics: metrics::Index) -> Self {
+        Self {
+            stripe: true,
+            routes: Index::default(),
+            metrics,
+            matches: Arc::default(),
+            record: Arc::default(),
+        }
+    }
+
     pub(crate) fn submit(self, queue: &tokio::sync::mpsc::Sender<(Probe, u16)>, status: u16) {
         if let Some(matches) = self.matches.get() {
             for counters in matches {

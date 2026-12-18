@@ -16,20 +16,20 @@ struct Job {
     due: i64,
 }
 
-struct File {
-    key: String,
-    mime: &'static str,
-    data: Vec<u8>,
+pub(in crate::store) struct File {
+    pub(in crate::store) key: String,
+    pub(in crate::store) mime: &'static str,
+    pub(in crate::store) data: Vec<u8>,
 }
-struct Report {
-    summary: Option<(i64, i64)>,
-    files: Vec<File>,
-    interval: i64,
+pub(in crate::store) struct Report {
+    pub(in crate::store) summary: Option<(i64, i64)>,
+    pub(in crate::store) files: Vec<File>,
+    pub(in crate::store) interval: i64,
 }
 
 // Preserve path separators. Encode control characters, commas, quotes,
 // literal '+' and '%' so a single URL decode yields the original UTF-8 key.
-fn encoded(key: &str) -> String {
+pub(in crate::store) fn encoded(key: &str) -> String {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -40,7 +40,7 @@ fn encoded(key: &str) -> String {
     utf8_percent_encode(key, ESCAPE).to_string()
 }
 
-fn stamp(t: OffsetDateTime) -> (String, String) {
+pub(in crate::store) fn stamp(t: OffsetDateTime) -> (String, String) {
     let (year, month, day) = t.to_calendar_date();
     let (hour, minute, second) = t.to_hms();
     let date = format!("{year:04}-{:02}-{day:02}", month as u8);
@@ -209,7 +209,27 @@ fn build(db: &Connection, job: &Job) -> S3Result<Report> {
     let nonce: String = db
         .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
         .map_err(internal)?;
-    let now = OffsetDateTime::now_utc();
+    let csv = csv(db, &job.source, &plan)?;
+    render(
+        &job.source,
+        &job.target,
+        &job.id,
+        &plan,
+        &nonce,
+        csv,
+        OffsetDateTime::now_utc(),
+    )
+}
+
+pub(in crate::store) fn render(
+    source: &str,
+    target: &str,
+    id: &str,
+    plan: &Plan,
+    nonce: &str,
+    csv: (Vec<u8>, String),
+    now: OffsetDateTime,
+) -> S3Result<Report> {
     let date = stamp(now).0;
     let prefix = plan.prefix.clone().unwrap_or_default();
     let prefix = if prefix.is_empty() || prefix.ends_with('/') {
@@ -217,17 +237,17 @@ fn build(db: &Connection, job: &Job) -> S3Result<Report> {
     } else {
         prefix + "/"
     };
-    let base = format!("{prefix}{}/{}/", job.source, job.id);
-    let (data, schema) = csv(db, &job.source, &plan)?;
+    let base = format!("{prefix}{}/{}/", source, id);
+    let (data, schema) = csv;
     let key = format!("{base}data/{nonce}.csv.gz");
     let manifest=serde_json::to_vec(&serde_json::json!({
-        "sourceBucket":job.source, "destinationBucket":format!("arn:aws:s3:::{}",job.target),
+        "sourceBucket":source, "destinationBucket":format!("arn:aws:s3:::{}",target),
         "version":"2016-11-30","creationTimestamp":(now.unix_timestamp_nanos()/1_000_000).to_string(),
         "fileFormat":"CSV","fileSchema":schema,
         "files":[{"key":key,"size":data.len(),"MD5checksum":format!("{:x}",Md5::digest(&data))}]
     })).map_err(internal)?;
     let sum = format!("{:x}", Md5::digest(&manifest)).into_bytes();
-    let link = format!("s3://{}/{key}\n", job.target).into_bytes();
+    let link = format!("s3://{}/{key}\n", target).into_bytes();
     Ok(Report {
         summary: None,
         interval: if plan.frequency == "Daily" {

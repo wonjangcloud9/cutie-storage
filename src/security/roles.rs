@@ -180,3 +180,43 @@ impl Binding {
         })
     }
 }
+
+impl Grant {
+    pub(super) fn stripe_compatible(&self) -> bool {
+        matches!(self.role, Role::Reader | Role::Writer | Role::ObjectManager)
+    }
+}
+
+// The virtual issuer is never registered as a permanent signing credential.
+pub(super) fn web_role(
+    name: &str,
+    account: &str,
+    role: Role,
+    buckets: HashSet<String>,
+    roles: &mut Bindings,
+) -> Result<String, Error> {
+    let grant = Grant {
+        name: name.to_owned(),
+        role,
+        buckets,
+        trusted_access_keys: vec![format!("oidc/{name}")],
+        max_session_seconds: 3600,
+        external_id: None,
+    };
+    if !grant.stripe_compatible() || roles.values().any(|r| r.name.eq_ignore_ascii_case(name)) {
+        return Err("unsupported or duplicate OIDC role".into());
+    }
+    let key = grant.trusted_access_keys[0].clone();
+    let user = User {
+        name: "web".into(),
+        secret_file: PathBuf::new(),
+        access_key: key.clone(),
+        session_tokens: false,
+        expires_at_unix: None,
+        buckets: HashSet::new(),
+        role: Role::Issuer,
+    };
+    let mapping = compile(vec![grant], Some(account), &HashMap::from([(key, user)]))?;
+    roles.extend(mapping);
+    Ok(format!("arn:aws:iam::{account}:role/{name}"))
+}

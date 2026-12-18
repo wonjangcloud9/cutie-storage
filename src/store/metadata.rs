@@ -140,11 +140,12 @@ pub(super) fn valid(db: &Connection, b: &str) -> rusqlite::Result<bool> {
     )
 }
 
-struct Config {
-    legacy: Option<String>,
-    days: Option<i32>,
-    inventory: bool,
-    annotations: bool,
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Config {
+    pub legacy: Option<String>,
+    pub days: Option<i32>,
+    pub inventory: bool,
+    pub annotations: bool,
 }
 
 fn state(s: &str) -> S3Result<bool> {
@@ -180,7 +181,9 @@ fn arn(b: &str, table: &str) -> String {
 }
 
 pub(super) fn get(db: &Connection, b: &str) -> S3Result<GetBucketMetadataConfigurationOutput> {
-    let c = load(db, b, false)?;
+    render(b, load(db, b, false)?)
+}
+pub(super) fn render(b: &str, c: Config) -> S3Result<GetBucketMetadataConfigurationOutput> {
     let destination_result = DestinationResult {
         table_bucket_arn: Some(LOCAL.into()),
         table_namespace: Some(b.to_owned()),
@@ -227,9 +230,13 @@ pub(super) fn legacy(
     db: &Connection,
     b: &str,
 ) -> S3Result<GetBucketMetadataTableConfigurationOutput> {
-    let name = load(db, b, true)?
-        .legacy
-        .ok_or_else(controls::missing_config)?;
+    render_legacy(b, load(db, b, true)?)
+}
+pub(super) fn render_legacy(
+    b: &str,
+    c: Config,
+) -> S3Result<GetBucketMetadataTableConfigurationOutput> {
+    let name = c.legacy.ok_or_else(controls::missing_config)?;
     let dest = S3TablesDestinationResult {
         table_bucket_arn: LOCAL.into(),
         table_namespace: b.to_owned(),
@@ -271,6 +278,31 @@ pub(super) fn change(db: &mut Connection, b: &str, action: Change) -> S3Result<(
     } else {
         load(&tx, b, matches!(action, Change::Delete { legacy: true }))?
     };
+    if matches!(action, Change::Delete { .. }) {
+        tx.execute("DELETE FROM metadata_config WHERE bucket=?", [b])
+            .map_err(write_error)?;
+        return tx.commit().map_err(write_error);
+    }
+    apply(&mut c, action)?;
+    let sql = if create {
+        "INSERT INTO metadata_config(bucket,legacy_name,days,inventory,annotations) VALUES(?,?,?,?,?) ON CONFLICT(bucket) DO NOTHING"
+    } else {
+        "UPDATE metadata_config SET legacy_name=?2,days=?3,inventory=?4,annotations=?5 WHERE bucket=?1"
+    };
+    if tx
+        .execute(
+            sql,
+            params![b, c.legacy, c.days, c.inventory, c.annotations],
+        )
+        .map_err(write_error)?
+        != 1
+    {
+        return Err(s3_error!(OperationAborted));
+    }
+    tx.commit().map_err(write_error)
+}
+
+pub(super) fn apply(c: &mut Config, action: Change) -> S3Result<()> {
     match action {
         Change::Legacy(config) => {
             let dest = config.s3_tables_destination;
@@ -314,26 +346,7 @@ pub(super) fn change(db: &mut Connection, b: &str, action: Change) -> S3Result<(
             c.annotations = state(a.configuration_state.as_str())?;
         }
         Change::Journal(j) => c.days = expiration(j.record_expiration)?,
-        Change::Delete { .. } => {
-            tx.execute("DELETE FROM metadata_config WHERE bucket=?", [b])
-                .map_err(write_error)?;
-            return tx.commit().map_err(write_error);
-        }
+        Change::Delete { .. } => return Err(s3_error!(InvalidRequest)),
     }
-    let sql = if create {
-        "INSERT INTO metadata_config(bucket,legacy_name,days,inventory,annotations) VALUES(?,?,?,?,?) ON CONFLICT(bucket) DO NOTHING"
-    } else {
-        "UPDATE metadata_config SET legacy_name=?2,days=?3,inventory=?4,annotations=?5 WHERE bucket=?1"
-    };
-    if tx
-        .execute(
-            sql,
-            params![b, c.legacy, c.days, c.inventory, c.annotations],
-        )
-        .map_err(write_error)?
-        != 1
-    {
-        return Err(s3_error!(OperationAborted));
-    }
-    tx.commit().map_err(write_error)
+    Ok(())
 }

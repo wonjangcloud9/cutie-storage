@@ -14,6 +14,10 @@ use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+mod oidc;
+pub(crate) use oidc::Service;
+pub(super) use oidc::{Trust, compile};
+
 const PER_KEY: usize = 64;
 const TOTAL: usize = 4096;
 pub(crate) const MAX_BODY: usize = 4096;
@@ -93,7 +97,7 @@ impl S3Auth for Keys {
 struct Endpoint(Policy);
 impl s3s::S3 for Endpoint {}
 
-pub(crate) fn build(auth: SimpleAuth, policy: Option<&Policy>) -> (Keys, Option<S3Service>) {
+pub(crate) fn build(auth: SimpleAuth, policy: Option<&Policy>) -> (Keys, Option<Service>) {
     let keys = Keys {
         permanent: Arc::new(auth),
         sessions: policy.map(|p| p.sessions.clone()).unwrap_or_default(),
@@ -116,7 +120,13 @@ pub(crate) fn build(auth: SimpleAuth, policy: Option<&Policy>) -> (Keys, Option<
     ))));
     builder.set_auth(keys.clone());
     builder.set_route(Endpoint(p.clone()));
-    (keys, Some(builder.build()))
+    (
+        keys,
+        Some(Service {
+            signed: builder.build(),
+            policy: p.clone(),
+        }),
+    )
 }
 
 fn token(headers: &HeaderMap, uri: &Uri) -> S3Result<Option<[u8; 32]>> {

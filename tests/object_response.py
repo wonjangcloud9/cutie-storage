@@ -24,14 +24,11 @@ def reject(code, fn, **kw):
         raise AssertionError(code)
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)/"keys"
-    setup(root)
-    bucket = "reports"
+def exercise(root, directory, bucket):
     item = dict(Bucket=bucket,Key="original")
     token = secrets.token_hex(32)
     params = dict(RequestRoute=bucket, RequestToken=token, Body=b"transformed", StatusCode=200)
-    with (root/"audit").open("wb") as audit, server(root/"db",security=root,error_log=audit) as (admin,_):
+    with (root/"audit").open("wb") as audit, server(directory,security=root,error_log=audit) as (admin,_):
         def client():
             return boto3.client("s3",region_name="us-east-1",endpoint_url=admin.meta.endpoint_url,
                 aws_access_key_id="test",aws_secret_access_key=secret,verify=str(root/"cert"),
@@ -66,3 +63,10 @@ with tempfile.TemporaryDirectory() as tmp:
             assert admin.get_object(**item)["Body"].read()==b"source"
     assert token not in (root/"audit").read_text()
     print("Signed transform callback, wrong route, replay and original object preservation passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "keys"
+        setup(root)
+        exercise(root, root / "db", "reports")

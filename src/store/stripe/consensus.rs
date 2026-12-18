@@ -1,0 +1,320 @@
+//! etcd v3 JSON gateway. Linearizable reads and revision-checked transactions.
+//! The cluster owns election and persistent Raft state. No local fallback.
+use super::*;
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{BufRead, BufReader},
+    net::{SocketAddr, TcpStream},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokio_rustls::rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
+
+const LIMIT: usize = 2 * 1024 * 1024;
+const VALUE_LIMIT: usize = 768 * 1024;
+
+pub(super) struct Cluster {
+    endpoints: Vec<SocketAddr>,
+    tls: Option<Arc<ClientConfig>>,
+    next: AtomicUsize,
+    prefix: String,
+    fence: Option<i64>,
+}
+trait Wire: Read + Write {}
+impl<T: Read + Write> Wire for T {}
+
+// Each connection carries exactly one request. Bound headers, chunks and total
+// decoded bytes, and never follow redirects or inherit proxy settings.
+fn line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    reader.take(8192).read_line(&mut line)?;
+    Ok(line.strip_suffix("\r\n").ok_or_else(invalid)?.to_owned())
+}
+fn response(wire: impl Read) -> io::Result<Value> {
+    let mut r = BufReader::new(wire.take((LIMIT + 65536) as u64));
+    let status = line(&mut r)?;
+    if !status.starts_with("HTTP/1.1 200 ") {
+        return Err(io::Error::other("etcd request refused"));
+    }
+    let mut chunked = false;
+    let mut length = None;
+    loop {
+        let header = line(&mut r)?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header.split_once(':').ok_or_else(invalid)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<usize>().map_err(|_| invalid())?)
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.trim().eq_ignore_ascii_case("chunked")
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let n = usize::from_str_radix(&line(&mut r)?, 16).map_err(|_| invalid())?;
+            if n == 0 {
+                break;
+            }
+            if n > LIMIT - body.len() {
+                return Err(invalid());
+            }
+            let pos = body.len();
+            body.resize(pos + n, 0);
+            r.read_exact(&mut body[pos..])?;
+            if !line(&mut r)?.is_empty() {
+                return Err(invalid());
+            }
+        }
+    } else {
+        let n = length.filter(|n| *n <= LIMIT).ok_or_else(invalid)?;
+        body.resize(n, 0);
+        r.read_exact(&mut body)?;
+    }
+    let v: Value = serde_json::from_slice(&body)?;
+    if !v["header"]["cluster_id"].is_string() {
+        return Err(invalid());
+    }
+    Ok(v)
+}
+impl Cluster {
+    pub(super) fn configured() -> Result<Option<Self>, Failure> {
+        let Some(config) = env::var_os("CUTIE_ETCD_ENDPOINTS") else {
+            if env::var_os("CUTIE_ETCD_NAMESPACE").is_some() {
+                return Err("missing etcd endpoints".into());
+            }
+            return Ok(None);
+        };
+        let raw: Vec<String> =
+            serde_json::from_str(config.to_str().ok_or("invalid etcd endpoints")?)?;
+        if !(3..=7).contains(&raw.len()) {
+            return Err("expected 3 to 7 distinct etcd endpoints".into());
+        }
+        let secure = raw[0].starts_with("https://");
+        let scheme = if secure { "https://" } else { "http://" };
+        let mut endpoints = Vec::new();
+        for item in raw {
+            let addr: SocketAddr = item
+                .strip_prefix(scheme)
+                .ok_or("inconsistent etcd scheme")?
+                .parse()?;
+            if addr.port() == 0
+                || addr.ip().is_unspecified()
+                || !secure && !addr.ip().is_loopback()
+                || endpoints.contains(&addr)
+            {
+                return Err("invalid etcd endpoint, non-loopback requires mTLS".into());
+            }
+            endpoints.push(addr);
+        }
+        let tls = if secure {
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_file_iter(env::var("CUTIE_ETCD_CA")?)? {
+                roots.add(cert?)?;
+            }
+            let chain = CertificateDer::pem_file_iter(env::var("CUTIE_ETCD_CERT")?)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = PrivateKeyDer::from_pem_file(env::var("CUTIE_ETCD_KEY")?)?;
+            Some(Arc::new(
+                ClientConfig::builder_with_provider(Arc::new(
+                    tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_client_auth_cert(chain, key)?,
+            ))
+        } else {
+            None
+        };
+        let ns = env::var("CUTIE_ETCD_NAMESPACE")?;
+        if ns.is_empty()
+            || ns.len() > 64
+            || !ns
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        {
+            return Err("invalid etcd namespace".into());
+        }
+        Ok(Some(Self {
+            endpoints,
+            tls,
+            fence: None,
+            next: AtomicUsize::new(0),
+            prefix: format!("/cutie/stripe-v1/{ns}/"),
+        }))
+    }
+    fn post(&self, addr: SocketAddr, op: &str, data: &[u8]) -> io::Result<Value> {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let mut wire: Box<dyn Wire> = if let Some(tls) = &self.tls {
+            let conn = ClientConnection::new(tls.clone(), ServerName::IpAddress(addr.ip().into()))
+                .map_err(io::Error::other)?;
+            Box::new(StreamOwned::new(conn, stream))
+        } else {
+            Box::new(stream)
+        };
+        write!(
+            wire,
+            "POST /v3/kv/{op} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            data.len()
+        )?;
+        wire.write_all(data)?;
+        wire.flush()?;
+        response(wire)
+    }
+    fn request(&self, op: &str, v: Value) -> io::Result<Value> {
+        let data = serde_json::to_vec(&v)?;
+        let start = self.next.load(Ordering::Relaxed);
+        for i in 0..self.endpoints.len() {
+            let idx = (start + i) % self.endpoints.len();
+            if let Ok(v) = self.post(self.endpoints[idx], op, &data) {
+                self.next.store(idx, Ordering::Relaxed);
+                return Ok(v);
+            }
+        }
+        Err(io::Error::other("no etcd quorum response"))
+    }
+    fn key(&self, name: &str) -> String {
+        STANDARD.encode(format!("{}{}", self.prefix, digest(name.as_bytes())))
+    }
+    pub(super) fn read(&self, name: &str) -> io::Result<(i64, Vec<u8>)> {
+        let (rev, value) = self.read_raw(name)?;
+        if !value.starts_with(b"CUTIE_SEGMENTS_1/") {
+            return Ok((rev, value));
+        }
+        let (token, len, h): (String, usize, String) = serde_json::from_slice(&value[17..])?;
+        if len > MAX_RECORD + 28 || len <= VALUE_LIMIT / 2 || token.len() != 32 {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::with_capacity(len);
+        for i in 0..len.div_ceil(VALUE_LIMIT / 2) {
+            let (_, chunk) = self.read_raw(&format!("segment/{token}/{i}"))?;
+            if chunk.len() != (len - bytes.len()).min(VALUE_LIMIT / 2) {
+                return Err(invalid());
+            }
+            bytes.extend(chunk);
+        }
+        if digest(&bytes) != h {
+            return Err(invalid());
+        }
+        Ok((rev, bytes))
+    }
+    fn read_raw(&self, name: &str) -> io::Result<(i64, Vec<u8>)> {
+        let range = json!({"key":self.key(name),"serializable":false});
+        let v = if let Some(fence) = self.fence {
+            let mut reply=self.request("txn",json!({"compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":fence.to_string()}],"success":[{"request_range":range}]}))?;
+            if reply["succeeded"] != true {
+                return Err(io::Error::other("gateway configuration is stale"));
+            }
+            reply["responses"][0]["response_range"].take()
+        } else {
+            self.request("range", range)?
+        };
+        let kv = &v["kvs"][0];
+        let revision = kv["mod_revision"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .parse::<i64>()
+            .map_err(|_| invalid())?;
+        if revision <= 0 {
+            return Err(invalid());
+        }
+        let bytes = STANDARD
+            .decode(kv["value"].as_str().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        Ok((revision, bytes))
+    }
+    // Every retry retains the original comparisons. A lost acknowledgement
+    // can yield a conflict but can never reapply a mutation to newer state.
+    pub(super) fn commit(
+        &self,
+        checks: &[(&str, i64)],
+        writes: &[(&str, Option<&[u8]>)],
+    ) -> io::Result<()> {
+        let mut compare:Vec<_>=checks.iter().map(|(name,rev)|json!({"key":self.key(name),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()})).collect();
+        if let Some(rev) = self.fence {
+            compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
+        }
+        let mut success = vec![];
+        let mut total = 0;
+        for (name, bytes) in writes {
+            let key = self.key(name);
+            success.push(match bytes {
+                Some(data) => {
+                    // Large authenticated records use immutable segments. Only a small root
+                    // switches in the CAS. A failed writer cannot change another reader's view.
+                    let descriptor;
+                    let data = if data.len() > VALUE_LIMIT / 2 {
+                        let token = id()?;
+                        for (i, piece) in data.chunks(VALUE_LIMIT / 2).enumerate() {
+                            let key = format!("segment/{token}/{i}");
+                            self.commit(&[(&key, 0)], &[(&key, Some(piece))])?;
+                        }
+                        descriptor = [
+                            b"CUTIE_SEGMENTS_1/".as_slice(),
+                            &serde_json::to_vec(&(token, data.len(), digest(data)))?,
+                        ]
+                        .concat();
+                        descriptor.as_slice()
+                    } else {
+                        *data
+                    };
+                    total += data.len();
+                    if total > VALUE_LIMIT {
+                        return Err(io::Error::other("etcd catalog transaction exceeds 768 KiB"));
+                    }
+                    json!({"request_put":{"key":key,"value":STANDARD.encode(data)}})
+                }
+                None => json!({"request_delete_range":{"key":key}}),
+            });
+        }
+        let v = self.request("txn", json!({"compare":compare,"success":success}))?;
+        if v["succeeded"] != true {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "catalog revision changed",
+            ));
+        }
+        Ok(())
+    }
+    pub(super) fn pin(&mut self, local: &[u8]) -> io::Result<()> {
+        let (rev, data) = self.read("id")?;
+        if data != local {
+            return Err(invalid());
+        }
+        self.fence = Some(rev);
+        Ok(())
+    }
+    pub(super) fn expand(&self, l: &Layout) -> Result<(), Failure> {
+        let old = l.nodes.as_ref().ok_or("missing network volumes")?;
+        let new = old.expansion()?;
+        let marker = seal(
+            &l.key,
+            &format!("{}{}", self.prefix, new.binding()),
+            l.id.as_bytes().to_vec(),
+        )?;
+        self.commit(&[], &[("id", Some(&marker))])?;
+        atomic(&l.root.join("stripe-v1"), &marker)?;
+        Ok(())
+    }
+    pub(super) fn marker(&self) -> io::Result<String> {
+        let nodes = network::Nodes::configured()
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        Ok(format!("{}{}", self.prefix, nodes.binding()))
+    }
+}
+pub(super) fn conflict(e: io::Error) -> S3Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        s3_error!(OperationAborted)
+    } else {
+        internal(e)
+    }
+}

@@ -17,15 +17,32 @@ CREATE TABLE IF NOT EXISTS completed_parts(
 CREATE UNIQUE INDEX IF NOT EXISTS completed_live ON completed_parts(bucket,live,number);
 CREATE UNIQUE INDEX IF NOT EXISTS completed_history ON completed_parts(seq,number);";
 
+enum Backend {
+    Sql(Store),
+    Stripe(stripe::Engine),
+}
 pub(crate) struct Route {
-    db: Store,
+    db: Backend,
     policy: Option<Policy>,
 }
 
 impl Route {
+    pub(crate) fn stripe(engine: stripe::Engine, policy: Option<&Policy>) -> Self {
+        Self {
+            db: Backend::Stripe(engine),
+            policy: policy.cloned(),
+        }
+    }
+    async fn existing(&self, name: String) -> S3Result<()> {
+        match &self.db {
+            Backend::Sql(db) => db.existing(name).await,
+            Backend::Stripe(engine) => engine.existing(name).await,
+        }
+    }
+
     pub(crate) fn new(db: Store, policy: Option<&Policy>) -> Self {
         Self {
-            db,
+            db: Backend::Sql(db),
             policy: policy.cloned(),
         }
     }
@@ -197,7 +214,10 @@ impl S3Route for Route {
             return response::deliver(callback);
         }
         if let Some(page) = req.extensions.remove::<directory::Page>() {
-            let xml = self.db.snapshot(move |db| page.xml(&db)).await?;
+            let xml = match &self.db {
+                Backend::Sql(store) => store.snapshot(move |db| page.xml(&db)).await?,
+                Backend::Stripe(engine) => engine.directories(page).await?,
+            };
             let mut out = S3Response::new(Body::from(xml));
             out.headers.insert(
                 "content-type",
@@ -206,7 +226,10 @@ impl S3Route for Route {
             return Ok(out);
         }
         if let Some(input) = req.extensions.remove::<control::Input>() {
-            return control::call(&self.db, input).await;
+            return match &self.db {
+                Backend::Sql(db) => control::call(db, input).await,
+                Backend::Stripe(engine) => control::stripe(engine, input).await,
+            };
         }
         if let Some(DefaultStorageClass(name)) = req.extensions.remove() {
             if req.method == Method::PUT {
@@ -234,25 +257,43 @@ impl S3Route for Route {
                         _ => (),
                     }
                 }
-                self.db.existing(name).await?;
+                self.existing(name).await?;
                 return Ok(S3Response::new(Body::empty()));
             }
-            return self.db.snapshot(move |db| {
-                bucket(&db, &name)?;
-                let mut out = S3Response::new(Body::from(concat!(
+            self.existing(name).await?;
+            let mut out = S3Response::new(Body::from(concat!(
                     r#"<DefaultStorageClassConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
                     "<DefaultStorageClass>STANDARD</DefaultStorageClass>",
                     "</DefaultStorageClassConfiguration>"
                 ).to_owned()));
-                out.headers.insert("content-type", hyper::header::HeaderValue::from_static("application/xml"));
-                Ok(out)
-            }).await;
+            out.headers.insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static("application/xml"),
+            );
+            return Ok(out);
         }
         let input = req
             .extensions
             .remove::<Input>()
             .ok_or_else(|| s3_error!(AccessDenied))?;
-        let (mut out, payload) = self.db.snapshot(move |db| read(db, input)).await?;
+        let (mut out, payload) = match &self.db {
+            Backend::Sql(db) => db.snapshot(move |db| read(db, input)).await?,
+            Backend::Stripe(engine) => {
+                if !matches!(input.access, PartAccess::Admin) {
+                    return Err(s3_error!(AccessDenied));
+                }
+                return engine
+                    .part(
+                        input.bucket,
+                        input.key,
+                        input.upload,
+                        input.number,
+                        input.range,
+                        input.checksums,
+                    )
+                    .await;
+            }
+        };
         out.output = payload.ready().await?.into();
         Ok(out)
     }

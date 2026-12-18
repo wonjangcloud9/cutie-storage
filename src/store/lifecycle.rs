@@ -41,7 +41,7 @@ pub(super) fn validate(rules: &LifecycleRules) -> S3Result<()> {
     Ok(())
 }
 
-fn due(rules: &LifecycleRules, key: &str, age: i64) -> bool {
+pub(super) fn due(rules: &LifecycleRules, key: &str, age: i64) -> bool {
     rules.iter().any(|r| {
         let prefix = r
             .prefix

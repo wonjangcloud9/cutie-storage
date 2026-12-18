@@ -2,7 +2,7 @@
 //! authorizes exporting data to another user or a remote endpoint.
 use super::*;
 use serde::{Deserialize, Serialize};
-mod report;
+pub(super) mod report;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS inventory_jobs(
@@ -12,18 +12,18 @@ CREATE TABLE IF NOT EXISTS inventory_jobs(
  PRIMARY KEY(source,id),CHECK(source<>target));
 CREATE INDEX IF NOT EXISTS inventory_due ON inventory_jobs(target,due);";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
-    enabled: bool,
-    versions: String,
-    frequency: String,
-    filter: Option<String>,
-    prefix: Option<String>,
-    fields: Option<Vec<String>>,
+pub(super) struct Plan {
+    pub enabled: bool,
+    pub versions: String,
+    pub frequency: String,
+    pub filter: Option<String>,
+    pub prefix: Option<String>,
+    pub fields: Option<Vec<String>>,
 }
 
-const FIELDS: [&str; 4] = ["Size", "LastModifiedDate", "ETag", "StorageClass"];
+pub(super) const FIELDS: [&str; 4] = ["Size", "LastModifiedDate", "ETag", "StorageClass"];
 pub(super) fn invalid_prefixes(prefix: Option<&str>, filter: Option<&str>) -> bool {
     prefix.is_some_and(|s| {
         s.len() > 512
@@ -35,7 +35,7 @@ pub(super) fn invalid_prefixes(prefix: Option<&str>, filter: Option<&str>) -> bo
     }) || filter.is_some_and(|v| v.len() > 1024 || v.contains('\0'))
 }
 impl Plan {
-    fn validate(&self) -> S3Result<()> {
+    pub(super) fn validate(&self) -> S3Result<()> {
         if !matches!(self.frequency.as_str(), "Daily" | "Weekly")
             || !matches!(self.versions.as_str(), "All" | "Current")
             || self.fields.as_ref().is_some_and(|v| {
@@ -50,7 +50,7 @@ impl Plan {
         }
         Ok(())
     }
-    fn dto(self, id: String, target: String) -> InventoryConfiguration {
+    pub(super) fn dto(self, id: String, target: String) -> InventoryConfiguration {
         InventoryConfiguration {
             id,
             is_enabled: self.enabled,

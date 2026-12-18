@@ -88,7 +88,7 @@ fn apply(db: &mut Connection, i: DeleteObjectsInput) -> S3Result<DeleteObjectsOu
 // A misspelled or repeated VersionId / ETag must not turn a guarded
 // deletion into an unconditional one. Compare the signed XML shape with
 // the decoded request before acquiring the writer lock.
-fn validate_document(req: &S3Request<DeleteObjectsInput>) -> S3Result<()> {
+pub(super) fn validate_document(req: &S3Request<DeleteObjectsInput>) -> S3Result<()> {
     use quick_xml::events::Event;
     let xml = &req
         .extensions

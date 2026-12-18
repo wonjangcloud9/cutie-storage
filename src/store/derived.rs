@@ -7,7 +7,7 @@ const MAX_CSV: usize = 8 * 1024 * 1024;
 const PIECE: usize = 256 * 1024;
 
 async fn object<T>(
-    store: &Store,
+    store: &impl S3,
     req: S3Request<T>,
     bucket: String,
     key: String,
@@ -21,7 +21,7 @@ async fn object<T>(
 }
 
 pub(super) async fn torrent(
-    store: &Store,
+    store: &impl S3,
     req: S3Request<GetObjectTorrentInput>,
 ) -> S3Result<GetObjectTorrentOutput> {
     if req.input.request_payer.is_some() {
@@ -252,7 +252,7 @@ impl Query {
 }
 
 pub(super) async fn select(
-    store: &Store,
+    store: &impl S3,
     req: S3Request<SelectObjectContentInput>,
 ) -> S3Result<SelectObjectContentOutput> {
     let i = &req.input;

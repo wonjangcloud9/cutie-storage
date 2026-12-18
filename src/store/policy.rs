@@ -595,3 +595,66 @@ pub(super) fn staged_read(
 ) -> S3Result<()> {
     check_read(db, b, k, versioned, || tags::staged(db, upload))
 }
+
+// Stripe evaluates this subset in the same catalog revision as each operation.
+// Only bucket tag conditions and supported actions may be installed.
+pub(super) fn stripe_policy(
+    b: &str,
+    s: &str,
+    access: Option<(&str, &str)>,
+    tags: Option<&[Tag]>,
+) -> S3Result<()> {
+    let doc = parse(b, s)?;
+    for st in doc.statement.items() {
+        if st.condition.0.iter().any(|p| p.source != Source::Bucket)
+            || st.action.items().iter().any(|a| {
+                !matches!(
+                    a.as_str(),
+                    "s3:GetObject"
+                        | "s3:GetObjectVersion"
+                        | "s3:PutObject"
+                        | "s3:UpdateObjectEncryption"
+                        | "s3:DeleteObject"
+                        | "s3:DeleteObjectVersion"
+                        | "s3:GetObjectTagging"
+                        | "s3:GetObjectVersionTagging"
+                        | "s3:PutObjectTagging"
+                        | "s3:PutObjectVersionTagging"
+                        | "s3:DeleteObjectTagging"
+                        | "s3:DeleteObjectVersionTagging"
+                        | "s3:GetObjectRetention"
+                        | "s3:PutObjectRetention"
+                        | "s3:GetObjectLegalHold"
+                        | "s3:PutObjectLegalHold"
+                        | "s3:AbortMultipartUpload"
+                        | "s3:ListMultipartUploadParts"
+                )
+            })
+        {
+            return Err(s3_error!(MalformedPolicy));
+        }
+        if !st.condition.0.is_empty() && tags.is_none() {
+            return Err(s3_error!(InvalidRequest));
+        }
+        if let Some((k, action)) = access
+            && st
+                .condition
+                .denies(&[], tags.unwrap_or_default(), Preconditions::default())
+            && st.action.items().iter().any(|a| a == action)
+        {
+            let arn = format!("arn:aws:s3:::{b}/{k}");
+            if st
+                .resource
+                .items()
+                .iter()
+                .any(|r| match r.strip_suffix('*') {
+                    Some(prefix) => arn.starts_with(prefix),
+                    None => r == &arn,
+                })
+            {
+                return Err(s3_error!(AccessDenied));
+            }
+        }
+    }
+    Ok(())
+}

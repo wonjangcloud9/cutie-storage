@@ -14,9 +14,9 @@ CREATE TABLE IF NOT EXISTS notification_messages(
  FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS notification_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL);
 ";
-const ARN: &str = "arn:cutie:sqs:local:000000000000:";
-#[derive(Serialize, Deserialize)]
-struct Rule {
+pub(super) const ARN: &str = "arn:cutie:sqs:local:000000000000:";
+#[derive(Serialize, Deserialize, Clone)]
+pub(super) struct Rule {
     id: String,
     events: Vec<String>,
     prefix: Option<String>,
@@ -47,7 +47,34 @@ fn decode(value: &str) -> S3Result<String> {
     Ok(decoded)
 }
 impl Rule {
-    fn parse(q: QueueConfiguration) -> S3Result<Self> {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+    pub(super) fn matches(&self, k: &str, name: &str) -> S3Result<bool> {
+        Ok(self.events.iter().any(|e| {
+            e.strip_prefix("s3:").is_some_and(|v| {
+                v == name
+                    || v.strip_suffix('*')
+                        .is_some_and(|prefix| name.starts_with(prefix))
+            })
+        }) && k.starts_with(
+            &self
+                .prefix
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default(),
+        ) && k.ends_with(
+            &self
+                .suffix
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default(),
+        ))
+    }
+
+    pub(super) fn parse(q: QueueConfiguration) -> S3Result<Self> {
         let mut result = Self {
             id: q.id.unwrap_or_else(|| "local".into()),
             events: vec![],
@@ -101,7 +128,7 @@ impl Rule {
         }
         Ok(result)
     }
-    fn output(self, target: String) -> QueueConfiguration {
+    pub(super) fn output(self, target: String) -> QueueConfiguration {
         let rules: Vec<_> = [("prefix", self.prefix), ("suffix", self.suffix)]
             .into_iter()
             .filter_map(|(name, value)| {
@@ -272,27 +299,7 @@ pub(super) fn emit(
     let Some((target, rule)) = route(tx, b)? else {
         return Ok(());
     };
-    if !rule.events.iter().any(|e| {
-        e.strip_prefix("s3:").is_some_and(|v| {
-            v == name
-                || v.strip_suffix('*')
-                    .is_some_and(|prefix| name.starts_with(prefix))
-        })
-    }) || !k.starts_with(
-        &rule
-            .prefix
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default(),
-    ) || !k.ends_with(
-        &rule
-            .suffix
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default(),
-    ) {
+    if !rule.matches(k, name)? {
         return Ok(());
     }
     if !access_log::target_valid(tx, &target)? {

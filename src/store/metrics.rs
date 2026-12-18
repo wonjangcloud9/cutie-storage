@@ -34,7 +34,7 @@ impl Counters {
     }
 }
 
-fn valid(id: &str, prefix: Option<&str>) -> bool {
+pub(super) fn valid(id: &str, prefix: Option<&str>) -> bool {
     controls::valid_config_id(id)
         && prefix.is_none_or(|v| !v.is_empty() && v.len() <= 1024 && !v.contains('\0'))
 }
@@ -158,7 +158,50 @@ impl Store {
                 self.reserve.bytes, self.reserve.rejected()
             ));
         }
-        let index = self.metrics.0.read().unwrap_or_else(|e| e.into_inner());
+        self.metrics.render(&mut result);
+        result
+    }
+}
+impl Index {
+    pub(super) fn refresh(&self, b: &str, rules: &Rules) -> std::io::Result<()> {
+        let mut index = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if rules.is_empty() {
+            index.remove(b);
+            return Ok(());
+        }
+        if rules.len() > LIMIT_RULES || rules.iter().any(|(id, p)| !valid(id, p.as_deref())) {
+            return Err(std::io::Error::other("invalid metrics filters"));
+        }
+        // A remote commit can put this gateway over its scrape budget.
+        // Never turn a successful object write into a metrics failure.
+        if index
+            .iter()
+            .filter(|(name, _)| name.as_str() != b)
+            .map(|(_, v)| v.len())
+            .sum::<usize>()
+            + rules.len()
+            > MAX_FILTERS
+        {
+            index.remove(b);
+            return Ok(());
+        }
+        let current = index.entry(b.to_owned()).or_default();
+        current.retain(|id, _| rules.contains_key(id));
+        for (id, prefix) in rules {
+            if current.get(id).is_none_or(|r| &r.prefix != prefix) {
+                current.insert(
+                    id.clone(),
+                    Rule {
+                        prefix: prefix.clone(),
+                        counters: Arc::default(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn render(&self, result: &mut String) {
+        let index = self.0.read().unwrap_or_else(|e| e.into_inner());
         for (b, filters) in index.iter() {
             for (id, rule) in filters {
                 for (class, count) in CLASSES.iter().zip(&rule.counters.0) {
@@ -166,11 +209,10 @@ impl Store {
                 }
             }
         }
-        result
     }
 }
 
-fn dto(id: String, prefix: Option<String>) -> MetricsConfiguration {
+pub(super) fn dto(id: String, prefix: Option<String>) -> MetricsConfiguration {
     MetricsConfiguration {
         id,
         filter: prefix.map(MetricsFilter::Prefix),
@@ -307,4 +349,25 @@ pub(super) fn list(
         metrics_configuration_list: Some(entries),
         next_continuation_token: next,
     })
+}
+
+#[cfg(test)]
+mod stripe_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn scrape_budget_cannot_block_a_remote_catalog() {
+        let index = Index::default();
+        let rules = (0..LIMIT_RULES)
+            .map(|i| (format!("sample{i}"), None))
+            .collect();
+        for i in 0..MAX_FILTERS / LIMIT_RULES {
+            index.refresh(&format!("bucket{i}"), &rules).unwrap();
+        }
+        index.refresh("overflow", &rules).unwrap();
+        assert!(!index.0.read().unwrap().contains_key("overflow"));
+        index.remove("bucket0");
+        index.refresh("overflow", &rules).unwrap();
+        assert!(index.0.read().unwrap().contains_key("overflow"));
+    }
 }

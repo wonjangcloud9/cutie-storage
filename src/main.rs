@@ -135,6 +135,12 @@ async fn run(
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     let mut command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--stripe-router")) && args.len() == 0 {
+        return store::stripe::router::serve().await;
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("--stripe-node")) && args.len() == 0 {
+        return store::stripe::network::serve().await;
+    }
     let stripe = match env::var_os("CUTIE_ENGINE").as_deref().map(|s| s.to_str()) {
         None | Some(Some("sqlite")) => false,
         Some(Some("stripe-v1")) => true,
@@ -147,10 +153,7 @@ async fn run(
         return Err("a stripe volume cannot serve as a catalog or database".into());
     }
     if stripe {
-        if path.try_exists()?
-            || path.with_extension("snapshot").try_exists()?
-            || env::var_os("CUTIE_OBJECT_KMS_CONFIG").is_some()
-        {
+        if path.try_exists()? || path.with_extension("snapshot").try_exists()? {
             return Err("stripe-v1 requires a separate directory and its own key profile".into());
         }
         if command.as_deref() == Some(std::ffi::OsStr::new("--import-stripe-bucket")) {
@@ -168,6 +171,20 @@ async fn run(
             )
             .await;
         }
+        if command.as_deref() == Some(std::ffi::OsStr::new("--stripe-report")) && args.len() == 1 {
+            let key = recovery_key()
+                .await?
+                .ok_or("destination security profile required")?;
+            return store::stripe::Engine::report(
+                &dir,
+                &key,
+                &args
+                    .next()
+                    .unwrap()
+                    .into_string()
+                    .map_err(|_| "invalid bucket")?,
+            );
+        }
         if let Some(arg) = command.as_ref() {
             if args.len() != 0 {
                 return Err("unexpected arguments".into());
@@ -177,6 +194,8 @@ async fn run(
         }
     } else if std::path::Path::new(&dir).join("stripe-v1").try_exists()?
         || env::var_os("CUTIE_VOLUMES").is_some()
+        || env::var_os("CUTIE_ETCD_ENDPOINTS").is_some()
+        || env::var_os("CUTIE_STRIPE_NODES").is_some()
     {
         return Err("stripe-v1 directory or volumes require CUTIE_ENGINE=stripe-v1".into());
     }
@@ -441,20 +460,17 @@ async fn run(
         && (guard.is_some()
             || !profile
                 .as_ref()
-                .is_some_and(security::Profile::stripe_admin_only)
+                .is_some_and(security::Profile::stripe_compatible)
             || [
                 "CUTIE_LARGE_WRITES",
-                "CUTIE_INVENTORY_BUCKET",
                 "CUTIE_RESERVE_MIB",
                 "CUTIE_MULTIPART_MIB",
-                "CUTIE_PRIVATE_ACLS",
             ]
             .iter()
             .any(|v| env::var_os(v).is_some()))
     {
         return Err(
-            "stripe-v1 requires an administrator-only profile without legacy policies or limits"
-                .into(),
+            "stripe-v1 requires a compatible profile without legacy policies or limits".into(),
         );
     }
     let key = env::var("CUTIE_ACCESS_KEY")?;
@@ -512,14 +528,19 @@ async fn run(
         "CUTIE_MULTIPART_MIB",
         store::DEFAULT_MULTIPART_MIB as usize * 1024 * 1024,
     )?;
-    let (db, mut builder) = if stripe {
-        let engine = store::stripe::Engine::open(
+    let (db, mut builder, cors, stripe_engine): (_, _, Arc<dyn store::cors::Rules>, _) = if stripe {
+        let mut engine = store::stripe::Engine::open(
             &dir,
             db_key.as_ref().ok_or("missing key")?,
             put_limit,
             part_limit,
         )?;
-        (None, S3ServiceBuilder::new(engine))
+        engine.inventory_target = target.clone().map(Into::into);
+        engine.start_inventory(audit.clone())?;
+        engine.start_repair()?;
+        let mut builder = S3ServiceBuilder::new(engine.clone());
+        builder.set_route(store::part::Route::stripe(engine.clone(), policy.as_ref()));
+        (None, builder, Arc::new(engine.clone()), Some(engine))
     } else {
         let mut db = if let Some(expected) = archive {
             let db_key = db_key.ok_or("security profile required")?;
@@ -543,7 +564,7 @@ async fn run(
         db.multipart_limit = multipart_limit as i64;
         db.inventory_target = target.map(Into::into);
         let builder = S3ServiceBuilder::new(db.clone());
-        (Some(db), builder)
+        (Some(db.clone()), builder, Arc::new(db), None)
     };
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
@@ -604,7 +625,15 @@ async fn run(
             }
         }
     });
-    let (log_queue, log_worker) = db.as_ref().map(store::Store::start_access_logs).unzip();
+    let (log_queue, log_worker) = db
+        .as_ref()
+        .map(store::Store::start_access_logs)
+        .or_else(|| {
+            stripe_engine
+                .as_ref()
+                .map(store::stripe::Engine::start_access_logs)
+        })
+        .unzip();
     let stop = shutdown();
     tokio::pin!(stop);
     loop {
@@ -620,6 +649,8 @@ async fn run(
                 Ok::<_, Box<dyn std::error::Error>>((permit, socket))
             } => accepted?,
         };
+        let stripe_engine = stripe_engine.clone();
+        let cors = cors.clone();
         let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let log_queue = log_queue.clone();
@@ -672,6 +703,8 @@ async fn run(
                     hyper::Method::PUT | hyper::Method::POST => writes.clone(),
                     _ => control.clone(),
                 };
+                let stripe_engine = stripe_engine.clone();
+                let cors = cors.clone();
                 let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
                 let audit = audit.clone();
                 let metrics_token = metrics_token.clone();
@@ -706,15 +739,10 @@ async fn run(
                             let _ = held.set(permit);
                         }
                         if console {
-                            let Some(db) = db else {
-                                return Ok(Response::builder()
-                                    .status(404)
-                                    .body(Body::empty())
-                                    .unwrap());
-                            };
                             return Ok(console::render(
                                 req,
                                 db,
+                                stripe_engine,
                                 &auth,
                                 metrics_token.as_deref(),
                                 read_only,
@@ -726,13 +754,7 @@ async fn run(
                         }
                         let browser = store::cors::BrowserRequest::parse(&req);
                         if req.method() == "OPTIONS" {
-                            let Some(db) = &db else {
-                                return Ok(Response::builder()
-                                    .status(403)
-                                    .body(Body::empty())
-                                    .unwrap());
-                            };
-                            return Ok(store::cors::preflight(db, browser).await);
+                            return Ok(store::cors::preflight(cors.as_ref(), browser).await);
                         }
                         let mut req = if req
                             .headers()
@@ -850,7 +872,10 @@ async fn run(
                                 .set_limit(Some(security::sts::MAX_BODY as u64));
                             return sts.call(req).await.map(security::sts::query_response);
                         }
-                        let probe = db.as_ref().and_then(store::Store::probe);
+                        let probe = db
+                            .as_ref()
+                            .and_then(store::Store::probe)
+                            .or_else(|| stripe_engine.as_ref().map(store::stripe::Engine::probe));
                         if let Some(tracker) = &probe {
                             req.extensions_mut().insert(tracker.clone());
                         }
@@ -876,9 +901,7 @@ async fn run(
                         if let (Some(tracker), Some(log_queue)) = (probe, log_queue) {
                             tracker.submit(&log_queue, response.status().as_u16());
                         }
-                        if let Some(db) = db {
-                            store::cors::apply(&db, browser, response.headers_mut()).await;
-                        }
+                        store::cors::apply(cors.as_ref(), browser, response.headers_mut()).await;
                         // Uploaded HTML must never execute in the console's origin.
                         response.headers_mut().insert(
                             "content-security-policy",
