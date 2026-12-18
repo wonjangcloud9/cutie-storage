@@ -14,7 +14,7 @@
 
 선택 사항인 [하이브리드 TLS 점검](security.md#nodejs에서-하이브리드-tls-점검)에는 애플리케이션 호스트의 Node.js를 사용한다. `tools/check_tls.mjs`는 SHA256SUMS에 포함된다. npm 설치는 필요 없다. Node.js 런타임은 패키지에 포함되지 않는다.
 
-반입 패키지의 [알림 수신 도구](bucket-controls.md#객체-알림), [검증 다운로드 도구](versions.md#검증-다운로드)와 `tools/pending_uploads.py`도 SHA256SUMS에 포함된다. 서버 기동 후 [미완료 업로드 점검](../README.md#미완료-업로드-점검) 절차에 따라 같은 가상 환경에서 실행할 수 있다.
+반입 패키지의 [알림 수신 도구](bucket-controls.md#객체-알림), [검증 다운로드 도구](versions.md#검증-다운로드)와 `tools/pending_uploads.py`도 SHA256SUMS에 포함된다. 서버 기동 후 [미완료 업로드 점검](guide.ko.md#미완료-업로드-점검) 절차에 따라 같은 가상 환경에서 실행할 수 있다.
 
 검증 스크립트의 호스트 의존성은 Python 3.10 이상과 botocore 1.45.0이다. 호스트의 이전 세대를 복원하는 시험에는 boto3 1.45.0과 같은 리비전의 호스트 실행 파일도 필요하다. `CUTIE_BIN`에 그 절대 경로를 지정한다. [임시 키 발급 도구](security.md#로컬-sts-임시-키)와 복원 모듈은 패키지 체크섬에 포함된다. 고객사에 없다면 인터넷이 되는 동일 환경에서 다음과 같이 별도 준비한다. 서비스 자체는 Python을 사용하지 않는다.
 

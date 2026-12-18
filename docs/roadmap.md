@@ -142,7 +142,7 @@
 
 [실패 후 파트 정리가 남는 운영 사례](https://github.com/Braidplane/braidplane-core/issues/739)와 AWS의 [업로드 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html), [파트 목록](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListParts.html), [취소 시 동시 전송 주의사항](https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html)을 검토했다. 저장된 파트의 시각만으로 전송이 중단됐는지 판별할 수 없어 조회와 수동 점검 절차를 먼저 제공한다.
 
-- 콘솔에서 미완료 업로드 수와 파트 바이트 합계를 완성 객체와 구분했다. [정리 절차](../README.md#미완료-업로드-점검)에 작업자 확인과 취소 후 검증을 명시했다. [SQLite의 공간 재사용](https://www.sqlite.org/faq.html#q12)을 고려해 논리 용량으로 표시한다.
+- 콘솔에서 미완료 업로드 수와 파트 바이트 합계를 완성 객체와 구분했다. [정리 절차](guide.ko.md#미완료-업로드-점검)에 작업자 확인과 취소 후 검증을 명시했다. [SQLite의 공간 재사용](https://www.sqlite.org/faq.html#q12)을 고려해 논리 용량으로 표시한다.
 - 로컬 테스트에서 51건 중 최근 활동이 오래된 50건만 표시하고 합계에는 51건의 103바이트가 포함됐다. 재시작 후 파트 유지, 같은 파트 교체 시 9바이트에서 3바이트로 변경, 완료와 취소 후 목록 제거, HTML 특수문자 처리를 확인했다.
 - S3 작업 수는 Python과 JavaScript 각각 15개로 유지된다. 업로드가 대량으로 누적된 환경의 집계 지연과 모바일 화면은 미검증이다.
 

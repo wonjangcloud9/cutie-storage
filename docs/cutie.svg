@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="188" viewBox="0 0 1040 188">
+<title>Cutie Storage</title>
+<defs>
+<linearGradient id="bg" x2="1" y2=".25"><stop stop-color="#17172f"/><stop offset="1" stop-color="#382e79"/></linearGradient>
+<linearGradient id="disk"><stop stop-color="#c6bbff"/><stop offset=".5" stop-color="#8c70ff"/><stop offset=".501" stop-color="#6246ce"/><stop offset="1" stop-color="#5531be"/></linearGradient>
+<pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#cfc7ff" opacity=".22"/></pattern>
+<g id="layer">
+<path d="M-80 0v24L0 63l80-39V0z" fill="url(#disk)"/>
+<path d="M-80 0L0-39 80 0 0 39z" fill="#e7e3ff" stroke="#fff"/>
+<path d="M-65 19l31 15" stroke="#5739bb" stroke-width="4" stroke-linecap="round"/>
+<circle cx="-18" cy="42" r="3" fill="#87ffe3"/>
+</g>
+</defs>
+<rect width="1040" height="188" rx="22" fill="url(#bg)"/>
+<rect width="1040" height="188" rx="22" fill="url(#dots)"/>
+<text x="62" y="115" fill="white" font-family="Arial, sans-serif" font-weight="700" font-size="68" letter-spacing="-3">Cutie Storage</text>
+<path d="M550 100l105-52 159 80 186-92M580 142l78-39 158 79 200-99" fill="none" stroke="#9989fb" stroke-width="2" stroke-dasharray="4 6"/>
+<g transform="translate(818 48)">
+<use href="#layer" y="62"/><use href="#layer" y="31"/><use href="#layer"/>
+<path transform="matrix(1 .49 -1 .49 0 0)" d="M-19-9v7M19-9v7M-10 9Q0 22 10 9" stroke="#5739bb" stroke-width="6" stroke-linecap="round" fill="none"/>
+</g></svg>

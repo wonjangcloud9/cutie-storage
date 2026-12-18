@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="$lang">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cutie Storage · $docs</title>
+<meta name="description" content="$intro">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+</head>
+<body data-copy="$copy" data-copied="$copied">
+<header><div class="wrap">
+<a class="brand" href="#top"><img src="mark.svg" width="34" height="34" alt="">Cutie Storage</a>
+<span class="label">$docs</span>
+<div class="tools">
+<button id="motion" aria-label="$motion" title="$motion" aria-pressed="false">Ⅱ</button>
+<select aria-label="Language">$options</select>
+<a href="$repo" aria-label="GitHub"><svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.26.8-.58v-2.24c-3.34.72-4.04-1.42-4.04-1.42-.55-1.38-1.34-1.75-1.34-1.75-1.09-.75.08-.73.08-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.83 2.8 1.3 3.49 1 .1-.78.42-1.31.76-1.61-2.66-.3-5.46-1.33-5.46-5.93 0-1.31.47-2.38 1.24-3.22-.12-.3-.54-1.52.12-3.18 0 0 1-.32 3.3 1.23a11.6 11.6 0 0 1 6 0c2.3-1.55 3.3-1.23 3.3-1.23.66 1.66.24 2.88.12 3.18a4.64 4.64 0 0 1 1.24 3.22c0 4.61-2.8 5.62-5.47 5.92.43.37.82 1.1.82 2.22v3.3c0 .32.21.69.82.57A12 12 0 0 0 12 .5"/></svg></a>
+</div></div><div id="progress"></div></header>
+<main id="top">
+<div class="hero"><div class="wrap">
+<div class="lead">
+<small>v0.1.0 &nbsp; / &nbsp; $preview</small>
+<h1>$title</h1>
+<p>$intro</p>
+<div class="actions"><a href="#start">$start ↓</a><a href="#api">$api →</a></div>
+</div>
+<div class="art" aria-hidden="true">
+<svg viewBox="0 0 500 410" fill="none">
+<defs>
+<linearGradient id="lid" x2=".8" y2="1"><stop stop-color="white"/><stop offset="1" stop-color="#dad5ff"/></linearGradient>
+<linearGradient id="side"><stop stop-color="#7253ef"/><stop offset="1" stop-color="#362397"/></linearGradient>
+<linearGradient id="front" x2=".6" y2="1"><stop stop-color="#bdb0ff"/><stop offset="1" stop-color="#7354ff"/></linearGradient>
+<g id="disk" stroke-linejoin="round" stroke-width="1.5">
+<path fill="url(#front)" stroke="#684cd9" d="M116 140v44q0 6 9 11l113 55q12 6 24 0l113-55q9-5 9-11v-44z"/>
+<path fill="url(#side)" d="M250 200v53l12-3 113-55q9-5 9-11v-44z"/>
+<path fill="url(#lid)" stroke="#fff" d="M125 130l113-55q12-6 24 0l113 55q18 9 0 18l-113 55q-12 6-24 0l-113-55q-18-9 0-18z"/>
+<path stroke="#5035b9" stroke-width="6" stroke-linecap="round" d="M144 176l56 28"/>
+<path class="blink" stroke="#83ffe5" stroke-width="7" stroke-linecap="round" d="M222 215l2 1"/>
+<path stroke="#aa9cfb" stroke-width="4" stroke-linecap="round" d="M310 200v10m9-14v10m9-15v10m9-14v10m9-15v10m9-15v10"/>
+</g>
+<g id="box"><path fill="#967eff" d="M0 0l24 12v27L0 27z"/><path fill="#563acf" d="M24 12L48 0v27L24 39z"/><path fill="url(#lid)" stroke="#9c89fa" d="M0 0l24-12L48 0 24 12z"/></g>
+</defs>
+<path fill="#6551ce" opacity=".16" d="M75 282l175-84 175 84-175 90z" style="filter:blur(12px)"/>
+<g stroke="#9d8aef" stroke-width="2" class="wires">
+<path d="M2 182l77 38v36l171 85 177-88v-36l71-35M34 317l80-41M383 275l90 46M72 99l100 50M428 95l-110 55"/>
+</g>
+<use href="#disk" y="86"/>
+<g class="middle"><use href="#disk" y="29"/></g>
+<g class="float"><use href="#disk" y="-28"/>
+<g transform="matrix(1 .49 -1 .49 250 111)" stroke="#5839df" stroke-width="10" stroke-linecap="round">
+<path d="M-32-15v12M32-15v12M-17 13Q0 35 17 13"/></g></g>
+<g class="packet"><use href="#box" x="45" y="72"/><use href="#box" x="408" y="286"/></g>
+<g class="float"><use href="#box" x="405" y="66"/><use href="#box" x="36" y="288"/></g>
+</svg>
+</div></div></div>
+<div class="wrap layout">
+<nav aria-label="$docs">
+<a href="#start">$start</a><a href="#python">$python</a><a href="#api">$api</a>
+<a href="#limits">$limits</a><a href="#ops">$ops</a><a href="#more">$more</a>
+</nav>
+<article>
+<section id="start"><h2>$start</h2><p>$install</p>
+<aside>$warning</aside>
+<div class="tabs"><button aria-pressed="true" data-id="docker">Docker Compose</button><button aria-pressed="false" data-id="native">Rust</button></div>
+<pre id="docker"><code>$docker</code></pre>
+<pre id="native" hidden><code>$native</code></pre>
+<p>$check</p><pre><code>$health</code></pre>
+</section>
+<section id="python"><h2>$python</h2><p>$example</p><pre><code>$sample</code></pre></section>
+<section id="api"><h2>$api</h2><p>$scope</p><p>$coverage</p>
+<div class="filter"><input type="search" aria-label="$search" placeholder="$search …"><output aria-live="polite"></output></div>
+<p class="legend">$legend</p>
+<div class="scroll" tabindex="0"><table><thead><tr><th>S3 API</th><th>Python</th><th>4xx</th><th>JS</th><th>Java</th><th>Go</th></tr></thead>
+<tbody>$inventory</tbody></table></div>
+</section>
+<section id="limits"><h2>$limits</h2><div class="scroll"><table><thead><tr><th>SQLite</th><th>$default</th><th>$max</th></tr></thead><tbody>$rows</tbody></table></div></section>
+<section id="ops"><h2>$ops</h2><p>$data</p><p>$security</p><p>$stripe</p></section>
+<section id="more"><h2>$more</h2><div class="links">$links</div></section>
+<footer>Cutie Storage · <a href="$repo/blob/main/LICENSE">Apache-2.0</a><a href="#top">↑ Cutie Storage</a></footer>
+</article></div>
+</main></body></html>

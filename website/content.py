@@ -1,0 +1,137 @@
+"""Shared copy for GitHub and Pages. Column order matches LANGUAGES."""
+
+LANGUAGES = {
+    "en": ("English", "README.md", "index.html"),
+    "zh-CN": ("简体中文", "README.zh-CN.md", "zh.html"),
+    "ko": ("한국어", "README.ko.md", "ko.html"),
+    "ja": ("日本語", "README.ja.md", "ja.html"),
+}
+
+COPY = {
+    "title": [
+        "Object storage on your own server.",
+        "在自己的服务器上部署对象存储。",
+        "내 서버에서 시작하는 객체 저장소",
+        "自分のサーバーで動かすオブジェクトストレージ",
+    ],
+    "intro": [
+        "Run an S3 endpoint, SQLite storage and a read-only console in one Rust binary. The default engine runs on a single node without internet access or external services.",
+        "一个 Rust 可执行文件集成了 S3 接口、SQLite 存储和只读控制台。默认引擎在单节点运行，无需访问互联网或依赖外部服务。",
+        "Rust 실행 파일 하나로 S3 API, SQLite 저장소와 읽기 전용 콘솔을 실행합니다. 기본 엔진은 인터넷 연결이나 외부 서비스 없이 단일 노드에서 동작합니다.",
+        "Rust 製の単一バイナリに S3 API、SQLite ストレージ、読み取り専用コンソールを同梱しています。標準エンジンは外部サービスやインターネット接続なしで、単一ノード上で動作します。",
+    ],
+    "preview": [
+        "Developer preview",
+        "开发者预览版",
+        "개발자 프리뷰",
+        "開発者プレビュー",
+    ],
+    "docs": ["Developer guide", "开发者指南", "개발자 가이드", "開発者ガイド"],
+    "start": ["Quickstart", "快速开始", "빠른 시작", "クイックスタート"],
+    "install": [
+        "In a fresh checkout, choose one method. Run ./init.sh once to generate a private .env file with OpenSSL. The first build may require internet access. The native build needs Rust 1.96 or later and a C compiler.",
+        "在新克隆的仓库中选择一种方式。首次运行 ./init.sh 会通过 OpenSSL 生成私密的 .env 文件。初次构建可能需要联网。本机构建需要 Rust 1.96 或更高版本和 C 编译器。",
+        "새로 복제한 저장소에서 한 가지 방법을 선택하세요. ./init.sh를 한 번 실행하면 OpenSSL로 키를 생성해 비공개 .env 파일에 저장합니다. 첫 빌드에는 인터넷 연결이 필요할 수 있습니다. 직접 빌드하려면 Rust 1.96 이상과 C 컴파일러가 필요합니다.",
+        "新しくクローンしたリポジトリで、どちらかの方法を選びます。初回のみ ./init.sh を実行し、OpenSSL で鍵を生成して非公開の .env に保存します。初回ビルドにはインターネット接続が必要な場合があります。ネイティブビルドには Rust 1.96 以上と C コンパイラが必要です。",
+    ],
+    "warning": [
+        "Use this configuration for local testing only. It uses HTTP, an unencrypted database and one administrator key pair. Keep .env private.",
+        "此配置仅用于本地测试，使用 HTTP、未加密的数据库和一对管理员密钥。请妥善保管 .env 文件。",
+        "로컬 테스트 전용 설정입니다. HTTP와 평문 DB, 관리자 키 한 쌍을 사용합니다. .env 파일은 외부에 공유하지 마세요.",
+        "この設定はローカルテスト専用です。HTTP、暗号化されていないデータベース、管理者用の鍵ペアを使用します。.env は公開しないでください。",
+    ],
+    "check": [
+        "In a second terminal, check that the process responds. Sign in to the console at http://127.0.0.1:9000/_cutie/ with the keys from .env.",
+        "在另一个终端中检查进程是否响应。使用 .env 中的密钥登录 http://127.0.0.1:9000/_cutie/ 控制台。",
+        "다른 터미널에서 프로세스 응답을 확인하세요. http://127.0.0.1:9000/_cutie/ 콘솔에는 .env의 키로 로그인합니다.",
+        "別のターミナルでプロセスの応答を確認します。http://127.0.0.1:9000/_cutie/ のコンソールには .env の鍵でログインします。",
+    ],
+    "python": [
+        "Write and read an object",
+        "写入并读取对象",
+        "객체 쓰고 읽기",
+        "オブジェクトの書き込みと読み取り",
+    ],
+    "example": [
+        "From the same directory, use Python 3 with boto3 installed. This example writes a new key in cutie-demo using path-style addressing and SigV4. Expect “Hello, Cutie!” and a new object in the console.",
+        "在同一目录下使用已安装 boto3 的 Python 3。示例使用路径式寻址和 SigV4，在 cutie-demo 中写入新对象。终端将输出“Hello, Cutie!”，控制台会显示该对象。",
+        "같은 디렉터리에서 boto3가 설치된 Python 3로 실행하세요. 경로 방식과 SigV4로 cutie-demo 버킷에 새 키를 씁니다. 터미널에서 “Hello, Cutie!”를, 콘솔에서 새 객체를 확인하세요.",
+        "同じディレクトリで boto3 をインストールした Python 3 を使います。パス形式と SigV4 で cutie-demo に新しいキーを書き込みます。端末に「Hello, Cutie!」と表示され、コンソールでオブジェクトを確認できます。",
+    ],
+    "api": ["S3 compatibility", "S3 兼容性", "S3 호환성", "S3 互換性"],
+    "coverage": [
+        "SQLite tests cover 119 operations from botocore 1.45.0. Python calls all 119 directly. JavaScript, Java and Go each call 115 directly and use test adapters for four legacy operations. Coverage applies to tested options only.",
+        "SQLite 测试涵盖 botocore 1.45.0 的 119 项操作。Python 直接调用全部操作。JavaScript、Java 和 Go 各直接调用 115 项，另有 4 项旧操作通过测试适配器验证。结果仅适用于已测试的选项。",
+        "SQLite에서 botocore 1.45.0의 작업 119개를 검증했습니다. Python은 모두 직접 호출하고 JavaScript·Java·Go는 각각 115개를 직접 호출합니다. 나머지 구형 작업 4개는 테스트 어댑터를 사용합니다. 검증 범위는 시험한 옵션에 한정됩니다.",
+        "SQLite では botocore 1.45.0 の 119 操作を検証しています。Python は全件を直接呼び出し、JavaScript、Java、Go はそれぞれ 115 件を直接、旧 API 4 件をテスト用アダプター経由で呼び出します。対象は検証済みのオプションに限ります。",
+    ],
+    "scope": [
+        "The default engine supports multipart uploads, conditional writes, versioning and Object Lock. Versioning cannot be suspended once enabled. Full IAM policy syntax, SSE-KMS uploads and real-time S3 replication are outside the preview’s scope.",
+        "默认引擎支持分段上传、条件写入、版本控制和对象锁定。启用版本控制后无法暂停。预览版不支持完整的 IAM 策略语法、SSE-KMS 上传和 S3 实时复制。",
+        "기본 엔진은 멀티파트 업로드, 조건부 쓰기, 버전 관리와 Object Lock을 지원합니다. 버전 관리는 활성화 후 중지할 수 없습니다. 전체 IAM 정책 문법, SSE-KMS 지정 업로드와 S3 실시간 복제는 지원하지 않습니다.",
+        "標準エンジンではマルチパートアップロード、条件付き書き込み、バージョニング、オブジェクトロックを利用できます。バージョニングは有効化後に停止できません。IAM ポリシー構文の完全なサポート、SSE-KMS を指定したアップロード、S3 のリアルタイムレプリケーションは対象外です。",
+    ],
+    "limits": ["Upload limits", "上传限制", "업로드 한도", "アップロード上限"],
+    "default": ["Default", "默认值", "기본값", "初期値"],
+    "max": ["Maximum", "最大值", "최댓값", "最大値"],
+    "ops": ["Deployment notes", "部署须知", "배포 전 확인 사항", "デプロイ前の確認"],
+    "data": [
+        "Native builds store data in data/cutie.db. Compose uses the cutie-data volume. Run only one server per data directory. Avoid docker compose down -v unless you intend to delete the volume.",
+        "本机运行时数据保存在 data/cutie.db，Compose 使用 cutie-data 卷。每个数据目录只能运行一个服务实例。docker compose down -v 会删除数据卷。",
+        "직접 실행하면 data/cutie.db에, Compose로 실행하면 cutie-data 볼륨에 저장됩니다. 데이터 디렉터리 하나에는 서버 한 대만 연결하세요. docker compose down -v는 볼륨을 삭제합니다.",
+        "ネイティブ実行時は data/cutie.db、Compose では cutie-data ボリュームに保存します。データディレクトリごとにサーバーは 1 台だけ起動してください。docker compose down -v はボリュームを削除します。",
+    ],
+    "security": [
+        "Before deployment, test your SDK, workload and restore procedure. Configure CUTIE_SECURITY_FILE for TLS 1.3, SQLCipher, per-user bucket permissions and JSON audit logs. Back up plaintext data before migrating to a separate encrypted database.",
+        "部署前请验证 SDK、实际负载和恢复流程。通过 CUTIE_SECURITY_FILE 配置 TLS 1.3、SQLCipher、用户级存储桶权限和 JSON 审计日志。将明文数据迁移到独立的加密数据库前，请先备份。",
+        "배포 전 SDK와 부하, 복원 절차를 시험하세요. CUTIE_SECURITY_FILE로 TLS 1.3, SQLCipher, 사용자별 버킷 권한과 JSON 감사 로그를 설정합니다. 평문 DB는 먼저 백업하고 별도 경로에 암호화 사본을 만드세요.",
+        "導入前に SDK、負荷、復元手順を検証してください。CUTIE_SECURITY_FILE で TLS 1.3、SQLCipher、ユーザー別バケット権限、JSON 監査ログを設定します。平文のデータベースをバックアップし、別の場所に暗号化して移行してください。",
+    ],
+    "stripe": [
+        "The experimental stripe-v1 engine uses three local volumes or network storage nodes with external etcd. Existing SQLite data is not converted automatically.",
+        "实验性 stripe-v1 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。现有 SQLite 数据不会自动转换。",
+        "실험용 stripe-v1 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.",
+        "実験段階の stripe-v1 は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。既存の SQLite データは自動変換されません。",
+    ],
+    "more": [
+        "Technical guides in Korean",
+        "技术指南（韩语）",
+        "상세 기술 문서",
+        "技術ガイド（韓国語）",
+    ],
+    "links": [
+        [
+            "Operations",
+            "SDK tests",
+            "Security",
+            "Versioning",
+            "Recovery",
+            "Offline installation",
+        ],
+        ["运维", "SDK 测试", "安全配置", "版本控制", "恢复", "离线安装"],
+        ["운영 가이드", "SDK 검증", "보안 설정", "버전 관리", "복구", "폐쇄망 설치"],
+        [
+            "運用",
+            "SDK テスト",
+            "セキュリティ",
+            "バージョニング",
+            "復旧",
+            "オフライン導入",
+        ],
+    ],
+    "copy": ["Copy", "复制", "복사", "コピー"],
+    "copied": ["Copied", "已复制", "복사됨", "コピー済み"],
+    "search": ["Filter operations", "筛选操作", "작업 검색", "操作を絞り込む"],
+    "legend": [
+        "✓ Direct call · ↪ Test adapter · 4xx Additional Python test responses",
+        "✓ 直接调用 · ↪ 测试适配器 · 4xx Python 附加测试响应",
+        "✓ 직접 호출 · ↪ 테스트 어댑터 · 4xx Python 추가 시험 응답",
+        "✓ 直接呼び出し · ↪ テスト用アダプター · 4xx Python 追加テストの応答",
+    ],
+    "motion": [
+        "Pause animation",
+        "暂停动画",
+        "애니메이션 일시 정지",
+        "アニメーションを一時停止",
+    ],
+}
