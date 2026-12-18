@@ -474,3 +474,15 @@ footer a:last-child {
     display: none;
   }
 }
+.actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 550px) {
+  .actions {
+    gap: 7px;
+  }
+  .actions a {
+    padding: 9px 8px;
+    font-size: 13px;
+  }
+}

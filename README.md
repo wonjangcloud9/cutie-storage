@@ -91,9 +91,9 @@ SQLite tests cover 119 operations from `botocore 1.45.0`. Python calls all 119 d
 - Before deployment, test your SDK, workload and restore procedure. Configure `CUTIE_SECURITY_FILE` for TLS 1.3, SQLCipher, per-user bucket permissions and JSON audit logs. Back up plaintext data before migrating to a separate encrypted database.
 - The experimental `stripe-v1` engine uses three local volumes or network storage nodes with external etcd. Existing SQLite data is not converted automatically.
 
-### Technical guides in Korean
+### [Manuals](https://wonjangcloud9.github.io/cutie-storage/index.html#more)
 
-[Operations](docs/guide.ko.md) · [SDK tests](docs/s3.md) · [Security](docs/security.md) · [Versioning](docs/versions.md) · [Recovery](docs/standby.md) · [Offline installation](docs/offline.md) · [stripe-v1](docs/stripe.md)
+[Operations](https://wonjangcloud9.github.io/cutie-storage/guide-en.html) · [SDK tests](https://wonjangcloud9.github.io/cutie-storage/s3-en.html) · [Security](https://wonjangcloud9.github.io/cutie-storage/security-en.html) · [Versioning](https://wonjangcloud9.github.io/cutie-storage/versions-en.html) · [Recovery](https://wonjangcloud9.github.io/cutie-storage/standby-en.html) · [Offline installation](https://wonjangcloud9.github.io/cutie-storage/offline-en.html) · [stripe-v1](https://wonjangcloud9.github.io/cutie-storage/stripe-en.html)
 
 ---
 

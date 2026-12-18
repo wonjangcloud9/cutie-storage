@@ -91,9 +91,9 @@ SQLite では `botocore 1.45.0` の 119 操作を検証しています。Python 
 - 導入前に SDK、負荷、復元手順を検証してください。`CUTIE_SECURITY_FILE` で TLS 1.3、SQLCipher、ユーザー別バケット権限、JSON 監査ログを設定します。平文のデータベースをバックアップし、別の場所に暗号化して移行してください。
 - 実験段階の `stripe-v1` は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。既存の SQLite データは自動変換されません。
 
-### 技術ガイド（韓国語）
+### [技術ガイド](https://wonjangcloud9.github.io/cutie-storage/ja.html#more)
 
-[運用](docs/guide.ko.md) · [SDK テスト](docs/s3.md) · [セキュリティ](docs/security.md) · [バージョニング](docs/versions.md) · [復旧](docs/standby.md) · [オフライン導入](docs/offline.md) · [stripe-v1](docs/stripe.md)
+[運用](https://wonjangcloud9.github.io/cutie-storage/guide-ja.html) · [SDK テスト](https://wonjangcloud9.github.io/cutie-storage/s3-ja.html) · [セキュリティ](https://wonjangcloud9.github.io/cutie-storage/security-ja.html) · [バージョニング](https://wonjangcloud9.github.io/cutie-storage/versions-ja.html) · [復旧](https://wonjangcloud9.github.io/cutie-storage/standby-ja.html) · [オフライン導入](https://wonjangcloud9.github.io/cutie-storage/offline-ja.html) · [stripe-v1](https://wonjangcloud9.github.io/cutie-storage/stripe-ja.html)
 
 ---
 

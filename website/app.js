@@ -1,8 +1,3 @@
-const one = (selector) => document.querySelector(selector);
-const all = (selector) => [...document.querySelectorAll(selector)];
-
-one("select").onchange = (event) =>
-  location.assign(event.target.value + location.hash);
 one("#motion").onclick = (event) => {
   const paused = document.documentElement.classList.toggle("paused");
   event.target.setAttribute("aria-pressed", String(paused));
@@ -50,24 +45,6 @@ for (const tab of all(".tabs button")) {
     }
   };
 }
-const { copy, copied } = document.body.dataset;
-for (const block of all("pre")) {
-  const button = document.createElement("button");
-  const code = block.querySelector("code");
-  button.textContent = copy;
-  button.onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(code.textContent);
-      button.textContent = copied;
-    } catch {
-      getSelection().selectAllChildren(code);
-      button.textContent = "Ctrl / ⌘ + C";
-    }
-    setTimeout(() => (button.textContent = copy), 1800);
-  };
-  block.append(button);
-}
-
 const operations = all("#api tbody tr");
 function filter() {
   const query = one("input").value.trim().toLowerCase();

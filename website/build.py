@@ -7,6 +7,8 @@ from pathlib import Path
 from string import Template
 
 from content import COPY, LANGUAGES
+from manuals import TITLES, render_manuals
+from manuals import filename as manual_file
 
 REPO = "https://github.com/wonjangcloud9/cutie-storage"
 PAGES = "https://wonjangcloud9.github.io/cutie-storage/"
@@ -118,7 +120,7 @@ def readme(t, page, guides):
 - {t["security"]}
 - {t["stripe"]}
 
-### {t["more"]}
+### [{t["more"]}]({PAGES}{page}#more)
 
 {links}
 
@@ -149,13 +151,24 @@ def inventory():
 
 def build():
     OUT.mkdir(parents=True, exist_ok=True)
-    for asset in ["style.css", "app.js", "mark.svg"]:
+    for asset in [
+        "style.css",
+        "common.js",
+        "app.js",
+        "mark.svg",
+        "manual.js",
+        "manual.css",
+    ]:
         shutil.copyfile(Path("website") / asset, OUT / asset)
+    render_manuals(OUT, REPO)
     template = Template(Path("website/template.html").read_text())
     for i, (lang, (_, filename, page)) in enumerate(LANGUAGES.items()):
         t = {key: values[i] for key, values in COPY.items()}
         guides = list(
-            zip(t.pop("links") + ["stripe-v1"], [f"docs/{g}.md" for g in GUIDES])
+            zip(
+                t.pop("links") + ["stripe-v1"],
+                [PAGES + manual_file(g, lang) for g in GUIDES],
+            )
         )
         Path(filename).write_text(readme(t, page, guides))
         options = "".join(
@@ -163,7 +176,8 @@ def build():
             for code, (name, _, url) in LANGUAGES.items()
         )
         links = "".join(
-            f'<a href="{REPO}/blob/main/{url}">{name} ↗</a>' for name, url in guides
+            f'<a href="{manual_file(key, lang)}">{values[i]} →</a>'
+            for key, values in TITLES.items()
         )
         rows = "".join(
             f"<tr><td>{var}</td><td>{size} MiB</td><td>768 MiB</td></tr>"

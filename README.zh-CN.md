@@ -91,9 +91,9 @@ SQLite 测试涵盖 `botocore 1.45.0` 的 119 项操作。Python 直接调用全
 - 部署前请验证 SDK、实际负载和恢复流程。通过 `CUTIE_SECURITY_FILE` 配置 TLS 1.3、SQLCipher、用户级存储桶权限和 JSON 审计日志。将明文数据迁移到独立的加密数据库前，请先备份。
 - 实验性 `stripe-v1` 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。现有 SQLite 数据不会自动转换。
 
-### 技术指南（韩语）
+### [技术手册](https://wonjangcloud9.github.io/cutie-storage/zh.html#more)
 
-[运维](docs/guide.ko.md) · [SDK 测试](docs/s3.md) · [安全配置](docs/security.md) · [版本控制](docs/versions.md) · [恢复](docs/standby.md) · [离线安装](docs/offline.md) · [stripe-v1](docs/stripe.md)
+[运维](https://wonjangcloud9.github.io/cutie-storage/guide-zh-CN.html) · [SDK 测试](https://wonjangcloud9.github.io/cutie-storage/s3-zh-CN.html) · [安全配置](https://wonjangcloud9.github.io/cutie-storage/security-zh-CN.html) · [版本控制](https://wonjangcloud9.github.io/cutie-storage/versions-zh-CN.html) · [恢复](https://wonjangcloud9.github.io/cutie-storage/standby-zh-CN.html) · [离线安装](https://wonjangcloud9.github.io/cutie-storage/offline-zh-CN.html) · [stripe-v1](https://wonjangcloud9.github.io/cutie-storage/stripe-zh-CN.html)
 
 ---
 

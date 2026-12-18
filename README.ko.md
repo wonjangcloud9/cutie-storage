@@ -91,9 +91,9 @@ SQLite에서 `botocore 1.45.0`의 작업 119개를 검증했습니다. Python은
 - 배포 전 SDK와 부하, 복원 절차를 시험하세요. `CUTIE_SECURITY_FILE`로 TLS 1.3, SQLCipher, 사용자별 버킷 권한과 JSON 감사 로그를 설정합니다. 평문 DB는 먼저 백업하고 별도 경로에 암호화 사본을 만드세요.
 - 실험용 `stripe-v1` 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.
 
-### 상세 기술 문서
+### [상세 기술 문서](https://wonjangcloud9.github.io/cutie-storage/ko.html#more)
 
-[운영 가이드](docs/guide.ko.md) · [SDK 검증](docs/s3.md) · [보안 설정](docs/security.md) · [버전 관리](docs/versions.md) · [복구](docs/standby.md) · [폐쇄망 설치](docs/offline.md) · [stripe-v1](docs/stripe.md)
+[운영 가이드](https://wonjangcloud9.github.io/cutie-storage/guide-ko.html) · [SDK 검증](https://wonjangcloud9.github.io/cutie-storage/s3-ko.html) · [보안 설정](https://wonjangcloud9.github.io/cutie-storage/security-ko.html) · [버전 관리](https://wonjangcloud9.github.io/cutie-storage/versions-ko.html) · [복구](https://wonjangcloud9.github.io/cutie-storage/standby-ko.html) · [폐쇄망 설치](https://wonjangcloud9.github.io/cutie-storage/offline-ko.html) · [stripe-v1](https://wonjangcloud9.github.io/cutie-storage/stripe-ko.html)
 
 ---
 

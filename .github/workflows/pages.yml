@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['website/**', 'README*.md', 'docs/s3.md', '.github/workflows/pages.yml']
+    paths: ['website/**', 'README*.md', 'docs/*.md', '.github/workflows/pages.yml']
   pull_request:
-    paths: ['website/**', 'README*.md', 'docs/s3.md', '.github/workflows/pages.yml']
+    paths: ['website/**', 'README*.md', 'docs/*.md', '.github/workflows/pages.yml']
 
 permissions:
   contents: read
@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: python3 -m pip install -r website/requirements.txt
       - run: python3 website/build.py
       - run: git diff --exit-code -- 'README*.md'
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
