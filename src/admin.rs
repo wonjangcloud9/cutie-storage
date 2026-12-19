@@ -56,6 +56,7 @@ async fn audited(operation: &str, detail: Value) -> bool {
 pub async fn handle(
     req: Request<Incoming>,
     db: Option<Store>,
+    accounts: Option<std::sync::Arc<crate::security::accounts::Accounts>>,
     auth: &str,
     read_only: bool,
 ) -> Response<Body> {
@@ -137,6 +138,45 @@ pub async fn handle(
             }
             quota_result(db.set_quota(bucket, None).await)
         }
+        (Method::GET, ["users"]) => match db.runtime_users().await {
+            Ok(list) => reply(StatusCode::OK, json!({ "users": list })),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
+        },
+        (Method::PUT, ["users", name]) => {
+            let Some(accounts) = accounts else {
+                return error(
+                    StatusCode::CONFLICT,
+                    "runtime users need a security profile",
+                );
+            };
+            create_user(req, db, &accounts, (*name).to_owned()).await
+        }
+        (Method::DELETE, ["users", name]) => {
+            let Some(accounts) = accounts else {
+                return error(
+                    StatusCode::CONFLICT,
+                    "runtime users need a security profile",
+                );
+            };
+            let name = (*name).to_owned();
+            if !audited("DeleteUser", json!({ "user": name })).await {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "audit delivery failed");
+            }
+            match db.delete_user(name).await {
+                Ok(Some(key)) => {
+                    accounts.remove(&key);
+                    Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(Body::empty())
+                        .unwrap()
+                }
+                Ok(None) => error(StatusCode::NOT_FOUND, "no such user"),
+                Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
+            }
+        }
+        (_, ["users"] | ["users", _]) => {
+            error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
         (_, ["quotas"] | ["quotas", _]) => {
             error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -153,6 +193,99 @@ fn quota_result(r: s3s::S3Result<()>) -> Response<Body> {
         Err(e) if e.code().as_str() == "NoSuchBucket" => {
             error(StatusCode::NOT_FOUND, "no such bucket")
         }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
+    }
+}
+
+async fn json(req: Request<Incoming>) -> Result<Vec<u8>, Response<Body>> {
+    let json = req
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send application/json",
+        ));
+    }
+    read(req.into_body())
+        .await
+        .ok_or_else(|| error(StatusCode::PAYLOAD_TOO_LARGE, "body over 4 KiB"))
+}
+
+async fn create_user(
+    req: Request<Incoming>,
+    db: Store,
+    accounts: &crate::security::accounts::Accounts,
+    name: String,
+) -> Response<Body> {
+    use crate::security::accounts::Record;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Spec {
+        role: String,
+        buckets: Vec<String>,
+    }
+    let body = match json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Ok(spec) = serde_json::from_slice::<Spec>(&body) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "expected {\"role\": \"reader|writer|object_manager\", \"buckets\": [...]}",
+        );
+    };
+    let mut random = [0u8; 38];
+    if aws_lc_rs::rand::fill(&mut random).is_err() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "no randomness");
+    }
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let access_key = format!(
+        "CUTI{}",
+        random[..8]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>()
+    );
+    let created_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let mut buckets = spec.buckets;
+    buckets.sort();
+    buckets.dedup();
+    let record = Record {
+        name,
+        access_key,
+        secret: URL_SAFE_NO_PAD.encode(&random[8..]),
+        role: spec.role,
+        buckets,
+        created_unix,
+    };
+    if let Err(message) = accounts.admissible(&record) {
+        let status = if message.contains("already exists") {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return error(status, message);
+    }
+    let detail = json!({ "user": record.name, "role": record.role, "buckets": record.buckets,
+        "access_key_sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(record.access_key.as_bytes())) });
+    if !audited("CreateUser", detail).await {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "audit delivery failed");
+    }
+    match db.create_user(record.clone()).await {
+        Ok(true) => {
+            accounts.insert(&record);
+            let mut out = serde_json::to_value(&record).unwrap_or_default();
+            // Shown once; it is not retrievable later.
+            out["secret_key"] = record.secret.into();
+            reply(StatusCode::CREATED, out)
+        }
+        Ok(false) => error(StatusCode::CONFLICT, "a user with this name already exists"),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "storage error"),
     }
 }

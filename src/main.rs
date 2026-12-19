@@ -522,6 +522,10 @@ async fn run(
     {
         return Err("expected an administrator-only inventory destination".into());
     }
+    let accounts = policy.as_ref().map(|p| p.accounts());
+    if let (Some(accounts), Some(name)) = (&accounts, &target) {
+        accounts.forbid(name);
+    }
     let put_limit = upload_bytes("CUTIE_PUT_MIB", store::LIMIT)?;
     let part_limit = upload_bytes("CUTIE_PART_MIB", store::LIMIT)?;
     let copy_part_limit = upload_bytes("CUTIE_COPY_PART_MIB", part_limit)?;
@@ -567,6 +571,13 @@ async fn run(
         let builder = S3ServiceBuilder::new(db.clone());
         (Some(db.clone()), builder, Arc::new(db), None)
     };
+    if let (Some(store), Some(accounts)) = (&db, &accounts) {
+        let records = store
+            .runtime_users()
+            .await
+            .map_err(|e| format!("loading runtime users: {}", e.code().as_str()))?;
+        accounts.load(records)?;
+    }
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
     config.enable_sig_v2 = false;
@@ -707,6 +718,7 @@ async fn run(
         let stripe_engine = stripe_engine.clone();
         let cors = cors.clone();
         let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
+        let accounts = accounts.clone();
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
         let log_queue = log_queue.clone();
         let tls = tls.clone();
@@ -757,6 +769,7 @@ async fn run(
                 let stripe_engine = stripe_engine.clone();
                 let cors = cors.clone();
                 let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
+                let accounts = accounts.clone();
                 let audit = audit.clone();
                 let metrics_token = metrics_token.clone();
                 async move {
@@ -797,7 +810,7 @@ async fn run(
                         };
                         let mut result = async move {
                             if admin_api {
-                                return Ok(admin::handle(req, db, &auth, read_only).await);
+                                return Ok(admin::handle(req, db, accounts, &auth, read_only).await);
                             }
                             if console {
                                 return Ok(console::render(

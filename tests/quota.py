@@ -68,7 +68,7 @@ if __name__ == "__main__":
             assert admin(console, "PUT", "quotas/media", {"bytes": 5, "x": 1})[0] == 400
             assert admin(console, "PUT", "quotas/absent", {"bytes": 5})[0] == 404
             assert admin(console, "POST", "quotas/media", {"bytes": 5})[0] == 405
-            assert admin(console, "GET", "users")[0] == 404
+            assert admin(console, "GET", "no-such-route")[0] == 404
             print("Admin API refused missing credentials, other media types, bad bodies and unknown buckets")
 
             assert admin(console, "PUT", "quotas/media", {"bytes": 8 * MIB})[0] == 204

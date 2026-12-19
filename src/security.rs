@@ -1,3 +1,4 @@
+pub(crate) mod accounts;
 mod expiry;
 pub(crate) mod fields;
 use fields::Fields;
@@ -202,6 +203,7 @@ pub struct Policy {
     admin: String,
     bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
+    accounts: Arc<accounts::Accounts>,
     sessions: sts::Sessions,
     roles: Arc<roles::Bindings>,
     oidc: Arc<HashMap<String, sts::Trust>>,
@@ -216,7 +218,13 @@ pub struct Policy {
 impl Policy {
     pub fn shared(&self, bucket: &str) -> bool {
         self.users.values().any(|u| u.buckets.contains(bucket))
+            || self.accounts.any(|u| u.buckets.contains(bucket))
             || self.roles.values().any(|r| r.shared(bucket))
+    }
+
+    /// The registry of users created through the admin API.
+    pub(crate) fn accounts(&self) -> Arc<accounts::Accounts> {
+        self.accounts.clone()
     }
 }
 
@@ -420,7 +428,16 @@ impl Profile {
             self.bucket_owner_id.as_deref(),
             &mut roles,
         )?;
+        let mut reserved: HashSet<String> = users
+            .values()
+            .flat_map(|u| [u.access_key.clone(), u.name.clone()])
+            .collect();
+        reserved.insert(admin.clone());
         Ok(Policy {
+            accounts: Arc::new(accounts::Accounts::new(
+                reserved,
+                self.protected_buckets.clone(),
+            )),
             stripe,
             oidc: Arc::new(oidc),
             roles: Arc::new(roles),

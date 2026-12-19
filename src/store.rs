@@ -52,6 +52,7 @@ pub(crate) mod sealed_parts;
 pub(crate) mod stripe;
 mod tags;
 mod tiering;
+mod users;
 mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
@@ -194,6 +195,7 @@ impl Store {
         db.execute_batch(versions::SCHEMA)?;
         versions::migrate(&db)?;
         quota::install(&db)?;
+        db.execute_batch(users::SCHEMA)?;
         db.execute_batch(part::SCHEMA)?;
         if !bodies::locks_valid(&db, None)? {
             eprintln!(

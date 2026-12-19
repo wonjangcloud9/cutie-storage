@@ -4628,5 +4628,11 @@
   "현재 사용량보다 낮은 한도도 설정할 수 있다. 그때는 삭제로 한도 아래로 내려갈 때까지 늘어나는 쓰기만 막는다. DELETE로 한도를 지운다.": "A limit below current usage can be set. Then only writes that grow the bucket are blocked until deletes bring it under the limit. DELETE clears the limit.",
   "알림, 접근 로그, 인벤토리 같은 내부 쓰기도 센다. ① 대상 버킷에는 넉넉한 한도를 둔다.": "Internal writes such as notifications, access logs and inventories also count. ① Give target buckets a generous limit.",
   "대상 버킷이 한도에 걸리면 원본 쓰기도 실패한다.": "If the target bucket hits its limit, the source write fails too.",
-  "기본 엔진에서만 동작한다. 보안 프로필에서는 변경 전에 감사 기록을 남기고, 기록하지 못하면 503을 반환한다.": "It works only on the default engine. With a security profile, the change is audited first; if the record cannot be delivered, 503 is returned."
+  "기본 엔진에서만 동작한다. 보안 프로필에서는 변경 전에 감사 기록을 남기고, 기록하지 못하면 503을 반환한다.": "It works only on the default engine. With a security profile, the change is audited first; if the record cannot be delivered, 503 is returned.",
+  "관리 API로 사용자 발급": "Issuing users through the admin API",
+  "보안 프로필을 쓰는 서버는 재시작 없이 reader, writer, object_manager 사용자를 발급한다. 관리자 자격 증명으로 ①에 PUT한다. 응답의 ②는 이때 한 번만 보여준다.": "A server with a security profile issues reader, writer and object_manager users without a restart. PUT to ① with the admin credential. The ② in the response is shown only this once.",
+  "사용자는 암호화 DB에 저장되고 백업, 스냅숏, 읽기 전용 대기 서버로 함께 옮겨진다. 삭제하면 그 키는 곧바로 거부된다.": "Users are stored in the encrypted database and travel with backups, snapshots and read-only standbys. Once deleted, the key is refused immediately.",
+  "프로필의 사용자 이름과 키, 보호 버킷, 인벤토리 대상 버킷은 쓸 수 없다. 발급 전용 키, 임시 키, 증거·복제·알림 역할은 프로필에서만 설정한다.": "Profile user names and keys, protected buckets and the inventory destination bucket cannot be used. Issuer keys, temporary keys and the evidence, replica and event roles are configured only in the profile.",
+  "GET ①는 비밀 키 없이 목록을 반환한다. 감사 기록에는 이름, 역할, 버킷과 액세스 키의 SHA256만 남긴다.": "GET ① returns the list without secret keys. The audit record keeps only the name, role, buckets and the SHA256 of the access key.",
+  "개발 모드에서는 409로 거부한다. 키를 교체하려면 새 사용자를 발급하고 옛 사용자를 삭제한다.": "Development mode refuses with 409. To rotate a key, issue a new user and delete the old one."
 }

@@ -70,6 +70,7 @@ pub(super) struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
 #[derive(Clone)]
 pub(crate) struct Keys {
     permanent: Arc<SimpleAuth>,
+    accounts: Option<Arc<super::accounts::Accounts>>,
     sessions: Sessions,
 }
 
@@ -78,6 +79,9 @@ impl S3Auth for Keys {
     async fn get_secret_key(&self, key: &str) -> S3Result<SecretKey> {
         if let Some(secret) = self.permanent.lookup(key) {
             return Ok(secret.clone());
+        }
+        if let Some(secret) = self.accounts.as_ref().and_then(|a| a.secret(key)) {
+            return Ok(secret);
         }
         let mut sessions = self
             .sessions
@@ -100,6 +104,7 @@ impl s3s::S3 for Endpoint {}
 pub(crate) fn build(auth: SimpleAuth, policy: Option<&Policy>) -> (Keys, Option<Service>) {
     let keys = Keys {
         permanent: Arc::new(auth),
+        accounts: policy.map(|p| p.accounts.clone()),
         sessions: policy.map(|p| p.sessions.clone()).unwrap_or_default(),
     };
     let Some(p) = policy.filter(|p| {
@@ -171,6 +176,10 @@ impl Policy {
         if key == self.admin || self.users.contains_key(key) {
             permanent_only(headers, uri)?;
             return Ok(self.users.get(key));
+        }
+        if let Some(user) = self.accounts.user(key) {
+            permanent_only(headers, uri)?;
+            return Ok(Some(user));
         }
         let supplied = token(headers, uri)?.ok_or_else(|| s3_error!(AccessDenied))?;
         let sessions = self

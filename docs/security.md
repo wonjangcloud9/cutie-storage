@@ -168,6 +168,21 @@ CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽�
 
 이전 버전에서 Object Lock을 요청해 생성한 버킷도 보존 기능이 활성화되지 않았다. 해당 버킷과 백업을 점검한다. 기존 버킷은 버전 관리와 잠금 설정을 조회한 뒤 필요한 정책을 설정한다. CreateBucket에서 ACL 또는 개별 권한 부여를 요청하면 501로 거부한다. 명시적인 private ACL도 포함한다. 일반 버킷은 이 옵션들을 생략하고 프로필로 권한을 설정한다.
 
+### 관리 API로 사용자 발급
+
+보안 프로필을 쓰는 서버는 재시작 없이 reader, writer, object_manager 사용자를 발급한다. 관리자 자격 증명으로 `/_cutie/admin/users/<이름>`에 PUT한다. 응답의 `secret_key`는 이때 한 번만 보여준다.
+
+```sh
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" --cacert ca.pem -X PUT -H 'Content-Type: application/json' \
+  -d '{"role": "writer", "buckets": ["media"]}' https://127.0.0.1:9000/_cutie/admin/users/alice
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" --cacert ca.pem -X DELETE https://127.0.0.1:9000/_cutie/admin/users/alice
+```
+
+- 사용자는 암호화 DB에 저장되고 백업, 스냅숏, 읽기 전용 대기 서버로 함께 옮겨진다. 삭제하면 그 키는 곧바로 거부된다.
+- 프로필의 사용자 이름과 키, 보호 버킷, 인벤토리 대상 버킷은 쓸 수 없다. 발급 전용 키, 임시 키, 증거·복제·알림 역할은 프로필에서만 설정한다.
+- GET `/_cutie/admin/users`는 비밀 키 없이 목록을 반환한다. 감사 기록에는 이름, 역할, 버킷과 액세스 키의 SHA256만 남긴다.
+- 개발 모드에서는 409로 거부한다. 키를 교체하려면 새 사용자를 발급하고 옛 사용자를 삭제한다.
+
 ## 브라우저 첨부파일과 CORS
 
 보안 프로필에서 관리자만 버킷 CORS 설정을 쓰고 조회하고 삭제할 수 있다. 기본값은 규칙 없음이다. 아래 예제는 관리자용 boto3 클라이언트로 실행한다. PutBucketCors는 규칙 전체를 교체하므로 기존 설정을 먼저 조회하고 보관한다.
