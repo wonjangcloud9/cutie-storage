@@ -67,6 +67,8 @@ pub struct Profile {
     assume_roles: Vec<roles::Grant>,
     #[serde(default)]
     oidc_trusts: Vec<sts::Trust>,
+    #[serde(default)]
+    ldap_trusts: Vec<sts::LdapTrust>,
     protected_buckets: HashSet<String>,
     #[serde(default, deserialize_with = "expiry::configured")]
     pub(crate) evidence_limits: Option<EvidenceLimits>,
@@ -203,6 +205,7 @@ pub struct Policy {
     sessions: sts::Sessions,
     roles: Arc<roles::Bindings>,
     oidc: Arc<HashMap<String, sts::Trust>>,
+    ldap: Arc<HashMap<String, sts::LdapDirectory>>,
     stripe: bool,
     protected: HashSet<String>,
     evidence_limits: Option<EvidenceLimits>,
@@ -229,6 +232,7 @@ impl Profile {
         self.users.is_empty()
             && self.assume_roles.is_empty()
             && self.oidc_trusts.is_empty()
+            && self.ldap_trusts.is_empty()
             && self.stripe_compatible()
     }
     pub(crate) fn stripe_compatible(&self) -> bool {
@@ -428,6 +432,11 @@ impl Profile {
             self.bucket_owner_id.as_deref(),
             &mut roles,
         )?;
+        let ldap = sts::compile_ldap(
+            self.ldap_trusts,
+            self.bucket_owner_id.as_deref(),
+            &mut roles,
+        )?;
         let mut reserved: HashSet<String> = users
             .values()
             .flat_map(|u| [u.access_key.clone(), u.name.clone()])
@@ -440,6 +449,7 @@ impl Profile {
             )),
             stripe,
             oidc: Arc::new(oidc),
+            ldap: Arc::new(ldap),
             roles: Arc::new(roles),
             sessions: sts::Sessions::default(),
             archive,

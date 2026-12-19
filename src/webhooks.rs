@@ -85,7 +85,7 @@ pub(crate) fn secret(path: &PathBuf) -> Result<String, Error> {
     Ok(text.to_owned())
 }
 
-fn roots(ca_file: Option<&PathBuf>) -> Result<RootCertStore, Error> {
+pub(crate) fn roots(ca_file: Option<&PathBuf>) -> Result<RootCertStore, Error> {
     let files: Vec<PathBuf> = match ca_file {
         Some(f) => vec![f.clone()],
         None => BUNDLES
