@@ -173,8 +173,10 @@ def run(image, standby=False):
     image_id = docker("image", "inspect", "--format", "{{.Id}}", image).decode().strip()
     creds = Credentials("offline-test", secrets.token_hex(32))
     env = dict(os.environ, CUTIE_ACCESS_KEY=creds.access_key, CUTIE_SECRET_KEY=creds.secret_key)
+    # The image binds 0.0.0.0, and plain HTTP off loopback is opt-in. With
+    # --network=none only the container's own loopback can reach the port.
     flags = ["--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
-             "--security-opt=no-new-privileges:true"]
+             "--security-opt=no-new-privileges:true", "-e", "CUTIE_INSECURE_HTTP=1"]
     payload = secrets.token_bytes(1024 * 1024)
     digest = hashlib.sha256(payload).hexdigest()
     checksum = base64.b64encode(bytes.fromhex(digest))
