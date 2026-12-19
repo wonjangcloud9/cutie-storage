@@ -4,8 +4,24 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-20
+
+Developer preview and the first tagged release. Changed and Fixed entries compare with earlier untagged builds.
+
 ### Added
 
+- S3 endpoint, SQLite storage and a read-only console in one Rust binary for a single node, with graceful shutdown on SIGTERM.
+- Coverage of all 119 pinned S3 operations, with successes and signed access failures verified across the Python, JavaScript, Java and Go SDKs. Some legacy operations are reached through verified test adapters.
+- Resumable multipart uploads with atomic completion and composite checksums, and streamed PUTs and parts configurable up to 768 MiB.
+- Conditional writes and deletes, CopyObject, ranged UploadPartCopy, and CRC32C and CRC64NVME checksum verification.
+- Bucket versioning with recoverable delete markers, Object Lock retention and legal holds.
+- Object tags with tag conditions, bucket CORS, event notifications, access logs, inventory reports and bucket subdomain routing.
+- Disk headroom checks before large writes and before enabling versioning, with bounded parallel large writes.
+- Encrypted online snapshots, incremental snapshot transfer, verified standby generations and read-only recovery serving.
+- Tools that replay version histories and delete markers to another server with durable checkpoints, signed reports and lag checks.
+- Revision-tagged offline Linux bundles with import and verification scripts.
+- Experimental opt-in `stripe-v1` engine: file storage with encrypted 2+1 stripes, parity repair and offline SQLCipher import, served across network shards with Raft-backed catalogs, OIDC and gateway failover.
+- Developer guides and 18 operations manuals in English, Simplified Chinese, Korean and Japanese, with an interactive S3 compatibility reference.
 - `x-amz-request-id` on every response. With a security profile it equals the audit event ID.
 - Connection settings: `CUTIE_CONNECTIONS`, `CUTIE_CONNECTIONS_PER_ADDRESS`, `CUTIE_READ_SLOTS`, `CUTIE_WRITE_SLOTS`, `CUTIE_CONTROL_SLOTS`, `CUTIE_QUEUE_MS`, `CUTIE_IDLE_SECONDS` and `CUTIE_KEEPALIVE_SECONDS`.
 - `CUTIE_WAL_MIB` (default 256): above it, streaming downloads release their snapshot so the WAL can restart.
@@ -44,35 +60,11 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 
 ### Security
 
-- Plain HTTP on a non-loopback address is refused unless `CUTIE_INSECURE_HTTP=1` is set. `compose.yaml` sets it because its port is published on host loopback only.
-- One client address can no longer hold every connection slot.
-
-<!-- Before tagging v0.1.0, replace "Unreleased" in the next heading with the release date (YYYY-MM-DD). The release workflow refuses to publish an undated section. -->
-
-## [0.1.0] - Unreleased
-
-Developer preview. This section summarizes the commit history up to `8771ce7`.
-
-### Added
-
-- S3 endpoint, SQLite storage and a read-only console in one Rust binary for a single node, with graceful shutdown on SIGTERM.
-- Coverage of all 119 pinned S3 operations, with successes and signed access failures verified across the Python, JavaScript, Java and Go SDKs. Some legacy operations are reached through verified test adapters.
-- Resumable multipart uploads with atomic completion and composite checksums, and streamed PUTs and parts configurable up to 768 MiB.
-- Conditional writes and deletes, CopyObject, ranged UploadPartCopy, and CRC32C and CRC64NVME checksum verification.
-- Bucket versioning with recoverable delete markers, Object Lock retention and legal holds.
-- Object tags with tag conditions, bucket CORS, event notifications, access logs, inventory reports and bucket subdomain routing.
-- Disk headroom checks before large writes and before enabling versioning, with bounded parallel large writes.
-- Encrypted online snapshots, incremental snapshot transfer, verified standby generations and read-only recovery serving.
-- Tools that replay version histories and delete markers to another server with durable checkpoints, signed reports and lag checks.
-- Revision-tagged offline Linux bundles with import and verification scripts.
-- Experimental opt-in `stripe-v1` engine: file storage with encrypted 2+1 stripes, parity repair and offline SQLCipher import, served across network shards with Raft-backed catalogs, OIDC and gateway failover.
-- Developer guides and 18 operations manuals in English, Simplified Chinese, Korean and Japanese, with an interactive S3 compatibility reference.
-
-### Security
-
 - Opt-in security profile with TLS 1.3, SQLCipher database encryption, bucket policies, audit events and external key providers, including PKCS#11 and AWS KMS.
 - Local STS with scoped sessions and AssumeRole with issuer-only trust.
 - Per-part keys for pending multipart data, independent keys for live and retained object bodies, ExpectedBucketOwner enforcement, audited TLS key exchange groups and optional synced audit receipts before S3 operations.
+- Plain HTTP on a non-loopback address is refused unless `CUTIE_INSECURE_HTTP=1` is set. `compose.yaml` sets it because its port is published on host loopback only.
+- One client address can no longer hold every connection slot.
 
 [Unreleased]: https://github.com/wonjangcloud9/cutie-storage/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/wonjangcloud9/cutie-storage/releases/tag/v0.1.0
