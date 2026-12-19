@@ -3,8 +3,12 @@ name: S3 conformance report
 # server and publishes the pass rate. Failures do not fail the workflow, because
 # many tests cover features the server does not implement yet (second user
 # ACLs, IAM, lifecycle transitions). Track the number, not a green check.
+# The workflow does fail when every test errors before it runs, because then
+# the number measures the configuration, not the server.
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/conformance.yml']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -40,6 +44,32 @@ jobs:
           git -C s3-tests checkout -q FETCH_HEAD
           python -m venv s3-tests/.venv
           s3-tests/.venv/bin/pip install -q -r s3-tests/requirements.txt pytest-timeout
+      - name: Let cleanup skip users the server does not have
+        # The suite's per-test setup and teardown list buckets as the alt and
+        # tenant users to delete leftovers. The server has one account in
+        # development mode, so those calls fail and every test errored before
+        # it ran. Only that cleanup is excused; tests that use alt or tenant
+        # still fail. The patch refuses to apply if the suite text changes.
+        run: |
+          python - <<'PY'
+          path = "s3-tests/s3tests/functional/__init__.py"
+          text = open(path).read()
+          for user in ("alt", "tenant"):
+              line = f"    nuke_prefixed_buckets(prefix=prefix, client={user}_client)\n"
+              if text.count(line) != 2:
+                  raise SystemExit(f"suite changed: expected two cleanup calls for {user}")
+              text = text.replace(line, f"    _optional_cleanup({user}_client)\n")
+          text += '''
+
+          def _optional_cleanup(client):
+              try:
+                  nuke_prefixed_buckets(prefix=prefix, client=client)
+              except ClientError as e:
+                  if e.response["Error"]["Code"] not in ("InvalidAccessKeyId", "AccessDenied"):
+                      raise
+          '''
+          open(path, "w").write(text)
+          PY
       - name: Start the server
         run: |
           secret=$(openssl rand -hex 32)
@@ -54,6 +84,8 @@ jobs:
         run: |
           # The server has one administrator key in development mode. The alt and
           # tenant users get keys the server rejects, so their tests fail visibly.
+          # A security profile would not help: its users are scoped to named
+          # buckets and cannot list or create the suite's random buckets.
           cat > s3tests.conf <<CONF
           [DEFAULT]
           host = 127.0.0.1
@@ -128,6 +160,10 @@ jobs:
           print("|---|---|---|---|---|---|")
           rate = f"{passed / ran:.1%}" if ran else "n/a"
           print(f"| {ran} | {passed} | {n['failures']} | {n['errors']} | {n['skipped']} | {rate} |")
+          print("\nCleanup errors for the alt and tenant users are excused; see the workflow.")
+          if ran and n["errors"] == ran:
+              print("\n**Every test errored before running: the setup is broken.**")
+              raise SystemExit(1)
           PY
       - name: Stop the server
         if: always()
