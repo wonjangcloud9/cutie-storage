@@ -9,6 +9,7 @@ impl Engine {
             b,
             k,
             download::Conditions {
+                customer: None,
                 anonymous: false,
                 directory: None,
                 event_only: false,
@@ -264,6 +265,7 @@ pub(super) async fn rename(
                     c,
                     k,
                     download::Conditions {
+                        customer: None,
                         anonymous: false,
                         directory: None,
                         event_only: false,
@@ -281,6 +283,7 @@ pub(super) async fn rename(
                     c,
                     dest,
                     download::Conditions {
+                        customer: None,
                         anonymous: false,
                         directory: None,
                         event_only: false,

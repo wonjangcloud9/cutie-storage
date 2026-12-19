@@ -121,6 +121,12 @@ pub(in crate::store) fn decode(
     aad: &[u8],
     table: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    if customer::is(material) {
+        if table != "objects" {
+            return Err(Error::InvalidQuery);
+        }
+        return customer::decode(material, aad);
+    }
     if !material.starts_with(PREFIX) {
         return STANDARD
             .decode(material)

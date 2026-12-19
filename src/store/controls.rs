@@ -36,6 +36,11 @@ pub(super) fn get<T: DeserializeOwned>(
 
 // DELETE resets the bucket to the server-wide AES256 floor. An explicit
 // rule additionally requires authenticated readback before publishing writes.
+/// SSE-C writes are blocked unless PutBucketEncryption set BlockedEncryptionTypes to NONE.
+pub(super) fn customer_keys(db: &Connection, b: &str) -> S3Result<bool> {
+    Ok(get::<String>(db, b, "customer_keys")?.as_deref() == Some("allowed"))
+}
+
 pub(super) fn explicit_aes(db: &Connection, b: &str) -> S3Result<bool> {
     match get::<String>(db, b, "encryption")?.as_deref() {
         None => Ok(false),
@@ -155,6 +160,26 @@ impl Store {
             bucket(&tx, &b)?;
             allow_legacy_tagging(&tx, &b, kind)?;
             save(&tx, &b, kind, &value)?;
+            tx.commit().map_err(write_error)
+        })
+        .await
+    }
+
+    /// Sets the AES256 rule and whether SSE-C writes are allowed, in one transaction.
+    pub(super) async fn set_encryption(&self, b: String, customer_keys: bool) -> S3Result<()> {
+        self.run(move |db| {
+            let tx = versions::begin(db)?;
+            bucket(&tx, &b)?;
+            save(&tx, &b, "encryption", &"AES256")?;
+            if customer_keys {
+                save(&tx, &b, "customer_keys", &"allowed")?;
+            } else {
+                tx.execute(
+                    "DELETE FROM bucket_settings WHERE bucket=? AND kind='customer_keys'",
+                    [b.as_str()],
+                )
+                .map_err(write_error)?;
+            }
             tx.commit().map_err(write_error)
         })
         .await

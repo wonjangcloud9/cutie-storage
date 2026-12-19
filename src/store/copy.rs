@@ -24,6 +24,7 @@ pub(super) fn resolve(
     bucket(tx, source)?;
     policy::read(tx, source, key, version_id)?;
     sealed_parts::kms::reject(tx, source, Some(key))?;
+    sealed_parts::customer::reject(tx, source, Some(key))?;
     let version = versions::resolve(tx, source, key, version_id)?;
     let seq = version.as_ref().map(|v| v.seq);
     let sql = if seq.is_some() {
@@ -322,6 +323,7 @@ pub(super) fn execute(
         version_id.as_deref(),
         download::Conditions {
             anonymous: false,
+            customer: None,
             directory: None,
             event_only: false,
             lock_info: false,

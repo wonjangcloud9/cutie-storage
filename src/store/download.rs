@@ -8,6 +8,8 @@ pub(super) const CHUNK: usize = 256 * 1024;
 pub(super) struct Conditions {
     // An unsigned request (see security::Anonymous).
     pub anonymous: bool,
+    // SSE-C key sent with a GET or HEAD.
+    pub customer: Option<sealed_parts::customer::Key>,
     pub directory: Option<crate::security::sts::Directory>,
     pub event_only: bool,
     pub lock_info: bool,
@@ -370,6 +372,9 @@ impl Store {
                     None
                 };
             let seq = version.as_ref().map(|v| v.seq);
+            let customer = conditions.customer.clone();
+            let protected =
+                sealed_parts::customer::check(&db, &b, &k, seq.is_some(), customer.as_ref())?;
             let table = if seq.is_some() { "history" } else { "objects" };
             let sql = if seq.is_some() {
                 "SELECT updated,etag,mime,metadata,length(data),seq,crc32,sha256
@@ -452,6 +457,7 @@ impl Store {
                     rowid,
                     span.start as usize,
                     span.end as usize,
+                    customer.clone().filter(|_| protected),
                 )?)
             } else {
                 None
@@ -472,6 +478,11 @@ impl Store {
             let StoredMetadata(metadata, cache_control, content_disposition, extra) =
                 decode(&metadata)?;
             let output = GetObjectOutput {
+                sse_customer_algorithm: protected.then(|| "AES256".into()),
+                sse_customer_key_md5: customer
+                    .as_ref()
+                    .filter(|_| protected)
+                    .map(|key| STANDARD.encode(<md5::Md5 as md5::Digest>::digest(key.as_ref()))),
                 ssekms_key_id,
                 storage_class,
                 tag_count: (count > 0).then_some(count as i32),
@@ -505,6 +516,8 @@ impl Store {
         let (mut output, payload, archived, access) = snapshot.await?;
         output.server_side_encryption = if output.ssekms_key_id.is_some() {
             Some(ServerSideEncryption::from_static("aws:kms"))
+        } else if output.sse_customer_algorithm.is_some() {
+            None
         } else {
             self.sse()
         };
@@ -572,10 +585,15 @@ pub(super) fn stream_blob(
     row: i64,
     start: usize,
     end: usize,
+    customer: Option<sealed_parts::customer::Key>,
 ) -> S3Result<PendingBody> {
+    use sealed_parts::customer::scope;
     if end - start <= CHUNK {
         let mut bytes = vec![0; end - start];
-        let blob = sealed_parts::Reader::open(&db, table, row).map_err(internal)?;
+        let blob = scope(customer.as_ref(), || {
+            sealed_parts::Reader::open(&db, table, row)
+        })
+        .map_err(internal)?;
         if !bytes.is_empty() {
             blob.read_at_exact(&mut bytes, start).map_err(internal)?;
         }
@@ -586,7 +604,9 @@ pub(super) fn stream_blob(
     tokio::task::spawn_blocking(move || {
         let produce = || -> rusqlite::Result<()> {
             let mut pressure = checkpoint::pressure();
-            let mut blob = Some(sealed_parts::Reader::open(&db, table, row)?);
+            let mut blob = Some(scope(customer.as_ref(), || {
+                sealed_parts::Reader::open(&db, table, row)
+            })?);
             let mut released = None;
             for pos in (start..end).step_by(CHUNK) {
                 if tx.is_closed() {
@@ -605,7 +625,9 @@ pub(super) fn stream_blob(
                     if identity(&db, table, row).ok().as_ref() != Some(before) {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
                     }
-                    blob = Some(sealed_parts::Reader::open(&db, table, row)?);
+                    blob = Some(scope(customer.as_ref(), || {
+                        sealed_parts::Reader::open(&db, table, row)
+                    })?);
                     released = None;
                 }
                 let mut bytes = vec![0; (end - pos).min(CHUNK)];
@@ -661,7 +683,7 @@ mod tests {
             "CREATE TABLE objects(data BLOB); INSERT INTO objects VALUES(zeroblob(4));",
         )
         .unwrap();
-        let body = stream_blob(Reader::detached(db), "objects", 1, 1, CHUNK + 2).unwrap();
+        let body = stream_blob(Reader::detached(db), "objects", 1, 1, CHUNK + 2, None).unwrap();
         assert!(body.ready().await.is_err());
     }
     #[tokio::test]
@@ -670,7 +692,7 @@ mod tests {
         db.execute("CREATE TABLE objects(data BLOB)", []).unwrap();
         db.execute("INSERT INTO objects VALUES(zeroblob(?))", [CHUNK as i64])
             .unwrap();
-        let mut body = stream_blob(Reader::detached(db), "objects", 1, 0, CHUNK + 1)
+        let mut body = stream_blob(Reader::detached(db), "objects", 1, 0, CHUNK + 1, None)
             .unwrap()
             .ready()
             .await

@@ -45,8 +45,9 @@ def check_headers(s3, obj, pending):
     reject(s3.put_object, **obj, Body=b"ignored", BucketKeyEnabled=True)
     reject(s3.put_object, **obj, Body=b"ignored", ServerSideEncryption="AES256")
     reject(s3.create_multipart_upload, **obj, ServerSideEncryption="aws:kms")
-    reject(s3.get_object, **obj, SSECustomerKey=fake)
-    reject(s3.head_object, **obj, SSECustomerKey=fake)
+    # Incomplete SSE-C headers on a read are an argument error, as in S3.
+    reject(s3.get_object, status=400, **obj, SSECustomerKey=fake)
+    reject(s3.head_object, status=400, **obj, SSECustomerKey=fake)
     reject(s3.get_object_attributes, **obj, ObjectAttributes=["ETag"], SSECustomerKey=fake)
     reject(s3.upload_part, status=403, **pending, PartNumber=1, Body=b"ignored", SSECustomerKey=fake)
     reject(s3.upload_part_copy, **pending, PartNumber=1, CopySource=obj, CopySourceSSECustomerKey=fake)

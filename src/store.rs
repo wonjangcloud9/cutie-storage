@@ -45,6 +45,7 @@ mod private_acl;
 mod quota;
 mod rename;
 mod scrub;
+mod select;
 mod sessions;
 pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
 mod replication;
@@ -1360,17 +1361,24 @@ impl S3 for Store {
             .apply_server_side_encryption_by_default
             .as_ref()
             .ok_or_else(|| s3_error!(MalformedXML))?;
+        // Omitted or SSE-C blocks customer keys, like new AWS buckets; NONE allows them.
+        let customer_keys = match rule
+            .blocked_encryption_types
+            .as_ref()
+            .map(|blocked| blocked.encryption_type.as_deref())
+        {
+            None => false,
+            Some(Some([kind])) if kind.as_str() == EncryptionType::SSE_C => false,
+            Some(Some([kind])) if kind.as_str() == EncryptionType::NONE => true,
+            _ => return Err(s3_error!(NotImplemented)),
+        };
         if default.sse_algorithm.as_str() != "AES256"
             || default.kms_master_key_id.is_some()
             || rule.bucket_key_enabled == Some(true)
-            || rule.blocked_encryption_types.as_ref().is_some_and(|blocked| {
-                !matches!(blocked.encryption_type.as_deref(), Some([kind]) if kind.as_str() == EncryptionType::SSE_C)
-            })
         {
             return Err(s3_error!(NotImplemented));
         }
-        self.set_setting(r.input.bucket, "encryption", "AES256")
-            .await?;
+        self.set_encryption(r.input.bucket, customer_keys).await?;
         Ok(S3Response::new(Default::default()))
     }
 
@@ -1379,6 +1387,8 @@ impl S3 for Store {
         r: S3Request<DeleteBucketEncryptionInput>,
     ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
         self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
+        self.clear_setting(r.input.bucket.clone(), "customer_keys")
+            .await?;
         self.clear_setting(r.input.bucket, "encryption").await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -1388,10 +1398,13 @@ impl S3 for Store {
         r: S3Request<GetBucketEncryptionInput>,
     ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
         let algorithm = self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
-        let explicit = self
+        let (explicit, customer_keys) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
-                controls::explicit_aes(&db, &r.input.bucket)
+                Ok((
+                    controls::explicit_aes(&db, &r.input.bucket)?,
+                    controls::customer_keys(&db, &r.input.bucket)?,
+                ))
             })
             .await?;
         Ok(S3Response::new(GetBucketEncryptionOutput {
@@ -1400,7 +1413,11 @@ impl S3 for Store {
                     bucket_key_enabled: explicit.then_some(false),
                     blocked_encryption_types: Some(BlockedEncryptionTypes {
                         encryption_type: Some(vec![EncryptionType::from_static(
-                            EncryptionType::SSE_C,
+                            if customer_keys {
+                                EncryptionType::NONE
+                            } else {
+                                EncryptionType::SSE_C
+                            },
                         )]),
                     }),
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
@@ -1645,7 +1662,25 @@ impl S3 for Store {
             r.input.content_encoding.take(),
             r.trailing_headers.is_some(),
         )?;
-        let server_side_encryption = self.sse();
+        // SSE-C needs per-body keys to wrap and HTTPS for the key itself.
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.take().as_deref(),
+            r.input.sse_customer_key.take().as_deref(),
+            r.input.sse_customer_key_md5.take().as_deref(),
+        )?;
+        if customer.is_some()
+            && (!self.sealed_bodies
+                || r.input.server_side_encryption.is_some()
+                || r.input.storage_class.is_some()
+                || r.input.object_lock_mode.is_some()
+                || r.input.object_lock_legal_hold_status.is_some())
+        {
+            return Err(s3_error!(
+                NotImplemented,
+                "SSE-C needs CUTIE_SEAL_BODIES and no other encryption, storage class or lock"
+            ));
+        }
+        let server_side_encryption = self.sse().filter(|_| customer.is_none());
         let preconditions =
             policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref())
                 .encryption(
@@ -1703,6 +1738,24 @@ impl S3 for Store {
             }
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+            // The bucket's block comes first, as in S3.
+            if customer.is_some() && !controls::customer_keys(&tx, &i.bucket)? {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "the bucket blocks SSE-C; set BlockedEncryptionTypes to NONE to allow it"
+                ));
+            }
+            if customer.is_some()
+                && (versions::enabled(&tx, &i.bucket)?
+                    || controls::get::<bool>(&tx, &i.bucket, "directory")?.is_some()
+                    || replica.is_some()
+                    || evidence.is_some())
+            {
+                return Err(s3_error!(
+                    InvalidBucketState,
+                    "SSE-C objects are supported only in buckets without versioning or directory mode"
+                ));
+            }
             let metadata = representation::Extra {
                 encoding,
                 language: i.content_language,
@@ -1768,6 +1821,9 @@ impl S3 for Store {
                 lock.check_bounded_retention(&tx, &i.bucket, replica.retention_days)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            if let Some((key, _)) = &customer {
+                sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
+            }
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             notifications::emit(
                 &tx,
@@ -1778,6 +1834,8 @@ impl S3 for Store {
             )?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
+                sse_customer_algorithm: customer.as_ref().map(|_| "AES256".into()),
+                sse_customer_key_md5: customer.map(|(_, md5)| md5),
                 server_side_encryption,
                 version_id,
                 e_tag: Some(ETag::Strong(etag)),
@@ -1811,6 +1869,12 @@ impl S3 for Store {
             return Ok(response);
         }
         let checksums = crate::security::fields::Fields::checksums(&r);
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.as_deref(),
+            r.input.sse_customer_key.as_deref(),
+            r.input.sse_customer_key_md5.as_deref(),
+        )?
+        .map(|(key, _)| key);
         let i = r.input;
         let event_only = r
             .extensions
@@ -1824,6 +1888,7 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    customer: customer.clone(),
                     anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
@@ -1859,6 +1924,12 @@ impl S3 for Store {
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let checksums = crate::security::fields::Fields::checksums(&r);
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.as_deref(),
+            r.input.sse_customer_key.as_deref(),
+            r.input.sse_customer_key_md5.as_deref(),
+        )?
+        .map(|(key, _)| key);
         let i = r.input;
         let (o, archived) = self
             .read(
@@ -1868,6 +1939,7 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    customer: customer.clone(),
                     anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
@@ -1918,6 +1990,8 @@ impl S3 for Store {
         Ok(S3Response::new(HeadObjectOutput {
             server_side_encryption: o.server_side_encryption,
             ssekms_key_id: o.ssekms_key_id,
+            sse_customer_algorithm: o.sse_customer_algorithm,
+            sse_customer_key_md5: o.sse_customer_key_md5,
             storage_class: o.storage_class,
             archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,

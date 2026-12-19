@@ -207,12 +207,22 @@ impl Engine {
 macro_rules! fetch {
     ($s:ident,$r:ident,$output:ident) => {{
         reject_features(&$r.headers)?;
+        if $r.headers.keys().any(|h| {
+            h.as_str()
+                .starts_with("x-amz-server-side-encryption-customer-")
+        }) {
+            return Err(s3_error!(
+                NotImplemented,
+                "stripe-v1 does not support SSE-C"
+            ));
+        }
         let i = $r.input;
         let (e, span, content_range) = $s
             .lookup(
                 i.bucket,
                 i.key,
                 download::Conditions {
+                    customer: None,
                     anonymous: false,
                     directory: $r
                         .extensions
@@ -2416,6 +2426,7 @@ impl S3 for Engine {
                 Ok(entry.clone())
             })?;
             download::Conditions {
+                customer: None,
                 anonymous: false,
                 directory: None,
                 event_only: false,
@@ -2685,6 +2696,7 @@ impl S3 for Engine {
             })
             .await?;
         download::Conditions {
+            customer: None,
             anonymous: false,
             directory: None,
             event_only: false,

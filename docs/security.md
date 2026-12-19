@@ -932,7 +932,7 @@ src=/backup/stopped/cutie.db
 
 SQLCipher 프로필을 준비한 뒤 새 저장소의 첫 기동에 `CUTIE_SEAL_BODIES=1`을 지정한다. 보안 Compose 파일도 이 변수를 전달한다. 별도로 `CUTIE_SEAL_PARTS`를 설정할 필요가 없다. 평문 서버, 기존 본문·이력·진행 중 업로드가 있는 구형 DB의 즉석 변환, 1 이외의 설정값은 거부한다. 활성화 상태는 DB에 남으며 환경 변수를 지워도 유지된다.
 
-- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. 새 PUT의 SSE-KMS 설정과 SSE-C, 이중 암호화는 지원하지 않는다. 기존 객체에는 [관리자 키 변경](compatibility.md#객체-키-변경)을 별도로 적용할 수 있다.
+- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. 새 PUT의 SSE-KMS 설정과 이중 암호화는 지원하지 않는다. SSE-C는 아래 고객 제공 키 절을 본다. 기존 객체에는 [관리자 키 변경](compatibility.md#객체-키-변경)을 별도로 적용할 수 있다.
 - 현재 본문, 각 보존 버전, 미완료 파트마다 별도의 난수 키로 AES-256-GCM을 적용한다. 256 KiB 단위로 인증하며 빈 본문에도 인증 태그가 있다. 본문에 버킷, 키, 길이, ETag, 수정 시각, MIME과 메타데이터를 묶고 이력에는 버전 ID와 보존 상태도 묶는다. 보존 변경은 이전 본문을 인증하고 새 키로 다시 쓰므로 큰 버전은 쓰기 시간과 WAL 여유를 확인한다.
 - 키와 인증 태그는 같은 SQLCipher DB의 별도 테이블에 보관한다. 별도 공급자 키로 보호하지 않은 객체는 DB 키와 파일을 함께 탈취하면 본문도 읽을 수 있다. 키 공급자 명령은 DB 키를 공급한다. 객체 키별 HSM 격리나 외부 KMS 호출은 없다. 행 삭제 후에도 WAL, 기존 세대와 백업 매체에 사본이 남을 수 있다.
 
@@ -958,11 +958,11 @@ export CUTIE_SECURITY_FILE=/secure/new.json
 
 | 동작 | 결과 |
 | --- | --- |
-| GetBucketEncryption | AES256과 차단 대상 SSE-C를 반환한다. 명시적으로 설정한 버킷에는 `BucketKeyEnabled: false`도 표시한다. |
+| GetBucketEncryption | AES256과 SSE-C 차단 여부(SSE-C 또는 NONE)를 반환한다. 명시적으로 설정한 버킷에는 `BucketKeyEnabled: false`도 표시한다. |
 | PutBucketEncryption | 단일 AES256 규칙을 적용한다. 이후 PUT·복사·멀티파트에서 새로 저장하는 현재 본문과 이력, 업로드 파트를 커밋 전에 다시 열고 모든 프레임을 인증한다. 실패하면 해당 트랜잭션을 취소한다. |
-| DeleteBucketEncryption | 명시적 규칙과 위 추가 검사를 해제한다. 기본 AES256과 SSE-C 차단은 유지한다. 이미 저장한 버전, 파트, 키와 버킷 정책은 바뀌지 않는다. |
+| DeleteBucketEncryption | 명시적 규칙과 위 추가 검사를 해제한다. 기본 AES256은 유지하고 SSE-C는 다시 차단한다. 이미 저장한 버전, 파트, 키와 버킷 정책은 바뀌지 않는다. |
 
-추가 검사는 쓰기 트랜잭션 안에서 암호문과 인증 태그의 연결을 검사한다. 디스크에 기록한 뒤 전원을 끊고 다시 읽는 검사는 별도로 해야 한다. `BucketKeyEnabled`는 KMS 기능이므로 true는 허용하지 않는다. `BlockedEncryptionTypes`는 생략하거나 `{"EncryptionType":["SSE-C"]}`로 지정한다. NONE, KMS 키 지정과 다른 알고리즘은 501로 거부한다. 모든 저장 모드에서 대상에 SSE-C를 지정한 업로드는 403이다. 이전에는 501을 반환했다. SSE-C 읽기와 복사 원본 지정은 계속 미지원이다.
+추가 검사는 쓰기 트랜잭션 안에서 암호문과 인증 태그의 연결을 검사한다. 디스크에 기록한 뒤 전원을 끊고 다시 읽는 검사는 별도로 해야 한다. `BucketKeyEnabled`는 KMS 기능이므로 true는 허용하지 않는다. `BlockedEncryptionTypes`를 생략하거나 `{"EncryptionType":["SSE-C"]}`로 지정하면 SSE-C 쓰기를 403으로 막는다. 새 버킷의 기본값도 차단이다. `{"EncryptionType":["NONE"]}`이면 SSE-C 쓰기를 받는다. KMS 키 지정과 다른 알고리즘은 501로 거부한다. 다시 차단해도 이미 저장한 SSE-C 객체는 키로 읽을 수 있다.
 
 다음 예시는 검증용 버킷에만 적용한다. 신뢰할 CA 인증서와 관리자 프로필을 사용한다. 암호화 설정의 요청 본문 해시는 감사 로그의 `configuration_body_sha256`에 남는다.
 
@@ -1004,6 +1004,30 @@ export CUTIE_SECURITY_FILE=/secure/check.json
 이 조건 키는 `s3:PutObject` 작업에 한해 StringEquals·StringNotEquals의 단일 AES256 값과 Null의 단일 문자열 true·false를 처리한다. 일반 PUT과 대상 복사는 서명된 요청 값을 검사한다. 멀티파트는 시작 시 명시 여부를 서버가 발행하는 업로드 ID에 기록한다. 이후 소유권과 ID를 대조한 뒤 파트 쓰기·복사와 완료에서 최신 정책을 다시 평가한다. 클라이언트는 ID 자체를 해석하거나 변경하면 안 된다. 정책으로 거부된 요청은 기존 파트를 삭제하지 않는다.
 
 56bf502에서 만든 암호화 DB를 그대로 읽을 수 있다. 이전 바이너리는 새 조건 키를 해석하지 못해 해당 정책이 있는 DB의 시작을 거부할 수 있으며, 버킷별 추가 인증을 수행하지 않는다. 다운그레이드 전에는 두 세대와 키를 보존하고 새 쓰기의 유실 가능성을 확인한다.
+
+
+### 고객 제공 키(SSE-C)
+
+클라이언트가 요청마다 256비트 키를 보내는 방식이다. 서버는 그 키로 객체별 본문 키를 한 번 더 감싼다. 고객 키와 그 MD5는 저장하지 않는다. 키를 잃으면 객체를 읽을 수 없다. 버킷에서 먼저 SSE-C를 허용한다.
+
+```python
+key = os.urandom(32)
+s3.put_bucket_encryption(Bucket="vault", ServerSideEncryptionConfiguration={"Rules": [{
+    "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"},
+    "BlockedEncryptionTypes": {"EncryptionType": ["NONE"]}}]})
+s3.put_object(Bucket="vault", Key="report", Body=b"...", SSECustomerAlgorithm="AES256", SSECustomerKey=key)
+s3.get_object(Bucket="vault", Key="report", SSECustomerAlgorithm="AES256", SSECustomerKey=key)
+```
+
+| 요청 | 결과 |
+| --- | --- |
+| 키 없이 GET·HEAD | 400 InvalidRequest |
+| 다른 키로 GET·HEAD | 403 AccessDenied |
+| 일반 객체에 키를 보냄 | 400 InvalidRequest |
+| 키 없이 덮어쓰기·삭제 | 허용 |
+
+- 본문별 암호화(`CUTIE_SEAL_BODIES=1`)를 켠 기본 엔진에서 PutObject, GetObject, HeadObject만 지원한다. 버전 관리·디렉터리 모드 버킷, 멀티파트, 복사 원본, 이름 변경은 거부한다. SSE-C 객체가 있는 버킷은 버전 관리를 켤 수 없다. stripe-v1은 501을 반환한다.
+- 스크럽은 키가 없어 SSE-C 본문을 건너뛴다. 오프라인 본문 키 교체(`--rotate-body-keys`)와 아카이브 비교 도구도 SSE-C 객체가 있으면 실패한다. 스냅숏과 백업은 암호문 그대로 복사한다. [시험](../tests/sse_c.py)은 3 MiB 범위 읽기, 잘못된 키, 재시작과 로그에 키가 남지 않는지 확인한다.
 
 ## 쓰기 승격의 신뢰 경계
 

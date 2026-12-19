@@ -23,7 +23,7 @@ Python에서는 119개 이름을 그대로 호출한다. JavaScript·Java·Go는
 | [계층과 복원](bucket-controls.md#로컬-아카이브) | 규칙 4개와 RestoreObject | 같은 DB에서 읽기 상태가 바뀐다. 물리적으로 다른 저장소로 옮기지 않는다. 시험은 복제한 DB의 시각을 조정했다. |
 | [소유자 ACL](bucket-controls.md#소유자-전용-acl) | 버킷·객체 소유자 권한 재적용 | 기본값에서는 차단된다. 서버 설정과 버킷 설정을 둘 다 선택해야 한다. 공개 권한은 항상 거부한다. |
 | [디렉터리](../tests/directory.py) | 목록, 5분 읽기 전용 세션, [이름 변경](bucket-controls.md#디렉터리-객체-이름-변경) | 로컬 단일 노드와 일반 DNS 버킷 이름을 쓴다. AWS의 가용 영역 라우팅과 S3 Express 자동 세션 발급은 지원하지 않는다. |
-| [CSV 조회](../tests/derived.py) | Records, Stats, End 이벤트와 열 선택, LIMIT | 기본 구분자와 UTF-8을 사용한다. 입력과 출력 각각 8 MiB, 한 줄 1 MiB, 행당 1,024열, 지정 열 64개 이내다. WHERE, 압축, JSON, Parquet, 따옴표 안의 줄바꿈은 지원하지 않는다. |
+| [CSV 조회](../tests/derived.py) | Records, Stats, End 이벤트와 열 선택, WHERE, COUNT(*), LIMIT | 기본 구분자와 UTF-8을 사용한다. 입력과 출력 각각 8 MiB, 한 줄 1 MiB, 행당 1,024열, 지정 열 64개 이내다. WHERE는 비교, LIKE, IN, BETWEEN, IS NULL, AND·OR·NOT, CAST를 지원한다. FileHeaderInfo가 USE이면 헤더 이름으로 열을 지정한다. 숫자와 비교하면 필드를 숫자로 읽고, 숫자가 아닌 필드는 일치하지 않는다. 집계는 COUNT(*)만, 압축, JSON, Parquet, 따옴표 안의 줄바꿈은 지원하지 않는다. |
 | [토렌트 메타데이터](../tests/derived.py) | v1 형식의 파일명·길이·256 KiB 조각별 해시 | 비공개 플래그가 있는 메타데이터만 반환한다. 외부 트래커 등록과 피어 연결, 시딩 기능은 없다. 해시 목록에도 접근 제어가 필요하다. |
 | [키 변경](../tests/object_kms.py) | 기존 데이터 키를 운영자가 지정한 키로 다시 암호화 | SQLCipher와 본문별 암호화가 필요하다. 공급자 키는 시작할 때 로드한다. |
 | [변환 응답](../tests/object_response.py) | 대기 중인 서명된 GET 한 건에만 결과 전달 | 로컬 처리기를 직접 실행한다. AWS Lambda 배포와 자동 트리거는 제공하지 않는다. |

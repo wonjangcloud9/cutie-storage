@@ -2,6 +2,7 @@
 //! Keep ciphertext lengths stable. Keys and detached tags live inside the same
 //! encrypted transaction and are removed by cascading foreign keys.
 pub(crate) mod bodies;
+pub(crate) mod customer;
 pub(crate) mod kms;
 use super::*;
 use aws_lc_rs::{

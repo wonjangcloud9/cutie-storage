@@ -476,8 +476,7 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
 fn blocked_customer_key(op: &str, name: &str) -> bool {
     matches!(
         op,
-        "PutObject"
-            | "CopyObject"
+        "CopyObject"
             | "CreateMultipartUpload"
             | "UploadPart"
             | "UploadPartCopy"
@@ -533,6 +532,13 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         if name == SSE
             && matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload")
             && headers.get(SSE).is_some_and(|v| v == "AES256")
+        {
+            return false;
+        }
+        // SSE-C on single-part writes and reads; the store checks the rest.
+        if name.starts_with("x-amz-server-side-encryption-customer-")
+            && matches!(op, "PutObject" | "GetObject" | "HeadObject")
+            && headers.get_all(name).iter().count() == 1
         {
             return false;
         }

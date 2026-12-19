@@ -80,6 +80,7 @@ CUTIE_TEST_UNKNOWN_JS="${CUTIE_REQUIRE_HYBRID_PYTHON:-0}" .venv/bin/python tests
 .venv/bin/python tests/request_metrics.py
 .venv/bin/python tests/tls_reload.py
 .venv/bin/python tests/sts_persistence.py
+.venv/bin/python tests/sse_c.py
 .venv/bin/python tests/part_recovery.py
 .venv/bin/python tests/sealed_parts.py
 .venv/bin/python tests/sealed_bodies.py

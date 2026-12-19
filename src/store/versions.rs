@@ -252,6 +252,7 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
         return Err(s3_error!(InvalidBucketState));
     }
     sealed_parts::kms::reject(db, b, None)?;
+    sealed_parts::customer::reject(db, b, None)?;
     if db.table_exists(None, "object_tiers").map_err(internal)?
         && db
             .query_row(

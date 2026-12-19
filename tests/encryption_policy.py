@@ -127,7 +127,10 @@ def run(root, log):
         initial = call(base, backup, *snapshot)["snapshot_sha256"]
         s3.put_bucket_encryption(**config)
         fake = secrets.token_hex(16)
-        refuse("AccessDenied", s3.put_object, **obj, Body=b"bad", SSECustomerKey=fake)
+        # A complete SSE-C write is blocked by the bucket; incomplete headers are malformed.
+        refuse("AccessDenied", s3.put_object, **obj, Body=b"bad", SSECustomerAlgorithm="AES256",
+               SSECustomerKey=fake)
+        refuse("InvalidArgument", s3.put_object, **obj, Body=b"bad", SSECustomerKey=fake)
         refuse("AccessDenied", s3.create_multipart_upload, **dest, SSECustomerKey=fake)
         refuse(
             "AccessDenied", s3.copy_object, **dest, CopySource=held, SSECustomerKey=fake

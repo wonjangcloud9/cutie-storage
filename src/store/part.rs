@@ -477,6 +477,7 @@ fn read(db: Reader, i: Input) -> S3Result<(S3Response<Body>, download::PendingBo
         p.row,
         p.start + bounds.start,
         p.start + bounds.end,
+        None,
     )?;
     Ok((out, payload))
 }

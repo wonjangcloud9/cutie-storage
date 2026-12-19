@@ -98,6 +98,8 @@ fn execute(db: &mut Connection, i: RenameObjectInput, s: &Store, request: &str) 
     let dest = &i.key;
     sealed_parts::kms::reject(&tx, b, Some(k))?;
     sealed_parts::kms::reject(&tx, b, Some(dest))?;
+    sealed_parts::customer::reject(&tx, b, Some(k))?;
+    sealed_parts::customer::reject(&tx, b, Some(dest))?;
     if k == dest
         || [k, dest]
             .iter()
@@ -155,6 +157,7 @@ fn execute(db: &mut Connection, i: RenameObjectInput, s: &Store, request: &str) 
         k,
         download::Conditions {
             anonymous: false,
+            customer: None,
             directory: None,
             event_only: false,
             lock_info: false,
@@ -173,6 +176,7 @@ fn execute(db: &mut Connection, i: RenameObjectInput, s: &Store, request: &str) 
         dest,
         download::Conditions {
             anonymous: false,
+            customer: None,
             directory: None,
             event_only: false,
             lock_info: false,
