@@ -719,6 +719,34 @@ mod tests {
         "Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/public/*"}]}"#;
 
     #[test]
+    fn fuzz_bucket_policies() {
+        let deny = r#"{"Version":"2012-10-17","Statement":[{"Sid":"x","Effect":"Deny","Principal":{"AWS":["*"]},
+            "Action":["s3:GetObject","s3:PutObject"],"Resource":["arn:aws:s3:::b/*","arn:aws:s3:::b"],
+            "Condition":{"StringEquals":{"s3:ExistingObjectTag/team":"a"},"Null":{"aws:SecureTransport":"true"}}}]}"#;
+        let seeds: &[&[u8]] = &[ALLOW.as_bytes(), deny.as_bytes()];
+        let dictionary: &[&[u8]] = &[
+            b"{",
+            b"}",
+            b"[",
+            b"]",
+            b"\"",
+            b":",
+            b",",
+            b"*",
+            b"?",
+            b"arn:aws:s3:::",
+            b"\"Condition\":",
+            b"\"NotAction\":",
+            b"\\u0000",
+            b"1e999",
+            b"null",
+        ];
+        crate::fuzzing::run("bucket-policy", 8, 20_000, seeds, dictionary, |data| {
+            let _ = parse("b", &String::from_utf8_lossy(data));
+        });
+    }
+
+    #[test]
     fn only_the_default_engine_accepts_a_public_read_grant() {
         assert!(parse("b", ALLOW).is_ok());
         let code = |r: S3Result<()>| r.unwrap_err().code().as_str().to_owned();

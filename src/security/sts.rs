@@ -654,3 +654,25 @@ impl S3Route for Endpoint {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_sts_query_bodies() {
+    let seeds: &[&[u8]] = &[
+        b"Action=GetSessionToken&Version=2011-06-15&DurationSeconds=900",
+        b"Action=AssumeRole&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2FApp&RoleSessionName=run",
+    ];
+    let dictionary: &[&[u8]] = &[
+        b"&",
+        b"=",
+        b"%",
+        b"%ZZ",
+        b"Action=",
+        b"DurationSeconds=",
+        b"Policy=",
+        b"ExternalId=",
+    ];
+    crate::fuzzing::run("sts", 4, 20_000, seeds, dictionary, |data| {
+        let _ = parse(data);
+    });
+}

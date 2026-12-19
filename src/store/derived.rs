@@ -297,3 +297,15 @@ pub(super) async fn select(
         )),
     })
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_csv_records() {
+    let seeds: &[&[u8]] = &[b"1,\"a,b\",x", b"\"\"\"q\"\"\",,", b"plain"];
+    let dictionary: &[&[u8]] = &[b"\"", b",", b"\"\"", b"\r", "\u{d55c}".as_bytes()];
+    crate::fuzzing::run("csv", 2, 20_000, seeds, dictionary, |data| {
+        if let Ok(fields) = split(&String::from_utf8_lossy(data)) {
+            assert!(fields.len() <= 1024);
+        }
+    });
+}

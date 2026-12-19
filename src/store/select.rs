@@ -892,3 +892,62 @@ mod tests {
         assert!(!like("ab", "a%b%c"));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_select_expressions() {
+    let seeds: &[&[u8]] = &[
+        b"SELECT * FROM S3Object s WHERE s._3 = 'Seoul' AND CAST(_2 AS INT) BETWEEN 1 AND 9 LIMIT 3",
+        b"SELECT name, s.\"city\" FROM S3Object AS s WHERE NOT (age < 3 OR name LIKE 'a%') ",
+        b"SELECT COUNT(*) FROM S3Object WHERE _1 IN ('a', 'b''c', 3) AND _2 IS NOT NULL",
+    ];
+    let dictionary: &[&[u8]] = &[
+        b"(",
+        b")",
+        b"'",
+        b"\"",
+        b" AND ",
+        b" OR ",
+        b" NOT ",
+        b"CAST(",
+        b" AS ",
+        b"INT",
+        b" LIKE ",
+        b"%",
+        b"_",
+        b" IN (",
+        b",",
+        b" BETWEEN ",
+        b" IS NULL",
+        b"s.",
+        b"_1024",
+        b"_0",
+        b"-",
+        b".",
+        b"99999999999999999999",
+        b"<=",
+        b"<>",
+        b"!=",
+        b"LIMIT ",
+        b"COUNT(*)",
+        "\u{00e9}".as_bytes(),
+    ];
+    let header = ["name".to_string(), "age".to_string(), "city".to_string()];
+    let rows: [&[&str]; 4] = [
+        &["a", "3", "Seoul"],
+        &["\"x, y\"", "n/a"],
+        &[],
+        &["", "", "", ""],
+    ];
+    crate::fuzzing::run("select", 1, 20_000, seeds, dictionary, |data| {
+        let text = String::from_utf8_lossy(data);
+        if let Ok(mut statement) = parse(&text) {
+            let named = statement.bind(Some(&header)).is_ok();
+            if named {
+                for row in rows {
+                    let _ = statement.matches(row);
+                }
+            }
+        }
+    });
+}

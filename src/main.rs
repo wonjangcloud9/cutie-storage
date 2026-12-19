@@ -3,6 +3,8 @@ mod admin;
 mod audit;
 mod console;
 #[cfg(test)]
+mod fuzzing;
+#[cfg(test)]
 mod recovery;
 mod security;
 mod signed_chunks;

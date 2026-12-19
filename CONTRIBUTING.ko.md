@@ -50,6 +50,10 @@ SDK CI에서 릴리스 빌드 후 별도 단계로 실행합니다. 로컬에서
 
 처음에는 [테스트 의존성](tests/java/pom.xml)과 Maven 플러그인을 받습니다. Maven이 HTTP 429를 반환할 때만 30초 후 의존성 확인을 한 번 재시도합니다. 같은 Maven 캐시로 다시 실행할 때는 `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py`로 오프라인 확인이 가능합니다. 테스트 전용 인증서와 신뢰 저장소는 임시 디렉터리에 생성합니다. 서버 배포에는 JDK와 Maven이 필요하지 않습니다.
 
+## 파서 퍼즈 시험
+
+`cargo test fuzz`는 신뢰할 수 없는 입력을 받는 파서에 퍼즈 시험을 돌립니다. 대상은 S3 Select 식, CSV 레코드, 태그 헤더와 XML, 버킷 정책, STS 쿼리 본문, SSE-C 키 헤더, `traceparent`입니다. 대상마다 올바른 시드를 기본 2만 번 변형하고, 패닉이 나면 실패합니다. 오래 돌리려면 `CUTIE_FUZZ_ITERATIONS=1000000`을 지정하세요. 같은 실행을 재현하려면 같은 `CUTIE_FUZZ_SEED`를 지정하세요. 구현은 [src/fuzzing.rs](src/fuzzing.rs)에 있고 테스트 빌드에만 들어갑니다.
+
 ## 멀티파트 장애 복구 검사
 
 릴리스 빌드 후 `.venv/bin/python tests/recovery.py`로 별도 실행할 수 있습니다. `./tools/check.sh`에도 포함돼 있습니다. `cargo test`에서 ignored로 표시되는 `recovery::server`는 이 스크립트만 호출하는 테스트 서버입니다. 장애 주입 코드는 `cfg(test)`에만 포함됩니다.

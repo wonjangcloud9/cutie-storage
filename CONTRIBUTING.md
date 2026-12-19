@@ -55,6 +55,10 @@ The [asynchronous test](tests/java/AsyncHybrid.java) uses boto3 to prepare a ver
 
 The first run downloads the [test dependencies](tests/java/pom.xml) and Maven plugins. Dependency resolution is retried once after 30 seconds, and only when Maven returns HTTP 429. When you run again with the same Maven cache, `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py` allows an offline check. Test-only certificates and trust stores are created in a temporary directory. Deploying the server does not require a JDK or Maven.
 
+## Parser fuzzing
+
+`cargo test fuzz` runs dependency-free fuzz targets for parsers of untrusted input: S3 Select expressions, CSV records, the tagging header and XML, bucket policies, STS query bodies, SSE-C key headers and `traceparent`. Each target mutates valid seeds 20,000 times by default and fails on any panic. For a longer run, set `CUTIE_FUZZ_ITERATIONS=1000000`. To replay a run, set the same `CUTIE_FUZZ_SEED`. The harness is in [src/fuzzing.rs](src/fuzzing.rs) and is compiled only for tests.
+
 ## Multipart crash recovery check
 
 After the release build you can run it separately with `.venv/bin/python tests/recovery.py`. It is also part of `./tools/check.sh`. `recovery::server`, which `cargo test` shows as ignored, is a test server that only this script invokes. Fault injection code is included only under `cfg(test)`.

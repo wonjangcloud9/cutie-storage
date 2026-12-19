@@ -341,3 +341,15 @@ mod tests {
         assert_eq!(span["kind"], 2);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_traceparent() {
+    let seeds: &[&[u8]] = &[b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"];
+    let dictionary: &[&[u8]] = &[b"-", b"0", b"f", b"ff", "\u{00e9}".as_bytes(), b" "];
+    crate::fuzzing::run("traceparent", 5, 20_000, seeds, dictionary, |data| {
+        if let Some(c) = Context::parse(&String::from_utf8_lossy(data)) {
+            assert!(Context::parse(&c.traceparent()).is_some());
+        }
+    });
+}

@@ -256,3 +256,23 @@ fn envelope_opens_only_with_the_same_key_and_object() {
     assert!(parse(Some("AES256"), None, Some(&md5)).is_err());
     assert!(parse(None, None, None).unwrap().is_none());
 }
+
+#[test]
+fn fuzz_customer_key_headers() {
+    let key = STANDARD.encode([9u8; 32]);
+    let md5 = STANDARD.encode(<md5::Md5 as md5::Digest>::digest([9u8; 32]));
+    let seeds: Vec<Vec<u8>> = vec![format!("AES256|{key}|{md5}").into_bytes()];
+    let seeds: Vec<&[u8]> = seeds.iter().map(|s| s.as_slice()).collect();
+    let dictionary: &[&[u8]] = &[b"|", b"=", b"A", b"/", b"+", b"AES256"];
+    crate::fuzzing::run("sse-c", 6, 20_000, &seeds, dictionary, |data| {
+        let text = String::from_utf8_lossy(data);
+        let mut parts = text.splitn(3, '|');
+        let (a, k, m) = (parts.next(), parts.next(), parts.next());
+        if let Ok(Some((parsed, digest))) = parse(a, k, m) {
+            assert_eq!(
+                digest,
+                STANDARD.encode(<md5::Md5 as md5::Digest>::digest(parsed.as_ref()))
+            );
+        }
+    });
+}

@@ -260,3 +260,24 @@ pub(super) async fn stripe(engine: &stripe::Engine, input: Input) -> S3Result<S3
     response.status = Some(hyper::StatusCode::NO_CONTENT);
     Ok(response)
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_tagging_xml() {
+    let seeds: &[&[u8]] =
+        &[b"<Tagging><TagSet><Tag><Key>a</Key><Value>1</Value></Tag></TagSet></Tagging>"];
+    let dictionary: &[&[u8]] = &[
+        b"<",
+        b">",
+        b"</",
+        b"<Tag>",
+        b"&amp;",
+        b"&#0;",
+        b"<![CDATA[",
+        b"<!DOCTYPE x>",
+        b"<?xml?>",
+    ];
+    crate::fuzzing::run("tagging-xml", 7, 20_000, seeds, dictionary, |data| {
+        let _ = parse(data);
+    });
+}
