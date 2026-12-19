@@ -42,6 +42,7 @@ mod notifications;
 pub(crate) mod part;
 mod policy;
 mod private_acl;
+mod quota;
 mod rename;
 mod scrub;
 pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
@@ -120,6 +121,9 @@ pub struct Store {
     key: Option<crate::security::DbKey>,
 }
 fn internal(e: impl std::fmt::Display) -> S3Error {
+    if let Some(refused) = quota::refused(&e) {
+        return refused;
+    }
     eprintln!("storage error: {e}");
     s3_error!(InternalError)
 }
@@ -189,6 +193,7 @@ impl Store {
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
         versions::migrate(&db)?;
+        quota::install(&db)?;
         db.execute_batch(part::SCHEMA)?;
         if !bodies::locks_valid(&db, None)? {
             eprintln!(

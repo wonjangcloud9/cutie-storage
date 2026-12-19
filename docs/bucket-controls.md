@@ -254,6 +254,21 @@ s3.put_bucket_lifecycle_configuration(
 - Filter의 And에는 Prefix, ObjectSizeGreaterThan, ObjectSizeLessThan을 함께 쓸 수 있다. 태그 필터와 전환은 501로 거부한다.
 - 보존 기간이나 법적 보존이 걸린 버전은 삭제하지 않는다. 버킷 정책의 거부 규칙은 수명주기 작업에 적용되지 않는다. 작업마다 감사 기록이 남는다. stripe-v1 엔진은 미완료 업로드 정리만 지원한다.
 
+## 버킷 쿼터
+
+관리자 자격 증명으로 `/_cutie/admin/quotas`에 버킷별 저장 한도를 바이트 단위로 설정한다. 한도를 넘기는 쓰기는 400 QuotaExceeded로 거부하고 아무것도 저장하지 않는다. 삭제와 크기를 줄이는 덮어쓰기는 항상 허용한다.
+
+```sh
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" -X PUT -H 'Content-Type: application/json' \
+  -d '{"bytes": 107374182400}' https://storage.internal/_cutie/admin/quotas/media
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" https://storage.internal/_cutie/admin/quotas
+```
+
+- 현재 객체와 보존 중인 모든 버전의 저장 바이트를 센다. 버전 관리 버킷은 현재 버전이 이력에도 저장되므로 두 번 센다. 진행 중인 멀티파트 파트는 완료할 때 센다.
+- 현재 사용량보다 낮은 한도도 설정할 수 있다. 그때는 삭제로 한도 아래로 내려갈 때까지 늘어나는 쓰기만 막는다. DELETE로 한도를 지운다.
+- 알림, 접근 로그, 인벤토리 같은 내부 쓰기도 센다. **대상 버킷이 한도에 걸리면 원본 쓰기도 실패한다.** 대상 버킷에는 넉넉한 한도를 둔다.
+- 기본 엔진에서만 동작한다. 보안 프로필에서는 변경 전에 감사 기록을 남기고, 기록하지 못하면 503을 반환한다.
+
 ## 본문 없이 객체 확인
 
 ```python

@@ -1,4 +1,5 @@
 mod addressing;
+mod admin;
 mod audit;
 mod console;
 #[cfg(test)]
@@ -771,6 +772,10 @@ async fn run(
                         && matches!(req.uri().path(), "/_cutie/" | "/_cutie/metrics");
                     let health =
                         !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_health";
+                    let admin_api =
+                        !virtual_bucket && req.uri().path().starts_with("/_cutie/admin/");
+                    // Admin requests are audited as console events.
+                    let console = console || admin_api;
                     let serve = async move {
                         let permit = if health {
                             None
@@ -791,6 +796,9 @@ async fn run(
                             Some(permit)
                         };
                         let mut result = async move {
+                            if admin_api {
+                                return Ok(admin::handle(req, db, &auth, read_only).await);
+                            }
                             if console {
                                 return Ok(console::render(
                                     req,

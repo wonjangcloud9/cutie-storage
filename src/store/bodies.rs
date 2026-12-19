@@ -545,7 +545,13 @@ pub(super) fn import_snapshot(
         let table = table?;
         if matches!(
             table.as_str(),
-            "objects" | "object_checksums" | "object_parts" | "completed_parts" | "sealed_live_v1"
+            "objects"
+                | "object_checksums"
+                | "object_parts"
+                | "completed_parts"
+                | "sealed_live_v1"
+                // A counter derived from the tables above; a quota itself is still refused.
+                | "bucket_usage"
         ) {
             continue;
         }
