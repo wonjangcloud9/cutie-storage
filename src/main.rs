@@ -7,6 +7,7 @@ mod recovery;
 mod security;
 mod signed_chunks;
 mod store;
+mod telemetry;
 mod tls_diagnostics;
 mod transport;
 mod unknown_length;
@@ -794,6 +795,7 @@ async fn run(
                             None
                         } else {
                             let Some(permit) = transport::admit(&pool, queue).await else {
+                                telemetry::slowdown();
                                 let mut result = Response::new(Body::from("<Error><Code>SlowDown</Code><Message>Retry later</Message></Error>".to_string()));
                                 *result.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
                                 result.headers_mut().insert(
@@ -1010,6 +1012,14 @@ async fn run(
                     let stamp = |response: &mut Response<Body>, id: &str| {
                         if let Ok(value) = hyper::header::HeaderValue::from_str(id) {
                             response.headers_mut().insert("x-amz-request-id", value);
+                        }
+                    };
+                    // Console, admin and health requests are not S3 operations.
+                    let serve = async move {
+                        if health || console {
+                            serve.await
+                        } else {
+                            telemetry::measure(serve).await
                         }
                     };
                     if !secure || health {

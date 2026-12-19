@@ -4634,5 +4634,14 @@
   "GET ①는 비밀 키 없이 목록을 반환한다. 감사 기록에는 이름, 역할, 버킷과 액세스 키의 SHA256만 남긴다.": "GET ① returns the list without secret keys. The audit record keeps only the name, role, buckets and the SHA256 of the access key.",
   "개발 모드에서는 409로 거부한다. 키를 교체하려면 새 사용자를 발급하고 옛 사용자를 삭제한다.": "Development mode refuses with 409. To rotate a key, issue a new user and delete the old one.",
   "①에는 위 12자리 소유자 ID가 필요하다. UserId는 프로필 이름, ARN은 같은 이름으로 만든 로컬 사용자 표기다. 이름은 영숫자와 ②로 64자까지다. AWS 계정과 연결되지 않는다. MFA, 역할 연결, SSO는 미지원이다. 웹 자격 증명은 OIDC 신뢰 설정으로 교환한다. STS 엔드포인트는 AWS Query 오류 형식으로 권한 거부와 입력 오류를 구분하지만 AWS의 세부 오류 분류 전체를 재현하지 않는다.": "① requires the 12-digit owner ID above. UserId is the profile name, and ARN is the local user notation created with the same name. The name consists of up to 64 alphanumeric characters and ②. It is not connected to your AWS account. MFA, role chaining and SSO are not supported. Web identity credentials are exchanged through an OIDC trust. STS endpoints distinguish between permission denied and input errors in the AWS Query error format, but do not reproduce the full detailed error classification of AWS.",
-  "신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. 기본 엔진에서도 같은 ① 설정으로 동작한다. ②의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.": "Use an ID token that a trusted issuer issued only for this service. Register a verified public key file for each issuer. No external URL lookup or automatic key discovery is performed. The default engine works with the same ① setting. Call AssumeRoleWithWebIdentity of ② at the same HTTPS endpoint."
+  "신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. 기본 엔진에서도 같은 ① 설정으로 동작한다. ②의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.": "Use an ID token that a trusted issuer issued only for this service. Register a verified public key file for each issuer. No external URL lookup or automatic key discovery is performed. The default engine works with the same ① setting. Call AssumeRoleWithWebIdentity of ② at the same HTTPS endpoint.",
+  "버킷 필터와 별도로 모든 S3 요청의 작업별 지표를 항상 내보낸다.": "Separately from bucket filters, per-operation metrics for every S3 request are always exported.",
+  "지표": "Metric",
+  "내용": "Content",
+  "작업 이름과 상태 분류별 응답 헤더까지의 시간 히스토그램": "Histogram of time to the response head, by operation name and status class",
+  "①, ②": "①, ②",
+  "처리 중인 요청 수, 슬롯 대기 후 503 SlowDown 수": "Requests being served; 503 SlowDown responses after waiting for a slot",
+  "DB 파일과 WAL 크기": "Database file and WAL size",
+  "스크럽 진행과 웹훅 전달": "Scrub progress and webhook delivery",
+  "서명 검증 전에 거절된 요청은 작업 이름을 알 수 없어 ①로 센다. 시간은 응답 본문 전송 전까지만 잰다. 큰 다운로드의 전체 전송 시간은 포함하지 않는다.": "A request refused before signature verification has no known operation and counts as ①. Time is measured only until the response body starts. The full transfer time of a large download is not included."
 }

@@ -159,6 +159,11 @@ impl Store {
             ));
         }
         self.scrub_metrics(&mut result);
+        let wal = std::fs::metadata(self.wal_path()).map_or(0, |m| m.len());
+        result.push_str(&format!(
+            "# HELP cutie_database_bytes Size of the database file.\n# TYPE cutie_database_bytes gauge\ncutie_database_bytes {}\n# HELP cutie_wal_bytes Size of the write-ahead log.\n# TYPE cutie_wal_bytes gauge\ncutie_wal_bytes {wal}\n",
+            self.database_bytes().unwrap_or(0)
+        ));
         crate::webhooks::metrics(&mut result);
         self.metrics.render(&mut result);
         result

@@ -438,6 +438,17 @@ cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
 - ListBucketMetricsConfigurations는 ID 순으로 최대 100개씩 반환한다. IsTruncated가 참이면 NextContinuationToken을 다음 요청의 ContinuationToken으로 전달한다. DeleteBucketMetricsConfiguration은 버킷과 ID를 받는다.
 - 버킷별 1,000개, 설치 전체 10,000개까지다. ID는 ASCII 영문·숫자·점·밑줄·하이픈 1~64자로 제한하고 점 하나나 두 개만 있는 값은 제외한다. 키 접두사는 1~1,024바이트다. 태그·복합 조건·액세스 포인트 필터, CloudWatch 전송, 장기 시계열 저장은 지원하지 않는다. [시험](../tests/metrics.py)은 실제 응답 수, 재시작, 암호화 이관과 설정 손상을 확인한다.
 
+버킷 필터와 별도로 모든 S3 요청의 작업별 지표를 항상 내보낸다.
+
+| 지표 | 내용 |
+| --- | --- |
+| `cutie_s3_request_duration_seconds` | 작업 이름과 상태 분류별 응답 헤더까지의 시간 히스토그램 |
+| `cutie_s3_requests_in_flight`, `cutie_s3_slowdown_total` | 처리 중인 요청 수, 슬롯 대기 후 503 SlowDown 수 |
+| `cutie_database_bytes`, `cutie_wal_bytes` | DB 파일과 WAL 크기 |
+| `cutie_scrub_*`, `cutie_webhook_*` | 스크럽 진행과 웹훅 전달 |
+
+- 서명 검증 전에 거절된 요청은 작업 이름을 알 수 없어 `Other`로 센다. 시간은 응답 본문 전송 전까지만 잰다. 큰 다운로드의 전체 전송 시간은 포함하지 않는다.
+
 Prometheus 설정의 예시다. 서버 인증서에 포함된 DNS 이름으로 접속하고 수집기 쪽에서 신뢰하는 CA와 전용 토큰 파일을 지정한다.
 
 ```yaml

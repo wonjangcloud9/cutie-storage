@@ -57,10 +57,14 @@ pub async fn render(
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .header("cache-control", "no-store")
             .header("x-content-type-options", "nosniff")
-            .body(Body::from(match (&db, &stripe) {
-                (Some(db), _) => db.request_metrics().await,
-                (_, Some(engine)) => engine.request_metrics(),
-                _ => String::new(),
+            .body(Body::from({
+                let mut text = match (&db, &stripe) {
+                    (Some(db), _) => db.request_metrics().await,
+                    (_, Some(engine)) => engine.request_metrics(),
+                    _ => String::new(),
+                };
+                crate::telemetry::render(&mut text);
+                text
             }))
             .unwrap();
     }
