@@ -1,0 +1,33 @@
+name: Helm chart
+on:
+  pull_request:
+    paths: ['deploy/helm/**']
+  push:
+    branches: [main]
+    paths: ['deploy/helm/**']
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Helm is preinstalled on GitHub-hosted Ubuntu runners.
+      - name: Lint and render
+        run: |
+          chart=deploy/helm/cutie-storage
+          helm lint "$chart" --set insecureHttp=true
+          helm template t "$chart" --set insecureHttp=true --set auth.secretKey=0123456789abcdef01234567 > plain.yaml
+          helm template t "$chart" --set securityProfile.existingSecret=profile --set s3Domain=s3.example.com > secure.yaml
+          grep -q 'CUTIE_INSECURE_HTTP' plain.yaml
+          ! grep -q 'CUTIE_INSECURE_HTTP' secure.yaml
+          grep -q 'scheme: HTTPS' secure.yaml
+          for bad in "" "--set insecureHttp=true --set replicaCount=2" "--set insecureHttp=true --set securityProfile.existingSecret=x"; do
+            if helm template t "$chart" $bad > /dev/null 2>&1; then
+              echo "::error::chart rendered with invalid values: $bad"; exit 1
+            fi
+          done

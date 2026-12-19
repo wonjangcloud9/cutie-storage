@@ -1,0 +1,43 @@
+name: Feature request / 기능 제안
+description: Propose an S3 operation, deployment option or operational tool that is missing.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the S3 compatibility notes in the README first. Some features are outside the scope of the developer preview.
+        Do not paste real keys, signed URLs or customer information. 한국어로 작성하셔도 됩니다.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What you are trying to do and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: For an S3 feature, name the operation, the SDK or client that needs it and the request options involved. Link the AWS documentation if it applies.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives considered
+    validations:
+      required: false
+  - type: input
+    id: environment
+    attributes:
+      label: Deployment
+      description: Single node or stripe-v1, development HTTP or security profile, binary, Compose or Kubernetes.
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I can work on a pull request for this.
+          required: false

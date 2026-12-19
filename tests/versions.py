@@ -69,7 +69,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert s3.get_bucket_versioning(**bucket)["Status"] == "Enabled"
         assert json.loads(preflight(root, "versions").stdout)["estimated_required_bytes"] == 0
         assert "<td>Enabled</td>" in overview(console)
-        reject(501, s3.put_bucket_versioning, **bucket, VersioningConfiguration={"Status": "Suspended"})
+        reject(501, s3.put_bucket_versioning, **bucket,
+               VersioningConfiguration={"Status": "Enabled", "MFADelete": "Disabled"})
         result = s3.complete_multipart_upload(**session, MultipartUpload={
             "Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
         second = result["VersionId"]

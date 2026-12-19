@@ -1,0 +1,15 @@
+apiVersion: v2
+name: cutie-storage
+description: Single-node S3-compatible object storage in one binary (developer preview)
+type: application
+# Chart version. Bump it on every chart change.
+version: 0.1.0
+# Version of cutie-storage this chart deploys. It is the default image tag.
+appVersion: "0.1.0"
+home: https://github.com/wonjangcloud9/cutie-storage
+sources:
+  - https://github.com/wonjangcloud9/cutie-storage
+keywords:
+  - s3
+  - object-storage
+  - storage

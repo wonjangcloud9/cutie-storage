@@ -53,6 +53,9 @@ def server(folder, fault=None, *, capture_errors=False, security=None, error_log
     env = dict(os.environ, CUTIE_BIND=f"127.0.0.1:{port}", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
+    # Tests disable SDK retries, so a pause near the keep-alive limit can race the
+    # server closing a pooled connection (an HTTP/1.1 property, not a server fault).
+    env.setdefault("CUTIE_KEEPALIVE_SECONDS", "600")
     scheme = "http"
     verify = True
     if security:

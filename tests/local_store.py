@@ -25,6 +25,9 @@ def start(folder, executable=binary, *, secret=None, error_log=None):
     env = dict(os.environ, CUTIE_BIND="127.0.0.1:0", CUTIE_DATA=folder,
                CUTIE_ACCESS_KEY="test", CUTIE_SECRET_KEY=secret)
     env.pop("CUTIE_SECURITY_FILE", None)
+    # Tests disable SDK retries, so a pause near the keep-alive limit can race the
+    # server closing a pooled connection (an HTTP/1.1 property, not a server fault).
+    env.setdefault("CUTIE_KEEPALIVE_SECONDS", "600")
     proc = subprocess.Popen([executable], env=env, stdout=subprocess.PIPE, stderr=error_log)
     try:
         address = proc.stdout.readline().decode().split("HTTP ")[1].split()[0]

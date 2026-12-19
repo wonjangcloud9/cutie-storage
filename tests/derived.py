@@ -16,7 +16,7 @@ def reject(code, call, **args):
         raise AssertionError(code)
 
 
-def select(s3, args, expression):
+def select(s3, args, expression, source=None):
     stream = s3.select_object_content(**args, Expression=expression)["Payload"]
     try:
         events = list(stream)
@@ -26,7 +26,7 @@ def select(s3, args, expression):
     payload = b"".join(e["Records"]["Payload"] for e in events[:-2])
     stats = events[-2]["Stats"]["Details"]
     assert stats["BytesReturned"] == len(payload)
-    assert stats["BytesProcessed"] == stats["BytesScanned"] == len(data)
+    assert stats["BytesProcessed"] == stats["BytesScanned"] == len(data if source is None else source)
     return payload
 
 
@@ -45,7 +45,24 @@ with tempfile.TemporaryDirectory() as folder, start(folder) as (s3, _, _):
     assert select(s3, query, sql) == rows
     assert select(s3, query, "SELECT s._2, s._1 FROM S3Object AS s LIMIT 1") == b'"a,b",1\n'
     reject("InvalidArgument", s3.select_object_content, **query, Expression="SELECT * FROM objects")
-    reject("NotImplemented", s3.select_object_content, **query, Expression=sql+" WHERE 1=1")
+    # WHERE, header names, CAST, LIKE, IN, BETWEEN, IS NULL and COUNT(*).
+    table = b"name,age,city\nalice,30,Seoul\nbob,25,Busan\n\"carol, jr\",41,Seoul\ndave,n/a\n"
+    s3.put_object(**obj, Body=table)
+    named = dict(query, InputSerialization={"CSV": {"FileHeaderInfo": "USE"}})
+    assert select(s3, query, "SELECT * FROM S3Object s WHERE s._3 = 'Seoul'", table) == \
+        b'alice,30,Seoul\n"carol, jr",41,Seoul\n'
+    assert select(s3, named, "SELECT s.name FROM S3Object s WHERE city = 'Seoul' AND age < 35", table) \
+        == b"alice\n"
+    assert select(s3, named, "SELECT name, age FROM S3Object WHERE age BETWEEN 25 AND 30 OR name LIKE 'c%'", table) \
+        == b'alice,30\nbob,25\n"carol, jr",41\n'
+    assert select(s3, named, "SELECT * FROM S3Object WHERE city IS NULL", table) == b"dave,n/a\n"
+    assert select(s3, named, "SELECT COUNT(*) FROM S3Object WHERE name NOT IN ('bob', 'dave')", table) == b"2\n"
+    assert select(s3, named, "SELECT name FROM S3Object WHERE city = 'Seoul' LIMIT 1", table) == b"alice\n"
+    reject("InvalidArgument", s3.select_object_content, **query, Expression="SELECT * FROM S3Object WHERE city = 'x'")
+    reject("InvalidArgument", s3.select_object_content, **query, Expression="SELECT * FROM S3Object WHERE _1 ~ 'x'")
+    reject("InvalidArgument", s3.select_object_content, **named,
+           Expression="SELECT * FROM S3Object WHERE CAST(age AS INT) > 1")
+    s3.put_object(**obj, Body=data)
     size = 262144
     for content in [data, data[:size], b""]:
         s3.put_object(**obj, Body=content)

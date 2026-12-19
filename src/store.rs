@@ -20,6 +20,7 @@ pub(crate) mod bodies;
 pub(crate) mod capacity;
 mod capacity_rate;
 mod checkpoint;
+pub use checkpoint::validate_wal_limit;
 mod controls;
 mod copy;
 mod crc;
@@ -32,6 +33,8 @@ pub(crate) mod download;
 mod ingest;
 mod inventory;
 mod lifecycle;
+pub use lifecycle::sweep_period;
+pub(crate) use versions::suspended as versioning_suspended;
 mod metadata;
 mod metrics;
 mod multipart;
@@ -39,13 +42,19 @@ mod notifications;
 pub(crate) mod part;
 mod policy;
 mod private_acl;
+mod quota;
 mod rename;
+mod scrub;
+mod select;
+mod sessions;
+pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
 mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
 pub(crate) mod stripe;
 mod tags;
 mod tiering;
+mod users;
 mod versions;
 
 // Reduce retained WAL space at a safe reset, without blocking active readers.
@@ -53,9 +62,55 @@ const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const MAX_BODY: usize = 768 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
+// Read-only connections kept between requests. Opening one costs a file open,
+// the key check and a schema parse on its first statement, which dominated
+// small GETs. An idle pooled connection holds no transaction and no WAL mark.
+#[derive(Default)]
+pub(crate) struct Readers(Mutex<Vec<Connection>>);
+const POOLED_READERS: usize = 32;
+
+/// One read snapshot. Dropping it ends the transaction and returns the connection.
+pub(crate) struct Reader {
+    db: Option<Connection>,
+    pool: Arc<Readers>,
+}
+impl std::ops::Deref for Reader {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("reader connection")
+    }
+}
+impl Reader {
+    #[cfg(test)]
+    pub(crate) fn detached(db: Connection) -> Self {
+        Self {
+            db: Some(db),
+            pool: Arc::default(),
+        }
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(db) = self.db.take() else {
+            return;
+        };
+        // A connection whose rollback fails is discarded, never reused.
+        if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        if let Ok(mut idle) = self.pool.0.lock()
+            && idle.len() < POOLED_READERS
+        {
+            idle.push(db);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     sealed_bodies: bool,
+    readers: Arc<Readers>,
+    scrub: Arc<scrub::State>,
     pub(crate) reserve: capacity::Reserve,
     pub(crate) copy_part_limit: usize,
     pub(crate) part_limit: usize,
@@ -69,6 +124,9 @@ pub struct Store {
     key: Option<crate::security::DbKey>,
 }
 fn internal(e: impl std::fmt::Display) -> S3Error {
+    if let Some(refused) = quota::refused(&e) {
+        return refused;
+    }
     eprintln!("storage error: {e}");
     s3_error!(InternalError)
 }
@@ -137,6 +195,10 @@ impl Store {
         db.execute_batch(notifications::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
+        versions::migrate(&db)?;
+        quota::install(&db)?;
+        db.execute_batch(users::SCHEMA)?;
+        db.execute_batch(sessions::SCHEMA)?;
         db.execute_batch(part::SCHEMA)?;
         if !bodies::locks_valid(&db, None)? {
             eprintln!(
@@ -169,6 +231,8 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            readers: Arc::default(),
+            scrub: Arc::default(),
             sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
@@ -206,6 +270,8 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
+            readers: Arc::default(),
+            scrub: Arc::default(),
             sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
@@ -232,20 +298,29 @@ impl Store {
     // Readers pin one WAL snapshot without holding the serialized writer.
     pub async fn snapshot<T: Send + 'static>(
         &self,
-        f: impl FnOnce(Connection) -> S3Result<T> + Send + 'static,
+        f: impl FnOnce(Reader) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let path = self.path.clone();
         let key = self.key.clone();
+        let pool = self.readers.clone();
         tokio::task::spawn_blocking(move || {
-            let db = Connection::open_with_flags(
-                path.as_ref(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(internal)?;
-            crate::security::unlock(&db, key.as_ref()).map_err(internal)?;
-            db.execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED")
-                .map_err(internal)?;
-            f(db)
+            let idle = pool.0.lock().ok().and_then(|mut idle| idle.pop());
+            let db = match idle {
+                Some(db) => db,
+                None => {
+                    let db = Connection::open_with_flags(
+                        path.as_ref(),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(internal)?;
+                    crate::security::unlock(&db, key.as_ref()).map_err(internal)?;
+                    db.execute_batch("PRAGMA cache_size=-1024")
+                        .map_err(internal)?;
+                    db
+                }
+            };
+            db.execute_batch("BEGIN DEFERRED").map_err(internal)?;
+            f(Reader { db: Some(db), pool })
         })
         .await
         .map_err(internal)?
@@ -256,9 +331,15 @@ impl Store {
         f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let db = self.writer.clone();
-        tokio::task::spawn_blocking(move || f(&mut *db.lock().map_err(internal)?))
-            .await
-            .map_err(internal)?
+        let wal = self.wal_path();
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock().map_err(internal)?;
+            let result = f(&mut db);
+            checkpoint::relieve(&db, &wal);
+            result
+        })
+        .await
+        .map_err(internal)?
     }
 }
 #[async_trait::async_trait]
@@ -861,7 +942,7 @@ impl S3 for Store {
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
-        lifecycle::validate(&rules)?;
+        lifecycle::validate_expiring(&rules)?;
         self.set_setting(i.bucket, "lifecycle", rules).await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -1280,17 +1361,24 @@ impl S3 for Store {
             .apply_server_side_encryption_by_default
             .as_ref()
             .ok_or_else(|| s3_error!(MalformedXML))?;
+        // Omitted or SSE-C blocks customer keys, like new AWS buckets; NONE allows them.
+        let customer_keys = match rule
+            .blocked_encryption_types
+            .as_ref()
+            .map(|blocked| blocked.encryption_type.as_deref())
+        {
+            None => false,
+            Some(Some([kind])) if kind.as_str() == EncryptionType::SSE_C => false,
+            Some(Some([kind])) if kind.as_str() == EncryptionType::NONE => true,
+            _ => return Err(s3_error!(NotImplemented)),
+        };
         if default.sse_algorithm.as_str() != "AES256"
             || default.kms_master_key_id.is_some()
             || rule.bucket_key_enabled == Some(true)
-            || rule.blocked_encryption_types.as_ref().is_some_and(|blocked| {
-                !matches!(blocked.encryption_type.as_deref(), Some([kind]) if kind.as_str() == EncryptionType::SSE_C)
-            })
         {
             return Err(s3_error!(NotImplemented));
         }
-        self.set_setting(r.input.bucket, "encryption", "AES256")
-            .await?;
+        self.set_encryption(r.input.bucket, customer_keys).await?;
         Ok(S3Response::new(Default::default()))
     }
 
@@ -1299,6 +1387,8 @@ impl S3 for Store {
         r: S3Request<DeleteBucketEncryptionInput>,
     ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
         self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
+        self.clear_setting(r.input.bucket.clone(), "customer_keys")
+            .await?;
         self.clear_setting(r.input.bucket, "encryption").await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -1308,10 +1398,13 @@ impl S3 for Store {
         r: S3Request<GetBucketEncryptionInput>,
     ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
         let algorithm = self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
-        let explicit = self
+        let (explicit, customer_keys) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
-                controls::explicit_aes(&db, &r.input.bucket)
+                Ok((
+                    controls::explicit_aes(&db, &r.input.bucket)?,
+                    controls::customer_keys(&db, &r.input.bucket)?,
+                ))
             })
             .await?;
         Ok(S3Response::new(GetBucketEncryptionOutput {
@@ -1320,7 +1413,11 @@ impl S3 for Store {
                     bucket_key_enabled: explicit.then_some(false),
                     blocked_encryption_types: Some(BlockedEncryptionTypes {
                         encryption_type: Some(vec![EncryptionType::from_static(
-                            EncryptionType::SSE_C,
+                            if customer_keys {
+                                EncryptionType::NONE
+                            } else {
+                                EncryptionType::SSE_C
+                            },
                         )]),
                     }),
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
@@ -1565,7 +1662,25 @@ impl S3 for Store {
             r.input.content_encoding.take(),
             r.trailing_headers.is_some(),
         )?;
-        let server_side_encryption = self.sse();
+        // SSE-C needs per-body keys to wrap and HTTPS for the key itself.
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.take().as_deref(),
+            r.input.sse_customer_key.take().as_deref(),
+            r.input.sse_customer_key_md5.take().as_deref(),
+        )?;
+        if customer.is_some()
+            && (!self.sealed_bodies
+                || r.input.server_side_encryption.is_some()
+                || r.input.storage_class.is_some()
+                || r.input.object_lock_mode.is_some()
+                || r.input.object_lock_legal_hold_status.is_some())
+        {
+            return Err(s3_error!(
+                NotImplemented,
+                "SSE-C needs CUTIE_SEAL_BODIES and no other encryption, storage class or lock"
+            ));
+        }
+        let server_side_encryption = self.sse().filter(|_| customer.is_none());
         let preconditions =
             policy::Preconditions::new(r.input.if_match.as_ref(), r.input.if_none_match.as_ref())
                 .encryption(
@@ -1623,6 +1738,24 @@ impl S3 for Store {
             }
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
+            // The bucket's block comes first, as in S3.
+            if customer.is_some() && !controls::customer_keys(&tx, &i.bucket)? {
+                return Err(s3_error!(
+                    AccessDenied,
+                    "the bucket blocks SSE-C; set BlockedEncryptionTypes to NONE to allow it"
+                ));
+            }
+            if customer.is_some()
+                && (versions::enabled(&tx, &i.bucket)?
+                    || controls::get::<bool>(&tx, &i.bucket, "directory")?.is_some()
+                    || replica.is_some()
+                    || evidence.is_some())
+            {
+                return Err(s3_error!(
+                    InvalidBucketState,
+                    "SSE-C objects are supported only in buckets without versioning or directory mode"
+                ));
+            }
             let metadata = representation::Extra {
                 encoding,
                 language: i.content_language,
@@ -1688,6 +1821,9 @@ impl S3 for Store {
                 lock.check_bounded_retention(&tx, &i.bucket, replica.retention_days)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            if let Some((key, _)) = &customer {
+                sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
+            }
             tags::save(&tx, &i.bucket, &i.key, version_id.as_deref(), &tags)?;
             notifications::emit(
                 &tx,
@@ -1698,6 +1834,8 @@ impl S3 for Store {
             )?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
+                sse_customer_algorithm: customer.as_ref().map(|_| "AES256".into()),
+                sse_customer_key_md5: customer.map(|(_, md5)| md5),
                 server_side_encryption,
                 version_id,
                 e_tag: Some(ETag::Strong(etag)),
@@ -1731,6 +1869,12 @@ impl S3 for Store {
             return Ok(response);
         }
         let checksums = crate::security::fields::Fields::checksums(&r);
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.as_deref(),
+            r.input.sse_customer_key.as_deref(),
+            r.input.sse_customer_key_md5.as_deref(),
+        )?
+        .map(|(key, _)| key);
         let i = r.input;
         let event_only = r
             .extensions
@@ -1744,6 +1888,8 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    customer: customer.clone(),
+                    anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -1751,7 +1897,8 @@ impl S3 for Store {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
-                    ) || self.key.is_none(),
+                    ) || (self.key.is_none()
+                        && r.extensions.get::<crate::security::Anonymous>().is_none()),
                     event_only,
                     part_number: i.part_number,
                     version_id: i.version_id,
@@ -1777,6 +1924,12 @@ impl S3 for Store {
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
         let checksums = crate::security::fields::Fields::checksums(&r);
+        let customer = sealed_parts::customer::parse(
+            r.input.sse_customer_algorithm.as_deref(),
+            r.input.sse_customer_key.as_deref(),
+            r.input.sse_customer_key_md5.as_deref(),
+        )?
+        .map(|(key, _)| key);
         let i = r.input;
         let (o, archived) = self
             .read(
@@ -1786,6 +1939,8 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    customer: customer.clone(),
+                    anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -1793,7 +1948,8 @@ impl S3 for Store {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
-                    ) || self.key.is_none(),
+                    ) || (self.key.is_none()
+                        && r.extensions.get::<crate::security::Anonymous>().is_none()),
                     event_only: r
                         .extensions
                         .get::<crate::security::EventConsumer>()
@@ -1834,6 +1990,8 @@ impl S3 for Store {
         Ok(S3Response::new(HeadObjectOutput {
             server_side_encryption: o.server_side_encryption,
             ssekms_key_id: o.ssekms_key_id,
+            sse_customer_algorithm: o.sse_customer_algorithm,
+            sse_customer_key_md5: o.sse_customer_key_md5,
             storage_class: o.storage_class,
             archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,
@@ -2497,4 +2655,37 @@ fn check_write(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reader_pool {
+    use super::*;
+
+    #[test]
+    fn a_returned_reader_never_keeps_its_snapshot() {
+        let pool = Arc::new(Readers::default());
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(x); BEGIN DEFERRED; SELECT * FROM t")
+            .unwrap();
+        drop(Reader {
+            db: Some(db),
+            pool: pool.clone(),
+        });
+        let idle = pool.0.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert!(idle[0].is_autocommit());
+    }
+
+    #[test]
+    fn the_pool_is_bounded() {
+        let pool = Arc::new(Readers::default());
+        for _ in 0..POOLED_READERS + 5 {
+            drop(Reader {
+                db: Some(Connection::open_in_memory().unwrap()),
+                pool: pool.clone(),
+            });
+        }
+        // Sequential drops reuse nothing here, so the cap is what limits growth.
+        assert_eq!(pool.0.lock().unwrap().len(), POOLED_READERS);
+    }
 }

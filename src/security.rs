@@ -1,5 +1,7 @@
+pub(crate) mod accounts;
 mod expiry;
 pub(crate) mod fields;
+pub(crate) mod reload;
 use fields::Fields;
 mod roles;
 pub(crate) mod sts;
@@ -34,12 +36,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-        version::TLS13,
-    },
+    rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13},
 };
 use zeroize::Zeroizing;
 
@@ -70,6 +67,8 @@ pub struct Profile {
     assume_roles: Vec<roles::Grant>,
     #[serde(default)]
     oidc_trusts: Vec<sts::Trust>,
+    #[serde(default)]
+    ldap_trusts: Vec<sts::LdapTrust>,
     protected_buckets: HashSet<String>,
     #[serde(default, deserialize_with = "expiry::configured")]
     pub(crate) evidence_limits: Option<EvidenceLimits>,
@@ -202,9 +201,11 @@ pub struct Policy {
     admin: String,
     bucket_owner_id: Option<String>,
     users: HashMap<String, User>,
+    accounts: Arc<accounts::Accounts>,
     sessions: sts::Sessions,
     roles: Arc<roles::Bindings>,
     oidc: Arc<HashMap<String, sts::Trust>>,
+    ldap: Arc<HashMap<String, sts::LdapDirectory>>,
     stripe: bool,
     protected: HashSet<String>,
     evidence_limits: Option<EvidenceLimits>,
@@ -216,7 +217,13 @@ pub struct Policy {
 impl Policy {
     pub fn shared(&self, bucket: &str) -> bool {
         self.users.values().any(|u| u.buckets.contains(bucket))
+            || self.accounts.any(|u| u.buckets.contains(bucket))
             || self.roles.values().any(|r| r.shared(bucket))
+    }
+
+    /// The registry of users created through the admin API.
+    pub(crate) fn accounts(&self) -> Arc<accounts::Accounts> {
+        self.accounts.clone()
     }
 }
 
@@ -225,6 +232,7 @@ impl Profile {
         self.users.is_empty()
             && self.assume_roles.is_empty()
             && self.oidc_trusts.is_empty()
+            && self.ldap_trusts.is_empty()
             && self.stripe_compatible()
     }
     pub(crate) fn stripe_compatible(&self) -> bool {
@@ -354,7 +362,8 @@ impl Profile {
         Ok(bytes)
     }
 
-    pub fn tls(&self) -> Result<TlsAcceptor, Error> {
+    /// The acceptor and the certificate source it resolves through, for rotation.
+    pub fn tls(&self) -> Result<(TlsAcceptor, Arc<reload::Certificates>), Error> {
         let mut provider = aws_lc_rs::default_provider();
         let hybrid = aws_lc_rs::kx_group::X25519MLKEM768;
         if self.hybrid_only {
@@ -365,14 +374,20 @@ impl Profile {
                 .retain(|group| group.name() != hybrid.name());
             provider.kx_groups.insert(0, hybrid);
         }
-        let certs =
-            CertificateDer::pem_file_iter(&self.certificate)?.collect::<Result<Vec<_>, _>>()?;
-        let key = PrivateKeyDer::from_pem_file(&self.private_key)?;
-        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        let provider = Arc::new(provider);
+        let certificates = Arc::new(
+            reload::Certificates::new(
+                self.certificate.clone(),
+                self.private_key.clone(),
+                provider.clone(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])?
             .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-        Ok(TlsAcceptor::from(Arc::new(config)))
+            .with_cert_resolver(certificates.clone());
+        Ok((TlsAcceptor::from(Arc::new(config)), certificates))
     }
 
     pub fn policy(
@@ -411,18 +426,30 @@ impl Profile {
             users.insert(user.access_key.clone(), user);
         }
         let stripe = std::env::var_os("CUTIE_ENGINE").is_some_and(|v| v == "stripe-v1");
-        if !stripe && !self.oidc_trusts.is_empty() {
-            return Err("oidc_trusts requires stripe-v1".into());
-        }
         let mut roles = roles::compile(self.assume_roles, self.bucket_owner_id.as_deref(), &users)?;
         let oidc = sts::compile(
             self.oidc_trusts,
             self.bucket_owner_id.as_deref(),
             &mut roles,
         )?;
+        let ldap = sts::compile_ldap(
+            self.ldap_trusts,
+            self.bucket_owner_id.as_deref(),
+            &mut roles,
+        )?;
+        let mut reserved: HashSet<String> = users
+            .values()
+            .flat_map(|u| [u.access_key.clone(), u.name.clone()])
+            .collect();
+        reserved.insert(admin.clone());
         Ok(Policy {
+            accounts: Arc::new(accounts::Accounts::new(
+                reserved,
+                self.protected_buckets.clone(),
+            )),
             stripe,
             oidc: Arc::new(oidc),
+            ldap: Arc::new(ldap),
             roles: Arc::new(roles),
             sessions: sts::Sessions::default(),
             archive,
@@ -459,8 +486,7 @@ fn check_owner(headers: &hyper::HeaderMap, configured: Option<&str>) -> S3Result
 fn blocked_customer_key(op: &str, name: &str) -> bool {
     matches!(
         op,
-        "PutObject"
-            | "CopyObject"
+        "CopyObject"
             | "CreateMultipartUpload"
             | "UploadPart"
             | "UploadPartCopy"
@@ -519,6 +545,13 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         {
             return false;
         }
+        // SSE-C on single-part writes and reads; the store checks the rest.
+        if name.starts_with("x-amz-server-side-encryption-customer-")
+            && matches!(op, "PutObject" | "GetObject" | "HeadObject")
+            && headers.get_all(name).iter().count() == 1
+        {
+            return false;
+        }
         name.starts_with(SSE) || name.starts_with("x-amz-copy-source-server-side-encryption")
     }) {
         return Err(s3_error!(NotImplemented));
@@ -537,13 +570,40 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     Ok(())
 }
 
+/// An unsigned GET or HEAD of one object. The store serves it only if the
+/// bucket policy allows s3:GetObject for everyone on that key and denies nothing.
+#[derive(Clone)]
+pub struct Anonymous;
+
+// Admit no other anonymous request: no listing, subresource, version, part,
+// response override, write or bucket operation.
+fn anonymous(cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+    let op = cx.s3_op().name();
+    let extra = cx.uri().query().is_some_and(|q| {
+        q.split('&').any(|arg| {
+            let name = arg.split('=').next().unwrap_or_default();
+            let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+            !name.is_empty() && name != "x-id"
+        })
+    });
+    if !matches!(op, "GetObject" | "HeadObject") || cx.s3_path().get_object_key().is_none() || extra
+    {
+        return Err(s3_error!(AccessDenied, "Signature is required"));
+    }
+    check_storage_headers(cx.headers(), op)?;
+    cx.extensions_mut().insert(Anonymous);
+    Ok(())
+}
+
 pub struct DevelopmentAccess;
 
 #[async_trait::async_trait]
 impl S3Access for DevelopmentAccess {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         if cx.credentials().is_none() {
-            return Err(s3_error!(AccessDenied, "Signature is required"));
+            crate::store::access_log::capture(cx);
+            check_owner(cx.headers(), None)?;
+            return anonymous(cx);
         }
         crate::store::access_log::capture(cx);
         sts::permanent_only(cx.headers(), cx.uri())?;
@@ -560,6 +620,21 @@ impl S3Access for Policy {
         let xml_body = cx.extensions_mut().get::<crate::store::XmlBody>().cloned();
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
+        if cx.credentials().is_none() {
+            let key = cx.s3_path().get_object_key().map(|s| {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(s.as_bytes()))
+            });
+            let request = serde_json::json!({
+                "actor": "anonymous", "operation": op, "bucket": bucket, "key_sha256": key
+            });
+            crate::audit::CURRENT
+                .with(|event| event.authenticated(request))
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
+            return anonymous(cx);
+        }
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let directory = self.directory_session(&creds.access_key, cx.headers(), cx.uri())?;
         let user = if directory.is_none() {

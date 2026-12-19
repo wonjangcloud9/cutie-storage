@@ -20,7 +20,9 @@ def probe(url):
     return (time.monotonic() - before) * 1000
 
 
-with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CUTIE_HEALTH_BIND="127.0.0.1:0"):
+# Sixteen read slots and no queue: the seventeenth download is refused at once.
+settings = dict(CUTIE_HEALTH_BIND="127.0.0.1:0", CUTIE_READ_SLOTS="16", CUTIE_QUEUE_MS="0")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, settings):
     with Path(folder, "health-address").open("wb") as log, start(Path(folder), error_log=log) as (client, proc, _):
         endpoint = client.meta.endpoint_url
         # The optional probe address is logged separately from the S3 endpoint.

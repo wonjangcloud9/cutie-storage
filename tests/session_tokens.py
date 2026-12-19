@@ -153,7 +153,9 @@ with tempfile.TemporaryDirectory() as folder:
     profile.write_text(json.dumps(cfg))
     with (root / "audit").open("ab") as log, server(root / "db", security=root, error_log=log) as (admin, _):
         endpoint = admin.meta.endpoint_url
-        deny(temporary(first).get_object, **obj)
+        # Sessions are stored, so the earlier key still works after the restart.
+        restored = temporary(first)
+        assert restored.get_object(**obj)["Body"].read() == b"one"
         sts = parent("sts")
         fresh = sts.get_session_token(DurationSeconds=900)["Credentials"]
         assert fresh["Expiration"].timestamp() == deadline
@@ -166,6 +168,8 @@ with tempfile.TemporaryDirectory() as folder:
         time.sleep(max(0, deadline + 0.1 - time.time()))
         deny(writer.get_part, **part)
         deny(writer.get_object, **obj)
+        # The shortened profile deadline also ends the restored session.
+        deny(restored.get_object, **obj)
         deny(temporary(fresh, "sts").get_caller_identity)
         deny(sts.get_session_token)
         try:

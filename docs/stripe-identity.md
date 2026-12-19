@@ -41,7 +41,7 @@
 
 ## ID 토큰 교환
 
-신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. [AWS STS Query API](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.
+신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. 기본 엔진에서도 같은 `oidc_trusts` 설정으로 동작한다. [AWS STS Query API](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.
 
 ```python
 from pathlib import Path
@@ -71,6 +71,31 @@ s3.head_bucket(Bucket="team-files")
 - JWT 헤더는 RS256, 등록된 `kid`, 선택적인 `typ=JWT`만 허용한다. `iat`, `exp`, 선택적인 `nbf`를 시계 오차 허용 없이 대조한다. 발급자와 서버의 시간을 동기화한다. 요청 본문은 URL 인코딩 후 4,096바이트까지다.
 - 요청 기간은 900~3,600초이며 기본 3,600초다. 실제 만료 시각은 ID 토큰의 만료 시각을 넘지 않는다. 호출자는 반환된 Expiration 전에 새 토큰으로 다시 교환한다. 역할의 세션 이름은 권한에 영향을 주지 않는다.
 - ID 토큰은 만료 전 여러 번 교환 가능한 자격 증명이다. 저장소 로그에 출력하지 않는다. 프록시에서도 요청 본문과 응답을 기록하지 않는다. [JWT 검증 지침](https://www.rfc-editor.org/rfc/rfc8725.html)에 따라 다른 서비스의 토큰과 audience 및 키를 분리한다.
+
+## LDAP 로그인
+
+기본 엔진에서 `ldap_trusts`를 설정하면 AssumeRoleWithLDAPIdentity(MinIO와 같은 STS 작업)로 디렉터리 계정을 임시 자격 증명으로 바꾼다. 서버는 사용자 DN으로 LDAPS 단순 바인드를 한 번 수행하고, 성공하면 역할 자격 증명을 발급한다.
+
+```json
+"bucket_owner_id": "123456789012",
+"ldap_trusts": [{
+  "name": "Analysts", "role": "reader", "buckets": ["reports"],
+  "url": "ldaps://ldap.example.internal:636", "ca_file": "/run/cutie/ldap-ca.pem",
+  "user_dn_template": "uid={username},ou=people,dc=example,dc=org",
+  "users": ["alice", "bob"]
+}]
+```
+
+```sh
+curl --cacert /run/cutie/ca.pem https://storage.example.org/ \
+  --data-urlencode Action=AssumeRoleWithLDAPIdentity --data-urlencode Version=2011-06-15 \
+  --data-urlencode LDAPUsername=alice --data-urlencode LDAPPassword@/run/secrets/alice-password
+```
+
+- `ldaps://`만 허용한다. 신뢰 항목이 둘 이상이면 `RoleArn`(`arn:aws:iam::<계정>:role/<name>`)을 함께 보낸다. 요청 기간은 900~3,600초다.
+- 사용자 이름은 영문자, 숫자, `._-@`로 된 2~64자만 받는다. DN 이스케이프가 필요한 문자와 빈 비밀번호는 디렉터리에 보내기 전에 거부한다. 빈 비밀번호는 많은 디렉터리가 익명 바인드로 통과시키기 때문이다.
+- `users` 목록에 있는 사용자만 받는다. 그룹 검색은 지원하지 않는다. 디렉터리에 연결할 수 없으면 503을 반환한다.
+- 비밀번호는 저장하거나 기록하지 않는다. 감사 기록에는 사용자 이름의 SHA-256만 남는다. [시험](../tests/ldap.py)은 가짜 LDAPS 디렉터리로 바인드, 목록 밖 사용자, DN 주입, 장애와 감사 기록을 확인한다.
 
 ## 서비스 실행 중 공개키 교체
 

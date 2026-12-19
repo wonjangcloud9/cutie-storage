@@ -39,11 +39,33 @@ pub(super) fn apply(db: &Connection) -> Result<(), Error> {
     }
     let mut buf = vec![0; 256 * 1024];
     let mut other = vec![0; buf.len()];
-    for table in &tables {
-        if table != "sqlite_sequence" {
-            refresh(db, table, &mut buf, &mut other)?;
+    // Usage triggers fire while rows are copied, so the two quota tables are
+    // copied last and end equal to the source. A quota may also refuse an
+    // intermediate state: only then, lift the quotas and copy again. An idle
+    // snapshot writes nothing and stays byte-identical to its base.
+    let quota_tables = ["bucket_quotas", "bucket_usage"];
+    let ordered: Vec<&String> = tables
+        .iter()
+        .filter(|t| !quota_tables.contains(&t.as_str()))
+        .chain(tables.iter().filter(|t| quota_tables.contains(&t.as_str())))
+        .filter(|t| t.as_str() != "sqlite_sequence")
+        .collect();
+    let copy = |buf: &mut Vec<u8>, other: &mut Vec<u8>| -> Result<(), Error> {
+        for table in &ordered {
+            refresh(db, table, buf, other)?;
         }
+        Ok(())
+    };
+    db.execute_batch("SAVEPOINT quota_copy")?;
+    match copy(&mut buf, &mut other) {
+        Err(e) if e.to_string().contains("bucket quota exceeded") => {
+            db.execute_batch("ROLLBACK TO quota_copy")?;
+            db.execute("DELETE FROM main.bucket_quotas", [])?;
+            copy(&mut buf, &mut other)?;
+        }
+        result => result?,
     }
+    db.execute_batch("RELEASE quota_copy")?;
     // Explicit history inserts can advance the high-water mark. Preserve
     // gaps left by deleted versions, including when the table is now empty.
     if tables.iter().any(|t| t == "sqlite_sequence") {

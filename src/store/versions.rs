@@ -185,6 +185,53 @@ pub(super) fn enabled(db: &Connection, b: &str) -> S3Result<bool> {
     )
     .map_err(internal)
 }
+// Suspended keeps the history but stores every new write and delete marker as
+// the single "null" version of its key, replacing the previous null version.
+// A database from before this column reads as never suspended.
+pub(crate) fn suspended(db: &Connection, b: &str) -> S3Result<bool> {
+    let column: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('versioning') WHERE name='suspended')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if !column {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT coalesce((SELECT suspended FROM versioning WHERE bucket=?),0)",
+        [b],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
+    let column: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('versioning') WHERE name='suspended')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !column {
+        db.execute_batch(
+            "ALTER TABLE versioning ADD COLUMN suspended INTEGER NOT NULL DEFAULT 0 CHECK(suspended IN (0,1))",
+        )?;
+    }
+    Ok(())
+}
+
+// Remove the null version a suspended write or delete replaces. Its parts, tags
+// and annotations follow by cascade, as for DeleteObject with a version ID.
+fn replace_null(db: &Connection, b: &str, k: &str) -> S3Result<()> {
+    db.execute(
+        "DELETE FROM history WHERE bucket=? AND key=? AND id='null'",
+        params![b, k],
+    )
+    .map_err(write_error)?;
+    Ok(())
+}
+
 pub(super) fn require_lock(db: &Connection, b: &str) -> S3Result<()> {
     bucket(db, b)?;
     if !db
@@ -205,6 +252,7 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
         return Err(s3_error!(InvalidBucketState));
     }
     sealed_parts::kms::reject(db, b, None)?;
+    sealed_parts::customer::reject(db, b, None)?;
     if db.table_exists(None, "object_tiers").map_err(internal)?
         && db
             .query_row(
@@ -269,7 +317,7 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
             let row: i64 = item.get(0).map_err(internal)?;
             let key: String = item.get(1).map_err(internal)?;
             let size: u32 = item.get(2).map_err(internal)?;
-            store_large_version(db, b, &key, row, size as usize, None)?;
+            store_large_version(db, b, &key, row, size as usize, None, false)?;
         }
         db.execute(
             "INSERT INTO history_parts
@@ -292,6 +340,10 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
         db.execute("DELETE FROM object_tags WHERE bucket=?", [b])
             .map_err(write_error)?;
     } else if locked {
+        // Object Lock requires versioning Enabled, as in S3.
+        if suspended(db, b)? {
+            return Err(s3_error!(InvalidBucketState));
+        }
         db.execute("UPDATE versioning SET locked=1 WHERE bucket=?", [b])
             .map_err(write_error)?;
     }
@@ -308,6 +360,7 @@ fn store_large_version(
     row: i64,
     size: usize,
     settings: Option<&Lock>,
+    null: bool,
 ) -> S3Result<String> {
     let initial = settings.is_none();
     let unlocked = Lock::default();
@@ -328,7 +381,7 @@ fn store_large_version(
             lock.hold,
             lock.mode,
             lock.until,
-            initial.then_some("null")
+            (initial || null).then_some("null")
         ],
     )
     .map_err(write_error)?;
@@ -495,16 +548,29 @@ fn record_plain(
         )
         .map_err(internal)?;
     let size = size as usize;
+    let null = suspended(db, b)?;
+    if null {
+        replace_null(db, b, k)?;
+    }
     let id = if size > download::CHUNK {
-        store_large_version(db, b, k, row, size, Some(&lock))?
+        store_large_version(db, b, k, row, size, Some(&lock), null)?
     } else {
         let sql = "INSERT INTO history(bucket,key,id,updated,etag,mime,metadata,data,crc32,sha256,hold,mode,until_ms)
-      SELECT bucket,key,lower(hex(randomblob(20))),updated,etag,mime,metadata,data,crc32,sha256,?,?,?
-      FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key=? RETURNING id";
+      SELECT bucket,key,coalesce(?6,lower(hex(randomblob(20)))),updated,etag,mime,metadata,data,crc32,sha256,?1,?2,?3
+      FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=?4 AND key=?5 RETURNING id";
         let id: String = db
-            .query_row(sql, params![lock.hold, lock.mode, lock.until, b, k], |r| {
-                r.get(0)
-            })
+            .query_row(
+                sql,
+                params![
+                    lock.hold,
+                    lock.mode,
+                    lock.until,
+                    b,
+                    k,
+                    null.then_some("null")
+                ],
+                |r| r.get(0),
+            )
             .map_err(write_error)?;
         id
     };
@@ -610,7 +676,7 @@ pub fn delete(
 
 pub(super) fn delete_one(
     tx: &rusqlite::Transaction<'_>,
-    i: DeleteObjectInput,
+    mut i: DeleteObjectInput,
 ) -> S3Result<DeleteObjectOutput> {
     let (b, k) = (&i.bucket, &i.key);
     if i.version_id.is_some() {
@@ -628,13 +694,22 @@ pub(super) fn delete_one(
     }
     // A missing current object (including a delete marker) fails a delete
     // precondition without creating another marker.
-    check_write(tx, b, k, i.if_match, None).map_err(|err| {
+    check_write(tx, b, k, i.if_match.take(), None).map_err(|err| {
         if err.code().as_str() == "NoSuchKey" {
             s3_error!(PreconditionFailed)
         } else {
             err
         }
     })?;
+    remove(tx, i)
+}
+
+// Delete after the caller authorized the request. Object Lock still applies.
+pub(super) fn remove(
+    tx: &rusqlite::Transaction<'_>,
+    i: DeleteObjectInput,
+) -> S3Result<DeleteObjectOutput> {
+    let (b, k) = (&i.bucket, &i.key);
     let mut out = DeleteObjectOutput::default();
     let mut removed = false;
     if !enabled(tx, b)? {
@@ -695,10 +770,14 @@ pub(super) fn delete_one(
             }
         }
     } else {
+        let null = suspended(tx, b)?;
+        if null {
+            replace_null(tx, b, k)?;
+        }
         let sql = "INSERT INTO history(bucket,key,id,updated)
-            VALUES(?,?,lower(hex(randomblob(20))),unixepoch()) RETURNING id";
+            VALUES(?,?,coalesce(?,lower(hex(randomblob(20)))),unixepoch()) RETURNING id";
         out.version_id = Some(
-            tx.query_row(sql, params![b, k], |r| r.get(0))
+            tx.query_row(sql, params![b, k, null.then_some("null")], |r| r.get(0))
                 .map_err(write_error)?,
         );
         out.delete_marker = Some(true);
@@ -740,6 +819,11 @@ pub(super) fn require_new_evidence(db: &Connection, b: &str, key: &str) -> S3Res
     Ok(())
 }
 
+// Server-issued IDs are 40 lowercase hex digits. "null" predates versioning.
+fn stored_id(id: &str) -> bool {
+    id == "null" || (id.len() == 40 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+}
+
 pub fn list(
     db: &Connection,
     i: ListObjectVersionsInput,
@@ -760,7 +844,7 @@ pub fn list(
     let boundary = match i.version_id_marker.as_deref() {
         None => 0,
         Some("null") if !versioned => 0,
-        Some(id) => db
+        Some(id) => match db
             .query_row(
                 "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
                 params![b, marker, id],
@@ -768,7 +852,14 @@ pub fn list(
             )
             .optional()
             .map_err(internal)?
-            .ok_or_else(|| s3_error!(InvalidArgument))?,
+        {
+            Some(seq) => seq,
+            // A client that deletes each page before requesting the next one sends a
+            // marker that no longer exists. Version IDs are random, so its position is
+            // gone. Resume from the newest remaining version of that key. Never skip.
+            None if versioned && stored_id(id) => i64::MAX,
+            None => return Err(s3_error!(InvalidArgument)),
+        },
     };
     let sql = if versioned {
         "SELECT key,id,updated,etag,length(data),seq=(SELECT max(seq) FROM history x WHERE x.bucket=h.bucket AND x.key=h.key),crc32,sha256
@@ -867,7 +958,13 @@ pub fn list(
 pub fn get_versioning(db: &Connection, b: &str) -> S3Result<GetBucketVersioningOutput> {
     bucket(db, b)?;
     Ok(GetBucketVersioningOutput {
-        status: enabled(db, b)?.then(|| BucketVersioningStatus::from_static("Enabled")),
+        status: if !enabled(db, b)? {
+            None
+        } else if suspended(db, b)? {
+            Some(BucketVersioningStatus::from_static("Suspended"))
+        } else {
+            Some(BucketVersioningStatus::from_static("Enabled"))
+        },
         ..Default::default()
     })
 }
@@ -877,14 +974,34 @@ pub fn put_versioning(
     reserve: &capacity::Reserve,
 ) -> S3Result<PutBucketVersioningOutput> {
     let v = i.versioning_configuration;
-    if i.mfa.is_some()
-        || v.mfa_delete.is_some()
-        || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
-    {
+    if i.mfa.is_some() || v.mfa_delete.is_some() {
         return Err(s3_error!(NotImplemented));
     }
+    let suspend = match v.status.as_ref().map(|s| s.as_str()) {
+        Some("Enabled") => false,
+        Some("Suspended") => true,
+        _ => return Err(s3_error!(MalformedXML)),
+    };
     let tx = begin(db)?;
+    if suspend
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM versioning WHERE bucket=? AND locked=1)",
+                [&i.bucket],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(internal)?
+    {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    // Suspending a bucket that never had versioning keeps its objects as null
+    // versions, so it is enabled first.
     enable(&tx, &i.bucket, false, reserve)?;
+    tx.execute(
+        "UPDATE versioning SET suspended=? WHERE bucket=?",
+        params![suspend, i.bucket],
+    )
+    .map_err(write_error)?;
     #[cfg(test)]
     crate::recovery::interrupt("version-before-commit");
     tx.commit().map_err(write_error)?;

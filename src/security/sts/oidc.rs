@@ -106,6 +106,7 @@ pub(in crate::security) fn compile(
         }
         let arn = roles::web_role(
             &trust.name,
+            "oidc",
             account.ok_or("OIDC requires bucket_owner_id")?,
             trust.role.clone(),
             trust.buckets.clone(),
@@ -160,7 +161,9 @@ impl Service {
         &self,
         mut req: s3s::HttpRequest,
     ) -> Result<s3s::HttpResponse, s3s::HttpError> {
-        if req.headers().contains_key("authorization") || self.policy.oidc.is_empty() {
+        if req.headers().contains_key("authorization")
+            || (self.policy.oidc.is_empty() && self.policy.ldap.is_empty())
+        {
             return self.signed.call(req).await;
         }
         let mut response = hyper::Response::new(Body::empty());
@@ -212,10 +215,15 @@ impl Service {
                 return Err(denied());
             }
         }
-        if fields.remove("Version") != Some("2011-06-15")
-            || fields.remove("Action") != Some("AssumeRoleWithWebIdentity")
-        {
+        if fields.remove("Version") != Some("2011-06-15") {
             return Err(denied());
+        }
+        match fields.remove("Action") {
+            Some("AssumeRoleWithWebIdentity") if !self.policy.oidc.is_empty() => (),
+            Some("AssumeRoleWithLDAPIdentity") if !self.policy.ldap.is_empty() => {
+                return self.ldap_exchange(fields).await;
+            }
+            _ => return Err(denied()),
         }
         let role = roles::Request::parse(&mut fields)?;
         let token = fields.remove("WebIdentityToken").ok_or_else(denied)?;
@@ -254,7 +262,10 @@ impl Service {
             "<AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>",
             identity.user_id, identity.arn
         );
-        let creds = self.policy.issue(&user, duration, Some(identity))?;
+        let creds = self
+            .policy
+            .issue_saved(&user, duration, Some(identity))
+            .await?;
         let xml = |s: &str| {
             s.replace('&', "&amp;")
                 .replace('<', "&lt;")

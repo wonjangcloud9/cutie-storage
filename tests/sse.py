@@ -105,8 +105,9 @@ with tempfile.TemporaryDirectory() as folder:
         for unsupported in [
             {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms"}},
             dict(rules["Rules"][0], BucketKeyEnabled=True),
+            # NONE now allows SSE-C writes; tests/sse_c.py covers it.
             dict(
-                rules["Rules"][0], BlockedEncryptionTypes={"EncryptionType": ["NONE"]}
+                rules["Rules"][0], BlockedEncryptionTypes={"EncryptionType": ["AES256"]}
             ),
             {
                 "ApplyServerSideEncryptionByDefault": {
@@ -131,7 +132,11 @@ with tempfile.TemporaryDirectory() as folder:
         denied(s3.put_object, **obj, Body=b"bad", ServerSideEncryption="aws:kms")
         denied(s3.copy_object, **copy, CopySource=obj, **explicit, SSEKMSKeyId="bad")
         denied(s3.create_multipart_upload, **obj, ServerSideEncryption="aws:kms:dsse")
-        denied(s3.get_object, **obj, SSECustomerKey="x" * 32)
+        # Incomplete SSE-C headers are an argument error, as in S3; a full key
+        # for an object stored without one is an invalid request.
+        denied(s3.get_object, **obj, SSECustomerKey="x" * 32, expected="InvalidArgument")
+        denied(s3.get_object, **obj, SSECustomerAlgorithm="AES256", SSECustomerKey="x" * 32,
+               expected="InvalidRequest")
         assert aes(s3.get_object(**copy))["Body"].read() == b"original"
         upload = aes(s3.create_multipart_upload(**dest, **explicit))
         stage = dict(dest, UploadId=upload["UploadId"])

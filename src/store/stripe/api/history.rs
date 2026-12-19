@@ -255,16 +255,15 @@ pub(super) fn versions_page(
     let mut last = String::new();
     let mut last_id = None;
     let mut more = false;
-    if let Some(v) = &i.version_id_marker
-        && !c
-            .objects
+    // A client that deletes each page before asking for the next sends a marker
+    // that no longer exists. Resume from the newest remaining version of that key.
+    let resume = i.version_id_marker.as_deref().filter(|v| {
+        c.objects
             .get(marker)
             .into_iter()
             .chain(c.features.history.get(marker).into_iter().flatten())
             .any(|e| matches_id(e, v))
-    {
-        return Err(s3_error!(InvalidArgument));
-    }
+    });
     'outer: for k in keys {
         if !k.starts_with(prefix)
             || k.as_str() < marker
@@ -291,11 +290,7 @@ pub(super) fn versions_page(
             });
             continue;
         }
-        let mut skip = if k == marker {
-            i.version_id_marker.as_deref()
-        } else {
-            None
-        };
+        let mut skip = if k == marker { resume } else { None };
         for (idx, e) in c
             .objects
             .get(k)

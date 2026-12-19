@@ -1,0 +1,78 @@
+# Changelog
+
+All notable changes to Cutie Storage are recorded in this file. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/). Version numbers are the `version` field in `Cargo.toml`. While the version is 0.x, any release may contain incompatible changes.
+
+## [Unreleased]
+
+### Added
+
+- `x-amz-request-id` on every response. With a security profile it equals the audit event ID.
+- Connection settings: `CUTIE_CONNECTIONS`, `CUTIE_CONNECTIONS_PER_ADDRESS`, `CUTIE_READ_SLOTS`, `CUTIE_WRITE_SLOTS`, `CUTIE_CONTROL_SLOTS`, `CUTIE_QUEUE_MS`, `CUTIE_IDLE_SECONDS` and `CUTIE_KEEPALIVE_SECONDS`.
+- `CUTIE_WAL_MIB` (default 256): above it, streaming downloads release their snapshot so the WAL can restart.
+- Lifecycle expiration on the default engine: `Expiration` (Days, Date, ExpiredObjectDeleteMarker), `NoncurrentVersionExpiration` (with NewerNoncurrentVersions) and size filters. Object Lock is honored; bucket policies do not apply, as in S3. Each action is audited.
+- Versioning `Suspended` on the default engine: new writes and delete markers replace the key's single `null` version; existing versions remain. Object Lock buckets cannot be suspended.
+- Anonymous public read on the default engine: a bucket policy `Allow` of `s3:GetObject` for `"*"` (no conditions) opens unsigned GET and HEAD of the matching keys. Deny still wins; `BlockPublicPolicy` and `RestrictPublicBuckets` are honored; listings, versions, overrides and writes stay signed-only. Audited as actor `anonymous`.
+- `cargo test fuzz` runs dependency-free fuzz targets for eight parsers of untrusted input (Select, CSV, tagging header and XML, bucket policy, STS, SSE-C headers, traceparent); `CUTIE_FUZZ_ITERATIONS` and `CUTIE_FUZZ_SEED` lengthen or replay a run.
+- LDAP login on the default engine: `ldap_trusts` and AssumeRoleWithLDAPIdentity perform one LDAPS simple bind per exchange for listed users, refuse empty passwords and DN metacharacters, and answer 503 when the directory is down.
+- `CUTIE_AUDIT_WEBHOOK` delivers response audit records to an HTTP collector as NDJSON, apart from stderr, with retries and a bounded queue that never slows requests.
+- Tracing: every response carries a W3C `traceparent` (continuing a valid caller trace), audit records carry `trace_id` and `span_id`, and `CUTIE_OTLP_ENDPOINT` exports one span per S3 request over OTLP/HTTP JSON without bucket names or keys.
+- S3 Select over CSV supports WHERE (comparisons, LIKE, IN, BETWEEN, IS NULL, AND/OR/NOT, CAST), header names with FileHeaderInfo USE, and COUNT(*). String literals keep their case.
+- SSE-C for PutObject, GetObject and HeadObject on the default engine with body encryption. The customer key wraps the per-body key and is never stored. Buckets block SSE-C writes until PutBucketEncryption sets `BlockedEncryptionTypes` to `NONE`.
+- STS sessions (GetSessionToken, AssumeRole, AssumeRoleWithWebIdentity) are stored in the encrypted database on the default engine and survive a restart; only the token's SHA-256 is kept, and each use is checked against the current profile.
+- TLS certificate and key files are reloaded without a restart (`CUTIE_TLS_RELOAD_SECONDS`, default 60); a broken or mismatched pair keeps the current certificate.
+- Metrics: `cutie_s3_request_duration_seconds` histogram by S3 operation and status class, `cutie_s3_requests_in_flight`, `cutie_s3_slowdown_total`, `cutie_database_bytes` and `cutie_wal_bytes`.
+- OIDC federation (`oidc_trusts`, AssumeRoleWithWebIdentity) on the default engine, not only stripe-v1.
+- Runtime users (`/_cutie/admin/users`): issue and revoke reader, writer and object_manager keys without a restart on a server with a security profile. Stored in the encrypted database, audited without keys or secrets, never on protected or inventory buckets.
+- Hard bucket quotas and the first admin API routes (`/_cutie/admin/quotas`). Usage is kept by triggers on every write path, existing data is counted at upgrade, and only growth is refused (`400 QuotaExceeded`).
+- Webhook delivery of notification queues (`CUTIE_WEBHOOKS_FILE`): ordered, at-least-once HTTP POST with retry and backoff, `X-Cutie-Event-Key` for deduplication, optional bearer token and HMAC-SHA256 signature, HTTPS verified against the system or a named CA. Plain http only to loopback unless `insecure_http` is set.
+- Background scrub: re-reads stored bodies at `CUTIE_SCRUB_MIB_PER_MINUTE` (default 256, 0 turns it off) and checks each against its ETag and stored checksums. Mismatches are logged by bucket, key hash and row, and counted in `cutie_scrub_mismatches_total`.
+- `tools/bench.py`: small-object, large-object and listing benchmark against a temporary server or an endpoint.
+- Helm chart, systemd unit, release workflow, changelog, governance and English contributor documents.
+
+### Changed
+
+- Reads reuse pooled SQLite connections instead of opening one per request. In `tools/bench.py` on an M-series laptop, 4 KiB GETs from 8 processes went from 1,120 to 11,002 per second.
+- HTTP keep-alive is on. Connections default to 1024 instead of 64; read slots to 64 instead of 16; other non-write slots to 32 instead of 8.
+- A full request slot pool queues for up to 1.5 s before 503 SlowDown instead of refusing at once.
+- A request slot is held until its response body ends, not for the life of the connection.
+
+### Fixed
+
+- Transfers longer than 120 s were cut off. Only a peer that makes no progress for `CUTIE_IDLE_SECONDS` is disconnected now; a silent request body fails after the same limit.
+- The WAL grew without bound while downloads overlapped writes (6.4 GiB in 60 s in one reproduction). It now stays near `CUTIE_WAL_MIB`.
+- ListObjectVersions returned 400 InvalidArgument when the version marker had been deleted between pages, on both engines. Paging resumes at the next remaining version.
+
+### Security
+
+- Plain HTTP on a non-loopback address is refused unless `CUTIE_INSECURE_HTTP=1` is set. `compose.yaml` sets it because its port is published on host loopback only.
+- One client address can no longer hold every connection slot.
+
+<!-- Before tagging v0.1.0, replace "Unreleased" in the next heading with the release date (YYYY-MM-DD). The release workflow refuses to publish an undated section. -->
+
+## [0.1.0] - Unreleased
+
+Developer preview. This section summarizes the commit history up to `8771ce7`.
+
+### Added
+
+- S3 endpoint, SQLite storage and a read-only console in one Rust binary for a single node, with graceful shutdown on SIGTERM.
+- Coverage of all 119 pinned S3 operations, with successes and signed access failures verified across the Python, JavaScript, Java and Go SDKs. Some legacy operations are reached through verified test adapters.
+- Resumable multipart uploads with atomic completion and composite checksums, and streamed PUTs and parts configurable up to 768 MiB.
+- Conditional writes and deletes, CopyObject, ranged UploadPartCopy, and CRC32C and CRC64NVME checksum verification.
+- Bucket versioning with recoverable delete markers, Object Lock retention and legal holds.
+- Object tags with tag conditions, bucket CORS, event notifications, access logs, inventory reports and bucket subdomain routing.
+- Disk headroom checks before large writes and before enabling versioning, with bounded parallel large writes.
+- Encrypted online snapshots, incremental snapshot transfer, verified standby generations and read-only recovery serving.
+- Tools that replay version histories and delete markers to another server with durable checkpoints, signed reports and lag checks.
+- Revision-tagged offline Linux bundles with import and verification scripts.
+- Experimental opt-in `stripe-v1` engine: file storage with encrypted 2+1 stripes, parity repair and offline SQLCipher import, served across network shards with Raft-backed catalogs, OIDC and gateway failover.
+- Developer guides and 18 operations manuals in English, Simplified Chinese, Korean and Japanese, with an interactive S3 compatibility reference.
+
+### Security
+
+- Opt-in security profile with TLS 1.3, SQLCipher database encryption, bucket policies, audit events and external key providers, including PKCS#11 and AWS KMS.
+- Local STS with scoped sessions and AssumeRole with issuer-only trust.
+- Per-part keys for pending multipart data, independent keys for live and retained object bodies, ExpectedBucketOwner enforcement, audited TLS key exchange groups and optional synced audit receipts before S3 operations.
+
+[Unreleased]: https://github.com/wonjangcloud9/cutie-storage/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/wonjangcloud9/cutie-storage/releases/tag/v0.1.0

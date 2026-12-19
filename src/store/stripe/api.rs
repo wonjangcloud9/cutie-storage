@@ -207,12 +207,23 @@ impl Engine {
 macro_rules! fetch {
     ($s:ident,$r:ident,$output:ident) => {{
         reject_features(&$r.headers)?;
+        if $r.headers.keys().any(|h| {
+            h.as_str()
+                .starts_with("x-amz-server-side-encryption-customer-")
+        }) {
+            return Err(s3_error!(
+                NotImplemented,
+                "stripe-v1 does not support SSE-C"
+            ));
+        }
         let i = $r.input;
         let (e, span, content_range) = $s
             .lookup(
                 i.bucket,
                 i.key,
                 download::Conditions {
+                    customer: None,
+                    anonymous: false,
                     directory: $r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -1443,6 +1454,10 @@ impl S3 for Engine {
         &self,
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        // Anonymous reads are a default-engine feature. Never serve one here.
+        if r.extensions.get::<crate::security::Anonymous>().is_some() {
+            return Err(s3_error!(AccessDenied));
+        }
         let (b, k) = (r.input.bucket.clone(), r.input.key.clone());
         if let Some(result) = part::response::receive_for(None, Some(self), &r).await? {
             return Ok(result);
@@ -1456,6 +1471,9 @@ impl S3 for Engine {
         &self,
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
+        if r.extensions.get::<crate::security::Anonymous>().is_some() {
+            return Err(s3_error!(AccessDenied));
+        }
         let (mut output, e, _) = fetch!(self, r, HeadObjectOutput);
         output.archive_status = e
             .info
@@ -2408,6 +2426,8 @@ impl S3 for Engine {
                 Ok(entry.clone())
             })?;
             download::Conditions {
+                customer: None,
+                anonymous: false,
                 directory: None,
                 event_only: false,
                 lock_info: false,
@@ -2676,6 +2696,8 @@ impl S3 for Engine {
             })
             .await?;
         download::Conditions {
+            customer: None,
+            anonymous: false,
             directory: None,
             event_only: false,
             lock_info: false,

@@ -299,3 +299,15 @@ impl Store {
         .await
     }
 }
+
+#[cfg(test)]
+#[test]
+fn fuzz_tagging_header() {
+    let seeds: &[&[u8]] = &[b"a=1&b=two%20words", b"key+name=%E2%9C%93", b""];
+    let dictionary: &[&[u8]] = &[b"&", b"=", b"%", b"%FF", b"+", b"%00", b"aws:"];
+    crate::fuzzing::run("tags", 3, 20_000, seeds, dictionary, |data| {
+        if let Ok(tags) = parse(Some(&String::from_utf8_lossy(data))) {
+            assert!(tags.len() <= 10);
+        }
+    });
+}

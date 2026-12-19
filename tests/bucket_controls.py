@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert s3.get_bucket_lifecycle(**bucket)["Rules"] == [legacy]
         s3.put_bucket_lifecycle_configuration(**bucket, LifecycleConfiguration=config)
         reject("NotImplemented", s3.put_bucket_lifecycle_configuration, **bucket,
-               LifecycleConfiguration=dict(Rules=[dict(rule, Expiration=dict(Days=1))]))
+               LifecycleConfiguration=dict(Rules=[dict(rule, Transitions=[dict(Days=30, StorageClass="GLACIER")])]))
         reject("InvalidArgument", s3.put_bucket_lifecycle_configuration, **bucket,
                LifecycleConfiguration=dict(Rules=[rule, rule]))
         assert s3.get_bucket_lifecycle_configuration(**bucket)["Rules"] == rules

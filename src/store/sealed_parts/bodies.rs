@@ -146,7 +146,7 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 pub(crate) fn rotate(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let existing = enabled(&tx)?;
-    if existing && kms::present(&tx, None, None)? {
+    if existing && (kms::present(&tx, None, None)? || customer::present(&tx, None, None)?) {
         return Err(Error::InvalidQuery);
     }
     if !existing {

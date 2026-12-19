@@ -505,3 +505,65 @@ pub(super) fn valid(db: &Connection, bucket: &str) -> Result<bool, Box<dyn std::
     }
     Ok(true)
 }
+
+impl Store {
+    /// The oldest queued messages of a local queue bucket, in publication order.
+    pub(crate) async fn queued(
+        &self,
+        queue: String,
+        limit: usize,
+    ) -> S3Result<Vec<(String, Vec<u8>)>> {
+        self.snapshot(move |db| {
+            if !db
+                .table_exists(None, "notification_messages")
+                .map_err(internal)?
+            {
+                return Ok(Vec::new());
+            }
+            let mut stmt = db
+                .prepare(
+                    "SELECT objects.rowid,key FROM notification_messages
+                     JOIN objects USING(bucket,key) WHERE bucket=? ORDER BY key LIMIT ?",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![queue, limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(internal)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(internal)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (row, key) in rows {
+                let body = sealed_parts::Reader::open(&db, "objects", row).map_err(internal)?;
+                let mut data = vec![0; body.len()];
+                body.read_at_exact(&mut data, 0).map_err(internal)?;
+                out.push((key, data));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Acknowledge a delivered message the way an event consumer's DeleteObject does.
+    /// Returns false when it was already gone or replaced.
+    pub(crate) async fn acknowledge(&self, queue: String, key: String) -> S3Result<bool> {
+        self.run(move |db| {
+            let tx = versions::begin(db)?;
+            if require_message(&tx, &queue, &key).is_err() {
+                return Ok(false);
+            }
+            versions::remove(
+                &tx,
+                DeleteObjectInput {
+                    bucket: queue,
+                    key,
+                    ..Default::default()
+                },
+            )?;
+            tx.commit().map_err(write_error)?;
+            Ok(true)
+        })
+        .await
+    }
+}

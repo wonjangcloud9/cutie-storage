@@ -48,6 +48,7 @@ pub(super) struct Record {
 }
 
 pub(crate) fn capture(cx: &mut S3AccessContext<'_>) {
+    crate::telemetry::operation(cx.s3_op().name());
     let Some(probe) = cx.extensions_mut().get::<Probe>().cloned() else {
         return;
     };

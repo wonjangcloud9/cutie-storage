@@ -1,0 +1,143 @@
+name: S3 conformance report
+# Report-only: runs the public ceph/s3-tests suite against a fresh local
+# server and publishes the pass rate. Failures do not fail the workflow, because
+# many tests cover features the server does not implement yet (second user
+# ACLs, IAM, lifecycle transitions). Track the number, not a green check.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: 1.96.0
+  # Pinned suite revision. Update deliberately and note the change in the report.
+  S3_TESTS_REPO: https://github.com/ceph/s3-tests.git
+  S3_TESTS_REF: 5b3987116eca0b4b8fa57d6b10f3db57bab196b6
+
+jobs:
+  s3-tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Build
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup override set "$RUST_VERSION"
+          cargo build --release --locked
+      - name: Fetch the suite
+        run: |
+          git init -q s3-tests
+          git -C s3-tests fetch -q --depth 1 "$S3_TESTS_REPO" "$S3_TESTS_REF"
+          git -C s3-tests checkout -q FETCH_HEAD
+          python -m venv s3-tests/.venv
+          s3-tests/.venv/bin/pip install -q -r s3-tests/requirements.txt pytest-timeout
+      - name: Start the server
+        run: |
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          echo "CUTIE_TEST_SECRET=$secret" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/data"
+          CUTIE_ACCESS_KEY=conformance CUTIE_SECRET_KEY="$secret" CUTIE_DATA="$RUNNER_TEMP/data" \
+            CUTIE_BIND=127.0.0.1:9000 ./target/release/cutie-storage > "$RUNNER_TEMP/server.log" 2>&1 &
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:9000/_health && exit 0; sleep 0.2; done
+          cat "$RUNNER_TEMP/server.log"; exit 1
+      - name: Configure
+        run: |
+          # The server has one administrator key in development mode. The alt and
+          # tenant users get keys the server rejects, so their tests fail visibly.
+          cat > s3tests.conf <<CONF
+          [DEFAULT]
+          host = 127.0.0.1
+          port = 9000
+          is_secure = False
+          ssl_verify = False
+          [fixtures]
+          bucket prefix = cutie-{random}-
+          iam name prefix = s3-tests-
+          iam path prefix = /s3-tests/
+          [s3 main]
+          display_name = conformance
+          user_id = conformance
+          email = conformance@example.invalid
+          api_name = default
+          access_key = conformance
+          secret_key = $CUTIE_TEST_SECRET
+          [s3 alt]
+          display_name = alt
+          user_id = alt
+          email = alt@example.invalid
+          access_key = altunknownkey
+          secret_key = altunknownsecretaltunknownsecret
+          [s3 tenant]
+          display_name = tenant
+          user_id = tenant
+          email = tenant@example.invalid
+          access_key = tenantunknownkey
+          secret_key = tenantunknownsecrettenantunknown
+          tenant = tenant
+          [iam]
+          email = iam@example.invalid
+          user_id = iam
+          access_key = iamunknownkey
+          secret_key = iamunknownsecretiamunknownsecret
+          display_name = iam
+          [iam root]
+          access_key = iamrootunknown
+          secret_key = iamrootunknownsecretiamrootunkn
+          user_id = iamroot
+          email = iamroot@example.invalid
+          [iam alt root]
+          access_key = iamaltrootunknown
+          secret_key = iamaltrootunknownsecretiamaltroo
+          user_id = iamaltroot
+          email = iamaltroot@example.invalid
+          CONF
+      - name: Run
+        continue-on-error: true
+        working-directory: s3-tests
+        env:
+          S3TEST_CONF: ${{ github.workspace }}/s3tests.conf
+        run: |
+          .venv/bin/python -m pytest s3tests/functional/test_s3.py \
+            -p no:cacheprovider -q --timeout=120 -o junit_family=xunit2 \
+            --junitxml="$GITHUB_WORKSPACE/s3-tests.xml" || true
+      - name: Summarize
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os, xml.etree.ElementTree as ET
+          path = "s3-tests.xml"
+          if not os.path.exists(path):
+              print("No report was produced. See the Run step log."); raise SystemExit
+          suite = ET.parse(path).getroot()
+          suite = suite.find("testsuite") if suite.tag == "testsuites" else suite
+          n = {k: int(suite.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
+          ran = n["tests"] - n["skipped"]
+          passed = ran - n["failures"] - n["errors"]
+          print(f"## ceph/s3-tests `{os.environ['S3_TESTS_REF'][:12]}`\n")
+          print("| Ran | Passed | Failed | Errors | Skipped | Pass rate |")
+          print("|---|---|---|---|---|---|")
+          rate = f"{passed / ran:.1%}" if ran else "n/a"
+          print(f"| {ran} | {passed} | {n['failures']} | {n['errors']} | {n['skipped']} | {rate} |")
+          PY
+      - name: Stop the server
+        if: always()
+        run: pkill -f target/release/cutie-storage || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: s3-tests-report
+          path: |
+            s3-tests.xml
+            ${{ runner.temp }}/server.log
+          if-no-files-found: warn
+          retention-days: 30

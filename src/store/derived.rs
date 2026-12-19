@@ -79,9 +79,53 @@ pub(super) async fn torrent(
 }
 
 struct Query {
-    columns: Vec<usize>,
-    limit: usize,
-    skip_header: bool,
+    statement: super::select::Statement,
+    // IGNORE skips the header; USE also makes its names available.
+    header: Option<bool>,
+}
+
+// Splits one CSV record. Quoted fields keep their quotes; see select::unquote.
+fn split(line: &str) -> S3Result<Vec<&str>> {
+    let mut fields = Vec::new();
+    let mut rest = line;
+    loop {
+        if fields.len() == 1024 {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let mut quoted = rest.starts_with('"');
+        let mut end = usize::from(quoted);
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'"' {
+                if !quoted {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                if bytes.get(end + 1) == Some(&b'"') {
+                    end += 2;
+                    continue;
+                }
+                quoted = false;
+                end += 1;
+                if end < bytes.len() && bytes[end] != b',' {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                break;
+            }
+            if !quoted && bytes[end] == b',' {
+                break;
+            }
+            end += 1;
+        }
+        if quoted {
+            return Err(s3_error!(InvalidArgument));
+        }
+        fields.push(&rest[..end]);
+        if end == rest.len() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    Ok(fields)
 }
 
 impl Query {
@@ -127,118 +171,64 @@ impl Query {
         {
             return Err(s3_error!(NotImplemented));
         }
-        let skip_header = match csv.file_header_info.as_ref().map(|s| s.as_str()) {
-            None | Some("NONE") => false,
-            Some("IGNORE" | "USE") => true,
+        let header = match csv.file_header_info.as_ref().map(|s| s.as_str()) {
+            None | Some("NONE") => None,
+            Some("IGNORE") => Some(false),
+            Some("USE") => Some(true),
             _ => return Err(s3_error!(InvalidArgument)),
         };
-        // No user expression is ever passed to the storage database.
-        let text = r.expression.trim().to_ascii_lowercase();
-        let words: Vec<_> = text.split_ascii_whitespace().collect();
-        let Some(from) = words.iter().position(|w| *w == "from") else {
-            return Err(s3_error!(InvalidArgument));
-        };
-        if words.first() != Some(&"select") || from < 2 || words.get(from + 1) != Some(&"s3object")
-        {
-            return Err(s3_error!(InvalidArgument));
-        }
-        let mut tail = &words[from + 2..];
-        if let ["s", rest @ ..] | ["as", "s", rest @ ..] = tail {
-            tail = rest;
-        }
-        let limit = match tail {
-            [] => usize::MAX,
-            ["limit", n] => n.parse().map_err(|_| s3_error!(InvalidArgument))?,
-            _ => return Err(s3_error!(NotImplemented)),
-        };
-        let projection = words[1..from].join(" ");
-        let mut columns = Vec::new();
-        if projection != "*" && projection != "s.*" {
-            for field in projection.split(',').map(str::trim) {
-                let col = field
-                    .strip_prefix("s._")
-                    .or_else(|| field.strip_prefix('_'))
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .filter(|n| (1..=1024).contains(n))
-                    .ok_or_else(|| s3_error!(InvalidArgument))?;
-                if columns.len() == 64 {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                columns.push(col - 1);
-            }
-        }
         Ok(Self {
-            columns,
-            limit,
-            skip_header,
+            statement: super::select::parse(&r.expression)?,
+            header,
         })
     }
 
-    fn execute(self, data: &[u8]) -> S3Result<Vec<u8>> {
+    fn execute(mut self, data: &[u8]) -> S3Result<Vec<u8>> {
+        use super::select::Projection;
         let text = std::str::from_utf8(data).map_err(|_| s3_error!(InvalidArgument))?;
+        let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+        let names: Option<Vec<String>> = match self.header {
+            None => None,
+            Some(use_names) => {
+                let first = lines.next().unwrap_or_default();
+                let fields = split(first)?;
+                use_names.then(|| {
+                    fields
+                        .iter()
+                        .map(|f| f.trim_matches('"').replace("\"\"", "\""))
+                        .collect()
+                })
+            }
+        };
+        self.statement.bind(names.as_deref())?;
+        let statement = &self.statement;
         let mut result = Vec::new();
-        let mut fields = Vec::new();
-        for line in text
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .skip(usize::from(self.skip_header))
-            .take(self.limit)
-        {
+        let mut matched = 0usize;
+        for line in lines {
+            if matched >= statement.limit {
+                break;
+            }
             if line.len() > 1024 * 1024 {
                 return Err(s3_error!(EntityTooLarge));
             }
-            fields.clear();
-            let mut rest = line;
-            loop {
-                if fields.len() == 1024 {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                let mut quoted = rest.starts_with('"');
-                let mut end = usize::from(quoted);
-                let bytes = rest.as_bytes();
-                while end < bytes.len() {
-                    if bytes[end] == b'"' {
-                        if !quoted {
-                            return Err(s3_error!(InvalidArgument));
-                        }
-                        if bytes.get(end + 1) == Some(&b'"') {
-                            end += 2;
-                            continue;
-                        }
-                        quoted = false;
-                        end += 1;
-                        if end < bytes.len() && bytes[end] != b',' {
-                            return Err(s3_error!(InvalidArgument));
-                        }
-                        break;
-                    }
-                    if !quoted && bytes[end] == b',' {
-                        break;
-                    }
-                    end += 1;
-                }
-                if quoted {
-                    return Err(s3_error!(InvalidArgument));
-                }
-                fields.push(&rest[..end]);
-                if end == rest.len() {
-                    break;
-                }
-                rest = &rest[end + 1..];
+            let fields = split(line)?;
+            if !statement.matches(&fields)? {
+                continue;
             }
-            if self.columns.is_empty() {
-                result.extend_from_slice(line.as_bytes());
-            } else {
-                for (i, &column) in self.columns.iter().enumerate() {
-                    if i > 0 {
-                        result.push(b',');
-                    }
-                    let v = fields
-                        .get(column)
-                        .ok_or_else(|| s3_error!(InvalidArgument))?;
-                    result.extend_from_slice(v.as_bytes());
-                    if result.len() > MAX_CSV {
-                        return Err(s3_error!(EntityTooLarge));
+            matched += 1;
+            match &statement.projection {
+                Projection::Count => continue,
+                Projection::All => result.extend_from_slice(line.as_bytes()),
+                Projection::Columns(columns) => {
+                    for (i, column) in columns.iter().enumerate() {
+                        if i > 0 {
+                            result.push(b',');
+                        }
+                        let index = super::select::resolve(column, None)?;
+                        let v = fields
+                            .get(index)
+                            .ok_or_else(|| s3_error!(InvalidArgument))?;
+                        result.extend_from_slice(v.as_bytes());
                     }
                 }
             }
@@ -246,6 +236,9 @@ impl Query {
             if result.len() > MAX_CSV {
                 return Err(s3_error!(EntityTooLarge));
             }
+        }
+        if statement.projection == Projection::Count {
+            result = format!("{matched}\n").into_bytes();
         }
         Ok(result)
     }
@@ -303,4 +296,16 @@ pub(super) async fn select(
             futures_util::stream::iter(events),
         )),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn fuzz_csv_records() {
+    let seeds: &[&[u8]] = &[b"1,\"a,b\",x", b"\"\"\"q\"\"\",,", b"plain"];
+    let dictionary: &[&[u8]] = &[b"\"", b",", b"\"\"", b"\r", "\u{d55c}".as_bytes()];
+    crate::fuzzing::run("csv", 2, 20_000, seeds, dictionary, |data| {
+        if let Ok(fields) = split(&String::from_utf8_lossy(data)) {
+            assert!(fields.len() <= 1024);
+        }
+    });
 }

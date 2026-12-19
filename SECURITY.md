@@ -1,18 +1,20 @@
-# 보안 문제 신고
+[English](SECURITY.md) · [한국어](SECURITY.ko.md)
 
-[GitHub 비공개 신고 양식](https://github.com/wonjangcloud9/cutie-storage/security/advisories/new)을 사용하세요. 인증을 우회할 수 있거나 다른 사용자의 데이터에 접근할 수 있는 문제, 비밀 노출, 데이터 변조 가능성은 비공개로 알려 주세요. 공개 이슈, PR, CI 로그에 세부 내용을 올리지 마세요.
+# Reporting security issues
 
-## 신고에 필요한 정보
+Use the [GitHub private reporting form](https://github.com/wonjangcloud9/cutie-storage/security/advisories/new). Report privately any issue that could bypass authentication or give access to another user's data, any exposure of secrets, and any possibility of data tampering. Do not post details in public issues, pull requests or CI logs.
 
-- 영향받은 커밋 또는 배포 파일 해시, 운영체제, CPU, 설치 방식
-- 예상 결과와 실제 결과, 영향을 받는 작업과 필요한 권한
-- 격리된 테스트 환경의 가상 데이터로 확인한 최소 재현 절차와 오류 코드
-- 알고 있는 임시 완화 방법과 이미 공개된 정보가 있다면 그 범위
+## Information to include in a report
 
-실제 고객 파일, DB, 환경 파일, 접근 키, Authorization 헤더, 쿠키, 서명 URL은 첨부하지 마세요. 경로와 쿼리 문자열도 식별 정보를 포함할 수 있습니다. 자격 증명이 노출됐다면 먼저 키를 교체하고 서비스를 재시작하세요.
+- The affected commit or the hash of the distributed file, the operating system, CPU and installation method
+- The expected and actual results, the affected operations and the permissions required
+- Minimal reproduction steps confirmed with synthetic data in an isolated test environment, and the error codes
+- Any temporary mitigation you know of and, if information is already public, its extent
 
-폐쇄망에서는 내부 보안 담당자를 통해 반출이 허용된 정보만 전달하세요. 신고 양식에 접근할 수 없다면 공개 이슈로 비공개 연락 경로만 요청하고 세부 정보는 보류하세요.
+Do not attach real customer files, databases, environment files, access keys, Authorization headers, cookies or signed URLs. Paths and query strings can also contain identifying information. If credentials were exposed, rotate the keys and restart the service first.
 
-## 지원 범위
+In an air-gapped environment, pass on only the information that your internal security contact has cleared to leave the site. If you cannot reach the reporting form, open a public issue that asks only for a private contact channel and withhold the details.
 
-현재 개발 프리뷰 단계로 main 최신 커밋에서 재현 여부를 확인합니다. 이전 빌드의 문제도 커밋이나 해시와 함께 신고할 수 있습니다. 별도 LTS 브랜치나 응답 기한을 약속하지 않습니다. 수정 공지는 [보안 권고 목록](https://github.com/wonjangcloud9/cutie-storage/security/advisories)에서 확인하세요.
+## Scope of support
+
+The project is currently a developer preview, and reports are checked for reproduction against the latest commit on main. Problems in earlier builds can also be reported together with the commit or hash. No separate LTS branch or response deadline is promised. Fix announcements are published in the [security advisories list](https://github.com/wonjangcloud9/cutie-storage/security/advisories).

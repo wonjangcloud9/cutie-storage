@@ -1,0 +1,168 @@
+//! Per-operation request metrics for the S3 port.
+//!
+//! The access check names the S3 operation; the server measures the time to
+//! the response head and counts requests in flight and refused for lack of a
+//! slot. Labels are bounded: about 120 operation names and 4 status classes.
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+tokio::task_local! {
+    static OPERATION: Cell<&'static str>;
+}
+
+const BOUNDS: [f64; 13] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+#[derive(Default)]
+struct Histogram {
+    buckets: [u64; BOUNDS.len()],
+    count: u64,
+    sum: f64,
+}
+
+static REQUESTS: LazyLock<Mutex<HashMap<(&'static str, &'static str), Histogram>>> =
+    LazyLock::new(Mutex::default);
+static INFLIGHT: AtomicI64 = AtomicI64::new(0);
+static SLOWDOWN: AtomicU64 = AtomicU64::new(0);
+
+/// Called from the access check once s3s has parsed the operation.
+pub fn operation(name: &str) {
+    // S3 operation names are a fixed set of about 120; each is stored once.
+    static NAMES: LazyLock<Mutex<std::collections::HashSet<&'static str>>> =
+        LazyLock::new(Mutex::default);
+    let Ok(mut names) = NAMES.lock() else { return };
+    let interned = match names.get(name) {
+        Some(n) => *n,
+        None if names.len() < 512 => {
+            let n: &'static str = Box::leak(name.to_owned().into_boxed_str());
+            names.insert(n);
+            n
+        }
+        None => "Other",
+    };
+    let _ = OPERATION.try_with(|op| op.set(interned));
+}
+
+/// A request refused with 503 SlowDown because no slot freed in time.
+pub fn slowdown() {
+    SLOWDOWN.fetch_add(1, Relaxed);
+}
+
+fn class(status: u16) -> &'static str {
+    match status {
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        _ => "5xx",
+    }
+}
+
+fn observe(operation: &'static str, status: u16, elapsed: Duration) {
+    let seconds = elapsed.as_secs_f64();
+    let Ok(mut map) = REQUESTS.lock() else { return };
+    let h = map.entry((operation, class(status))).or_default();
+    for (i, bound) in BOUNDS.iter().enumerate() {
+        if seconds <= *bound {
+            h.buckets[i] += 1;
+        }
+    }
+    h.count += 1;
+    h.sum += seconds;
+}
+
+struct Inflight;
+impl Inflight {
+    fn new() -> Self {
+        INFLIGHT.fetch_add(1, Relaxed);
+        Self
+    }
+}
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Runs one S3 request and records it. Requests refused before the access
+/// check, such as a bad signature, are labelled `Other`.
+pub async fn measure<T, E>(
+    serve: impl Future<Output = Result<hyper::Response<T>, E>>,
+    trace: crate::trace::Context,
+    method: String,
+) -> Result<hyper::Response<T>, E> {
+    let started = std::time::Instant::now();
+    let wall = std::time::SystemTime::now();
+    let _inflight = Inflight::new();
+    OPERATION
+        .scope(Cell::new("Other"), async move {
+            let result = serve.await;
+            let status = result.as_ref().map_or(500, |r| r.status().as_u16());
+            let operation = OPERATION.with(Cell::get);
+            observe(operation, status, started.elapsed());
+            crate::trace::record(&trace, operation, &method, status, wall);
+            result
+        })
+        .await
+}
+
+/// Prometheus text for the metrics endpoint.
+pub fn render(out: &mut String) {
+    out.push_str("# HELP cutie_s3_request_duration_seconds Time from request to response head, by S3 operation and status class.\n# TYPE cutie_s3_request_duration_seconds histogram\n");
+    if let Ok(map) = REQUESTS.lock() {
+        let mut keys: Vec<_> = map.keys().copied().collect();
+        keys.sort();
+        for key in keys {
+            let h = &map[&key];
+            let (op, status) = key;
+            for (i, bound) in BOUNDS.iter().enumerate() {
+                out.push_str(&format!(
+                    "cutie_s3_request_duration_seconds_bucket{{operation=\"{op}\",status=\"{status}\",le=\"{bound}\"}} {}\n",
+                    h.buckets[i]
+                ));
+            }
+            out.push_str(&format!(
+                "cutie_s3_request_duration_seconds_bucket{{operation=\"{op}\",status=\"{status}\",le=\"+Inf\"}} {c}\ncutie_s3_request_duration_seconds_sum{{operation=\"{op}\",status=\"{status}\"}} {s}\ncutie_s3_request_duration_seconds_count{{operation=\"{op}\",status=\"{status}\"}} {c}\n",
+                c = h.count,
+                s = h.sum
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "# HELP cutie_s3_requests_in_flight S3 requests being served.\n# TYPE cutie_s3_requests_in_flight gauge\ncutie_s3_requests_in_flight {}\n# HELP cutie_s3_slowdown_total Requests refused with 503 SlowDown after waiting for a slot.\n# TYPE cutie_s3_slowdown_total counter\ncutie_s3_slowdown_total {}\n",
+        INFLIGHT.load(Relaxed),
+        SLOWDOWN.load(Relaxed)
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_request_is_counted_under_its_operation() {
+        let response: Result<hyper::Response<()>, ()> = measure(
+            async {
+                operation("TestOperationName");
+                Ok(hyper::Response::builder().status(404).body(()).unwrap())
+            },
+            crate::trace::Context::from_headers(&hyper::HeaderMap::new()),
+            "GET".into(),
+        )
+        .await;
+        assert!(response.is_ok());
+        let mut out = String::new();
+        render(&mut out);
+        assert!(out.contains(
+            "cutie_s3_request_duration_seconds_count{operation=\"TestOperationName\",status=\"4xx\"} 1"
+        ));
+        assert!(out.contains("cutie_s3_requests_in_flight 0"));
+    }
+}

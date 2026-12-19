@@ -391,7 +391,7 @@ fn find(db: &Connection, i: &Input) -> S3Result<(Part, Option<String>)> {
     Ok((part, version))
 }
 
-fn read(db: Connection, i: Input) -> S3Result<(S3Response<Body>, download::PendingBody)> {
+fn read(db: Reader, i: Input) -> S3Result<(S3Response<Body>, download::PendingBody)> {
     let (p, version) = find(&db, &i)?;
     if p.size > MAX_BODY {
         return Err(s3_error!(InternalError));
@@ -477,6 +477,7 @@ fn read(db: Connection, i: Input) -> S3Result<(S3Response<Body>, download::Pendi
         p.row,
         p.start + bounds.start,
         p.start + bounds.end,
+        None,
     )?;
     Ok((out, payload))
 }

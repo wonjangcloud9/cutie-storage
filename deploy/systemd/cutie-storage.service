@@ -1,0 +1,72 @@
+# Cutie Storage as a systemd service. See README.md in this directory for
+# installation. Not exercised by the project's CI.
+[Unit]
+Description=Cutie Storage S3-compatible object storage
+Documentation=https://github.com/wonjangcloud9/cutie-storage
+Wants=network-online.target
+After=network-online.target
+# A wrong database key or a missing profile file never fixes itself, so stop
+# retrying after five failed starts within five minutes.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=cutie
+Group=cutie
+ExecStart=/usr/local/bin/cutie-storage
+
+# One server per data directory. The unit owns /var/lib/cutie-storage.
+# CUTIE_DATA set in the EnvironmentFile overrides this line; if you move the
+# data, also extend ReadWritePaths= in a drop-in.
+Environment=CUTIE_DATA=/var/lib/cutie-storage
+# Read by systemd as root before privileges are dropped. Keep it 0600 root:root.
+EnvironmentFile=/etc/cutie-storage/cutie-storage.env
+WorkingDirectory=/var/lib/cutie-storage
+StateDirectory=cutie-storage
+StateDirectoryMode=0700
+UMask=0077
+
+# SIGTERM stops new connections, then the server waits up to 8 seconds for
+# open connections and up to 8 seconds for the access log queue. Disk work in
+# progress can take longer, so SIGKILL follows only after two minutes.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+# With a security profile, audit events are JSON lines on standard error.
+# Do not let journald rate limiting drop them.
+LogRateLimitIntervalSec=0
+
+# Sandboxing. The server listens on an unprivileged port and needs no
+# capabilities. Everything outside the data directory is read-only.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cutie-storage
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+# Not enabled because they have not been tested with this binary or with
+# db_key_command providers. Try them in a drop-in before relying on them.
+#SystemCallFilter=@system-service
+#MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+Cutie Storage {{ .Chart.AppVersion }} is starting as {{ include "cutie.fullname" . }} in {{ .Release.Namespace }}.
+
+S3 endpoint inside the cluster:
+  {{ ternary "https" "http" (not (empty .Values.securityProfile.existingSecret)) }}://{{ include "cutie.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Administrator keys are in the Secret {{ include "cutie.authSecret" . }}:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "cutie.authSecret" . }} -o jsonpath='{.data.CUTIE_SECRET_KEY}' | base64 -d
+{{- if .Values.insecureHttp }}
+
+WARNING: plain HTTP and an unencrypted database (insecureHttp=true).
+Keep the Service internal, or terminate TLS at a trusted ingress.
+{{- end }}

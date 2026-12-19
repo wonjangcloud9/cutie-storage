@@ -50,8 +50,8 @@ curl --cacert /path/to/ca.pem https://127.0.0.1:9000/_health
 `GetSessionToken`을 쓰려면 HTTPS 프로필에서 필요한 사용자 항목에만 `"session_tokens": true`를 추가하고 재기동한다. 기본은 꺼짐이다. 관리자, 개발용 HTTP, 읽기 전용 복구 인스턴스에는 발급하지 않는다. 최초 발급에는 해당 사용자의 장기 키가 필요하다. 발급한 키의 역할과 버킷 범위는 발급에 쓴 키와 동일하다. 같은 이름으로 교체한 키가 기존 멀티파트 업로드를 이어받을 수 있으므로 서로 다른 주체에 같은 이름을 쓰지 않는다.
 
 - S3와 같은 HTTPS 주소의 루트에서 STS용 SigV4로 서명한 AWS Query POST만 받는다. 버전은 `2011-06-15`이고 폼 본문은 4096바이트까지다. `GetSessionToken`의 기본값은 12시간, 요청 범위는 900~129600초다. 발급 키의 만료 시각을 넘길 수 없다. 임시 키를 사용한 재발급은 거부한다.
-- `GetCallerIdentity`에는 위 12자리 소유자 ID가 필요하다. UserId는 프로필 이름, ARN은 같은 이름으로 만든 로컬 사용자 표기다. 이름은 영숫자와 `_+=,.@-`로 64자까지다. AWS 계정과 연결되지 않는다. MFA, 역할 연결, SSO, 웹 자격 증명은 미지원이다. STS 엔드포인트는 AWS Query 오류 형식으로 권한 거부와 입력 오류를 구분하지만 AWS의 세부 오류 분류 전체를 재현하지 않는다.
-- 발급 키별 64개, 프로세스 전체 4096개까지 활성화한다. 한도 초과 시 503을 반환한다. 만료된 항목은 다음 발급 또는 해당 키 조회 때 제거한다. 재시작하면 모든 세션과 그 세션으로 만든 서명 URL이 무효가 된다. 긴급 회수 시 발급 키를 프로필에서 없애고 재기동한다. 장기 키 교체만으로 이미 배포한 서명 URL이 유지된다고 가정하지 않는다.
+- `GetCallerIdentity`에는 위 12자리 소유자 ID가 필요하다. UserId는 프로필 이름, ARN은 같은 이름으로 만든 로컬 사용자 표기다. 이름은 영숫자와 `_+=,.@-`로 64자까지다. AWS 계정과 연결되지 않는다. MFA, 역할 연결, SSO는 미지원이다. 웹 자격 증명은 OIDC 신뢰 설정으로 교환한다. STS 엔드포인트는 AWS Query 오류 형식으로 권한 거부와 입력 오류를 구분하지만 AWS의 세부 오류 분류 전체를 재현하지 않는다.
+- 발급 키별 64개, 프로세스 전체 4096개까지 활성화한다. 한도 초과 시 503을 반환한다. 만료된 항목은 다음 발급 또는 해당 키 조회 때 제거한다. 기본 엔진은 세션을 암호화 DB에 저장한다. 재시작 뒤에도 만료까지 유효하다. 토큰 원문은 저장하지 않고 SHA-256만 남긴다. 저장에 실패하면 키를 발급하지 않는다. 스냅숏과 백업에도 포함되어 복원 사본에서도 만료 전 세션이 유효하다. stripe-v1은 메모리에만 두므로 재시작하면 모두 무효가 된다. 긴급 회수 시 발급 키나 역할을 프로필에서 없애고 재기동한다. 복원한 세션도 사용할 때마다 현재 프로필로 다시 검사한다. 장기 키 교체만으로 이미 배포한 서명 URL이 유지된다고 가정하지 않는다.
 - 감사 응답의 `result.issued_access_key_sha256`과 이후 요청의 `request.access_key_sha256`을 연결한다. `result.expires_at_unix`는 초 단위다. 프록시에도 서명 URL의 쿼리, 토큰 헤더, STS 응답 본문을 기록하지 않는다.
 - 업그레이드 시 기존 장기 키에 남아 있는 `AWS_SESSION_TOKEN`을 제거한다. 정적 키에 토큰을 섞거나 S3 요청을 STS 서비스명으로 서명하면 거부한다. 데이터 형식은 바뀌지 않는다. 이전 바이너리로 돌아갈 때는 새 프로필 필드를 제거한다.
 
@@ -168,6 +168,21 @@ CopyObject와 UploadPartCopy는 요청에 서명한 키가 원본 버킷을 읽�
 
 이전 버전에서 Object Lock을 요청해 생성한 버킷도 보존 기능이 활성화되지 않았다. 해당 버킷과 백업을 점검한다. 기존 버킷은 버전 관리와 잠금 설정을 조회한 뒤 필요한 정책을 설정한다. CreateBucket에서 ACL 또는 개별 권한 부여를 요청하면 501로 거부한다. 명시적인 private ACL도 포함한다. 일반 버킷은 이 옵션들을 생략하고 프로필로 권한을 설정한다.
 
+### 관리 API로 사용자 발급
+
+보안 프로필을 쓰는 서버는 재시작 없이 reader, writer, object_manager 사용자를 발급한다. 관리자 자격 증명으로 `/_cutie/admin/users/<이름>`에 PUT한다. 응답의 `secret_key`는 이때 한 번만 보여준다.
+
+```sh
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" --cacert ca.pem -X PUT -H 'Content-Type: application/json' \
+  -d '{"role": "writer", "buckets": ["media"]}' https://127.0.0.1:9000/_cutie/admin/users/alice
+curl -u "$CUTIE_ACCESS_KEY:$CUTIE_SECRET_KEY" --cacert ca.pem -X DELETE https://127.0.0.1:9000/_cutie/admin/users/alice
+```
+
+- 사용자는 암호화 DB에 저장되고 백업, 스냅숏, 읽기 전용 대기 서버로 함께 옮겨진다. 삭제하면 그 키는 곧바로 거부된다.
+- 프로필의 사용자 이름과 키, 보호 버킷, 인벤토리 대상 버킷은 쓸 수 없다. 발급 전용 키, 임시 키, 증거·복제·알림 역할은 프로필에서만 설정한다.
+- GET `/_cutie/admin/users`는 비밀 키 없이 목록을 반환한다. 감사 기록에는 이름, 역할, 버킷과 액세스 키의 SHA256만 남긴다.
+- 개발 모드에서는 409로 거부한다. 키를 교체하려면 새 사용자를 발급하고 옛 사용자를 삭제한다.
+
 ## 브라우저 첨부파일과 CORS
 
 보안 프로필에서 관리자만 버킷 CORS 설정을 쓰고 조회하고 삭제할 수 있다. 기본값은 규칙 없음이다. 아래 예제는 관리자용 boto3 클라이언트로 실행한다. PutBucketCors는 규칙 전체를 교체하므로 기존 설정을 먼저 조회하고 보관한다.
@@ -234,6 +249,7 @@ s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
 기본 SQLCipher 프로필은 DB 전체를 암호화한다. AES256 요청을 쓰려면 [본문별 암호화](#완료-객체와-버전의-암호화)를 별도로 켠다. 지원하지 않는 암호화 헤더는 불완전한 조합도 거부한다. 개발용 HTTP에는 실제 키를 보내지 않는다.
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
+- 인증서 교체에 재시작이 필요 없다. 서버는 `certificate`와 `private_key` 파일을 60초마다 확인한다. 바뀌었으면 다시 읽어 새 연결부터 쓴다. 열린 연결은 기존 인증서를 유지한다. 읽을 수 없거나 키가 맞지 않으면 기존 인증서를 유지하고 표준 오류에 한 번 기록한다. 간격은 `CUTIE_TLS_RELOAD_SECONDS`로 0~86400초 사이에서 정하고, 0이면 끈다. 두 파일은 각각 새 파일을 쓴 뒤 이름 바꾸기로 교체한다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
 - DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `result.delete_count`와 `result.delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `result.delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
 - **감사 로그 전환** · 기존 DeleteObjects 응답의 집계 필드는 `request`에서 `result`로 이동했다. 수집기에서 집계 필드 경로를 갱신한다. 이전 버전의 성공한 일괄 삭제는 요청과 응답의 `request` 내용이 달라 저널 대조에서 불일치로 표시될 수 있다. 과거 기록은 변경하지 말고 원본 저널과 서버 로그의 동일 ID를 대조한다. 다른 불일치까지 정상으로 간주하지 않는다.
@@ -340,6 +356,20 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 - 기동 시 `audit_start`를 전송할 수 없으면 서버가 시작되지 않는다. 서명 인증 후 권한 검사 단계에서 `s3_authenticated`를 전송하지 못하면 읽기와 쓰기 모두 503으로 거부한다. 처리 전 기록이므로 이 이벤트만으로 작업 성공을 판단하지 않는다. 수집기 재기동 후 같은 경로에 다시 전송한다.
 - 같은 프로세스에서 `id`로 요청과 `s3` 응답을 연결한다. 콘솔과 인증 전에 거부된 요청에는 응답 이벤트만 남을 수 있다. 응답 전송 실패는 표준 오류에 경고를 남긴다. 이미 커밋한 쓰기를 취소하지 않는다.
 - 소켓 전송 성공은 수집기가 영구 저장했다는 보장이 없다. 저장소와 분리된 보존 정책, 수집기 큐와 디스크 감시, 누락 경보를 별도로 운영한다. 수집기 중단 시 S3 가용성에 영향을 주므로 전환 전에 장애 리허설을 진행한다.
+
+### HTTP 감사 수집기
+
+`CUTIE_AUDIT_WEBHOOK`을 지정하면 응답 감사 기록(`s3`, `console`)을 HTTP 수집기에도 보낸다. 표준 오류 출력과 별개로 동작하며, 최대 256건씩 줄 단위 JSON(`application/x-ndjson`)으로 POST한다.
+
+```sh
+CUTIE_AUDIT_WEBHOOK=https://audit.example.internal/ingest \
+CUTIE_AUDIT_WEBHOOK_TOKEN_FILE=/run/secrets/audit-token cutie-storage
+```
+
+- 보안 프로필이 없으면 서버가 시작되지 않는다. TLS 서버만 요청을 감사하기 때문이다.
+- 수집기가 느리거나 실패해도 요청을 늦추거나 거부하지 않는다. 실패한 묶음은 최대 30초 간격으로 재시도한다. 대기열 16,384건이 차면 버리고 `cutie_audit_webhook_dropped_total`에 센다. 기록을 남기지 못한 요청을 거부해야 하면 수신 확인을 켠 `audit_socket`을 쓴다.
+- 원격 수집기에는 HTTPS를 쓴다. `CUTIE_AUDIT_WEBHOOK_CA_FILE`로 CA를, `CUTIE_AUDIT_WEBHOOK_TOKEN_FILE`로 Bearer 토큰을 지정한다. 루프백이 아닌 곳에 평문 HTTP를 쓰려면 `CUTIE_AUDIT_WEBHOOK_INSECURE_HTTP=1`이 필요하다.
+- 기록에는 버킷 이름과 객체 키가 들어간다. 수집기 접근 권한을 저장소 관리자 수준으로 제한한다. [시험](../tests/audit_webhook.py)은 503 장애 중 쓴 기록 20건이 복구 후 도착하는지, 요청이 느려지지 않는지 확인한다.
 
 ## 멀티파트 완료 지연과 재시도
 
@@ -916,7 +946,7 @@ src=/backup/stopped/cutie.db
 
 SQLCipher 프로필을 준비한 뒤 새 저장소의 첫 기동에 `CUTIE_SEAL_BODIES=1`을 지정한다. 보안 Compose 파일도 이 변수를 전달한다. 별도로 `CUTIE_SEAL_PARTS`를 설정할 필요가 없다. 평문 서버, 기존 본문·이력·진행 중 업로드가 있는 구형 DB의 즉석 변환, 1 이외의 설정값은 거부한다. 활성화 상태는 DB에 남으며 환경 변수를 지워도 유지된다.
 
-- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. 새 PUT의 SSE-KMS 설정과 SSE-C, 이중 암호화는 지원하지 않는다. 기존 객체에는 [관리자 키 변경](compatibility.md#객체-키-변경)을 별도로 적용할 수 있다.
+- 모든 버킷에서 새 본문은 자동으로 암호화한다. PutObject, CopyObject, CreateMultipartUpload에서 서명한 `x-amz-server-side-encryption: AES256`도 받는다. GET·HEAD에는 이 요청 헤더를 보내지 않는다. 관리자는 GetBucketEncryption으로 AES256을 확인할 수 있다. 이전 모드에서는 이 조회와 AES256 요청에 501을 반환한다. 새 PUT의 SSE-KMS 설정과 이중 암호화는 지원하지 않는다. SSE-C는 아래 고객 제공 키 절을 본다. 기존 객체에는 [관리자 키 변경](compatibility.md#객체-키-변경)을 별도로 적용할 수 있다.
 - 현재 본문, 각 보존 버전, 미완료 파트마다 별도의 난수 키로 AES-256-GCM을 적용한다. 256 KiB 단위로 인증하며 빈 본문에도 인증 태그가 있다. 본문에 버킷, 키, 길이, ETag, 수정 시각, MIME과 메타데이터를 묶고 이력에는 버전 ID와 보존 상태도 묶는다. 보존 변경은 이전 본문을 인증하고 새 키로 다시 쓰므로 큰 버전은 쓰기 시간과 WAL 여유를 확인한다.
 - 키와 인증 태그는 같은 SQLCipher DB의 별도 테이블에 보관한다. 별도 공급자 키로 보호하지 않은 객체는 DB 키와 파일을 함께 탈취하면 본문도 읽을 수 있다. 키 공급자 명령은 DB 키를 공급한다. 객체 키별 HSM 격리나 외부 KMS 호출은 없다. 행 삭제 후에도 WAL, 기존 세대와 백업 매체에 사본이 남을 수 있다.
 
@@ -942,11 +972,11 @@ export CUTIE_SECURITY_FILE=/secure/new.json
 
 | 동작 | 결과 |
 | --- | --- |
-| GetBucketEncryption | AES256과 차단 대상 SSE-C를 반환한다. 명시적으로 설정한 버킷에는 `BucketKeyEnabled: false`도 표시한다. |
+| GetBucketEncryption | AES256과 SSE-C 차단 여부(SSE-C 또는 NONE)를 반환한다. 명시적으로 설정한 버킷에는 `BucketKeyEnabled: false`도 표시한다. |
 | PutBucketEncryption | 단일 AES256 규칙을 적용한다. 이후 PUT·복사·멀티파트에서 새로 저장하는 현재 본문과 이력, 업로드 파트를 커밋 전에 다시 열고 모든 프레임을 인증한다. 실패하면 해당 트랜잭션을 취소한다. |
-| DeleteBucketEncryption | 명시적 규칙과 위 추가 검사를 해제한다. 기본 AES256과 SSE-C 차단은 유지한다. 이미 저장한 버전, 파트, 키와 버킷 정책은 바뀌지 않는다. |
+| DeleteBucketEncryption | 명시적 규칙과 위 추가 검사를 해제한다. 기본 AES256은 유지하고 SSE-C는 다시 차단한다. 이미 저장한 버전, 파트, 키와 버킷 정책은 바뀌지 않는다. |
 
-추가 검사는 쓰기 트랜잭션 안에서 암호문과 인증 태그의 연결을 검사한다. 디스크에 기록한 뒤 전원을 끊고 다시 읽는 검사는 별도로 해야 한다. `BucketKeyEnabled`는 KMS 기능이므로 true는 허용하지 않는다. `BlockedEncryptionTypes`는 생략하거나 `{"EncryptionType":["SSE-C"]}`로 지정한다. NONE, KMS 키 지정과 다른 알고리즘은 501로 거부한다. 모든 저장 모드에서 대상에 SSE-C를 지정한 업로드는 403이다. 이전에는 501을 반환했다. SSE-C 읽기와 복사 원본 지정은 계속 미지원이다.
+추가 검사는 쓰기 트랜잭션 안에서 암호문과 인증 태그의 연결을 검사한다. 디스크에 기록한 뒤 전원을 끊고 다시 읽는 검사는 별도로 해야 한다. `BucketKeyEnabled`는 KMS 기능이므로 true는 허용하지 않는다. `BlockedEncryptionTypes`를 생략하거나 `{"EncryptionType":["SSE-C"]}`로 지정하면 SSE-C 쓰기를 403으로 막는다. 새 버킷의 기본값도 차단이다. `{"EncryptionType":["NONE"]}`이면 SSE-C 쓰기를 받는다. KMS 키 지정과 다른 알고리즘은 501로 거부한다. 다시 차단해도 이미 저장한 SSE-C 객체는 키로 읽을 수 있다.
 
 다음 예시는 검증용 버킷에만 적용한다. 신뢰할 CA 인증서와 관리자 프로필을 사용한다. 암호화 설정의 요청 본문 해시는 감사 로그의 `configuration_body_sha256`에 남는다.
 
@@ -988,6 +1018,30 @@ export CUTIE_SECURITY_FILE=/secure/check.json
 이 조건 키는 `s3:PutObject` 작업에 한해 StringEquals·StringNotEquals의 단일 AES256 값과 Null의 단일 문자열 true·false를 처리한다. 일반 PUT과 대상 복사는 서명된 요청 값을 검사한다. 멀티파트는 시작 시 명시 여부를 서버가 발행하는 업로드 ID에 기록한다. 이후 소유권과 ID를 대조한 뒤 파트 쓰기·복사와 완료에서 최신 정책을 다시 평가한다. 클라이언트는 ID 자체를 해석하거나 변경하면 안 된다. 정책으로 거부된 요청은 기존 파트를 삭제하지 않는다.
 
 56bf502에서 만든 암호화 DB를 그대로 읽을 수 있다. 이전 바이너리는 새 조건 키를 해석하지 못해 해당 정책이 있는 DB의 시작을 거부할 수 있으며, 버킷별 추가 인증을 수행하지 않는다. 다운그레이드 전에는 두 세대와 키를 보존하고 새 쓰기의 유실 가능성을 확인한다.
+
+
+### 고객 제공 키(SSE-C)
+
+클라이언트가 요청마다 256비트 키를 보내는 방식이다. 서버는 그 키로 객체별 본문 키를 한 번 더 감싼다. 고객 키와 그 MD5는 저장하지 않는다. 키를 잃으면 객체를 읽을 수 없다. 버킷에서 먼저 SSE-C를 허용한다.
+
+```python
+key = os.urandom(32)
+s3.put_bucket_encryption(Bucket="vault", ServerSideEncryptionConfiguration={"Rules": [{
+    "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"},
+    "BlockedEncryptionTypes": {"EncryptionType": ["NONE"]}}]})
+s3.put_object(Bucket="vault", Key="report", Body=b"...", SSECustomerAlgorithm="AES256", SSECustomerKey=key)
+s3.get_object(Bucket="vault", Key="report", SSECustomerAlgorithm="AES256", SSECustomerKey=key)
+```
+
+| 요청 | 결과 |
+| --- | --- |
+| 키 없이 GET·HEAD | 400 InvalidRequest |
+| 다른 키로 GET·HEAD | 403 AccessDenied |
+| 일반 객체에 키를 보냄 | 400 InvalidRequest |
+| 키 없이 덮어쓰기·삭제 | 허용 |
+
+- 본문별 암호화(`CUTIE_SEAL_BODIES=1`)를 켠 기본 엔진에서 PutObject, GetObject, HeadObject만 지원한다. 버전 관리·디렉터리 모드 버킷, 멀티파트, 복사 원본, 이름 변경은 거부한다. SSE-C 객체가 있는 버킷은 버전 관리를 켤 수 없다. stripe-v1은 501을 반환한다.
+- 스크럽은 키가 없어 SSE-C 본문을 건너뛴다. 오프라인 본문 키 교체(`--rotate-body-keys`)와 아카이브 비교 도구도 SSE-C 객체가 있으면 실패한다. 스냅숏과 백업은 암호문 그대로 복사한다. [시험](../tests/sse_c.py)은 3 MiB 범위 읽기, 잘못된 키, 재시작과 로그에 키가 남지 않는지 확인한다.
 
 ## 쓰기 승격의 신뢰 경계
 

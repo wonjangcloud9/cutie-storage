@@ -92,20 +92,27 @@ pub struct Context {
     peer: Option<SocketAddr>,
     tls_group: Option<&'static str>,
     id: String,
+    trace: Option<(String, String)>,
+}
+
+// Unique per process and ordered by time. Clients receive it as x-amz-request-id,
+// so a support report can be matched to one audit record.
+pub fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "{}-{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 impl Context {
     pub fn new(sink: Sink, peer: Option<SocketAddr>, tls_group: Option<&'static str>) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = format!(
-            "{}-{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = request_id();
         Self {
             sink,
             request: RefCell::new(Value::Null),
@@ -113,7 +120,25 @@ impl Context {
             peer,
             tls_group,
             id,
+            trace: None,
         }
+    }
+
+    /// Adds the W3C trace and span ids to every record of this request.
+    pub fn traced(mut self, trace_id: String, span_id: String) -> Self {
+        self.trace = Some((trace_id, span_id));
+        self
+    }
+
+    fn stamp_trace(&self, record: &mut Value) {
+        if let Some((trace, span)) = &self.trace {
+            record["trace_id"] = trace.as_str().into();
+            record["span_id"] = span.as_str().into();
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn authenticated(&self, request: Value) -> impl Future<Output = io::Result<()>> + use<> {
@@ -121,10 +146,12 @@ impl Context {
         let sink = self.sink.clone();
         let id = self.id.clone();
         let record = sink.path.as_ref().map(|_| {
-            json!({
+            let mut record = json!({
                 "event":"s3_authenticated","id":self.id,"time":now(),
                 "peer":self.peer,"tls_group":self.tls_group,"request":*self.request.borrow()
-            })
+            });
+            self.stamp_trace(&mut record);
+            record
         });
         async move {
             match record {
@@ -168,7 +195,9 @@ impl Context {
         if let Some(result) = self.result.take() {
             record["result"] = result;
         }
+        self.stamp_trace(&mut record);
         eprintln!("{record}");
+        crate::audit_export::record(&record);
         let sink = self.sink.clone();
         let id = self.id.clone();
         async move {

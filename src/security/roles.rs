@@ -124,6 +124,15 @@ fn decode(value: &str) -> S3Result<String> {
 }
 
 impl Request {
+    /// A role request for a directory login; the session name is the username.
+    pub(super) fn federated(arn: &str, session: &str) -> Self {
+        Self {
+            arn: arn.to_owned(),
+            session: session.to_owned(),
+            external_id: None,
+        }
+    }
+
     pub(super) fn parse(fields: &mut HashMap<&str, &str>) -> S3Result<Self> {
         let arn = decode(
             fields
@@ -190,6 +199,7 @@ impl Grant {
 // The virtual issuer is never registered as a permanent signing credential.
 pub(super) fn web_role(
     name: &str,
+    kind: &str,
     account: &str,
     role: Role,
     buckets: HashSet<String>,
@@ -199,12 +209,12 @@ pub(super) fn web_role(
         name: name.to_owned(),
         role,
         buckets,
-        trusted_access_keys: vec![format!("oidc/{name}")],
+        trusted_access_keys: vec![format!("{kind}/{name}")],
         max_session_seconds: 3600,
         external_id: None,
     };
     if !grant.stripe_compatible() || roles.values().any(|r| r.name.eq_ignore_ascii_case(name)) {
-        return Err("unsupported or duplicate OIDC role".into());
+        return Err("unsupported or duplicate federated role".into());
     }
     let key = grant.trusted_access_keys[0].clone();
     let user = User {

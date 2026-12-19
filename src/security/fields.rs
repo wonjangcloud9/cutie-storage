@@ -30,7 +30,12 @@ impl Fields {
                 .map_err(|_| s3_error!(InvalidRequest))?
                 .to_ascii_lowercase();
             match name.as_str() {
-                k if super::blocked_customer_key(op, k) => return Err(s3_error!(AccessDenied)),
+                // An SSE-C key must never travel in a URL, where proxies and logs keep it.
+                k if k.starts_with("x-amz-server-side-encryption-customer-")
+                    || super::blocked_customer_key(op, k) =>
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
                 "x-amz-signature" => {
                     signed = true;
                     continue;

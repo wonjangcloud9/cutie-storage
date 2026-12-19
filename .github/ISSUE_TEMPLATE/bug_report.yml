@@ -1,0 +1,57 @@
+name: Bug report / 버그 신고
+description: Report a crash, data inconsistency, startup failure or other defect that is not an SDK compatibility difference.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, use the [private reporting form](https://github.com/wonjangcloud9/cutie-storage/security/advisories/new) instead of a public issue.
+        For a difference in SDK behavior, use the compatibility form.
+        Do not paste real keys, signed URLs, full request logs or customer information. 한국어로 작성하셔도 됩니다.
+  - type: input
+    id: environment
+    attributes:
+      label: Commit or release, operating system, CPU, deployment method
+      placeholder: 8771ce7, Ubuntu 24.04, x86_64, Docker Compose
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Configuration
+      options:
+        - Development HTTP (no security profile)
+        - Security profile (TLS and SQLCipher)
+        - stripe-v1 engine (experimental)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce with synthetic data
+      description: The smallest sequence of commands or requests that shows the problem, including relevant environment variables without their secret values.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: Include the HTTP status, the S3 error code and the process exit code where they apply.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server output
+      description: Relevant lines from standard error. Remove access key IDs, paths and query strings that identify people or customers.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: data
+    attributes:
+      label: Effect on stored data
+      description: State whether existing objects, versions or uploads were lost or changed, and whether a restart or restore recovered them.
+    validations:
+      required: false

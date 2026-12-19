@@ -57,10 +57,16 @@ pub async fn render(
             .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
             .header("cache-control", "no-store")
             .header("x-content-type-options", "nosniff")
-            .body(Body::from(match (&db, &stripe) {
-                (Some(db), _) => db.request_metrics().await,
-                (_, Some(engine)) => engine.request_metrics(),
-                _ => String::new(),
+            .body(Body::from({
+                let mut text = match (&db, &stripe) {
+                    (Some(db), _) => db.request_metrics().await,
+                    (_, Some(engine)) => engine.request_metrics(),
+                    _ => String::new(),
+                };
+                crate::telemetry::render(&mut text);
+                crate::trace::metrics(&mut text);
+                crate::audit_export::metrics(&mut text);
+                text
             }))
             .unwrap();
     }
@@ -103,7 +109,11 @@ pub async fn render(
                     capacity::inventory(&db, &name).map_err(s3s::S3Error::internal_error)?;
                 let (c, size) = (usage.objects, usage.body_bytes);
                 let estimate = if usage.versioned {
-                    "Enabled".into()
+                    if crate::store::versioning_suspended(&db, &name).unwrap_or(false) {
+                        "Suspended".into()
+                    } else {
+                        "Enabled".into()
+                    }
                 } else if let Some(space) = &space {
                     let need = space.required(&usage, &reserve);
                     let label = if need > space.available_bytes {

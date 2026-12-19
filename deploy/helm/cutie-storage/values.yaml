@@ -1,0 +1,157 @@
+# Default values for cutie-storage.
+# The chart deploys the default SQLite engine only. The experimental stripe-v1
+# engine is not supported by this chart.
+
+# Must stay 1. The default engine is single-writer and supports one server per
+# data directory. Any other value fails rendering.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/wonjangcloud9/cutie-storage
+  # Defaults to the chart appVersion.
+  tag: ""
+  # Optional image digest such as sha256:0123... It takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Administrator key pair, passed as CUTIE_ACCESS_KEY and CUTIE_SECRET_KEY.
+auth:
+  # Name of an existing Secret with the keys CUTIE_ACCESS_KEY and
+  # CUTIE_SECRET_KEY. When set, accessKey and secretKey below are ignored.
+  existingSecret: ""
+  # At least 3 characters from letters, digits, "-" and "_".
+  accessKey: cutie
+  # At least 24 printable ASCII characters without spaces. Leave empty to have
+  # the chart generate one on first install and keep it on upgrades. The
+  # generated value changes on every render made without cluster access
+  # (helm template, GitOps tools). Use existingSecret there.
+  secretKey: ""
+
+# Optional security profile: TLS 1.3, SQLCipher, per-user bucket permissions
+# and audit events.
+securityProfile:
+  # Name of an existing Secret that contains profile.json and every file the
+  # profile names (certificate, private key, database key, user secrets). It is
+  # mounted read-only at /run/cutie, so paths in profile.json must start with
+  # /run/cutie/. The server is started with
+  # CUTIE_SECURITY_FILE=/run/cutie/profile.json.
+  existingSecret: ""
+
+# Required to be true when securityProfile.existingSecret is empty. It
+# acknowledges plain HTTP, an unencrypted database and a single administrator
+# key pair, and sets CUTIE_INSECURE_HTTP=1. Rendering fails otherwise.
+insecureHttp: false
+
+# Optional DNS domain for bucket subdomains (CUTIE_S3_DOMAIN), lowercase,
+# without scheme or port, for example s3.example.com. When set, health probes
+# send it as their Host header because the server rejects other hosts.
+s3Domain: ""
+
+uploads:
+  # CUTIE_PUT_MIB: largest single PUT in MiB, 32 to 768.
+  putMiB: 32
+  # CUTIE_PART_MIB: largest multipart part in MiB, 32 to 768.
+  partMiB: 32
+  # CUTIE_MULTIPART_MIB: largest sum of stored parts per upload in MiB, 32 to 768.
+  multipartMiB: 512
+  # CUTIE_LARGE_WRITES: parallel uploads above 32 MiB, 1 to 4. Values above 1
+  # require a positive reserveMiB.
+  largeWrites: 1
+  # CUTIE_RESERVE_MIB: free space in MiB to keep on the data volume. 0 disables
+  # the check.
+  reserveMiB: 0
+
+# Connection budgets. Empty keeps the server default shown in brackets.
+connections:
+  # CUTIE_CONNECTIONS [1024]: open sockets on the S3 port.
+  total: ""
+  # CUTIE_CONNECTIONS_PER_ADDRESS [7/8 of total]: sockets from one client IP.
+  # Behind an ingress controller every request comes from its address, so keep
+  # this at or near total there.
+  perAddress: ""
+  # CUTIE_IDLE_SECONDS [60]: close a peer that stops reading or sending.
+  idleSeconds: ""
+  # CUTIE_QUEUE_MS [1500]: wait for a request slot before 503 SlowDown.
+  queueMs: ""
+
+# Additional environment variables for the container, in Kubernetes EnvVar form.
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 9000
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: cutie.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: cutie-tls
+  #    hosts:
+  #      - cutie.example.com
+
+# Data volume mounted at /data. Use a local or block-backed ReadWriteOnce
+# volume. The database uses SQLite WAL mode and must not live on a network
+# filesystem.
+persistence:
+  # Use an existing PersistentVolumeClaim instead of a volumeClaimTemplate.
+  existingClaim: ""
+  # Empty uses the cluster default StorageClass.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  annotations: {}
+
+serviceAccount:
+  create: true
+  # Defaults to the release fullname when create is true, otherwise "default".
+  name: ""
+  annotations: {}
+
+# Timing of the GET /_health probes. Their scheme follows securityProfile.
+# Probes do not use request slots, so a saturated server still answers them.
+probes:
+  startup:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 60
+  liveness:
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  readiness:
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+# The server waits up to 8 seconds for open connections and up to 8 seconds
+# for the access log queue after SIGTERM. Disk work in progress can take longer.
+terminationGracePeriodSeconds: 60
+
+resources: {}
+#  requests:
+#    cpu: 250m
+#    memory: 512Mi
+#  limits:
+#    memory: 2Gi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Additional volumes and mounts, for example an audit collector socket.
+extraVolumes: []
+extraVolumeMounts: []
