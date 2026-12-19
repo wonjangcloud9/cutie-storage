@@ -1,6 +1,7 @@
 mod addressing;
 mod admin;
 mod audit;
+mod audit_export;
 mod console;
 #[cfg(test)]
 mod fuzzing;
@@ -633,6 +634,12 @@ async fn run(
     let sweep = store::sweep_period()?;
     let scrub = store::scrub_rate()?;
     let hooks = webhooks::configured().map_err(|e| e.to_string())?;
+    if audit_export::configure().map_err(|e| e.to_string())? {
+        if tls.is_none() {
+            return Err("CUTIE_AUDIT_WEBHOOK needs CUTIE_SECURITY_FILE: only the TLS server audits requests".into());
+        }
+        eprintln!("delivering audit records to CUTIE_AUDIT_WEBHOOK");
+    }
     if trace::configure().map_err(|e| e.to_string())? {
         eprintln!("exporting request spans over OTLP");
     }

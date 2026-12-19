@@ -197,6 +197,7 @@ impl Context {
         }
         self.stamp_trace(&mut record);
         eprintln!("{record}");
+        crate::audit_export::record(&record);
         let sink = self.sink.clone();
         let id = self.id.clone();
         async move {

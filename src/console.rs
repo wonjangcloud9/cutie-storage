@@ -65,6 +65,7 @@ pub async fn render(
                 };
                 crate::telemetry::render(&mut text);
                 crate::trace::metrics(&mut text);
+                crate::audit_export::metrics(&mut text);
                 text
             }))
             .unwrap();

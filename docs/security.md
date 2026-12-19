@@ -357,6 +357,20 @@ node tools/check_tls.mjs https://storage.example:9000 ./ca.pem --classical
 - 같은 프로세스에서 `id`로 요청과 `s3` 응답을 연결한다. 콘솔과 인증 전에 거부된 요청에는 응답 이벤트만 남을 수 있다. 응답 전송 실패는 표준 오류에 경고를 남긴다. 이미 커밋한 쓰기를 취소하지 않는다.
 - 소켓 전송 성공은 수집기가 영구 저장했다는 보장이 없다. 저장소와 분리된 보존 정책, 수집기 큐와 디스크 감시, 누락 경보를 별도로 운영한다. 수집기 중단 시 S3 가용성에 영향을 주므로 전환 전에 장애 리허설을 진행한다.
 
+### HTTP 감사 수집기
+
+`CUTIE_AUDIT_WEBHOOK`을 지정하면 응답 감사 기록(`s3`, `console`)을 HTTP 수집기에도 보낸다. 표준 오류 출력과 별개로 동작하며, 최대 256건씩 줄 단위 JSON(`application/x-ndjson`)으로 POST한다.
+
+```sh
+CUTIE_AUDIT_WEBHOOK=https://audit.example.internal/ingest \
+CUTIE_AUDIT_WEBHOOK_TOKEN_FILE=/run/secrets/audit-token cutie-storage
+```
+
+- 보안 프로필이 없으면 서버가 시작되지 않는다. TLS 서버만 요청을 감사하기 때문이다.
+- 수집기가 느리거나 실패해도 요청을 늦추거나 거부하지 않는다. 실패한 묶음은 최대 30초 간격으로 재시도한다. 대기열 16,384건이 차면 버리고 `cutie_audit_webhook_dropped_total`에 센다. 기록을 남기지 못한 요청을 거부해야 하면 수신 확인을 켠 `audit_socket`을 쓴다.
+- 원격 수집기에는 HTTPS를 쓴다. `CUTIE_AUDIT_WEBHOOK_CA_FILE`로 CA를, `CUTIE_AUDIT_WEBHOOK_TOKEN_FILE`로 Bearer 토큰을 지정한다. 루프백이 아닌 곳에 평문 HTTP를 쓰려면 `CUTIE_AUDIT_WEBHOOK_INSECURE_HTTP=1`이 필요하다.
+- 기록에는 버킷 이름과 객체 키가 들어간다. 수집기 접근 권한을 저장소 관리자 수준으로 제한한다. [시험](../tests/audit_webhook.py)은 503 장애 중 쓴 기록 20건이 복구 후 도착하는지, 요청이 느려지지 않는지 확인한다.
+
 ## 멀티파트 완료 지연과 재시도
 
 32 MiB 이상 완료 시 WAL의 FULL 동기화 커밋이 끝나면 응답 처리를 시작한다. `result.checkpoint_deferred`가 참이면 같은 쓰기 잠금을 유지한 채 PASSIVE 체크포인트를 수행한다. 다음 쓰기는 이 작업을 기다릴 수 있다. 체크포인트 결과는 별도 표준 오류의 `multipart WAL checkpoint` 행에서 확인한다. 읽기가 오래 지속되면 checkpointed가 frames보다 작을 수 있다. WAL 증가와 디스크 여유를 함께 감시한다. 비정상 종료 후 DB 파일만 옮기거나 WAL을 삭제하면 커밋된 데이터를 잃을 수 있다. 모든 프로세스를 중지하고 WAL을 포함한 디렉터리 사본에서 복구한다.
