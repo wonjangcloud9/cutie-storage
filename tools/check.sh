@@ -76,6 +76,7 @@ CUTIE_TEST_UNKNOWN_JS="${CUTIE_REQUIRE_HYBRID_PYTHON:-0}" .venv/bin/python tests
 .venv/bin/python tests/webhooks.py
 .venv/bin/python tests/quota.py
 .venv/bin/python tests/runtime_users.py
+.venv/bin/python tests/oidc.py
 .venv/bin/python tests/part_recovery.py
 .venv/bin/python tests/sealed_parts.py
 .venv/bin/python tests/sealed_bodies.py

@@ -41,7 +41,7 @@
 
 ## ID 토큰 교환
 
-신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. [AWS STS Query API](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.
+신뢰하는 발급자가 이 서비스 전용으로 발급한 ID 토큰을 사용한다. 발급자별로 검증한 공개키 파일을 별도 등록한다. 외부 URL 조회와 자동 키 검색은 수행하지 않는다. 기본 엔진에서도 같은 `oidc_trusts` 설정으로 동작한다. [AWS STS Query API](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)의 AssumeRoleWithWebIdentity를 같은 HTTPS 엔드포인트에 호출한다.
 
 ```python
 from pathlib import Path

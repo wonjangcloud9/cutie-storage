@@ -419,9 +419,6 @@ impl Profile {
             users.insert(user.access_key.clone(), user);
         }
         let stripe = std::env::var_os("CUTIE_ENGINE").is_some_and(|v| v == "stripe-v1");
-        if !stripe && !self.oidc_trusts.is_empty() {
-            return Err("oidc_trusts requires stripe-v1".into());
-        }
         let mut roles = roles::compile(self.assume_roles, self.bucket_owner_id.as_deref(), &users)?;
         let oidc = sts::compile(
             self.oidc_trusts,
