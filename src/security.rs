@@ -537,13 +537,40 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     Ok(())
 }
 
+/// An unsigned GET or HEAD of one object. The store serves it only if the
+/// bucket policy allows s3:GetObject for everyone on that key and denies nothing.
+#[derive(Clone)]
+pub struct Anonymous;
+
+// Admit no other anonymous request: no listing, subresource, version, part,
+// response override, write or bucket operation.
+fn anonymous(cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+    let op = cx.s3_op().name();
+    let extra = cx.uri().query().is_some_and(|q| {
+        q.split('&').any(|arg| {
+            let name = arg.split('=').next().unwrap_or_default();
+            let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+            !name.is_empty() && name != "x-id"
+        })
+    });
+    if !matches!(op, "GetObject" | "HeadObject") || cx.s3_path().get_object_key().is_none() || extra
+    {
+        return Err(s3_error!(AccessDenied, "Signature is required"));
+    }
+    check_storage_headers(cx.headers(), op)?;
+    cx.extensions_mut().insert(Anonymous);
+    Ok(())
+}
+
 pub struct DevelopmentAccess;
 
 #[async_trait::async_trait]
 impl S3Access for DevelopmentAccess {
     async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
         if cx.credentials().is_none() {
-            return Err(s3_error!(AccessDenied, "Signature is required"));
+            crate::store::access_log::capture(cx);
+            check_owner(cx.headers(), None)?;
+            return anonymous(cx);
         }
         crate::store::access_log::capture(cx);
         sts::permanent_only(cx.headers(), cx.uri())?;
@@ -560,6 +587,21 @@ impl S3Access for Policy {
         let xml_body = cx.extensions_mut().get::<crate::store::XmlBody>().cloned();
         let op = cx.s3_op().name();
         let bucket = cx.s3_path().get_bucket_name();
+        if cx.credentials().is_none() {
+            let key = cx.s3_path().get_object_key().map(|s| {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(s.as_bytes()))
+            });
+            let request = serde_json::json!({
+                "actor": "anonymous", "operation": op, "bucket": bucket, "key_sha256": key
+            });
+            crate::audit::CURRENT
+                .with(|event| event.authenticated(request))
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            check_owner(cx.headers(), self.bucket_owner_id.as_deref())?;
+            return anonymous(cx);
+        }
         let creds = cx.credentials().ok_or_else(|| s3_error!(AccessDenied))?;
         let directory = self.directory_session(&creds.access_key, cx.headers(), cx.uri())?;
         let user = if directory.is_none() {

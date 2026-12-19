@@ -103,7 +103,11 @@ pub async fn render(
                     capacity::inventory(&db, &name).map_err(s3s::S3Error::internal_error)?;
                 let (c, size) = (usage.objects, usage.body_bytes);
                 let estimate = if usage.versioned {
-                    "Enabled".into()
+                    if crate::store::versioning_suspended(&db, &name).unwrap_or(false) {
+                        "Suspended".into()
+                    } else {
+                        "Enabled".into()
+                    }
                 } else if let Some(space) = &space {
                     let need = space.required(&usage, &reserve);
                     let label = if need > space.available_bytes {

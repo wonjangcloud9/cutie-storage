@@ -10,6 +10,9 @@ services:
     ports:
       - "127.0.0.1:9000:9000"
     environment:
+      # The container listens on all interfaces. The port above is published on
+      # host loopback only, so plain HTTP never leaves this machine.
+      CUTIE_INSECURE_HTTP: "1"
       CUTIE_LARGE_WRITES: ${CUTIE_LARGE_WRITES:-1}
       CUTIE_PUT_MIB: ${CUTIE_PUT_MIB:-32}
       CUTIE_PART_MIB: ${CUTIE_PART_MIB:-32}

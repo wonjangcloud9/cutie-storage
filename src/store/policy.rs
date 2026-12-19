@@ -1,5 +1,7 @@
-//! Explicit denials narrow the existing bucket roles. No grants or implicit
-//! interpretation of unrecognized principals, resources, actions or conditions.
+//! Explicit denials narrow the existing bucket roles. The only grant is an
+//! unconditional Allow of s3:GetObject for everyone, which opens anonymous GET
+//! and HEAD of the matching keys. No implicit interpretation of unrecognized
+//! principals, resources, actions or conditions.
 use super::*;
 use serde::Deserialize;
 
@@ -32,7 +34,7 @@ struct Statement {
     #[serde(rename = "Sid")]
     _sid: Option<String>,
     effect: String,
-    principal: String,
+    principal: serde_json::Value,
     action: Many<String>,
     resource: Many<String>,
     #[serde(default)]
@@ -356,8 +358,17 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
         if st.action.items().iter().any(|a| !st.condition.supports(a)) {
             return Err(s3_error!(MalformedPolicy));
         }
-        if st.principal != "*"
-            || st.effect != "Deny"
+        let everyone = st.principal == "*"
+            || st.principal == serde_json::json!({"AWS": "*"})
+            || st.principal == serde_json::json!({"AWS": ["*"]});
+        let grant = st.effect == "Allow";
+        if grant
+            && (st.action.items().iter().any(|a| a != "s3:GetObject") || !st.condition.0.is_empty())
+        {
+            return Err(s3_error!(MalformedPolicy));
+        }
+        if !everyone
+            || !(grant || st.effect == "Deny")
             || st.action.items().is_empty()
             || st.resource.items().is_empty()
             || st.action.items().iter().any(|a| {
@@ -419,6 +430,11 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
     verify_xml(&r)?;
     let i = r.input;
     let requires_abac = uses_bucket_tags(&i.bucket, &i.policy)?;
+    let grants = parse(&i.bucket, &i.policy)?
+        .statement
+        .items()
+        .iter()
+        .any(|st| st.effect == "Allow");
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
@@ -426,10 +442,43 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
             if requires_abac && controls::abac_tags(&tx, &i.bucket)?.is_none() {
                 return Err(s3_error!(InvalidRequest));
             }
+            // As in S3, BlockPublicPolicy refuses a policy that grants public access.
+            if grants
+                && controls::get::<PublicAccessBlockConfiguration>(&tx, &i.bucket, "public")?
+                    .is_some_and(|c| c.block_public_policy == Some(true))
+            {
+                return Err(s3_error!(AccessDenied));
+            }
             controls::save(&tx, &i.bucket, "policy", &i.policy)?;
             tx.commit().map_err(write_error)
         })
         .await
+}
+
+/// Anonymous GET and HEAD need an Allow of s3:GetObject on the key and no Deny.
+pub(super) fn public(db: &Connection, b: &str, k: &str) -> S3Result<bool> {
+    let Some(s) = controls::get::<String>(db, b, "policy")? else {
+        return Ok(false);
+    };
+    let block = controls::get::<PublicAccessBlockConfiguration>(db, b, "public")?;
+    if block.is_some_and(|c| c.restrict_public_buckets == Some(true)) {
+        return Ok(false);
+    }
+    let doc = parse(b, &s)?;
+    let arn = format!("arn:aws:s3:::{b}/{k}");
+    let allowed = doc.statement.items().iter().any(|st| {
+        st.effect == "Allow"
+            && st.action.items().iter().any(|a| a == "s3:GetObject")
+            && st
+                .resource
+                .items()
+                .iter()
+                .any(|r| match r.strip_suffix('*') {
+                    Some(prefix) => arn.starts_with(prefix),
+                    None => r == &arn,
+                })
+    });
+    Ok(allowed && !denied(db, b, k, "s3:GetObject")?)
 }
 
 pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<()> {
@@ -461,7 +510,8 @@ fn denied_with(
     let mut tags = None;
     let mut bucket_tags = None;
     for st in doc.statement.items() {
-        if !st.action.items().iter().any(|a| a == action)
+        if st.effect != "Deny"
+            || !st.action.items().iter().any(|a| a == action)
             || !st
                 .resource
                 .items()
@@ -606,7 +656,9 @@ pub(super) fn stripe_policy(
 ) -> S3Result<()> {
     let doc = parse(b, s)?;
     for st in doc.statement.items() {
-        if st.condition.0.iter().any(|p| p.source != Source::Bucket)
+        // The stripe engine has no anonymous access, so it accepts no grant.
+        if st.effect != "Deny"
+            || st.condition.0.iter().any(|p| p.source != Source::Bucket)
             || st.action.items().iter().any(|a| {
                 !matches!(
                     a.as_str(),
@@ -657,4 +709,29 @@ pub(super) fn stripe_policy(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALLOW: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow",
+        "Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b/public/*"}]}"#;
+
+    #[test]
+    fn only_the_default_engine_accepts_a_public_read_grant() {
+        assert!(parse("b", ALLOW).is_ok());
+        let code = |r: S3Result<()>| r.unwrap_err().code().as_str().to_owned();
+        assert_eq!(
+            code(stripe_policy("b", ALLOW, None, None)),
+            "MalformedPolicy"
+        );
+        let write = ALLOW.replace("s3:GetObject", "s3:PutObject");
+        assert!(parse("b", &write).is_err());
+        let named = ALLOW.replace(
+            r#""Principal":"*""#,
+            r#""Principal":{"AWS":"arn:aws:iam::1:root"}"#,
+        );
+        assert!(parse("b", &named).is_err());
+    }
 }

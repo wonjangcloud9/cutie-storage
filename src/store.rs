@@ -20,6 +20,7 @@ pub(crate) mod bodies;
 pub(crate) mod capacity;
 mod capacity_rate;
 mod checkpoint;
+pub use checkpoint::validate_wal_limit;
 mod controls;
 mod copy;
 mod crc;
@@ -32,6 +33,8 @@ pub(crate) mod download;
 mod ingest;
 mod inventory;
 mod lifecycle;
+pub use lifecycle::sweep_period;
+pub(crate) use versions::suspended as versioning_suspended;
 mod metadata;
 mod metrics;
 mod multipart;
@@ -40,6 +43,8 @@ pub(crate) mod part;
 mod policy;
 mod private_acl;
 mod rename;
+mod scrub;
+pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
 mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
@@ -53,9 +58,55 @@ const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const MAX_BODY: usize = 768 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
+// Read-only connections kept between requests. Opening one costs a file open,
+// the key check and a schema parse on its first statement, which dominated
+// small GETs. An idle pooled connection holds no transaction and no WAL mark.
+#[derive(Default)]
+pub(crate) struct Readers(Mutex<Vec<Connection>>);
+const POOLED_READERS: usize = 32;
+
+/// One read snapshot. Dropping it ends the transaction and returns the connection.
+pub(crate) struct Reader {
+    db: Option<Connection>,
+    pool: Arc<Readers>,
+}
+impl std::ops::Deref for Reader {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("reader connection")
+    }
+}
+impl Reader {
+    #[cfg(test)]
+    pub(crate) fn detached(db: Connection) -> Self {
+        Self {
+            db: Some(db),
+            pool: Arc::default(),
+        }
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let Some(db) = self.db.take() else {
+            return;
+        };
+        // A connection whose rollback fails is discarded, never reused.
+        if !db.is_autocommit() && db.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        if let Ok(mut idle) = self.pool.0.lock()
+            && idle.len() < POOLED_READERS
+        {
+            idle.push(db);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     sealed_bodies: bool,
+    readers: Arc<Readers>,
+    scrub: Arc<scrub::State>,
     pub(crate) reserve: capacity::Reserve,
     pub(crate) copy_part_limit: usize,
     pub(crate) part_limit: usize,
@@ -137,6 +188,7 @@ impl Store {
         db.execute_batch(notifications::SCHEMA)?;
         db.execute_batch(multipart::SCHEMA)?;
         db.execute_batch(versions::SCHEMA)?;
+        versions::migrate(&db)?;
         db.execute_batch(part::SCHEMA)?;
         if !bodies::locks_valid(&db, None)? {
             eprintln!(
@@ -169,6 +221,8 @@ impl Store {
         #[cfg(test)]
         crate::recovery::limit_pages(&db)?;
         Ok(Self {
+            readers: Arc::default(),
+            scrub: Arc::default(),
             sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
@@ -206,6 +260,8 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Ok(Self {
+            readers: Arc::default(),
+            scrub: Arc::default(),
             sealed_bodies: sealed_parts::bodies::enabled(&db)?,
             reserve: capacity::Reserve::default(),
             inventory_target: None,
@@ -232,20 +288,29 @@ impl Store {
     // Readers pin one WAL snapshot without holding the serialized writer.
     pub async fn snapshot<T: Send + 'static>(
         &self,
-        f: impl FnOnce(Connection) -> S3Result<T> + Send + 'static,
+        f: impl FnOnce(Reader) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let path = self.path.clone();
         let key = self.key.clone();
+        let pool = self.readers.clone();
         tokio::task::spawn_blocking(move || {
-            let db = Connection::open_with_flags(
-                path.as_ref(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(internal)?;
-            crate::security::unlock(&db, key.as_ref()).map_err(internal)?;
-            db.execute_batch("PRAGMA cache_size=-1024; BEGIN DEFERRED")
-                .map_err(internal)?;
-            f(db)
+            let idle = pool.0.lock().ok().and_then(|mut idle| idle.pop());
+            let db = match idle {
+                Some(db) => db,
+                None => {
+                    let db = Connection::open_with_flags(
+                        path.as_ref(),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map_err(internal)?;
+                    crate::security::unlock(&db, key.as_ref()).map_err(internal)?;
+                    db.execute_batch("PRAGMA cache_size=-1024")
+                        .map_err(internal)?;
+                    db
+                }
+            };
+            db.execute_batch("BEGIN DEFERRED").map_err(internal)?;
+            f(Reader { db: Some(db), pool })
         })
         .await
         .map_err(internal)?
@@ -256,9 +321,15 @@ impl Store {
         f: impl FnOnce(&mut Connection) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let db = self.writer.clone();
-        tokio::task::spawn_blocking(move || f(&mut *db.lock().map_err(internal)?))
-            .await
-            .map_err(internal)?
+        let wal = self.wal_path();
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock().map_err(internal)?;
+            let result = f(&mut db);
+            checkpoint::relieve(&db, &wal);
+            result
+        })
+        .await
+        .map_err(internal)?
     }
 }
 #[async_trait::async_trait]
@@ -861,7 +932,7 @@ impl S3 for Store {
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
-        lifecycle::validate(&rules)?;
+        lifecycle::validate_expiring(&rules)?;
         self.set_setting(i.bucket, "lifecycle", rules).await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -1744,6 +1815,7 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -1751,7 +1823,8 @@ impl S3 for Store {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
-                    ) || self.key.is_none(),
+                    ) || (self.key.is_none()
+                        && r.extensions.get::<crate::security::Anonymous>().is_none()),
                     event_only,
                     part_number: i.part_number,
                     version_id: i.version_id,
@@ -1786,6 +1859,7 @@ impl S3 for Store {
                 i.range,
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
+                    anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -1793,7 +1867,8 @@ impl S3 for Store {
                     lock_info: matches!(
                         r.extensions.get::<crate::security::Principal>(),
                         Some(crate::security::Principal::Admin)
-                    ) || self.key.is_none(),
+                    ) || (self.key.is_none()
+                        && r.extensions.get::<crate::security::Anonymous>().is_none()),
                     event_only: r
                         .extensions
                         .get::<crate::security::EventConsumer>()
@@ -2497,4 +2572,37 @@ fn check_write(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reader_pool {
+    use super::*;
+
+    #[test]
+    fn a_returned_reader_never_keeps_its_snapshot() {
+        let pool = Arc::new(Readers::default());
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE t(x); BEGIN DEFERRED; SELECT * FROM t")
+            .unwrap();
+        drop(Reader {
+            db: Some(db),
+            pool: pool.clone(),
+        });
+        let idle = pool.0.lock().unwrap();
+        assert_eq!(idle.len(), 1);
+        assert!(idle[0].is_autocommit());
+    }
+
+    #[test]
+    fn the_pool_is_bounded() {
+        let pool = Arc::new(Readers::default());
+        for _ in 0..POOLED_READERS + 5 {
+            drop(Reader {
+                db: Some(Connection::open_in_memory().unwrap()),
+                pool: pool.clone(),
+            });
+        }
+        // Sequential drops reuse nothing here, so the cap is what limits growth.
+        assert_eq!(pool.0.lock().unwrap().len(), POOLED_READERS);
+    }
 }

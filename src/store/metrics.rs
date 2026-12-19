@@ -158,6 +158,8 @@ impl Store {
                 self.reserve.bytes, self.reserve.rejected()
             ));
         }
+        self.scrub_metrics(&mut result);
+        crate::webhooks::metrics(&mut result);
         self.metrics.render(&mut result);
         result
     }

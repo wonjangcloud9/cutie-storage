@@ -1,10 +1,14 @@
-# 기여하기
+[English](CONTRIBUTING.md) · [한국어](CONTRIBUTING.ko.md)
 
-보안 문제는 [비공개 신고 절차](SECURITY.md)를 이용하세요. 일반적인 SDK 동작 차이는 [호환성 이슈 양식](https://github.com/wonjangcloud9/cutie-storage/issues/new?template=compatibility.yml)에서 공유할 수 있습니다.
+# Contributing
 
-## 로컬 검증
+For security issues, use the [private reporting process](SECURITY.md). General differences in SDK behavior can be shared through the [compatibility issue form](https://github.com/wonjangcloud9/cutie-storage/issues/new?template=compatibility.yml).
 
-저장소 루트에서 Rust 1.96.0과 rustfmt, Clippy, C/C++ 컴파일러, Make, Perl, OpenSSL 3 이상, Python 3.14, Node.js 22와 npm을 준비하세요. 동시 다운로드 검사는 Linux 또는 macOS의 `ps`와 임시 디스크 공간 1 GiB를 권장합니다. 최초 의존성 설치에는 인터넷이나 로컬 미러가 필요합니다.
+The manuals linked below under `docs/` are written in Korean. Translated versions are published in the [developer guide](https://wonjangcloud9.github.io/cutie-storage/index.html#more).
+
+## Local verification
+
+At the repository root, prepare Rust 1.96.0 with rustfmt and Clippy, a C/C++ compiler, Make, Perl, OpenSSL 3 or later, Python 3.14, and Node.js 22 with npm. For the concurrent download check, `ps` on Linux or macOS and 1 GiB of temporary disk space are recommended. The first dependency installation needs internet access or a local mirror.
 
 ```sh
 python3 -m venv .venv
@@ -13,19 +17,22 @@ npm --prefix tests/js ci --ignore-scripts
 ./tools/check.sh
 ```
 
-스크립트는 포맷, Clippy, Rust 테스트, 릴리스 빌드, Python과 JavaScript SDK 테스트, 작업 목록 일치를 차례대로 확인합니다. SDK 테스트는 로컬 임시 디렉터리와 임의 포트에 테스트용 프로세스를 띄웁니다. 운영 키와 데이터는 필요하지 않습니다. main 푸시와 main 대상 PR에서 [같은 검사](.github/workflows/sdk.yml)를 실행합니다.
+The script checks, in order, formatting, Clippy, the Rust tests, the release build, the Python and JavaScript SDK tests, and that the operation inventory matches. The SDK tests start test processes in local temporary directories on random ports. No production keys or data are needed. [The same checks](.github/workflows/sdk.yml) run on pushes to main and on pull requests targeting main.
 
-## SDK별 응답과 권한 대조
+<!-- Legacy anchor: docs/*.md still link to the Korean heading slug. -->
+<a id="sdk별-응답과-권한-대조"></a>
 
-[작업 목록](docs/s3.md)에 표시된 작업마다 성공 사례, 범위 밖 사용자 요청, 별도 관리자 오류를 확인합니다. Python은 `.venv/bin/python tools/s3_inventory.py --verify`, JavaScript는 `.venv/bin/python tests/sdk_scope.py`로 각각 실행합니다. Go와 Java는 아래 하이브리드 검사에 포함됩니다. CI에서는 `CUTIE_REQUIRE_HYBRID_PYTHON=1`로 시험 서버를 준비하는 Python도 하이브리드 TLS를 사용합니다.
+## Comparing responses and permissions per SDK
 
-- Python은 SDK 응답 훅, JavaScript는 응답 미들웨어, Go와 Java는 SDK 시험 중의 서버 감사 기록으로 성공을 관측합니다. 일괄 삭제가 200이어도 오류 항목이 있으면 성공 사례로 세지 않습니다.
-- [공통 입력](tests/scope_denials.py)에서 임시 자격증명과 대상 버킷·업로드를 생성합니다. [SDK 실행기](tests/sdk_scope.py)는 자격증명을 표준 입력으로만 넘깁니다. 각 SDK에서 서명한 요청의 HTTP 상태와 오류 코드를 검사하고 HEAD는 상태를 대조합니다. 클라이언트에서 직렬화가 실패하거나 서버의 키별 오류 기록이 누락되면 시험이 실패합니다.
-- 작업을 추가할 때 필수 인자와 잘못된 요청의 기대 결과도 확인하세요. 새 스트리밍 필드나 자료형은 각 언어의 시험용 변환 코드에 추가합니다. 응답 상태 외에 본문과 변경된 상태도 해당 작업의 개별 시험에서 대조하세요.
+For every operation marked in the [operation inventory](docs/s3.md), the checks cover a success case, a request from an out-of-scope user and a separate administrator error. Run them with `.venv/bin/python tools/s3_inventory.py --verify` for Python and `.venv/bin/python tests/sdk_scope.py` for JavaScript. Go and Java are covered by the hybrid checks below. In CI, `CUTIE_REQUIRE_HYBRID_PYTHON=1` makes the Python that prepares the test server use hybrid TLS as well.
 
-## Go SDK 하이브리드 TLS 검사
+- Success is observed through SDK response hooks in Python, response middleware in JavaScript, and the server audit records written during the SDK tests for Go and Java. A batch delete that returns 200 is not counted as a success case if it contains error entries.
+- The [shared inputs](tests/scope_denials.py) create temporary credentials and the target buckets and uploads. The [SDK runner](tests/sdk_scope.py) passes credentials only through standard input. The HTTP status and error code of the requests signed by each SDK are checked, and for HEAD the status is compared. The test fails if serialization fails in the client or if the server's per-key error record is missing.
+- When you add an operation, also check the required arguments and the expected result of an invalid request. Add new streaming fields or data types to each language's test conversion code. Besides the response status, compare the body and the changed state in that operation's own test.
 
-릴리스 빌드와 Python 환경을 준비한 뒤 Go 1.26에서 실행합니다. 첫 의존성 다운로드에는 인터넷이나 로컬 모듈 프록시가 필요합니다. Go 모듈은 테스트 전용입니다.
+## Go SDK hybrid TLS check
+
+After preparing the release build and the Python environment, run it with Go 1.26. The first dependency download needs internet access or a local module proxy. The Go module is for tests only.
 
 ```sh
 go -C tests/go mod download
@@ -34,57 +41,57 @@ go -C tests/go vet -mod=readonly ./...
 GOPROXY=off .venv/bin/python tests/go_hybrid.py
 ```
 
-시험용 바이너리와 서버는 각각 임시 디렉터리를 사용합니다. 멀티파트 체크섬 자동 검증을 생략한다는 SDK 경고가 발생할 수 있습니다. [시험 코드](tests/go/main.go)가 합성 체크섬과 실제 본문을 별도로 비교합니다.
+The test binary and the server each use a temporary directory. The SDK may warn that it skips automatic validation of multipart checksums. The [test code](tests/go/main.go) compares the composite checksum and the actual body separately.
 
-## Java SDK 하이브리드 TLS 검사
+## Java SDK hybrid TLS check
 
-SDK CI에서 릴리스 빌드 후 별도 단계로 실행합니다. 로컬에서는 X25519MLKEM768을 지원하는 JDK(검증 환경은 Temurin 25.0.5.1)와 Maven 3.9를 준비하고 `JAVA_HOME`, `java`, `keytool`이 같은 JDK를 가리키는지 확인하세요.
+SDK CI runs it as a separate step after the release build. Locally, prepare a JDK that supports X25519MLKEM768 (the verified environment is Temurin 25.0.5.1) and Maven 3.9, and make sure `JAVA_HOME`, `java` and `keytool` point to the same JDK.
 
 ```sh
 .venv/bin/python tests/java_hybrid.py
 ```
 
-[비동기 시험](tests/java/AsyncHybrid.java)은 버전 관리 버킷을 준비하고 암호화 사본을 다시 읽을 때 boto3를 사용하므로 Python의 TLS 런타임도 X25519MLKEM768을 지원해야 합니다. 별도 writer로 전송한 두 버전의 원본 해시와 복원본을 비교합니다.
+The [asynchronous test](tests/java/AsyncHybrid.java) uses boto3 to prepare a versioned bucket and to read the encrypted copy back, so Python's TLS runtime must also support X25519MLKEM768. It compares the source hashes of two versions sent by a separate writer with the restored copies.
 
-처음에는 [테스트 의존성](tests/java/pom.xml)과 Maven 플러그인을 받습니다. Maven이 HTTP 429를 반환할 때만 30초 후 의존성 확인을 한 번 재시도합니다. 같은 Maven 캐시로 다시 실행할 때는 `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py`로 오프라인 확인이 가능합니다. 테스트 전용 인증서와 신뢰 저장소는 임시 디렉터리에 생성합니다. 서버 배포에는 JDK와 Maven이 필요하지 않습니다.
+The first run downloads the [test dependencies](tests/java/pom.xml) and Maven plugins. Dependency resolution is retried once after 30 seconds, and only when Maven returns HTTP 429. When you run again with the same Maven cache, `MAVEN_ARGS=-o .venv/bin/python tests/java_hybrid.py` allows an offline check. Test-only certificates and trust stores are created in a temporary directory. Deploying the server does not require a JDK or Maven.
 
-## 멀티파트 장애 복구 검사
+## Multipart crash recovery check
 
-릴리스 빌드 후 `.venv/bin/python tests/recovery.py`로 별도 실행할 수 있습니다. `./tools/check.sh`에도 포함돼 있습니다. `cargo test`에서 ignored로 표시되는 `recovery::server`는 이 스크립트만 호출하는 테스트 서버입니다. 장애 주입 코드는 `cfg(test)`에만 포함됩니다.
+After the release build you can run it separately with `.venv/bin/python tests/recovery.py`. It is also part of `./tools/check.sh`. `recovery::server`, which `cargo test` shows as ignored, is a test server that only this script invokes. Fault injection code is included only under `cfg(test)`.
 
-각 시나리오에서 임시 DB에 기존 객체와 파트 두 개를 저장합니다. 조립 중, 커밋 직전, 커밋 직후에 테스트 서버를 종료하고 릴리스 바이너리로 복구합니다. 별도 시나리오에서는 SQLite 페이지 수를 제한해 SQLITE_FULL을 유도합니다. 조건부 PUT, 파트 교체와 추가, 조립 실패 직후와 재기동 후에 기존 객체와 파트 목록을 대조합니다. 오류 코드는 서버 로그에서 확인하고 클라이언트에는 HTTP 500 InternalError가 전달되는지 검사합니다. 호스트 디스크를 채우지 않습니다. 실제 전원 차단이나 저장 장치 자체의 결함은 별도 시험이 필요합니다.
+Each scenario stores an existing object and two parts in a temporary database. The test server is terminated during assembly, just before commit and just after commit, and recovery is done with the release binary. A separate scenario limits the SQLite page count to induce SQLITE_FULL. The existing object and the part list are compared right after the failure of a conditional PUT, of a part replacement or addition and of an assembly, and again after restart. The error code is confirmed in the server log, and the check verifies that the client receives HTTP 500 InternalError. The host disk is not filled. Real power loss or defects in the storage device itself need separate tests.
 
-Linux SDK CI는 추가로 [파일시스템 용량 고갈 검사](tests/filesystem_full.py)를 실행합니다. [워크플로](.github/workflows/sdk.yml)의 마지막 단계에서 새 64 MiB tmpfs를 만들고 일반 사용자로 릴리스 바이너리를 실행합니다. 이 검사는 지정한 마운트의 여유 공간을 전부 소진하므로 전용 임시 마운트에서만 실행하세요. 운영 데이터 경로나 공유 메모리 디렉터리를 지정하지 마세요. 기본 `./tools/check.sh`는 마운트 권한이 필요하지 않습니다.
+Linux SDK CI additionally runs the [filesystem exhaustion check](tests/filesystem_full.py). The last step of the [workflow](.github/workflows/sdk.yml) creates a fresh 64 MiB tmpfs and runs the release binary as an ordinary user. This check uses up all free space on the mount you specify, so run it only on a dedicated temporary mount. Do not point it at a production data path or a shared memory directory. The default `./tools/check.sh` does not need mount privileges.
 
-## WAL 회수 검사
+## WAL reclamation check
 
-릴리스 빌드 후 `CUTIE_WAL_SOAK=1 .venv/bin/python tests/downloads.py`로 약 1분간 다운로드 세 건을 보류한 채 같은 키에 1 MiB씩 120번 덮어씁니다. 기본 검사는 대기 없이 32번 실행합니다. 로그 회수는 강제 체크포인트 없이 측정하고, 테스트 전용 프로세스를 강제 종료한 뒤 마지막 쓰기와 DB 무결성을 확인합니다. 느린 환경에서는 연결 제한 시간 120초를 고려하세요.
+After the release build, `CUTIE_WAL_SOAK=1 .venv/bin/python tests/downloads.py` holds three downloads open for about one minute while overwriting the same key 120 times with 1 MiB each. The default check runs 32 overwrites without waiting. Log reclamation is measured without a forced checkpoint, and after the test-only process is killed the last write and the database integrity are verified. On slow environments, take the 120-second connection time limit into account.
 
-## 호환성 변경 예시
+## Example of a compatibility change
 
-1. [작업 목록](docs/s3.md)에서 작업과 SDK를 고르세요. AWS API 문서에서 해당 요청의 헤더, 응답과 오류 코드를 확인하세요.
-2. Python은 `tests/smoke.py`, JavaScript는 `tests/js/sdk.test.mjs`에 작은 가상 데이터로 실패하는 예를 추가하세요. 예를 들어 체크섬 오류는 반환 코드와 기존 객체 보존을 함께 검사합니다.
-3. 수정 전 실패와 수정 후 성공을 확인하세요. SDK 작업을 추가하면 [권한 시험](tests/scope_denials.py)에서 허용되지 않은 키와 별도 오류 사례도 검증하세요. 개별 오류 상태를 추가할 때는 릴리스 빌드 후 `.venv/bin/python tools/s3_inventory.py --record-errors`로 [상태 목록](tests/sdk_errors.json)을 만들고 기존 검사 누락이 없는지 diff를 확인하세요. CI는 `--verify`로 저장된 상태의 재현을 확인합니다. 호출한 작업이 바뀌면 `.venv/bin/python tools/s3_inventory.py > docs/s3.md`로 목록을 갱신하고 변경 내용을 검토하세요.
-4. 데이터 형식을 바꾸면 기존 DB를 읽는 방법과 복구 방법을 기록하세요. 컨테이너 관련 변경은 [폐쇄망 리허설](docs/offline.md) 결과도 첨부하세요.
-5. PR에 원인, 수정 범위, 실행한 테스트와 미검증 환경을 적어 주세요. 라이브러리 변경 시 잠금 파일과 `python3 tools/notices.py` 결과를 검토하세요. 로그에서 인증 정보와 고객 식별 정보를 제거하세요.
+1. Pick an operation and an SDK from the [operation inventory](docs/s3.md). Check the request's headers, response and error codes in the AWS API documentation.
+2. Add a failing example with small synthetic data to `tests/smoke.py` for Python or `tests/js/sdk.test.mjs` for JavaScript. For a checksum error, for example, check both the returned code and that the existing object is preserved.
+3. Confirm that it fails before the fix and passes after it. If you add an SDK operation, also verify the disallowed key and the separate error case in the [permission tests](tests/scope_denials.py). When you add an individual error status, after the release build generate the [status list](tests/sdk_errors.json) with `.venv/bin/python tools/s3_inventory.py --record-errors` and review the diff to make sure no existing check was dropped. CI uses `--verify` to confirm that the recorded statuses reproduce. If the set of invoked operations changes, regenerate the inventory with `.venv/bin/python tools/s3_inventory.py > docs/s3.md` and review the changes.
+4. If you change a data format, document how existing databases are read and how to recover. For container-related changes, also attach the result of the [air-gapped rehearsal](docs/offline.md).
+5. In the pull request, describe the cause, the scope of the change, the tests you ran and the environments you did not verify. When a library changes, review the lock file and the output of `python3 tools/notices.py`. Remove credentials and customer-identifying information from logs.
 
-## 보안 통합 검사
+## Security integration checks
 
-기본 검사에서 임시 CA를 신뢰하도록 구성한 JavaScript SDK와 boto3가 같은 HTTPS 서버를 사용해 사용자 권한과 키 교체를 확인합니다. Linux의 전용 64 MiB 마운트 검사는 평문과 SQLCipher에서 차례로 실행합니다.
+In the default checks, the JavaScript SDK and boto3, both configured to trust a temporary CA, use the same HTTPS server to verify user permissions and key rotation. On Linux, the dedicated 64 MiB mount check runs first with plaintext and then with SQLCipher.
 
-기본 CI의 [PKCS#11 오류 주입 검사](tests/pkcs11_publish.py)는 모의 제공자가 잘못된 키를 돌려줬을 때 새 파일이 생성되지 않는지 확인합니다. 실제 AES-GCM 연산과 키 교체 후 백업 복원은 [SoftHSM 검사](tests/softhsm.py)에서 다룹니다.
+The [PKCS#11 fault injection check](tests/pkcs11_publish.py) in default CI verifies that no new file is created when a mock provider returns the wrong key. Real AES-GCM operations and restoring a backup after key rotation are covered by the [SoftHSM check](tests/softhsm.py).
 
-추가로 SoftHSM 2.7.0과 `python-pkcs11==0.10.1`을 설치한 테스트 환경에서 `.venv/bin/python tests/softhsm.py /path/to/libsofthsm2.so`를 실행할 수 있습니다. PATH에 softhsm2-util이 필요합니다. 전용 임시 토큰을 초기화하므로 SoftHSM 테스트 모듈만 지정하세요. 기본 CI에는 이 선택 검사가 포함되지 않습니다.
+In addition, in a test environment with SoftHSM 2.7.0 and `python-pkcs11==0.10.1` installed, you can run `.venv/bin/python tests/softhsm.py /path/to/libsofthsm2.so`. softhsm2-util must be on PATH. The check initializes a dedicated temporary token, so point it only at a SoftHSM test module. This optional check is not part of default CI.
 
-## 보존과 외부 키 검증
+## Retention and external key verification
 
-- `./tools/check.sh`는 [버전과 삭제 복구](tests/versions.py), TLS 전용 SDK 연결, 감사 기록 검증을 포함한다. 하이브리드 TLS를 지원하지 않는 런타임은 별도로 표시한다. 이전 바이너리와 대조하려면 `CUTIE_PREVIOUS_BIN=/path/to/b09a5fe .venv/bin/python tests/versions.py`를 실행한다. 이 테스트는 이전 바이너리의 객체 쓰기 거부도 확인한다.
-- 기본 검사 [KMS 복원](tests/kms_recovery.py)은 합성 자격 증명과 루프백 응답으로 키 변경 후 SQLCipher 사본의 복원과 이전 프로필 복귀를 시험한다. 모의 서비스는 암호문 대신 임시 핸들을 사용하며 AWS 권한이나 암호 연산은 구현하지 않는다.
-- 선택 검사 [KMS 모의 서버](tests/kms_local.py)는 별도 Python 환경에 `moto[kms]==5.2.7`, `boto3==1.45.0`, flask, flask-cors를 설치하고 `python tests/kms_local.py`로 실행한다. 루프백 HTTP에서만 모의 KMS를 띄운다. 운영 자격 증명은 사용하지 않는다.
+- `./tools/check.sh` includes [version and delete recovery](tests/versions.py), TLS-only SDK connections and audit record verification. Runtimes that do not support hybrid TLS are reported separately. To compare against a previous binary, run `CUTIE_PREVIOUS_BIN=/path/to/b09a5fe .venv/bin/python tests/versions.py`. This test also confirms that the previous binary refuses object writes.
+- The default [KMS recovery](tests/kms_recovery.py) check uses synthetic credentials and loopback responses to test restoring a SQLCipher copy after a key change and returning to the previous profile. The mock service uses temporary handles instead of ciphertext and implements neither AWS permissions nor cryptographic operations.
+- The optional [KMS mock server](tests/kms_local.py) check runs with `python tests/kms_local.py` in a separate Python environment that has `moto[kms]==5.2.7`, `boto3==1.45.0`, flask and flask-cors installed. It starts the mock KMS on loopback HTTP only. Production credentials are not used.
 
-### 버킷 내부 역할별 확장 검사
+### Extended per-role checks inside a bucket
 
-Python 권한 검사에는 지정된 버킷 내부에서 아홉 역할이 수행할 수 없는 작업 검사가 포함됩니다. 다른 SDK는 아래 명령으로 추가 실행합니다. 각 명령은 별도의 임시 저장소와 합성 자격증명을 사용합니다. Go와 Java는 앞서 설명한 개발 도구와 의존성을 준비합니다.
+The Python permission checks include checks of the operations that the nine roles cannot perform inside their assigned buckets. Run the other SDKs additionally with the commands below. Each command uses its own temporary store and synthetic credentials. For Go and Java, prepare the development tools and dependencies described above.
 
 ```sh
 CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/sdk_scope.py
@@ -92,11 +99,14 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/go_hybrid.py
 CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 ```
 
-금지된 작업은 [역할별 기준](tests/scope_denials.py)과 [확인 결과](docs/security.md#버킷이-지정된-사용자의-역할-검사)를 대조하세요. 허용 기능을 변경할 때는 해당 리소스의 소유권, 버전과 정책 조건에 따른 성공 및 거부 사례도 개별 시험에 추가하세요.
+Compare forbidden operations against the [per-role baseline](tests/scope_denials.py) and the [recorded results](docs/security.md#버킷이-지정된-사용자의-역할-검사). When you change what is allowed, also add success and denial cases that depend on the resource's ownership, version and policy conditions to the individual tests.
 
-### 임시 자격 증명 확장 검사
+<!-- Legacy anchor: docs/*.md still link to the Korean heading slug. -->
+<a id="임시-자격-증명-확장-검사"></a>
 
-`CUTIE_SESSION_MATRIX=1`은 기존 장기 키 검사 후 GetSessionToken과 AssumeRole로 각각 같은 권한 검사를 반복합니다. 네 SDK 모두 발급 지문과 실제 요청의 키 지문을 대조합니다. 아래 명령은 하이브리드 TLS가 가능한 도구 체인에서 실행합니다.
+### Extended temporary credential checks
+
+`CUTIE_SESSION_MATRIX=1` repeats the same permission checks with GetSessionToken and with AssumeRole after the existing long-term key checks. All four SDKs compare the issued fingerprint with the key fingerprint of the actual requests. Run the commands below with a toolchain capable of hybrid TLS.
 
 ```sh
 (
@@ -109,19 +119,22 @@ CUTIE_ROLE_MATRIX=1 .venv/bin/python tests/java_hybrid.py
 )
 ```
 
-마지막 명령은 임시 서버에 4,096개 세션을 생성합니다. 백업·분석 프로그램은 [도입 시험](docs/adoption.md#백업과-분석-클라이언트의-임시-키)에서 별도로 실행합니다. 확장 검사는 기본 CI에 포함되지 않습니다.
+The last command creates 4,096 sessions on a temporary server. Backup and analytics programs are run separately in the [adoption tests](docs/adoption.md#백업과-분석-클라이언트의-임시-키). The extended checks are not part of default CI.
 
-## 공간 부족과 SDK 오류 검사
+## Low-space and SDK error checks
 
-`./tools/check.sh`는 [여유 공간 회귀](tests/write_reserve.py)와 [SDK별 오류 전용 입력](tests/sdk_gaps.json)을 확인합니다. 오류 전용 입력은 [공통 실행기](tests/sdk_gaps.py)에서 동일한 일반 버킷 조건으로 검증합니다. Java와 Go는 각 하이브리드 검사에서 실행합니다. ListDirectoryBuckets는 Java와 Go의 해당 로컬 설정에서 서비스 오류를 확인하지 못했습니다. Java의 SelectObjectContent 이벤트 스트림과 Python 이외의 WriteGetObjectResponse도 미검증으로 남깁니다. 네 가지 구형 API는 Python에서만 검증했습니다. 신규 기능이 성공하면 해당 입력을 오류 목록에서 제거하고 본문과 상태 변화를 확인하는 성공·권한·오류 회귀를 함께 추가하세요.
+`./tools/check.sh` checks the [free-space regression](tests/write_reserve.py) and the [per-SDK error-only inputs](tests/sdk_gaps.json). The error-only inputs are verified by the [shared runner](tests/sdk_gaps.py) under the same general purpose bucket conditions. Java and Go run them in their respective hybrid checks. For ListDirectoryBuckets, the service error could not be confirmed with the corresponding local configuration in Java and Go. The SelectObjectContent event stream in Java and WriteGetObjectResponse outside Python also remain unverified. The four legacy APIs were verified only in Python. When a new feature succeeds, remove its input from the error list and add success, permission and error regressions that check the body and the state change.
 
-이전 버전에서 보존 중인 객체와 업로드를 만든 뒤 최신 빌드로 검사하려면 `CUTIE_PREVIOUS_BIN=/path/to/previous .venv/bin/python tests/write_reserve.py`를 실행합니다. 별도로 AWS CLI와 하이브리드 TLS 지원 환경에서 `.venv/bin/python tests/native_capacity.py`로 256 MiB 쓰기를 확인할 수 있습니다. 임시 디스크 5 GiB 이상을 확보하고 다른 대용량 시험과 순차 실행하세요.
+To create retained objects and uploads with a previous version and then check them with the latest build, run `CUTIE_PREVIOUS_BIN=/path/to/previous .venv/bin/python tests/write_reserve.py`. Separately, in an environment with the AWS CLI and hybrid TLS support, you can verify 256 MiB writes with `.venv/bin/python tests/native_capacity.py`. Reserve at least 5 GiB of temporary disk space and run it sequentially with other large tests.
 
-### 버전 이력 복사 시험
+<!-- Legacy anchor: docs/*.md still link to the Korean heading slug. -->
+<a id="버전-이력-복사-시험"></a>
 
-서명 검증과 지표 파일은 `python3 -S tests/offline_reports.py`로 검사합니다. 경보 규칙을 변경하면 [오프라인 검사](docs/offline.md#복제-감시-도구-업그레이드)로 임계값 초과, 지표 누락 및 정상 복귀를 재현할 수 있습니다. 세 서명 대조는 아래의 `--rule --outage` 시험에 포함됩니다.
+### Version history copy tests
 
-`--rule`은 원본에 S3 복제 규칙을 만들고 현재 도구로 역할과 대상이 일치할 때만 전송합니다. 이전 도구를 시험할 때는 이 옵션을 제외합니다. 다음 명령은 임시 서버를 사용합니다.
+Signature verification and the metrics file are checked with `python3 -S tests/offline_reports.py`. If you change the alert rules, the [offline check](docs/offline.md#복제-감시-도구-업그레이드) can reproduce a threshold breach, missing metrics and the return to normal. The comparison of the three signatures is part of the `--rule --outage` test below.
+
+`--rule` creates an S3 replication rule on the source and, with the current tool, transfers only when the role and the destination match. Omit this option when testing a previous tool. The following commands use temporary servers.
 
 ```sh
 export CUTIE_BIN="$PWD/target/release/cutie-storage"
@@ -134,9 +147,9 @@ export CUTIE_BIN="$PWD/target/release/cutie-storage"
 .venv/bin/python tests/restic_replica.py --rule --follow --archive
 ```
 
-`--outage`는 로컬 시험용 수신 프로세스를 종료한 뒤 같은 루프백 주소로 재기동합니다. 멀티파트 시험의 기본 모드는 원본과 수신 서버가 모두 가동 중일 때 사본을 만듭니다. `--source-offline`은 임시 원본을 제거한 후 가동 중인 수신 서버에서, `--cold-snapshot`은 두 서버가 종료된 후 수신 저장소에서 사본을 만듭니다. 세 시험의 여유 공간 검사는 같습니다. 복구 공간 부족이 발생하면 사용 가능한 공간과 두 서버의 가동 상태를 기록하세요.
+`--outage` terminates the local test receiver process and restarts it on the same loopback address. The default mode of the multipart test makes the copy while both the source and the receiving server are running. `--source-offline` makes the copy from the running receiving server after the temporary source has been removed, and `--cold-snapshot` makes it from the receiving store after both servers have stopped. The free-space checks are the same in all three tests. If recovery runs out of space, record the available space and whether each of the two servers was running.
 
-`./tools/check.sh`에서 두 HTTPS 저장소의 복사, 응답 유실, 기한·권한 거부, 스냅샷 복원과 키 교체를 확인합니다. 추가 시험은 [복사 인수 기록](docs/adoption.md#서로-다른-서버의-버전-이력과-restic-복구)을 참조하세요. 실행 파일과 restic은 신뢰한 경로를 사용합니다.
+`./tools/check.sh` verifies copying between two HTTPS stores, lost responses, deadline and permission denials, snapshot restore and key rotation. For additional tests, see the [copy acceptance record](docs/adoption.md#서로-다른-서버의-버전-이력과-restic-복구). Use trusted paths for the executable and restic.
 
 ```sh
 export CUTIE_BIN="$PWD/target/release/cutie-storage"

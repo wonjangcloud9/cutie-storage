@@ -10,16 +10,14 @@ struct Scan {
 }
 
 fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std::error::Error>> {
-    let (table, parts, sql) = if history {
+    let (parts, sql) = if history {
         (
-            "history",
             "history_parts",
             "SELECT seq,key,length(data),etag,crc32,sha256 FROM history
          WHERE bucket=? AND etag IS NOT NULL",
         )
     } else {
         (
-            "objects",
             "object_parts",
             "SELECT objects.rowid,key,length(data),etag,crc32,sha256 FROM objects
          LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=?",
@@ -31,54 +29,84 @@ fn scan(db: &Connection, name: &str, history: bool) -> Result<Scan, Box<dyn std:
     let mut rows = stmt.query([name])?;
     while let Some(row) = rows.next()? {
         stats.bodies += 1;
-        let id: i64 = row.get(0)?;
-        let key: String = row.get(1)?;
-        let size = usize::try_from(row.get::<_, i64>(2)?)?;
-        let etag: String = row.get(3)?;
-        let crc: Option<Crc> = row.get(4)?;
-        let sha: Option<String> = row.get(5)?;
-        let sizes = if let Some((_, count)) = etag.split_once('-') {
-            if !has_parts {
-                stats.missing_layout += 1;
-                continue;
-            }
-            match download::copy_parts(db, name, &key, history.then_some(id), size, count) {
-                Ok(parts) => Some(parts),
-                Err(e) if e.code().as_str() == "NotImplemented" => {
-                    stats.missing_layout += 1;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            None
+        let body = Body {
+            history,
+            id: row.get(0)?,
+            key: row.get(1)?,
+            size: usize::try_from(row.get::<_, i64>(2)?)?,
+            etag: row.get(3)?,
+            crc: row.get(4)?,
+            sha: row.get(5)?,
         };
-        let (full, composite) = match copy::transfer(
-            db,
-            table,
-            id,
-            None,
-            size,
-            sizes.as_deref(),
-            (crc.as_ref().map(Crc::algorithm), sha.is_some()),
-        ) {
-            Err(e) if e.code().as_str() == "BadDigest" => {
-                stats.mismatched += 1;
-                continue;
-            }
-            other => other?,
-        };
-        let checked = composite.as_ref().unwrap_or(&full);
-        if etag != checked.etag
-            || crc.is_some_and(|c| !c.verified(&full, checked))
-            || sha.is_some_and(|s| s != checked.sha)
-        {
-            stats.mismatched += 1;
-        } else {
-            stats.verified_bytes += size as u64;
+        match verify(db, name, has_parts, &body)? {
+            Outcome::Verified => stats.verified_bytes += body.size as u64,
+            Outcome::Mismatched => stats.mismatched += 1,
+            Outcome::NoLayout => stats.missing_layout += 1,
         }
     }
     Ok(stats)
+}
+
+pub(super) struct Body {
+    pub history: bool,
+    pub id: i64,
+    pub key: String,
+    pub size: usize,
+    pub etag: String,
+    pub crc: Option<Crc>,
+    pub sha: Option<String>,
+}
+
+pub(super) enum Outcome {
+    Verified,
+    Mismatched,
+    // A multipart object from before part boundaries were stored.
+    NoLayout,
+}
+
+// Re-read one stored body and compare it with its ETag and stored checksums.
+pub(super) fn verify(
+    db: &Connection,
+    bucket: &str,
+    has_parts: bool,
+    b: &Body,
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let table = if b.history { "history" } else { "objects" };
+    let sizes = if let Some((_, count)) = b.etag.split_once('-') {
+        if !has_parts {
+            return Ok(Outcome::NoLayout);
+        }
+        match download::copy_parts(db, bucket, &b.key, b.history.then_some(b.id), b.size, count) {
+            Ok(parts) => Some(parts),
+            Err(e) if e.code().as_str() == "NotImplemented" => return Ok(Outcome::NoLayout),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+    let (full, composite) = match copy::transfer(
+        db,
+        table,
+        b.id,
+        None,
+        b.size,
+        sizes.as_deref(),
+        (b.crc.as_ref().map(Crc::algorithm), b.sha.is_some()),
+    ) {
+        Err(e) if e.code().as_str() == "BadDigest" => return Ok(Outcome::Mismatched),
+        other => other?,
+    };
+    let checked = composite.as_ref().unwrap_or(&full);
+    Ok(
+        if b.etag != checked.etag
+            || b.crc.as_ref().is_some_and(|c| !c.verified(&full, checked))
+            || b.sha.as_ref().is_some_and(|s| *s != checked.sha)
+        {
+            Outcome::Mismatched
+        } else {
+            Outcome::Verified
+        },
+    )
 }
 
 #[derive(Default, serde::Serialize)]

@@ -67,6 +67,13 @@ CUTIE_TEST_UNKNOWN_JS="${CUTIE_REQUIRE_HYBRID_PYTHON:-0}" .venv/bin/python tests
 .venv/bin/python tests/signed_chunks.py
 .venv/bin/python tests/external_bodies.py
 .venv/bin/python tests/health.py
+.venv/bin/python tests/transport.py
+.venv/bin/python tests/wal_pressure.py
+.venv/bin/python tests/lifecycle_expiry.py
+.venv/bin/python tests/versioning_suspend.py
+.venv/bin/python tests/public_read.py
+.venv/bin/python tests/scrub.py
+.venv/bin/python tests/webhooks.py
 .venv/bin/python tests/part_recovery.py
 .venv/bin/python tests/sealed_parts.py
 .venv/bin/python tests/sealed_bodies.py

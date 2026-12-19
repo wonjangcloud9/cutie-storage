@@ -1,6 +1,7 @@
 //! Require the final signed zero frame even if the declared plaintext length
 //! was already received. s3s handles all signatures and decoded length checks.
-use hyper::body::{Body, Bytes, Frame, Incoming};
+use crate::transport::Timed;
+use hyper::body::{Body, Bytes, Frame};
 use std::{
     io,
     pin::Pin,
@@ -57,7 +58,7 @@ impl Framing {
 }
 
 struct Signed {
-    body: Incoming,
+    body: Timed,
     framing: Framing,
     ended: bool,
 }
@@ -93,8 +94,8 @@ impl Body for Signed {
     }
 }
 
-pub fn wrap(body: Incoming) -> s3s::Body {
-    s3s::Body::http_body(Signed {
+pub fn wrap(body: Timed) -> s3s::Body {
+    s3s::Body::http_body_unsync(Signed {
         body,
         framing: Framing::default(),
         ended: false,

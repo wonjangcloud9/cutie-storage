@@ -94,18 +94,24 @@ pub struct Context {
     id: String,
 }
 
+// Unique per process and ordered by time. Clients receive it as x-amz-request-id,
+// so a support report can be matched to one audit record.
+pub fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!(
+        "{}-{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 impl Context {
     pub fn new(sink: Sink, peer: Option<SocketAddr>, tls_group: Option<&'static str>) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = format!(
-            "{}-{}-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let id = request_id();
         Self {
             sink,
             request: RefCell::new(Value::Null),
@@ -114,6 +120,10 @@ impl Context {
             tls_group,
             id,
         }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn authenticated(&self, request: Value) -> impl Future<Output = io::Result<()>> + use<> {

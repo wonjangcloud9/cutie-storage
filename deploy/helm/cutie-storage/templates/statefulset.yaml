@@ -1,0 +1,172 @@
+{{- include "cutie.validate" . -}}
+{{- $scheme := ternary "HTTPS" "HTTP" (not (empty .Values.securityProfile.existingSecret)) }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "cutie.fullname" . }}
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "cutie.fullname" . }}
+  # Never run two servers on one data directory, even during an update.
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "cutie.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "cutie.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cutie-storage
+          image: {{ include "cutie.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: s3
+              containerPort: 9000
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ include "cutie.authSecret" . }}
+          env:
+            - name: CUTIE_BIND
+              value: "0.0.0.0:9000"
+            - name: CUTIE_DATA
+              value: /data
+            {{- if .Values.securityProfile.existingSecret }}
+            - name: CUTIE_SECURITY_FILE
+              value: /run/cutie/profile.json
+            {{- else }}
+            - name: CUTIE_INSECURE_HTTP
+              value: "1"
+            {{- end }}
+            {{- with .Values.s3Domain }}
+            - name: CUTIE_S3_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CUTIE_PUT_MIB
+              value: {{ .Values.uploads.putMiB | quote }}
+            - name: CUTIE_PART_MIB
+              value: {{ .Values.uploads.partMiB | quote }}
+            - name: CUTIE_MULTIPART_MIB
+              value: {{ .Values.uploads.multipartMiB | quote }}
+            - name: CUTIE_LARGE_WRITES
+              value: {{ .Values.uploads.largeWrites | quote }}
+            - name: CUTIE_RESERVE_MIB
+              value: {{ .Values.uploads.reserveMiB | quote }}
+            {{- range $name, $key := dict "CUTIE_CONNECTIONS" "total" "CUTIE_CONNECTIONS_PER_ADDRESS" "perAddress" "CUTIE_IDLE_SECONDS" "idleSeconds" "CUTIE_QUEUE_MS" "queueMs" }}
+            {{- with index $.Values.connections $key }}
+            - name: {{ $name }}
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- $probe := dict "path" "/_health" "port" "s3" "scheme" $scheme }}
+          {{- if .Values.s3Domain }}
+          {{- $_ := set $probe "httpHeaders" (list (dict "name" "Host" "value" .Values.s3Domain)) }}
+          {{- end }}
+          startupProbe:
+            httpGet:
+              {{- toYaml $probe | nindent 14 }}
+            {{- toYaml .Values.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              {{- toYaml $probe | nindent 14 }}
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              {{- toYaml $probe | nindent 14 }}
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.securityProfile.existingSecret }}
+            - name: profile
+              mountPath: /run/cutie
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- if .Values.securityProfile.existingSecret }}
+        - name: profile
+          secret:
+            secretName: {{ .Values.securityProfile.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.persistence.existingClaim }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if not .Values.persistence.existingClaim }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

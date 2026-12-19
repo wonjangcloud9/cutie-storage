@@ -22,16 +22,35 @@ policy = {
 s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 ```
 
-- 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 아래 명시한 조건 외의 조건, 개별 Principal, Allow, 알 수 없는 작업은 거부한다. 목록과 태그 조회 권한은 별도로 유지된다.
+- 최대 20 KiB다. 같은 버킷의 정확한 키 또는 끝에 별표 하나를 붙인 접두사를 지정한다. 아래 명시한 조건 외의 조건, 개별 Principal, 알 수 없는 작업은 거부한다. Allow는 조건 없는 s3:GetObject만 받는다. 목록과 태그 조회 권한은 별도로 유지된다.
 - [GetPart](versions.md#getpart)는 버전 관리 여부에 따라 s3:GetObject 또는 s3:GetObjectVersion 거부를 적용한다. 진행 중인 파트에는 s3:GetIncompleteUpload 거부도 적용한다. 이 작업만 거부해도 완료 후 읽기는 가능하다.
 - s3:GetObject와 s3:GetObjectVersion은 각각 현재 객체와 명시한 버전의 GET, HEAD, 속성 조회, 복사 원본 읽기를 제한한다. 두 경로 모두 막으려면 두 작업을 지정한다.
 - s3:PutObject는 직접 쓰기, 복사 대상, 멀티파트 생성·파트 쓰기·파트 복사·완료에 적용한다. 삭제는 버전 ID 지정 여부에 따라 두 작업으로 나뉜다. 특정 ETag를 지정한 삭제는 현재 객체의 s3:GetObject 거부 정책도 검사한다. 일괄 삭제는 각 키의 결과를 확인한다. 이미 진행 중인 읽기는 시작할 때의 정책을 따른다.
 - PutObject, CopyObject와 CreateMultipartUpload는 ACL을 생략하거나 `bucket-owner-full-control`을 지정할 수 있다. 설치 전체에 소유자가 한 명이고 공개 권한을 부여할 수 없다. private을 포함한 다른 객체 ACL과 명시적 grant 헤더는 AccessControlListNotSupported로 거부한다. 사용자 역할과 버킷 정책은 그대로 적용된다.
-- 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 기본적으로 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. 설정을 지우거나 false로 바꿔도 설치 전체에서 익명 접근과 공개 권한 부여를 지원하지 않는다.
+- 버킷 태그는 최대 50개다. 태그로 권한을 부여하지 않는다. 기본적으로 BucketOwnerEnforced만 허용한다. ACL 조회는 DB별 소유자 한 명과 FULL_CONTROL을 반환한다. 공개 차단 설정은 네 필드를 모두 지정한다. BlockPublicPolicy는 공개 읽기 정책의 저장을 거부하고 RestrictPublicBuckets는 저장된 공개 읽기를 무시한다. 객체 ACL로는 공개 권한을 부여할 수 없다.
 - 전송 가속 설정은 `Suspended`만 허용하며 재시작 후에도 유지한다. 최초 설정 전 조회에서는 상태를 생략한다. 요청 비용 부담은 `BucketOwner`로 고정된다. 같은 값을 다시 적용할 수 있다. 가속 활성화와 요청자 과금은 501로 거부한다. 접근 로그와 객체 알림은 설치 내부의 별도 버킷으로 보낼 수 있다.
 
 - s3:ListMultipartUploadParts와 s3:AbortMultipartUpload는 지정한 키의 파트 목록과 직접 취소를 각각 거부한다. 수명주기 작업과 ListMultipartUploads에는 적용하지 않는다.
 - [Object Lock 정책](security.md#보존-설정-변경)은 보존 상태 조회, 변경, 거버넌스 우회를 개별적으로 거부한다.
+
+### 익명 공개 읽기
+
+아래 정책은 서명 없는 GET과 HEAD로 site 버킷의 public/ 아래 객체를 누구나 읽게 한다. 같은 키에 Deny가 있으면 거부가 우선한다. 기본 엔진에서만 동작하며 stripe-v1은 Allow 정책을 거부한다.
+
+```python
+policy = {
+    "Version": "2012-10-17",
+    "Statement": [{
+        "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::site/public/*"
+    }]
+}
+s3.put_bucket_policy(Bucket="site", Policy=json.dumps(policy))
+```
+
+- 익명 요청은 현재 버전의 객체 GET과 HEAD만 받는다. 목록, 버전 지정, 응답 헤더 변경, 하위 리소스와 모든 쓰기는 403이다.
+- 버킷 공개 차단의 BlockPublicPolicy가 true면 이 정책 저장을 AccessDenied로 거부한다. RestrictPublicBuckets가 true면 저장된 공개 읽기를 무시한다.
+- **공개한 키는 인터넷의 누구나 받을 수 있다.** 서명 URL로 충분하면 공개 정책 대신 서명 URL을 쓴다. 보안 프로필에서는 익명 요청도 actor가 anonymous인 감사 기록을 남긴다.
 
 ### 소유자 전용 ACL
 
@@ -210,7 +229,30 @@ s3.put_bucket_lifecycle_configuration(
 )
 ```
 
-시작 직후와 이후 60초마다 최대 64건을 처리한다. 하루는 86,400초로 계산하고 취소 직전 트랜잭션에서 규칙과 시작 시각을 재확인한다. 일수는 1~36,500, 규칙은 1~1,000개, 설정 본문은 최대 64 KiB다. 구형 Prefix도 허용한다. 완료 객체의 만료, 보관 등급 전환과 태그 필터는 지원하지 않는다. 복원한 서버에서도 즉시 실행되므로 복원 전 미완료 업로드의 보존 필요성을 확인한다.
+시작 직후와 이후 60초마다 객체 만료와 합쳐 최대 500건을 처리한다. 하루는 86,400초로 계산하고 취소 직전 트랜잭션에서 규칙과 시작 시각을 재확인한다. 일수는 1~36,500, 규칙은 1~1,000개, 설정 본문은 최대 64 KiB다. 구형 Prefix도 허용한다. 보관 등급 전환과 태그 필터는 지원하지 않는다. 복원한 서버에서도 즉시 실행되므로 복원 전 미완료 업로드의 보존 필요성을 확인한다.
+
+## 객체 만료
+
+아래 설정은 logs/의 현재 객체를 30일 뒤 만료한다. 이전 버전은 최신 3개를 남기고, 이전 버전이 된 지 7일이 지나면 삭제한다. 버전 관리 버킷에서 현재 객체가 만료되면 삭제 마커가 추가된다. 버전 관리를 쓰지 않는 버킷에서는 객체를 바로 삭제한다.
+
+```python
+s3.put_bucket_lifecycle_configuration(
+    Bucket="finance",
+    LifecycleConfiguration={"Rules": [{
+        "ID": "logs", "Status": "Enabled", "Filter": {"Prefix": "logs/"},
+        "Expiration": {"Days": 30},
+        "NoncurrentVersionExpiration": {"NoncurrentDays": 7, "NewerNoncurrentVersions": 3}
+    }, {
+        "ID": "markers", "Status": "Enabled", "Filter": {"Prefix": ""},
+        "Expiration": {"ExpiredObjectDeleteMarker": True}
+    }]},
+)
+```
+
+- Expiration에는 Days(1~36,500), 자정 UTC의 Date, ExpiredObjectDeleteMarker 중 하나만 지정한다. 현재 객체의 나이는 마지막 쓰기 시각부터 센다. ExpiredObjectDeleteMarker는 다른 버전이 남지 않은 삭제 마커만 제거한다.
+- NoncurrentVersionExpiration의 일수는 다음 버전이 쓰인 시각부터 센다. NewerNoncurrentVersions(1~100)를 지정하면 그 수만큼 최신 이전 버전을 남긴다.
+- Filter의 And에는 Prefix, ObjectSizeGreaterThan, ObjectSizeLessThan을 함께 쓸 수 있다. 태그 필터와 전환은 501로 거부한다.
+- 보존 기간이나 법적 보존이 걸린 버전은 삭제하지 않는다. 버킷 정책의 거부 규칙은 수명주기 작업에 적용되지 않는다. 작업마다 감사 기록이 남는다. stripe-v1 엔진은 미완료 업로드 정리만 지원한다.
 
 ## 본문 없이 객체 확인
 
@@ -250,7 +292,7 @@ s3.head_bucket(**source)
 
 ## 객체 알림
 
-관리자 키로 기존 원본 버킷과 수신 전용 버킷을 연결한다. `arn:cutie:sqs:local:000000000000:delivery`는 이 설치의 `delivery` 버킷을 가리킨다. 별도 서버나 네트워크 호출 없이 S3 API로 알림을 읽는다. AWS SQS API, AWS ARN, SNS, Lambda와 EventBridge 연동은 지원하지 않는다.
+관리자 키로 기존 원본 버킷과 수신 전용 버킷을 연결한다. `arn:cutie:sqs:local:000000000000:delivery`는 이 설치의 `delivery` 버킷을 가리킨다. 기본은 S3 API로 알림을 읽는다. 운영자가 설정하면 [웹훅](#웹훅-전달)으로 보낸다. AWS SQS API, AWS ARN, SNS, Lambda와 EventBridge 연동은 지원하지 않는다.
 
 ```python
 rule = {
@@ -281,6 +323,21 @@ python3 tools/receive_events.py delivery inbox --ca ca.pem --limit 100
 ```
 
 도구는 기본적으로 첫 페이지를 저장하고 큐에 남긴다. 검증 후 같은 명령에 `--ack`을 추가하면 각 파일의 SHA256, 파일 내용과 디스크 동기화를 확인한 뒤 해당 ETag의 메시지만 삭제한다. 기존 파일의 내용이 다르거나 심볼릭 링크면 덮어쓰지 않고 중단한다. 중단 전 처리한 항목은 이미 삭제됐을 수 있다. `more`가 참이면 다음 페이지를 받기 위해 확인 모드로 다시 실행한다. 한 디렉터리에 한 수신 프로세스를 사용하고, 파일 이름으로 중복 처리를 막는다. 버전 관리 대상은 삭제 마커와 과거 버전이 남으므로 별도 보존 계획이 필요하다. 이 도구는 로컬 저장까지 확인하며 이후 업무 처리의 성공을 보장하지 않는다.
+
+### 웹훅 전달
+
+`CUTIE_WEBHOOKS_FILE`에 큐 버킷과 수신 주소를 적으면 서버가 알림을 순서대로 POST한다. 2xx 응답을 받은 메시지만 큐에서 지운다. 실패하면 1초부터 60초까지 간격을 늘려 다시 보낸다. 실패한 메시지 뒤의 알림은 기다린다.
+
+```json
+[{"queue": "delivery", "url": "https://hooks.internal/cutie",
+  "auth_token_file": "/run/secrets/hook-token",
+  "signing_key_file": "/run/secrets/hook-signing"}]
+```
+
+- 같은 알림이 두 번 올 수 있다. 수신 측은 `X-Cutie-Event-Key` 헤더로 중복을 거른다.
+- `signing_key_file`이 있으면 본문의 HMAC-SHA256을 `X-Cutie-Signature: sha256=<hex>`로 보낸다. `auth_token_file`은 `Authorization: Bearer` 헤더가 된다. 두 파일 모두 한 줄이어야 한다.
+- HTTPS는 시스템 CA 묶음이나 `ca_file`로 검증한다. 루프백이 아닌 주소로 평문 http를 보내려면 `insecure_http`를 지정한다. 알림에는 객체 키가 평문으로 들어간다.
+- 쓰기 가능한 기본 엔진에서만 동작한다. 설정이 잘못되면 서버가 시작하지 않는다. `cutie_webhook_delivered_total`과 `cutie_webhook_failures_total`로 지연을 감시한다.
 
 ## 버킷 분석과 비공개 인덱스
 

@@ -321,6 +321,7 @@ pub(super) fn execute(
         &key,
         version_id.as_deref(),
         download::Conditions {
+            anonymous: false,
             directory: None,
             event_only: false,
             lock_info: false,
@@ -691,8 +692,9 @@ pub(super) fn transfer(
                 out.write_at(block, offset).map_err(write_error)?;
             }
             offset += len;
+            // Only a real copy writes; the scrub and offline checks pass no output.
             #[cfg(test)]
-            if offset < size {
+            if offset < size && output.is_some() {
                 crate::recovery::interrupt("copy-object");
             }
         }
