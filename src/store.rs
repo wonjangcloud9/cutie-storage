@@ -45,6 +45,7 @@ mod private_acl;
 mod quota;
 mod rename;
 mod scrub;
+mod sessions;
 pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
 mod replication;
 pub(crate) mod representation;
@@ -196,6 +197,7 @@ impl Store {
         versions::migrate(&db)?;
         quota::install(&db)?;
         db.execute_batch(users::SCHEMA)?;
+        db.execute_batch(sessions::SCHEMA)?;
         db.execute_batch(part::SCHEMA)?;
         if !bodies::locks_valid(&db, None)? {
             eprintln!(

@@ -64,8 +64,134 @@ struct Session {
     deadline: expiry::Deadline,
 }
 
+/// Live sessions, and the database that keeps them across restarts when the
+/// default engine serves writes.
 #[derive(Clone, Default)]
-pub(super) struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
+pub(super) struct Sessions(
+    Arc<Mutex<HashMap<String, Session>>>,
+    Arc<std::sync::OnceLock<crate::store::Store>>,
+);
+
+fn hex32(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// One stored session. `token` is the hex SHA-256 of the session token.
+pub(crate) struct Saved {
+    pub access_key: String,
+    pub parent: String,
+    pub role: Option<String>,
+    pub arn: Option<String>,
+    pub user_id: Option<String>,
+    pub secret: String,
+    pub token: String,
+    pub expires: i64,
+}
+
+impl Policy {
+    /// Restores stored sessions and, unless `read_only`, stores new ones.
+    /// A restored session is checked against the current profile on every use,
+    /// so removing its user or role from the profile still revokes it.
+    pub(crate) fn restore_sessions(
+        &self,
+        saved: Vec<Saved>,
+        store: Option<crate::store::Store>,
+    ) -> Result<usize, String> {
+        let mut sessions = self.sessions.0.lock().map_err(|_| "session lock")?;
+        let mut restored = 0;
+        for s in saved {
+            let Some(token) = hex32(&s.token) else {
+                continue;
+            };
+            let Ok(deadline) = expiry::Deadline::at(s.expires as u64) else {
+                continue;
+            };
+            if !deadline.active() || sessions.len() >= TOTAL {
+                continue;
+            }
+            let assumed = match (s.role, s.arn, s.user_id) {
+                (Some(role), Some(arn), Some(user_id)) => {
+                    Some(roles::Identity { role, arn, user_id })
+                }
+                _ => None,
+            };
+            // Drop sessions whose issuer or role left the profile, as if never issued.
+            let subject = match &assumed {
+                Some(identity) => self
+                    .roles
+                    .get(&identity.role)
+                    .and_then(|r| r.subject(&s.parent))
+                    .is_some(),
+                None => self.users.get(&s.parent).is_some_and(|u| u.session_tokens),
+            };
+            if !subject {
+                continue;
+            }
+            sessions.insert(
+                s.access_key,
+                Session {
+                    directory: None,
+                    parent: s.parent,
+                    assumed,
+                    secret: SecretKey::from(s.secret),
+                    token,
+                    deadline,
+                },
+            );
+            restored += 1;
+        }
+        if let Some(store) = store {
+            let _ = self.sessions.1.set(store);
+        }
+        Ok(restored)
+    }
+
+    /// Issues credentials and stores the session before they are returned.
+    async fn issue_saved(
+        &self,
+        user: &User,
+        seconds: u64,
+        assumed: Option<roles::Identity>,
+    ) -> S3Result<String> {
+        let (xml, id) = self.issue(user, seconds, assumed)?;
+        let Some(store) = self.sessions.1.get() else {
+            return Ok(xml);
+        };
+        let saved = {
+            let sessions = self
+                .sessions
+                .0
+                .lock()
+                .map_err(|_| s3_error!(ServiceUnavailable))?;
+            let s = sessions.get(&id).ok_or_else(|| s3_error!(InternalError))?;
+            Saved {
+                access_key: id.clone(),
+                parent: s.parent.clone(),
+                role: s.assumed.as_ref().map(|i| i.role.clone()),
+                arn: s.assumed.as_ref().map(|i| i.arn.clone()),
+                user_id: s.assumed.as_ref().map(|i| i.user_id.clone()),
+                secret: s.secret.expose().to_owned(),
+                token: s.token.iter().map(|b| format!("{b:02x}")).collect(),
+                expires: s.deadline.unix as i64,
+            }
+        };
+        if let Err(e) = store.save_session(saved).await {
+            // Credentials that would vanish at the next restart are not handed out.
+            if let Ok(mut sessions) = self.sessions.0.lock() {
+                sessions.remove(&id);
+            }
+            return Err(e);
+        }
+        Ok(xml)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Keys {
@@ -243,7 +369,7 @@ impl Policy {
         user: &User,
         seconds: u64,
         assumed: Option<roles::Identity>,
-    ) -> S3Result<String> {
+    ) -> S3Result<(String, String)> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let end = user
             .expires_at_unix
@@ -256,9 +382,12 @@ impl Policy {
             .map_err(|_| s3_error!(InternalError))?
             .format(&Rfc3339)
             .map_err(|_| s3_error!(InternalError))?;
-        Ok(format!(
-            "<Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{expiration}</Expiration></Credentials>",
-            credential.access_key_id, credential.secret_access_key, credential.session_token
+        Ok((
+            format!(
+                "<Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{expiration}</Expiration></Credentials>",
+                credential.access_key_id, credential.secret_access_key, credential.session_token
+            ),
+            credential.access_key_id,
         ))
     }
 
@@ -478,10 +607,13 @@ impl S3Route for Endpoint {
                 "<AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>",
                 identity.user_id, identity.arn
             );
-            let credentials = self.0.issue(user, query.duration, Some(identity))?;
+            let credentials = self
+                .0
+                .issue_saved(user, query.duration, Some(identity))
+                .await?;
             format!("{credentials}{descriptor}")
         } else if action == "GetSessionToken" {
-            self.0.issue(user, query.duration, None)?
+            self.0.issue_saved(user, query.duration, None).await?
         } else {
             let account = self
                 .0

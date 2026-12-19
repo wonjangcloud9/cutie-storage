@@ -12,6 +12,7 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 - Lifecycle expiration on the default engine: `Expiration` (Days, Date, ExpiredObjectDeleteMarker), `NoncurrentVersionExpiration` (with NewerNoncurrentVersions) and size filters. Object Lock is honored; bucket policies do not apply, as in S3. Each action is audited.
 - Versioning `Suspended` on the default engine: new writes and delete markers replace the key's single `null` version; existing versions remain. Object Lock buckets cannot be suspended.
 - Anonymous public read on the default engine: a bucket policy `Allow` of `s3:GetObject` for `"*"` (no conditions) opens unsigned GET and HEAD of the matching keys. Deny still wins; `BlockPublicPolicy` and `RestrictPublicBuckets` are honored; listings, versions, overrides and writes stay signed-only. Audited as actor `anonymous`.
+- STS sessions (GetSessionToken, AssumeRole, AssumeRoleWithWebIdentity) are stored in the encrypted database on the default engine and survive a restart; only the token's SHA-256 is kept, and each use is checked against the current profile.
 - TLS certificate and key files are reloaded without a restart (`CUTIE_TLS_RELOAD_SECONDS`, default 60); a broken or mismatched pair keeps the current certificate.
 - Metrics: `cutie_s3_request_duration_seconds` histogram by S3 operation and status class, `cutie_s3_requests_in_flight`, `cutie_s3_slowdown_total`, `cutie_database_bytes` and `cutie_wal_bytes`.
 - OIDC federation (`oidc_trusts`, AssumeRoleWithWebIdentity) on the default engine, not only stripe-v1.

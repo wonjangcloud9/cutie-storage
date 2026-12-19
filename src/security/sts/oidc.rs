@@ -254,7 +254,10 @@ impl Service {
             "<AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser>",
             identity.user_id, identity.arn
         );
-        let creds = self.policy.issue(&user, duration, Some(identity))?;
+        let creds = self
+            .policy
+            .issue_saved(&user, duration, Some(identity))
+            .await?;
         let xml = |s: &str| {
             s.replace('&', "&amp;")
                 .replace('<', "&lt;")

@@ -595,6 +595,16 @@ async fn run(
             .map_err(|e| format!("loading runtime users: {}", e.code().as_str()))?;
         accounts.load(records)?;
     }
+    if let (Some(store), Some(policy)) = (&db, &policy) {
+        let saved = store
+            .sts_sessions()
+            .await
+            .map_err(|e| format!("loading STS sessions: {}", e.code().as_str()))?;
+        let restored = policy.restore_sessions(saved, (!read_only).then(|| store.clone()))?;
+        if restored > 0 {
+            eprintln!("restored {restored} STS sessions");
+        }
+    }
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
     config.enable_sig_v2 = false;
