@@ -9,6 +9,7 @@ mod signed_chunks;
 mod store;
 mod telemetry;
 mod tls_diagnostics;
+mod trace;
 mod transport;
 mod unknown_length;
 mod webhooks;
@@ -630,6 +631,9 @@ async fn run(
     let sweep = store::sweep_period()?;
     let scrub = store::scrub_rate()?;
     let hooks = webhooks::configured().map_err(|e| e.to_string())?;
+    if trace::configure().map_err(|e| e.to_string())? {
+        eprintln!("exporting request spans over OTLP");
+    }
     let listener =
         TcpListener::bind(env::var("CUTIE_BIND").unwrap_or_else(|_| "127.0.0.1:9000".into()))
             .await?;
@@ -816,6 +820,8 @@ async fn run(
                         !virtual_bucket && req.uri().path().starts_with("/_cutie/admin/");
                     // Admin requests are audited as console events.
                     let console = console || admin_api;
+                    let trace = trace::Context::from_headers(req.headers());
+                    let method = req.method().to_string();
                     let serve = async move {
                         let permit = if health {
                             None
@@ -1035,9 +1041,14 @@ async fn run(
                         }
                         result
                     };
-                    let stamp = |response: &mut Response<Body>, id: &str| {
+                    let stamp = move |response: &mut Response<Body>, id: &str| {
                         if let Ok(value) = hyper::header::HeaderValue::from_str(id) {
                             response.headers_mut().insert("x-amz-request-id", value);
+                        }
+                        if let Ok(value) =
+                            hyper::header::HeaderValue::from_str(&trace.traceparent())
+                        {
+                            response.headers_mut().insert("traceparent", value);
                         }
                     };
                     // Console, admin and health requests are not S3 operations.
@@ -1045,7 +1056,7 @@ async fn run(
                         if health || console {
                             serve.await
                         } else {
-                            telemetry::measure(serve).await
+                            telemetry::measure(serve, trace, method).await
                         }
                     };
                     if !secure || health {
@@ -1056,26 +1067,30 @@ async fn run(
                         return result;
                     }
                     audit::CURRENT
-                        .scope(audit::Context::new(audit, peer, tls_group), async move {
-                            let mut result = serve.await;
-                            if let Ok(response) = &mut result {
-                                audit::CURRENT.with(|event| stamp(response, event.id()));
-                                if read_only {
-                                    response.headers_mut().insert(
-                                        "x-cutie-mode",
-                                        hyper::header::HeaderValue::from_static(
-                                            "read-only-snapshot",
-                                        ),
-                                    );
+                        .scope(
+                            audit::Context::new(audit, peer, tls_group)
+                                .traced(trace.trace_hex(), trace.span_hex()),
+                            async move {
+                                let mut result = serve.await;
+                                if let Ok(response) = &mut result {
+                                    audit::CURRENT.with(|event| stamp(response, event.id()));
+                                    if read_only {
+                                        response.headers_mut().insert(
+                                            "x-cutie-mode",
+                                            hyper::header::HeaderValue::from_static(
+                                                "read-only-snapshot",
+                                            ),
+                                        );
+                                    }
                                 }
-                            }
-                            let status =
-                                result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
-                            audit::CURRENT
-                                .with(|event| event.response(console, status))
-                                .await;
-                            result
-                        })
+                                let status =
+                                    result.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
+                                audit::CURRENT
+                                    .with(|event| event.response(console, status))
+                                    .await;
+                                result
+                            },
+                        )
                         .await
                 }
             });

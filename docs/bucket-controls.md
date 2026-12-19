@@ -449,6 +449,20 @@ cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
 
 - 서명 검증 전에 거절된 요청은 작업 이름을 알 수 없어 `Other`로 센다. 시간은 응답 본문 전송 전까지만 잰다. 큰 다운로드의 전체 전송 시간은 포함하지 않는다.
 
+### 요청 추적
+
+모든 응답에 W3C `traceparent` 헤더를 붙인다. 요청에 올바른 값이 있으면 같은 추적 ID를 이어 쓰고, 없으면 새로 만든다. 감사 기록에도 같은 `trace_id`와 `span_id`를 남긴다.
+
+`CUTIE_OTLP_ENDPOINT`를 지정하면 S3 요청마다 span 하나를 OTLP/HTTP JSON으로 보낸다. Jaeger, Tempo, OpenTelemetry Collector가 받는다.
+
+```sh
+CUTIE_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces cutie-storage
+```
+
+- span에는 작업 이름, 메서드, 상태 코드, 시간만 담는다. 버킷 이름, 객체 키, 자격 증명, 피어 주소는 담지 않는다. 호출자가 샘플링하지 않은 요청(플래그 00)은 보내지 않는다.
+- 원격 수집기에는 HTTPS를 쓴다. `CUTIE_OTLP_CA_FILE`로 CA를, `CUTIE_OTLP_TOKEN_FILE`로 Bearer 토큰을 지정한다. 루프백이 아닌 곳에 평문 HTTP를 쓰려면 `CUTIE_OTLP_INSECURE_HTTP=1`이 필요하다.
+- 최대 512개씩 1초마다 보낸다. 실패해도 재시도하지 않고, 요청 처리를 늦추지 않는다. 대기열 8,192개가 차면 버린다. `cutie_trace_spans_exported_total`, `cutie_trace_spans_failed_total`, `cutie_trace_spans_dropped_total`로 확인한다. [시험](../tests/tracing.py)은 가짜 수집기로 부모 span, 비샘플링, 실패 집계와 감사 기록의 ID를 확인한다.
+
 Prometheus 설정의 예시다. 서버 인증서에 포함된 DNS 이름으로 접속하고 수집기 쪽에서 신뢰하는 CA와 전용 토큰 파일을 지정한다.
 
 ```yaml

@@ -55,14 +55,19 @@ struct Config {
     insecure_http: bool,
 }
 
-pub struct Target {
-    queue: String,
+/// An operator-configured HTTP(S) destination, shared by webhooks and trace export.
+pub struct Endpoint {
     tls: Option<TlsConnector>,
     server: Option<ServerName<'static>>,
     host: String,
     port: u16,
     path: String,
     authority: String,
+}
+
+pub struct Target {
+    queue: String,
+    endpoint: Endpoint,
     token: Option<String>,
     signing: Option<hmac::Key>,
     delivered: AtomicU64,
@@ -71,7 +76,7 @@ pub struct Target {
 
 static TARGETS: OnceLock<Vec<Arc<Target>>> = OnceLock::new();
 
-fn secret(path: &PathBuf) -> Result<String, Error> {
+pub(crate) fn secret(path: &PathBuf) -> Result<String, Error> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let text = text.trim();
     if text.is_empty() || text.contains(['\r', '\n']) {
@@ -103,51 +108,86 @@ fn roots(ca_file: Option<&PathBuf>) -> Result<RootCertStore, Error> {
     Ok(store)
 }
 
-fn target(c: Config) -> Result<Target, Error> {
-    let uri: hyper::Uri = c
-        .url
-        .parse()
-        .map_err(|_| format!("invalid url {}", c.url))?;
-    let https = match uri.scheme_str() {
-        Some("https") => true,
-        Some("http") => false,
-        _ => return Err(format!("{}: url must start with http:// or https://", c.queue).into()),
-    };
-    let authority = uri.authority().ok_or("url has no host")?;
-    if authority.as_str().contains('@') {
-        return Err("url must not carry credentials: use auth_token_file".into());
-    }
-    let host = authority.host().trim_matches(['[', ']']).to_owned();
-    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !https && !loopback && !c.insecure_http {
-        return Err(format!(
-            "{}: plain http to a remote host sends object keys in clear; use https or set insecure_http",
-            c.queue
-        )
-        .into());
-    }
-    let tls = https
-        .then(|| -> Result<_, Error> {
-            let config =
-                ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
-                    .with_safe_default_protocol_versions()?
-                    .with_root_certificates(roots(c.ca_file.as_ref())?)
-                    .with_no_client_auth();
-            Ok(TlsConnector::from(Arc::new(config)))
+impl Endpoint {
+    /// Plain http is allowed to loopback, or elsewhere only with `insecure_http`.
+    pub fn parse(
+        label: &str,
+        url: &str,
+        ca_file: Option<&PathBuf>,
+        insecure_http: bool,
+    ) -> Result<Self, Error> {
+        let uri: hyper::Uri = url.parse().map_err(|_| format!("invalid url {url}"))?;
+        let https = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(format!("{label}: url must start with http:// or https://").into()),
+        };
+        let authority = uri.authority().ok_or("url has no host")?;
+        if authority.as_str().contains('@') {
+            return Err("url must not carry credentials: use a token file".into());
+        }
+        let host = authority.host().trim_matches(['[', ']']).to_owned();
+        let loopback =
+            host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !https && !loopback && !insecure_http {
+            return Err(format!(
+                "{label}: plain http to a remote host sends data in clear; use https or set insecure_http"
+            )
+            .into());
+        }
+        let tls = https
+            .then(|| -> Result<_, Error> {
+                let config =
+                    ClientConfig::builder_with_provider(Arc::new(provider::default_provider()))
+                        .with_safe_default_protocol_versions()?
+                        .with_root_certificates(roots(ca_file)?)
+                        .with_no_client_auth();
+                Ok(TlsConnector::from(Arc::new(config)))
+            })
+            .transpose()?;
+        let server = https
+            .then(|| ServerName::try_from(host.clone()))
+            .transpose()
+            .map_err(|_| format!("invalid host {host}"))?;
+        Ok(Self {
+            tls,
+            server,
+            port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
+            host,
+            path: uri.path_and_query().map_or("/", |p| p.as_str()).to_owned(),
+            authority: authority.as_str().to_owned(),
         })
-        .transpose()?;
-    let server = https
-        .then(|| ServerName::try_from(host.clone()))
-        .transpose()
-        .map_err(|_| format!("invalid host {host}"))?;
+    }
+
+    /// POSTs `body` with extra header lines (each ending in CRLF). Returns the status.
+    pub async fn post(&self, content_type: &str, headers: &str, body: &[u8]) -> Result<u16, Error> {
+        let mut request = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cutie-storage\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+            self.path,
+            self.authority,
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        tokio::time::timeout(TIMEOUT, async {
+            let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await?;
+            tcp.set_nodelay(true)?;
+            match (&self.tls, &self.server) {
+                (Some(tls), Some(name)) => {
+                    exchange(tls.connect(name.clone(), tcp).await?, &request).await
+                }
+                _ => exchange(tcp, &request).await,
+            }
+        })
+        .await
+        .map_err(|_| "timed out")?
+    }
+}
+
+fn target(c: Config) -> Result<Target, Error> {
     Ok(Target {
+        endpoint: Endpoint::parse(&c.queue, &c.url, c.ca_file.as_ref(), c.insecure_http)?,
         queue: c.queue,
-        tls,
-        server,
-        port: authority.port_u16().unwrap_or(if https { 443 } else { 80 }),
-        host,
-        path: uri.path_and_query().map_or("/", |p| p.as_str()).to_owned(),
-        authority: authority.as_str().to_owned(),
         token: c.auth_token_file.as_ref().map(secret).transpose()?,
         signing: c
             .signing_key_file
@@ -210,12 +250,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
 
 impl Target {
     async fn post(&self, key: &str, body: &[u8]) -> Result<(), Error> {
-        let mut head = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cutie-storage\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Cutie-Event-Key: {key}\r\nConnection: close\r\n",
-            self.path,
-            self.authority,
-            body.len()
-        );
+        let mut head = format!("X-Cutie-Event-Key: {key}\r\n");
         if let Some(token) = &self.token {
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
@@ -224,21 +259,7 @@ impl Target {
             let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
             head.push_str(&format!("X-Cutie-Signature: sha256={hex}\r\n"));
         }
-        head.push_str("\r\n");
-        let mut request = head.into_bytes();
-        request.extend_from_slice(body);
-        let code = tokio::time::timeout(TIMEOUT, async {
-            let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await?;
-            tcp.set_nodelay(true)?;
-            match (&self.tls, &self.server) {
-                (Some(tls), Some(name)) => {
-                    exchange(tls.connect(name.clone(), tcp).await?, &request).await
-                }
-                _ => exchange(tcp, &request).await,
-            }
-        })
-        .await
-        .map_err(|_| "timed out")??;
+        let code = self.endpoint.post("application/json", &head, body).await?;
         if (200..300).contains(&code) {
             Ok(())
         } else {
@@ -355,6 +376,6 @@ mod tests {
         let mut c = config("http://10.0.0.5/x");
         c.insecure_http = true;
         let t = target(c).unwrap();
-        assert_eq!((t.port, t.path.as_str()), (80, "/x"));
+        assert_eq!((t.endpoint.port, t.endpoint.path.as_str()), (80, "/x"));
     }
 }

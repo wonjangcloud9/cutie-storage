@@ -95,14 +95,19 @@ impl Drop for Inflight {
 /// check, such as a bad signature, are labelled `Other`.
 pub async fn measure<T, E>(
     serve: impl Future<Output = Result<hyper::Response<T>, E>>,
+    trace: crate::trace::Context,
+    method: String,
 ) -> Result<hyper::Response<T>, E> {
     let started = std::time::Instant::now();
+    let wall = std::time::SystemTime::now();
     let _inflight = Inflight::new();
     OPERATION
         .scope(Cell::new("Other"), async move {
             let result = serve.await;
             let status = result.as_ref().map_or(500, |r| r.status().as_u16());
-            observe(OPERATION.with(Cell::get), status, started.elapsed());
+            let operation = OPERATION.with(Cell::get);
+            observe(operation, status, started.elapsed());
+            crate::trace::record(&trace, operation, &method, status, wall);
             result
         })
         .await
@@ -143,10 +148,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_is_counted_under_its_operation() {
-        let response: Result<hyper::Response<()>, ()> = measure(async {
-            operation("TestOperationName");
-            Ok(hyper::Response::builder().status(404).body(()).unwrap())
-        })
+        let response: Result<hyper::Response<()>, ()> = measure(
+            async {
+                operation("TestOperationName");
+                Ok(hyper::Response::builder().status(404).body(()).unwrap())
+            },
+            crate::trace::Context::from_headers(&hyper::HeaderMap::new()),
+            "GET".into(),
+        )
         .await;
         assert!(response.is_ok());
         let mut out = String::new();
