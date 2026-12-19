@@ -480,7 +480,23 @@ async fn run(
     if !valid_credentials(&key, &secret) {
         return Err("invalid admin credentials".into());
     }
-    let tls = profile.as_ref().map(security::Profile::tls).transpose()?;
+    let tls_reload = security::reload::period()?;
+    let (tls, certificates) = match profile.as_ref().map(security::Profile::tls).transpose()? {
+        Some((acceptor, certificates)) => (Some(acceptor), Some(certificates)),
+        None => (None, None),
+    };
+    // Rotated certificate files take effect on the next check; open connections keep theirs.
+    if let Some(certificates) = certificates.filter(|_| tls_reload > 0) {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(tls_reload));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let c = certificates.clone();
+                let _ = tokio::task::spawn_blocking(move || c.refresh()).await;
+            }
+        });
+    }
     let db_key = match &profile {
         Some(p) => Some(p.key().await?),
         None => None,

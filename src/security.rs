@@ -1,6 +1,7 @@
 pub(crate) mod accounts;
 mod expiry;
 pub(crate) mod fields;
+pub(crate) mod reload;
 use fields::Fields;
 mod roles;
 pub(crate) mod sts;
@@ -35,12 +36,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{
-        ServerConfig,
-        crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-        version::TLS13,
-    },
+    rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13},
 };
 use zeroize::Zeroizing;
 
@@ -362,7 +358,8 @@ impl Profile {
         Ok(bytes)
     }
 
-    pub fn tls(&self) -> Result<TlsAcceptor, Error> {
+    /// The acceptor and the certificate source it resolves through, for rotation.
+    pub fn tls(&self) -> Result<(TlsAcceptor, Arc<reload::Certificates>), Error> {
         let mut provider = aws_lc_rs::default_provider();
         let hybrid = aws_lc_rs::kx_group::X25519MLKEM768;
         if self.hybrid_only {
@@ -373,14 +370,20 @@ impl Profile {
                 .retain(|group| group.name() != hybrid.name());
             provider.kx_groups.insert(0, hybrid);
         }
-        let certs =
-            CertificateDer::pem_file_iter(&self.certificate)?.collect::<Result<Vec<_>, _>>()?;
-        let key = PrivateKeyDer::from_pem_file(&self.private_key)?;
-        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+        let provider = Arc::new(provider);
+        let certificates = Arc::new(
+            reload::Certificates::new(
+                self.certificate.clone(),
+                self.private_key.clone(),
+                provider.clone(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&TLS13])?
             .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-        Ok(TlsAcceptor::from(Arc::new(config)))
+            .with_cert_resolver(certificates.clone());
+        Ok((TlsAcceptor::from(Arc::new(config)), certificates))
     }
 
     pub fn policy(

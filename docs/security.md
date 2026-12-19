@@ -249,6 +249,7 @@ s3.put_bucket_cors(Bucket="reports", CORSConfiguration={"CORSRules": [{
 기본 SQLCipher 프로필은 DB 전체를 암호화한다. AES256 요청을 쓰려면 [본문별 암호화](#완료-객체와-버전의-암호화)를 별도로 켠다. 지원하지 않는 암호화 헤더는 불완전한 조합도 거부한다. 개발용 HTTP에는 실제 키를 보내지 않는다.
 
 - TLS 1.3 전용이다. `hybrid_only: false`는 [X25519MLKEM768](https://docs.rs/rustls/latest/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)을 우선하고 일반 키 교환도 허용한다. true는 하이브리드 방식만 허용한다. 해당 그룹을 지원하지 않는 SDK는 연결에 실패한다. 인증서 서명과 저장 암호의 양자내성을 보장하지 않는다.
+- 인증서 교체에 재시작이 필요 없다. 서버는 `certificate`와 `private_key` 파일을 60초마다 확인한다. 바뀌었으면 다시 읽어 새 연결부터 쓴다. 열린 연결은 기존 인증서를 유지한다. 읽을 수 없거나 키가 맞지 않으면 기존 인증서를 유지하고 표준 오류에 한 번 기록한다. 간격은 `CUTIE_TLS_RELOAD_SECONDS`로 0~86400초 사이에서 정하고, 0이면 끈다. 두 파일은 각각 새 파일을 쓴 뒤 이름 바꾸기로 교체한다.
 - [SQLCipher](https://www.zetetic.net/sqlcipher/design/)의 AES-256-CBC와 페이지 HMAC으로 DB와 WAL의 데이터 페이지를 보호한다. 키는 32바이트 바이너리이며 실행 중 프로세스 메모리에 존재한다. 파일 크기, 공유 메모리 인덱스, 로그 및 호스트 접근은 OS 수준에서 별도 보호한다.
 - DeleteObjects는 원본 XML의 SHA256을 `request.delete_body_sha256`에 기록한다. 커밋 후 응답 이벤트의 `result.delete_count`와 `result.delete_errors`는 요청 항목 수와 실패 수다. 같은 이벤트의 `result.delete_checksum`은 검증한 SDK 체크섬 알고리즘이다. Content-MD5만 보냈으면 MD5로 표시한다. HTTP 200에서도 실패 수를 확인한다. 개별 키와 결과는 감사 로그에 남지 않으므로 항목별 추적이 필요하면 호출 측에서 요청과 응답을 별도 보관한다.
 - **감사 로그 전환** · 기존 DeleteObjects 응답의 집계 필드는 `request`에서 `result`로 이동했다. 수집기에서 집계 필드 경로를 갱신한다. 이전 버전의 성공한 일괄 삭제는 요청과 응답의 `request` 내용이 달라 저널 대조에서 불일치로 표시될 수 있다. 과거 기록은 변경하지 말고 원본 저널과 서버 로그의 동일 ID를 대조한다. 다른 불일치까지 정상으로 간주하지 않는다.
