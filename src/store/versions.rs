@@ -977,7 +977,7 @@ pub fn put_versioning(
     if i.mfa.is_some()
         || v.mfa_delete
             .as_ref()
-            .is_some_and(|m| m.as_str() != "Disabled")
+            .is_some_and(|m| !minio_compat() || m.as_str() != "Disabled")
     {
         return Err(s3_error!(NotImplemented));
     }
@@ -1090,7 +1090,7 @@ pub fn config(db: &Connection, b: &str) -> S3Result<GetObjectLockConfigurationOu
 }
 pub fn locked(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<(i64, Lock)> {
     require_lock(db, b).map_err(|error| {
-        if error.code().as_str() == "ObjectLockConfigurationNotFoundError" {
+        if minio_compat() && error.code().as_str() == "ObjectLockConfigurationNotFoundError" {
             s3_error!(InvalidRequest)
         } else {
             error
@@ -1111,11 +1111,13 @@ pub fn retain(
     }
     let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
-    let m = r
-        .mode
-        .map(|v| mode(v.as_str()))
-        .transpose()
-        .map_err(|_| s3_error!(MalformedXML))?;
+    let m = r.mode.map(|v| mode(v.as_str())).transpose().map_err(|e| {
+        if minio_compat() {
+            s3_error!(MalformedXML)
+        } else {
+            e
+        }
+    })?;
     let t = r.retain_until_date.map(deadline).transpose()?;
     if m.is_some() != t.is_some() {
         return Err(s3_error!(InvalidRequest));
@@ -1156,7 +1158,13 @@ pub fn hold(
             .ok_or_else(|| s3_error!(InvalidRequest))?
             .as_str(),
     )
-    .map_err(|_| s3_error!(MalformedXML))?;
+    .map_err(|e| {
+        if minio_compat() {
+            s3_error!(MalformedXML)
+        } else {
+            e
+        }
+    })?;
     if hold != old.hold {
         write_lock(&tx, store, seq, Lock { hold, ..old })?;
     }

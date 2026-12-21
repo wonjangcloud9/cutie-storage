@@ -22,19 +22,21 @@ def check(url, expected, **kwargs):
     assert status in expected, (url, status, expected)
 
 
-def post(url, secret, *, bucket="public-test", year=2099, size=3, duplicate=False):
+def post(url, secret, *, bucket="public-test", year=2099, size=3, duplicate=False, target=None):
     conditions = [{"bucket": bucket}, {"key": "form"}, ["content-length-range", 1, size]]
     policy = json.dumps(dict(expiration=f"{year}-01-01T00:00:00Z", conditions=conditions))
     encoded = base64.b64encode(policy.encode())
     signature = base64.b64encode(hmac.digest(secret.encode(), encoded, "sha1"))
     fields = [("key", "form"), ("AWSAccessKeyId", "test"), ("policy", encoded.decode()),
               ("signature", signature.decode())]
+    if target:
+        fields.append(("bucket", target))
     if duplicate:
         fields.append(("KEY", "form"))
     body = "".join(f'--abc\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
                    for k, v in fields)
     body += '--abc\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n\r\nabc\r\n--abc--\r\n'
-    check(url, (400, 403), data=body.encode(), headers={"Content-Type": "multipart/form-data; boundary=abc"})
+    check(url, (403,) if target else (400, 403), data=body.encode(), headers={"Content-Type": "multipart/form-data; boundary=abc"})
 
 
 secret = secrets.token_hex(32)
@@ -50,6 +52,7 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     post(url, "invalid")
     post(url, secret, bucket="another-bucket")
     post(url, secret, year=2001)
+    post(url, secret, target="another-bucket")
     post(url, secret, size=2)
     post(url, secret, duplicate=True)
     assert not client.list_objects_v2(**bucket).get("Contents")

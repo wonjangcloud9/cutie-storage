@@ -119,8 +119,11 @@ impl Browser {
         {
             return Err(DENIED);
         }
-        if fields.insert("bucket".into(), bucket.into()).is_some() {
-            return Err(BAD);
+        if fields
+            .insert("bucket".into(), bucket.into())
+            .is_some_and(|provided| provided != bucket)
+        {
+            return Err(DENIED);
         }
         let mut covered = BTreeSet::new();
         for rule in policy["conditions"].as_array().ok_or(BAD)? {
