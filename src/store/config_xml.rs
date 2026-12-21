@@ -44,8 +44,9 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
     let mut reader = quick_xml::Reader::from_reader(xml.as_ref());
     reader.config_mut().expand_empty_elements = true;
     let mut stack: Vec<String> = Vec::new();
-    // Only OptionalFields repeats. Prefix has separate source and destination parents.
+    // OptionalFields and opt-in ACL grants repeat. Prefix has separate source and destination parents.
     let mut seen = HashSet::new();
+    let multiple = root == "AccessControlPolicy" && compat::public_enabled();
     loop {
         match reader.read_event().map_err(|_| s3_error!(MalformedXML))? {
             Event::Start(node) => {
@@ -54,6 +55,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                 let parent = stack.last().map(String::as_str).unwrap_or("");
                 let valid = match (parent, name) {
                     ("", n) => n == root && seen.is_empty(),
+                    ("Owner" | "Grantee", "DisplayName") if multiple => true,
                     _ if root == "AccessControlPolicy" => matches!(
                         (parent, name),
                         ("AccessControlPolicy", "Owner" | "AccessControlList")
@@ -148,6 +150,11 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                     | ("VersioningConfiguration", "Status" | "MfaDelete" | "MFADelete") => true,
                     _ => false,
                 };
+                if multiple && name == "Grant" && parent == "AccessControlList" {
+                    seen.retain(|(p, n): &(String, String)| {
+                        p != "Grant" && p != "Grantee" && n != "Grant"
+                    });
+                }
                 if !valid || (name != "Field" && !seen.insert((parent.to_owned(), name.to_owned())))
                 {
                     return Err(s3_error!(MalformedXML));
@@ -168,6 +175,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                             "SSEAlgorithm"
                                 | "AccessTier"
                                 | "Permission"
+                                | "DisplayName"
                                 | "Suffix"
                                 | "Payer"
                                 | "DefaultStorageClass"

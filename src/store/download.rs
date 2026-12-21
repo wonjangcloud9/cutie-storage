@@ -403,6 +403,7 @@ impl Store {
             let tag = ETag::Strong(etag);
             let modified = time(updated);
             let part = conditions.part_number;
+            let is_anonymous = conditions.anonymous;
             let requested = conditions.version_id.clone();
             conditions.check(&tag, &modified)?;
             let n = size as u64;
@@ -437,6 +438,11 @@ impl Store {
                 0
             } else {
                 tags::load(&db, &b, &k, seq)?.len()
+            };
+            let expiration = if requested.is_none() && !is_anonymous {
+                lifecycle::expiration(&db, &b, &k, seq)?
+            } else {
+                None
             };
             let tier = tiering::state(&db, &b, &k)?;
             let archived = tier.as_ref().is_some_and(|(_, cold)| *cold);
@@ -485,6 +491,7 @@ impl Store {
                     .map(|key| STANDARD.encode(<md5::Md5 as md5::Digest>::digest(key.as_ref()))),
                 ssekms_key_id,
                 storage_class,
+                expiration,
                 tag_count: (count > 0).then_some(count as i32),
                 version_id: version.as_ref().map(|v| v.id.clone()).or(requested),
                 object_lock_legal_hold_status: hold.map(versions::Lock::legal),

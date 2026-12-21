@@ -238,7 +238,10 @@ impl Store {
         self.snapshot(move |db| {
             policy::check(&db, &i.bucket, &i.key, read_action(i.version_id.as_deref()))?;
             let v = target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
-            let tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
+            let mut tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
+            if minio_compat() {
+                tag_set.sort_by(|a, b| a.key.cmp(&b.key));
+            }
             Ok(GetObjectTaggingOutput {
                 tag_set,
                 version_id: v.map(|v| v.id).or(i.version_id),

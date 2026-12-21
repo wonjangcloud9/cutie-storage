@@ -1,5 +1,7 @@
 # Cutie Storage preview
 
+[MinIO 호환 옵션과 분산 저장 공간 자동 회수](MINIO.md)
+
 ## 첫 파일 올리기
 
 macOS와 Linux에서 Python 3.10 이상으로 실행합니다. 배포 패키지는 같은 폴더의 실행 파일을 사용합니다. 소스 체크아웃에서는 Cargo로 디버그 빌드를 갱신합니다. 이미 빌드한 파일은 `CUTIE_BIN`으로 지정할 수 있습니다.

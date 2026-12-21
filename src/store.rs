@@ -45,6 +45,7 @@ mod policy;
 pub(crate) fn validate_bucket_policy(bucket: &str, text: &str) -> bool {
     policy::uses_bucket_tags(bucket, text).is_ok()
 }
+pub(crate) mod compat;
 mod private_acl;
 mod quota;
 mod rename;
@@ -141,6 +142,12 @@ fn write_error(e: rusqlite::Error) -> S3Error {
     }
     internal(e)
 }
+pub(crate) fn minio_compat() -> bool {
+    std::env::var_os("CUTIE_MINIO_COMPAT").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+fn write_version(id: Option<String>) -> Option<String> {
+    id.filter(|v| v != "null" || !minio_compat())
+}
 fn time(t: i64) -> Timestamp {
     (UNIX_EPOCH + Duration::from_secs(t as u64)).into()
 }
@@ -221,6 +228,9 @@ impl Store {
                 "inconsistent multipart binding metadata; verify a stopped backup with --check-all"
             );
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if compat::public_enabled() {
+            db.execute_batch(compat::SCHEMA)?;
         }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
@@ -869,10 +879,14 @@ impl S3 for Store {
         let reserve = self.reserve.clone();
         let directory = directory::requested(&r.input)?;
         // Never acknowledge protection or grants the store cannot enforce.
-        if r.input.acl.is_some()
-            || r.headers
-                .keys()
-                .any(|k| k.as_str().starts_with("x-amz-grant-"))
+        if r.input.acl.as_ref().is_some_and(|v| {
+            !(minio_compat() && v.as_str() == "private"
+                || compat::public_enabled()
+                    && matches!(v.as_str(), "public-read" | "public-read-write"))
+        }) || r
+            .headers
+            .keys()
+            .any(|k| k.as_str().starts_with("x-amz-grant-"))
         {
             return Err(s3_error!(NotImplemented));
         }
@@ -891,6 +905,9 @@ impl S3 for Store {
             }
             if let Some(mode) = r.input.object_ownership {
                 controls::save(&tx, &b, "ownership", &controls::ownership(mode)?)?;
+            }
+            if let Some(acl) = r.input.acl.filter(|v| v.as_str() != "private") {
+                compat::canned(&tx, &b, None, acl.as_str())?;
             }
             if r.input.object_lock_enabled_for_bucket == Some(true) {
                 versions::enable(&tx, &b, true, &reserve)?
@@ -952,6 +969,14 @@ impl S3 for Store {
             .as_ref()
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
+        if rules
+            .iter()
+            .flat_map(|r| r.transitions.iter().flatten())
+            .filter_map(|t| t.date.as_ref())
+            .any(|d| time::OffsetDateTime::from(d.clone()).time() != time::Time::MIDNIGHT)
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
         lifecycle::validate_expiring(rules)?;
         lifecycle::check_xml(&r, rules)?;
         let i = r.input;
@@ -959,6 +984,22 @@ impl S3 for Store {
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
+        let mut rules = rules;
+        if minio_compat() {
+            for rule in &mut rules {
+                if rule.id.is_none() {
+                    rule.id = Some(format!(
+                        "cutie-{}",
+                        aws_lc_rs::rand::generate::<[u8; 16]>(&aws_lc_rs::rand::SystemRandom::new())
+                            .map_err(internal)?
+                            .expose()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    ));
+                }
+            }
+        }
         self.set_setting(i.bucket, "lifecycle", rules).await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -1296,7 +1337,9 @@ impl S3 for Store {
         let (owner, grants) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
-                private_acl::read(&db, &r.input.bucket)
+                let (owner, mut grants) = private_acl::read(&db, &r.input.bucket)?;
+                grants.extend(compat::grants(&db, &r.input.bucket, None)?);
+                Ok((owner, grants))
             })
             .await?;
         Ok(S3Response::new(GetBucketAclOutput {
@@ -1312,7 +1355,11 @@ impl S3 for Store {
         let (owner, grants) = self
             .snapshot(move |db| {
                 tags::target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
-                private_acl::read(&db, &i.bucket)
+                let (owner, mut grants) = private_acl::read(&db, &i.bucket)?;
+                if i.version_id.is_none() {
+                    grants.extend(compat::grants(&db, &i.bucket, Some(&i.key))?);
+                }
+                Ok((owner, grants))
             })
             .await?;
         Ok(S3Response::new(GetObjectAclOutput {
@@ -1471,8 +1518,12 @@ impl S3 for Store {
         let metrics = self.metrics.clone();
         self.run(move |db| {
             let b = r.input.bucket;
-            bucket(db, &b)?;
-            if db
+            let tx=versions::begin(db)?;
+            bucket(&tx, &b)?;
+            // As in MinIO a successful bucket removal aborts pending uploads.
+            // A live object, version or dependent job rolls the whole transaction back.
+            if minio_compat(){tx.execute("DELETE FROM uploads WHERE bucket=?",[&b]).map_err(write_error)?;}
+            if tx
                 .execute(
                     "DELETE
  FROM buckets
@@ -1486,6 +1537,7 @@ impl S3 for Store {
             {
                 return Err(s3_error!(BucketNotEmpty));
             }
+            tx.commit().map_err(write_error)?;
             index.remove(&b);
             metrics.remove(&b);
             Ok(S3Response::new(Default::default()))
@@ -1667,6 +1719,7 @@ impl S3 for Store {
         &self,
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let anonymous = r.extensions.get::<crate::security::Anonymous>().is_some();
         let replica = r.extensions.get::<crate::security::Replica>().copied();
         let evidence = r
             .extensions
@@ -1735,13 +1788,17 @@ impl S3 for Store {
         } else {
             None
         };
-        let (i, data, etag) = admitted_body(self, r, self.put_limit, true).await?;
+        let (mut i, data, etag) = admitted_body(self, r, self.put_limit, true).await?;
+        if minio_compat() && i.content_type.is_none() {
+            i.content_type = Some("application/octet-stream".into());
+        }
         self.run(move |db| {
             // Reserve the write lock before checking the prior state.
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
+            if anonymous && (!compat::allows(&tx,&i.bucket,None,true,None)? || versions::enabled(&tx,&i.bucket)?) {return Err(s3_error!(AccessDenied));}
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
             if replica.is_some() {
                 versions::require_lock(&tx, &i.bucket)?;
@@ -1848,12 +1905,17 @@ impl S3 for Store {
                 version_id.as_deref(),
                 "ObjectCreated:Put",
             )?;
+            if i.acl.as_ref().is_some_and(|a|a.as_str()=="public-read"){
+                compat::canned(&tx,&i.bucket,Some(&i.key),"public-read")?;
+            }
+            let expiration=lifecycle::expiration(&tx,&i.bucket,&i.key,None)?;
             tx.commit().map_err(write_error)?;
             Ok(S3Response::new(PutObjectOutput {
+                expiration,
                 sse_customer_algorithm: customer.as_ref().map(|_| "AES256".into()),
                 sse_customer_key_md5: customer.map(|(_, md5)| md5),
                 server_side_encryption,
-                version_id,
+                version_id:write_version(version_id),
                 e_tag: Some(ETag::Strong(etag)),
                 checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
                 checksum_crc64nvme: i.checksum_crc64nvme,
@@ -2011,6 +2073,7 @@ impl S3 for Store {
             storage_class: o.storage_class,
             archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,
+            expiration: o.expiration,
             version_id: o.version_id,
             object_lock_legal_hold_status: o.object_lock_legal_hold_status,
             object_lock_mode: o.object_lock_mode,
@@ -2091,6 +2154,10 @@ impl S3 for Store {
                     ..Default::default()
                 },
                 false,
+                r.extensions
+                    .get::<compat::Peer>()
+                    .copied()
+                    .filter(|_| r.extensions.get::<crate::security::Anonymous>().is_some()),
             )
             .await?;
         Ok(S3Response::new(ListObjectsOutput {
@@ -2118,6 +2185,10 @@ impl S3 for Store {
                 r.extensions
                     .get::<crate::security::EventConsumer>()
                     .is_some(),
+                r.extensions
+                    .get::<compat::Peer>()
+                    .copied()
+                    .filter(|_| r.extensions.get::<crate::security::Anonymous>().is_some()),
             )
             .await?;
         Ok(S3Response::new(page))
@@ -2129,6 +2200,7 @@ impl Store {
         &self,
         i: ListObjectsV2Input,
         event_only: bool,
+        anonymous: Option<compat::Peer>,
     ) -> S3Result<(ListObjectsV2Output, Option<String>)> {
         list_attributes(i.optional_object_attributes.as_ref())?;
         let encode = list_encoder(i.encoding_type.as_ref())?;
@@ -2147,6 +2219,7 @@ impl Store {
         };
         self.snapshot(move |db| {
             bucket(&db, &i.bucket)?;
+            if anonymous.is_some() && !compat::allows(&db,&i.bucket,None,false,anonymous)?{return Err(s3_error!(AccessDenied));}
             let owner = if i.fetch_owner.unwrap_or(false) {
                 Some(controls::private_acl(&db)?.0)
             } else {
@@ -2528,7 +2601,7 @@ async fn bounded_body(
         return Err(s3_error!(EntityTooLarge));
     }
     if (i.if_match.is_some() && i.if_none_match.is_some())
-        || matches!(i.if_none_match, Some(ETagCondition::ETag(_)))
+        || (!minio_compat() && matches!(i.if_none_match, Some(ETagCondition::ETag(_))))
     {
         return Err(s3_error!(InvalidRequest));
     }
@@ -2536,9 +2609,11 @@ async fn bounded_body(
         .as_ref()
         .is_some_and(|s| !store.encrypted() || s.as_str() != "AES256")
         || i.sse_customer_algorithm.is_some()
-        || i.acl
-            .as_ref()
-            .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
+        || i.acl.as_ref().is_some_and(|a| {
+            a.as_str() != "bucket-owner-full-control"
+                && !(minio_compat() && a.as_str() == "private")
+                && !(compat::public_enabled() && a.as_str() == "public-read")
+        })
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))
         || i.write_offset_bytes.is_some()
@@ -2638,7 +2713,7 @@ fn check_write(
     if_none_match: Option<ETagCondition>,
 ) -> S3Result<()> {
     if (if_match.is_some() && if_none_match.is_some())
-        || matches!(if_none_match, Some(ETagCondition::ETag(_)))
+        || (!minio_compat() && matches!(if_none_match, Some(ETagCondition::ETag(_))))
     {
         return Err(s3_error!(InvalidRequest));
     }
@@ -2651,7 +2726,12 @@ fn check_write(
             )
             .optional()
             .map_err(internal)?;
-        if if_none_match.is_some() && current.is_some() {
+        if let (Some(ETagCondition::ETag(expected)), Some(tag)) = (&if_none_match, &current)
+            && ETag::Strong(tag.clone()).weak_cmp(expected)
+        {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        if matches!(if_none_match, Some(ETagCondition::Any)) && current.is_some() {
             let mut headers = hyper::HeaderMap::new();
             headers.insert(
                 CREATE_CONFLICT,

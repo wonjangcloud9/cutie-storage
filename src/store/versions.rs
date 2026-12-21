@@ -974,7 +974,11 @@ pub fn put_versioning(
     reserve: &capacity::Reserve,
 ) -> S3Result<PutBucketVersioningOutput> {
     let v = i.versioning_configuration;
-    if i.mfa.is_some() || v.mfa_delete.is_some() {
+    if i.mfa.is_some()
+        || v.mfa_delete
+            .as_ref()
+            .is_some_and(|m| m.as_str() != "Disabled")
+    {
         return Err(s3_error!(NotImplemented));
     }
     let suspend = match v.status.as_ref().map(|s| s.as_str()) {
@@ -1085,7 +1089,13 @@ pub fn config(db: &Connection, b: &str) -> S3Result<GetObjectLockConfigurationOu
     })
 }
 pub fn locked(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<(i64, Lock)> {
-    require_lock(db, b)?;
+    require_lock(db, b).map_err(|error| {
+        if error.code().as_str() == "ObjectLockConfigurationNotFoundError" {
+            s3_error!(InvalidRequest)
+        } else {
+            error
+        }
+    })?;
     let v = resolve(db, b, k, id)?.ok_or_else(|| s3_error!(InvalidRequest))?;
     Ok((v.seq, v.lock.ok_or_else(|| s3_error!(InvalidRequest))?))
 }
@@ -1101,7 +1111,11 @@ pub fn retain(
     }
     let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
-    let m = r.mode.map(|v| mode(v.as_str())).transpose()?;
+    let m = r
+        .mode
+        .map(|v| mode(v.as_str()))
+        .transpose()
+        .map_err(|_| s3_error!(MalformedXML))?;
     let t = r.retain_until_date.map(deadline).transpose()?;
     if m.is_some() != t.is_some() {
         return Err(s3_error!(InvalidRequest));
@@ -1141,7 +1155,8 @@ pub fn hold(
             .and_then(|l| l.status)
             .ok_or_else(|| s3_error!(InvalidRequest))?
             .as_str(),
-    )?;
+    )
+    .map_err(|_| s3_error!(MalformedXML))?;
     if hold != old.hold {
         write_lock(&tx, store, seq, Lock { hold, ..old })?;
     }

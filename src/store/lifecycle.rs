@@ -576,6 +576,70 @@ impl Store {
     }
 }
 
+// Advertise the earliest matching current-object rule. Test clocks accelerate
+// the sweeper only. The S3 wire format uses UTC calendar days.
+pub(super) fn expiration(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    seq: Option<i64>,
+) -> S3Result<Option<String>> {
+    if !minio_compat() {
+        return Ok(None);
+    }
+    let Some(rules) = controls::get::<LifecycleRules>(db, b, "lifecycle")? else {
+        return Ok(None);
+    };
+    let Some((updated, size)) = db
+        .query_row(
+            "SELECT updated,length(data) FROM objects WHERE bucket=? AND key=?",
+            params![b, k],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let tags = tags::load(db, b, k, seq)?;
+    let Some((expiry, id)) = rules
+        .iter()
+        .filter_map(|r| {
+            let (above, below) = sizes(r);
+            if r.status.as_str() != "Enabled"
+                || !k.starts_with(prefix(r))
+                || above.is_some_and(|a| size <= a)
+                || below.is_some_and(|a| size >= a)
+                || !rule_tags(r).iter().all(|t| tags.contains(t))
+            {
+                return None;
+            }
+            let e = r.expiration.as_ref()?;
+            let date = match e.days {
+                Some(days) => (updated / 86400 + 1 + i64::from(days)) * 86400,
+                None => midnight(e.date.as_ref()?)?,
+            };
+            Some((date, r.id.as_ref()?))
+        })
+        .min()
+    else {
+        return Ok(None);
+    };
+    let mut date = Vec::new();
+    time(expiry)
+        .format(TimestampFormat::HttpDate, &mut date)
+        .map_err(internal)?;
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let id = percent_encoding::utf8_percent_encode(id, ESCAPE);
+    Ok(Some(format!(
+        "expiry-date=\"{}\", rule-id=\"{id}\"",
+        String::from_utf8(date).map_err(internal)?
+    )))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

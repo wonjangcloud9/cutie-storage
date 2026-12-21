@@ -15,6 +15,7 @@ rusqlite = { version="0.44", features=["bundled-sqlcipher-vendored-openssl","blo
 serde_json = "1"
 base64 = "0.22"
 md-5 = "0.10"
+memchr = "2"
 sha2 = "0.10"
 crc32fast = "1"
 futures-util = "0.3"

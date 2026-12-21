@@ -417,6 +417,9 @@ fn parse(b: &str, s: &str) -> S3Result<Document> {
 }
 
 pub(super) fn uses_bucket_tags(b: &str, policy: &str) -> S3Result<bool> {
+    if compat::extra(b, policy).is_some() {
+        return Ok(false);
+    }
     let doc = parse(b, policy)?;
     Ok(doc.statement.items().iter().any(|st| {
         st.condition
@@ -427,6 +430,9 @@ pub(super) fn uses_bucket_tags(b: &str, policy: &str) -> S3Result<bool> {
 }
 
 pub(super) fn grants_read(bucket: &str, policy: &str) -> S3Result<bool> {
+    if let Some(grant) = compat::extra(bucket, policy) {
+        return Ok(matches!(grant, compat::Extra::All));
+    }
     Ok(parse(bucket, policy)?
         .statement
         .items()
@@ -461,11 +467,17 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
 
 /// Anonymous GET and HEAD need an Allow of s3:GetObject on the key and no Deny.
 pub(super) fn public(db: &Connection, b: &str, k: &str) -> S3Result<bool> {
+    if compat::allows(db, b, Some(k), false, None)? {
+        return Ok(!denied(db, b, k, "s3:GetObject")?);
+    }
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
         return Ok(false);
     };
     let block = controls::get::<PublicAccessBlockConfiguration>(db, b, "public")?;
     if block.is_some_and(|c| c.restrict_public_buckets == Some(true)) {
+        return Ok(false);
+    }
+    if compat::extra(b, &s).is_some() {
         return Ok(false);
     }
     let doc = parse(b, &s)?;
@@ -509,6 +521,9 @@ fn denied_with(
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
         return Ok(false);
     };
+    if compat::extra(b, &s).is_some() {
+        return Ok(false);
+    }
     let doc = parse(b, &s)?;
     let arn = format!("arn:aws:s3:::{b}/{k}");
     let mut tags = None;

@@ -495,6 +495,19 @@ fn blocked_customer_key(op: &str, name: &str) -> bool {
 }
 
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
+    if crate::store::minio_compat() {
+        let algo = headers.get("x-amz-server-side-encryption");
+        if algo.is_some_and(|s| s != "aws:kms" && s != "AES256" && s != "aws:kms:dsse") {
+            return Err(s3_error!(InvalidArgument));
+        }
+        if headers.contains_key("x-amz-server-side-encryption-aws-kms-key-id")
+            && (algo.is_none_or(|v| v != "aws:kms") || matches!(op, "GetObject" | "HeadObject"))
+            || (op == "CreateMultipartUpload"
+                && headers.keys().any(|h| blocked_customer_key(op, h.as_str())))
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+    }
     if matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload") {
         if headers.get_all("x-amz-storage-class").iter().count() > 1 {
             return Err(s3_error!(InvalidRequest));
@@ -511,9 +524,11 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         if headers
             .keys()
             .any(|h| h.as_str().starts_with("x-amz-grant-"))
-            || headers
-                .get("x-amz-acl")
-                .is_some_and(|acl| acl != "bucket-owner-full-control")
+            || headers.get("x-amz-acl").is_some_and(|acl| {
+                acl != "bucket-owner-full-control"
+                    && !(crate::store::minio_compat() && acl == "private")
+                    && !(crate::store::compat::public_enabled() && acl == "public-read")
+            })
         {
             return Err(s3_error!(AccessControlListNotSupported));
         }
@@ -603,6 +618,24 @@ impl S3Access for DevelopmentAccess {
         if cx.credentials().is_none() {
             crate::store::access_log::capture(cx);
             check_owner(cx.headers(), None)?;
+            let from_peer = cx
+                .extensions_mut()
+                .get::<crate::store::compat::Peer>()
+                .is_some();
+            let op = cx.s3_op().name();
+            if from_peer
+                && crate::store::compat::public_enabled()
+                && matches!(op, "PutObject" | "ListObjects" | "ListObjectsV2")
+                && !cx
+                    .headers()
+                    .keys()
+                    .any(|h| h.as_str().starts_with("x-amz-") || h.as_str() == "authorization")
+                && (op != "PutObject" || cx.uri().query().is_none())
+            {
+                check_storage_headers(cx.headers(), op)?;
+                cx.extensions_mut().insert(Anonymous);
+                return Ok(());
+            }
             return anonymous(cx);
         }
         crate::store::access_log::capture(cx);
@@ -848,8 +881,9 @@ impl S3Access for Policy {
                             return Err(s3_error!(AccessDenied));
                         }
                     }
-                    let conditional =
-                        headers.contains_key("if-match") != headers.contains_key("if-none-match");
+                    let conditional = headers.contains_key("if-match")
+                        != headers.contains_key("if-none-match")
+                        && headers.get("if-none-match").is_none_or(|h| h == "*");
                     let checksum = headers.contains_key("x-amz-checksum-sha256");
                     let encrypted = headers.contains_key("x-amz-server-side-encryption");
                     if !match op {
@@ -904,6 +938,9 @@ impl S3Access for Policy {
                                 .find_map(|part| part.trim().strip_prefix("SignedHeaders="))
                         })
                         .ok_or_else(|| s3_error!(AccessDenied))?;
+                    if headers.get("if-none-match").is_none_or(|v| v != "*") {
+                        return Err(s3_error!(AccessDenied));
+                    }
                     let retention = [
                         "x-amz-object-lock-mode",
                         "x-amz-object-lock-retain-until-date",

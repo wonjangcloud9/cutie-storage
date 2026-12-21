@@ -78,6 +78,7 @@ impl Engine {
         range: Option<Range>,
         checksums: bool,
     ) -> S3Result<S3Response<Body>> {
+        let pin = self.stream_pin().await?;
         let (part, version, staged) = self
             .task(move |l| {
                 l.bucket(&b, false, |c| {
@@ -156,7 +157,7 @@ impl Engine {
         out.output = self
             .layout
             .clone()
-            .stream(entry, span)
+            .stream(entry, pin, span)
             .ready()
             .await?
             .into();

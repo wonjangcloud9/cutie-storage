@@ -1046,7 +1046,7 @@ pub(super) async fn complete_multipart_upload(
             Ok((
                 CompleteMultipartUploadOutput {
                 server_side_encryption,
-                version_id,
+                version_id:write_version(version_id),
                     bucket: Some(i.bucket),
                     key: Some(i.key),
                     e_tag: Some(ETag::Strong(tag)),

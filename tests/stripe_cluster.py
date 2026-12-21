@@ -1,6 +1,7 @@
 """Run a real three-member etcd cluster, independent shard servers and S3 gateways."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import hashlib
@@ -192,6 +193,56 @@ class Raft:
         return leaders[0]
 
 
+def verify_gc(root, clients, raft):
+    a, b = clients[:2]
+    def control(operation, suffix, **fields):
+        key = base64.b64encode(("/cutie/stripe-v1/test/gc/" + suffix).encode()).decode()
+        req = Request(raft.clients[0] + "/v3/kv/" + operation,
+                      data=json.dumps(dict(key=key, **fields)).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, context=raft.ctx, timeout=5) as response:
+            return json.load(response)
+
+    control("put", "pin/test", value="MQ==")
+    bucket = "gc-test"
+    a.create_bucket(Bucket=bucket)
+    obj = dict(Bucket=bucket, Key="object")
+    a.put_object(**obj, Body=b"first")
+    b.copy_object(Bucket=bucket, Key="alias", CopySource=obj)
+    a.put_object(**obj, Body=b"second")
+    b.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status":"Enabled"})
+    version = a.put_object(**obj, Body=b"historical")["VersionId"]
+    b.put_object(**obj, Body=b"current")
+    staged = dict(Bucket=bucket, Key="staged")
+    upload = dict(**staged, UploadId=a.create_multipart_upload(**staged)["UploadId"])
+    a.upload_part(**upload, PartNumber=1, Body=b"discard")
+    etag = b.upload_part(**upload, PartNumber=1, Body=b"staged")["ETag"]
+
+    def count(expected):
+        for i in range(3):
+            assert len(list((root / f"node-{i}").glob("*.shard"))) == expected
+
+        assert not control("range", "sweep").get("kvs")
+        if expected == 0:
+            end = base64.b64encode(b"/cutie/stripe-v1/test/gc/index0").decode()
+            assert not control("range", "index/", range_end=end).get("kvs")
+
+    time.sleep(2.5)
+    count(6)
+    control("deleterange", "pin/test")
+    eventually(lambda: count(5))
+    assert a.get_object(Bucket=bucket, Key="alias")["Body"].read() == b"first"
+    assert b.get_object(**obj, VersionId=version)["Body"].read() == b"historical"
+    assert a.get_object(**obj)["Body"].read() == b"current"
+    a.complete_multipart_upload(**upload, MultipartUpload={"Parts":[dict(PartNumber=1, ETag=etag)]})
+    assert b.get_object(**staged)["Body"].read() == b"staged"
+    for row in b.list_object_versions(Bucket=bucket)["Versions"]:
+        a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
+    eventually(lambda: count(0))
+    b.delete_bucket(Bucket=bucket)
+    print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=0)
@@ -199,6 +250,7 @@ def main():
     parser.add_argument(
         "--matrix", type=Path, help="Verify SDK operations on the disposable Raft cluster and write JSON"
     )
+    parser.add_argument("--gc", action="store_true")
     args = parser.parse_args()
     if not __debug__ or not 0 <= args.seconds <= 86400:
         parser.error("Enable assertions and set --seconds between 0 and 86400")
@@ -221,6 +273,8 @@ def main():
             )
         )
         shutil.copyfile(root / "ca.pem", profile / "cert")
+        if args.gc:
+            os.environ["CUTIE_STRIPE_GC_SECONDS"] = "0"
         nodes, addrs = zip(*(start_node(stack, root / f"node-{i}", key, i) for i in range(3)))
         os.environ.pop("CUTIE_VOLUMES", None)
         os.environ.update(
@@ -246,11 +300,16 @@ def main():
             subprocess.run(
                 [release, "--join-stripes" if i else "--init-stripes"], env=env, check=True, timeout=20
             )
+            if args.gc:
+                os.environ["CUTIE_STRIPE_GC_SECONDS"] = "2" if i==2 else "0"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )
             clients.append(s3)
             gateways.append(proc)
+        if args.gc:
+            verify_gc(root, clients, raft)
+            return
         router = subprocess.Popen(
             [release, "--stripe-router"],
             stdout=subprocess.PIPE,

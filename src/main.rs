@@ -3,6 +3,7 @@ mod admin;
 mod audit;
 mod audit_export;
 mod console;
+mod form_post;
 #[cfg(test)]
 mod fuzzing;
 #[cfg(test)]
@@ -548,6 +549,8 @@ async fn run(
         "Basic {}",
         STANDARD.encode(format!("{key}:{secret}"))
     ));
+    let browser_post = (profile.is_none() && env::var("CUTIE_LEGACY_POST").as_deref() == Ok("1"))
+        .then(|| Arc::new(form_post::Browser::new(&key, &secret)));
     let mut keys = SimpleAuth::from_single(key.clone(), secret);
     let policy = profile
         .map(|p| p.policy(key, &mut keys, archive.clone()))
@@ -580,6 +583,7 @@ async fn run(
         )?;
         engine.inventory_target = target.clone().map(Into::into);
         engine.start_inventory(audit.clone())?;
+        engine.start_gc()?;
         engine.start_repair()?;
         let mut builder = S3ServiceBuilder::new(engine.clone());
         builder.set_route(store::part::Route::stripe(engine.clone(), policy.as_ref()));
@@ -676,6 +680,13 @@ async fn run(
     let listener =
         TcpListener::bind(env::var("CUTIE_BIND").unwrap_or_else(|_| "127.0.0.1:9000".into()))
             .await?;
+    if (store::compat::public_enabled() || browser_post.is_some())
+        && (tls.is_some() || !listener.local_addr()?.ip().is_loopback())
+    {
+        return Err(
+            "Legacy POST and compatibility ACLs require a loopback development store".into(),
+        );
+    }
     // Plain HTTP carries the administrator secret to the console in Basic
     // credentials and stores an unencrypted database. Off loopback it is opt-in.
     if tls.is_none()
@@ -787,6 +798,7 @@ async fn run(
         let (queue, idle, head) = (limits.queue, limits.idle, limits.head);
         let stripe_engine = stripe_engine.clone();
         let cors = cors.clone();
+        let browser_post = browser_post.clone();
         let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
         let accounts = accounts.clone();
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
@@ -838,6 +850,7 @@ async fn run(
                 };
                 let stripe_engine = stripe_engine.clone();
                 let cors = cors.clone();
+                let browser_post = browser_post.clone();
                 let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
                 let accounts = accounts.clone();
                 let audit = audit.clone();
@@ -936,6 +949,41 @@ async fn run(
                             };
                             req.body_mut()
                                 .set_limit(Some((wire_limit + overhead) as u64));
+                            if !virtual_bucket
+                                && req.method() == "POST"
+                                && let (Some(post), Some(db)) = (&browser_post, &db)
+                                && let Some(boundary) = req
+                                    .headers()
+                                    .get("content-type")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.strip_prefix("multipart/form-data; boundary="))
+                                    .map(str::to_owned)
+                            {
+                                let original = req.body_mut().store_all_limited(store::LIMIT).await;
+                                if let Ok(raw) = original
+                                    && memchr::memmem::find(&raw, b"name=\"AWSAccessKeyId\"")
+                                        .is_some()
+                                {
+                                    return Ok(post
+                                        .handle(db, &mut req, &boundary)
+                                        .await
+                                        .unwrap_or_else(|status| {
+                                            let code = match status.as_u16() {
+                                                403 => "AccessDenied",
+                                                404 => "NoSuchBucket",
+                                                500.. => "InternalError",
+                                                _ => "InvalidRequest",
+                                            };
+                                            Response::builder()
+                                                .status(status)
+                                                .header("content-type", "application/xml")
+                                                .body(Body::from(format!(
+                                                    "<Error><Code>{code}</Code></Error>"
+                                                )))
+                                                .unwrap()
+                                        }));
+                                }
+                            }
                             // Preserve exact XML bytes before s3s consumes the body.
                             let has_query = |key: &str| {
                                 req.uri().query().is_some_and(|q| {
@@ -1032,6 +1080,11 @@ async fn run(
                                     .set_limit(Some(security::sts::MAX_BODY as u64));
                                 return sts.call(req).await.map(security::sts::query_response);
                             }
+                            if store::compat::public_enabled()
+                                && let Some(addr) = peer
+                            {
+                                req.extensions_mut().insert(store::compat::Peer(addr.ip()));
+                            }
                             let probe = db.as_ref().and_then(store::Store::probe).or_else(|| {
                                 stripe_engine.as_ref().map(store::stripe::Engine::probe)
                             });
@@ -1086,6 +1139,19 @@ async fn run(
                     let stamp = move |response: &mut Response<Body>, id: &str| {
                         if let Ok(value) = hyper::header::HeaderValue::from_str(id) {
                             response.headers_mut().insert("x-amz-request-id", value);
+                            if (response.status().is_client_error()
+                                || response.status().is_server_error())
+                                && let Some(bytes) = response.body().bytes()
+                                && let Ok(xml) = std::str::from_utf8(&bytes)
+                                && let Some(prefix) = xml.trim_end().strip_suffix("</Error>")
+                                && prefix.contains("<Error>")
+                                && !prefix.contains("<RequestId>")
+                            {
+                                *response.body_mut() = Body::from(format!(
+                                    "{prefix}<RequestId>{id}</RequestId></Error>"
+                                ));
+                                response.headers_mut().remove(hyper::header::CONTENT_LENGTH);
+                            }
                         }
                         if let Ok(value) =
                             hyper::header::HeaderValue::from_str(&trace.traceparent())

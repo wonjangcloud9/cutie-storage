@@ -53,6 +53,8 @@ jobs:
       - name: Exercise Raft failover and shard replacement on one runner
         run: |
           .venv/bin/python -u tests/stripe_cluster.py --matrix "$RUNNER_TEMP/operations.json" --seconds 90 --segments
+      - name: Verify automatic reclamation across three shard servers
+        run: .venv/bin/python -u tests/stripe_cluster.py --gc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: distributed-operation-coverage

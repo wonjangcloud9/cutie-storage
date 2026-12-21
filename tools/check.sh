@@ -2,6 +2,7 @@
 # Run in the same way locally and on the Linux runner.
 set -eu
 cd "$(dirname "$0")/.."
+unset CUTIE_STRIPE_GC_SECONDS CUTIE_MINIO_COMPAT CUTIE_COMPAT_PUBLIC CUTIE_LEGACY_POST
 unset CUTIE_STRIPE_STS CUTIE_TEST_RAFT CUTIE_TEST_DISK CUTIE_OBSERVE_STRIPE CUTIE_PRE_STRIPE_BIN
 unset CUTIE_ENGINE CUTIE_VOLUMES CUTIE_STRIPE_LARGE CUTIE_STRIPE_NODES CUTIE_NODE_KEY_FILE
 unset CUTIE_STRIPE_REPAIR_SECONDS CUTIE_STRIPE_SOAK_SECONDS CUTIE_ETCD_ENDPOINTS CUTIE_ETCD_NAMESPACE
@@ -20,6 +21,7 @@ cargo test --locked
 cargo build --locked --release
 .venv/bin/python tests/cutie_cli.py
 .venv/bin/python tests/security.py
+.venv/bin/python tests/minio_compat.py
 .venv/bin/python tests/stripe_acceptance.py
 if [ -n "${ETCD_BIN:-}" ]; then
   .venv/bin/python tests/stripe_cluster.py

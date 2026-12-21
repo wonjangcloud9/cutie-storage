@@ -89,18 +89,23 @@ fn check_write(
     yes: Option<ETagCondition>,
     no: Option<ETagCondition>,
 ) -> S3Result<()> {
-    if yes.is_some() && no.is_some() || matches!(no, Some(ETagCondition::ETag(_))) {
+    if yes.is_some() && no.is_some()
+        || (!minio_compat() && matches!(no, Some(ETagCondition::ETag(_))))
+    {
         return Err(s3_error!(InvalidRequest));
     }
     let old = c.objects.get(key);
-    if no.is_some() && old.is_some()
-        || yes.is_some_and(|cond| {
-            old.is_none_or(|e| match cond {
-                ETagCondition::Any => false,
-                ETagCondition::ETag(tag) => !tag.strong_cmp(&ETag::Strong(e.etag.clone())),
-            })
+    if no.is_some_and(|cond| {
+        old.is_some_and(|e| match cond {
+            ETagCondition::Any => true,
+            ETagCondition::ETag(tag) => tag.weak_cmp(&ETag::Strong(e.etag.clone())),
         })
-    {
+    }) || yes.is_some_and(|cond| {
+        old.is_none_or(|e| match cond {
+            ETagCondition::Any => false,
+            ETagCondition::ETag(tag) => !tag.strong_cmp(&ETag::Strong(e.etag.clone())),
+        })
+    }) {
         return Err(s3_error!(PreconditionFailed));
     }
     Ok(())
@@ -1460,9 +1465,10 @@ impl S3 for Engine {
         if let Some(result) = part::response::receive_for(None, Some(self), &r).await? {
             return Ok(result);
         }
+        let pin = self.stream_pin().await?;
         let (mut output, e, span) = fetch!(self, r, GetObjectOutput);
         self.refresh(b, k, &e).await?;
-        output.body = Some(self.layout.clone().stream(e, span).ready().await?);
+        output.body = Some(self.layout.clone().stream(e, pin, span).ready().await?);
         Ok(S3Response::new(output))
     }
     async fn head_object(
@@ -1913,7 +1919,9 @@ impl S3 for Engine {
                 }
                 let v = i.versioning_configuration;
                 if i.mfa.is_some()
-                    || v.mfa_delete.is_some()
+                    || v.mfa_delete
+                        .as_ref()
+                        .is_some_and(|m| m.as_str() != "Disabled")
                     || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
                 {
                     return Err(s3_error!(NotImplemented));
@@ -2644,6 +2652,7 @@ impl S3 for Engine {
         &self,
         r: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let pin = self.stream_pin().await?;
         let owner = governance::principal(&r)?;
         let i = r.input;
         if !(1..=10000).contains(&i.part_number)
@@ -2725,7 +2734,7 @@ impl S3 for Engine {
         input.body = Some(
             self.layout
                 .clone()
-                .stream(source, range.start as u64..range.end as u64)
+                .stream(source, pin, range.start as u64..range.end as u64)
                 .ready()
                 .await?,
         );

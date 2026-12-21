@@ -1,5 +1,6 @@
 name: S3 conformance report
-# Report-only: runs the public ceph/s3-tests suite against a fresh local
+# Full suite is report-only. A separate 67-case compatibility run is required.
+# Full suite: runs the public ceph/s3-tests suite against a fresh local
 # server and publishes the pass rate. Failures do not fail the workflow, because
 # many tests cover features the server does not implement yet (second user
 # ACLs, IAM, lifecycle transitions). Track the number, not a green check.
@@ -8,7 +9,7 @@ name: S3 conformance report
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/conformance.yml']
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -187,6 +188,32 @@ jobs:
               print("\n**No usable test outcomes. Check the setup and teardown logs.**")
               raise SystemExit(1)
           PY
+      - name: Require all MinIO comparison regressions on an isolated server
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/minio-rehearsal"
+          CUTIE_MINIO_COMPAT=1 CUTIE_COMPAT_PUBLIC=1 CUTIE_LEGACY_POST=1 \
+          CUTIE_LIFECYCLE_DAY_SECONDS=2 CUTIE_SWEEP_SECONDS=1 \
+          CUTIE_ACCESS_KEY=conformance CUTIE_SECRET_KEY="$CUTIE_TEST_SECRET" \
+          CUTIE_DATA="$RUNNER_TEMP/minio-rehearsal" CUTIE_BIND=127.0.0.1:9001 \
+          ./target/release/cutie-storage > "$RUNNER_TEMP/rehearsal.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:9001/_health && break; sleep 0.2; done
+          kill -0 "$server"
+          sed 's/^port = 9000$/port = 9001/' s3tests.conf > "$RUNNER_TEMP/rehearsal.conf"
+          export S3TEST_CONF="$RUNNER_TEMP/rehearsal.conf"
+          mapfile -t cases < tests/minio_regressions.txt
+          test "$(sort -u tests/minio_regressions.txt | wc -l)" -eq 67
+          cd s3-tests
+          .venv/bin/python -m pytest -q -p no:cacheprovider --timeout=120 -o junit_family=xunit2 \
+            --junitxml="$GITHUB_WORKSPACE/minio-regressions.xml" "${cases[@]/#/s3tests/functional/test_s3.py::}"
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("../minio-regressions.xml").find("testsuite")
+          assert int(suite.get("tests")) == 67
+          assert all(int(suite.get(k)) == 0 for k in ("skipped", "failures", "errors"))
+          PY
       - name: Stop the server
         if: always()
         run: pkill -f target/release/cutie-storage || true
@@ -196,6 +223,7 @@ jobs:
           name: s3-tests-report
           path: |
             s3-tests.xml
+            minio-regressions.xml
             ${{ runner.temp }}/server.log
           if-no-files-found: warn
           retention-days: 30
