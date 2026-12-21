@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -112,6 +113,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert run("--apply", "--report", root / "log") == {"copied": 3}
         assert len((root / "log").read_text().splitlines()) == 4
         assert run("--apply") == {"matched": 3}
+        assert run("--verify-only") == {"matched": 3}
+        src.create_bucket(Bucket="more")
+        dst.create_bucket(Bucket="more")
+        src.put_object(Bucket="more", Key="missing", Body=b"source")
+        dst.put_object(Bucket="more", Key="extra", Body=b"target")
+        all_args = [*args[:-2], "--all-buckets"]
+        audit = subprocess.run(
+            [*all_args, "--verify-only"], env=env, check=False, capture_output=True
+        )
+        assert audit.returncode == 2, audit.stderr
+        summary = {
+            entry["bucket"]: entry["results"]
+            for entry in json.loads(audit.stdout)["buckets"]
+        }
+        assert summary == {
+            "photos": {"matched": 3},
+            "more": {"target_only": 1, "missing": 1},
+        }
+        assert dst.list_objects_v2(Bucket="more")["KeyCount"] == 1
+        subprocess.run([*all_args, "--apply"], env=env, check=True, capture_output=True)
+        assert dst.get_object(Bucket="more", Key="missing")["Body"].read() == b"source"
+        print("Read-only bidirectional verification and multi-bucket copy passed")
         src.put_object(**obj, Body=b"different")
         assert run("--apply", code=2) == {"matched": 2, "conflict": 1}
         assert dst.get_object(**obj)["Body"].read() == b"hi"
@@ -125,7 +148,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     [*cli, "doctor", "--data", root / "target"], env=env
                 )
             )["bodies"]["verified_bytes"]
-            == 9 * 1024 * 1024 + 2
+            == 9 * 1024 * 1024 + 14
         )
         src.create_bucket(Bucket="access-source")
         dst.create_bucket(Bucket="access-target")
@@ -145,6 +168,21 @@ with tempfile.TemporaryDirectory() as tmp:
         plan = [*args, "--target-bucket", "access-target", "--policy"]
         result = json.loads(subprocess.check_output(plan, env=env))
         assert result["public_read_grant"] and result["results"] == {"planned": 1}
+        bad_pin = subprocess.run(
+            [
+                *plan,
+                "--apply",
+                "--exclusive-target",
+                "--allow-public-read",
+                "--policy-sha256",
+                "0" * 64,
+            ],
+            env=env,
+            check=False,
+            capture_output=True,
+        )
+        assert bad_pin.returncode == 1 and b"Review the plan" in bad_pin.stderr
+
         approve = [
             *plan,
             "--exclusive-target",
@@ -162,6 +200,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(subprocess.check_output(plan, env=env))["results"] == {
             "matched": 1
         }
+        assert dst.get_bucket_policy_status(Bucket="access-target")["PolicyStatus"][
+            "IsPublic"
+        ]
+        assert dst.list_objects(Bucket="access-target")["Marker"] == ""
         dst.put_object(Bucket="access-target", Key="public/test", Body=b"public")
         assert (
             urlopen(dst.meta.endpoint_url + "/access-target/public/test").read()
@@ -190,6 +232,7 @@ with tempfile.TemporaryDirectory() as tmp:
         src.delete_object(**entry)
         src.put_object(Bucket="timeline", Key="movie", Body=b"z" * (9 * 1024 * 1024))
         assert run("--versions")["planned"] == 6
+        assert run("--versions", "--verify-only", code=2)["planned"] == 6
         assert not dst.list_object_versions(Bucket="timeline").get("Versions")
         replay = ["--versions", "--apply", "--exclusive-target"]
         result = run(*replay, "--report", root / "history.jsonl")
@@ -213,10 +256,75 @@ with tempfile.TemporaryDirectory() as tmp:
         print(
             "Version history, tombstones, incremental replay and foreign writes passed"
         )
+        for server in (src, dst):
+            server.create_bucket(Bucket="locked", ObjectLockEnabledForBucket=True)
+        args[-1] = "locked"
+        protected = {"Bucket": "locked", "Key": "records"}
+        deadline = (datetime.now(UTC) + timedelta(hours=3)).replace(microsecond=0)
+        src.put_object(
+            **protected,
+            Body=b"held",
+            ObjectLockMode="COMPLIANCE",
+            ObjectLockRetainUntilDate=deadline,
+            ObjectLockLegalHoldStatus="ON",
+        )
+        refused = subprocess.run(
+            [*args, *replay], env=env, check=False, capture_output=True
+        )
+        assert refused.returncode == 1 and b"preserve-lock" in refused.stderr, (
+            refused.stderr
+        )
+        assert run(*replay, "--preserve-lock")["copied"] == 1
+        assert run("--versions", "--preserve-lock", "--verify-only")["matched"] == 1
+        assert dst.get_object_retention(**protected)["Retention"] == {
+            "Mode": "COMPLIANCE",
+            "RetainUntilDate": deadline,
+        }
+        assert dst.get_object_legal_hold(**protected)["LegalHold"]["Status"] == "ON"
+        print("Opt-in Object Lock migration preserved COMPLIANCE and legal hold")
     report = json.loads(
         subprocess.check_output([*cli, "doctor", "--data", root / "target"], env=env)
     )
     assert report["bodies"]["verified_bytes"] >= 9 * 1024 * 1024 + 2
+    assert report["capacity"]["status"] == "need baseline"
+    baseline = root / "baseline.json"
+    baseline.write_text(
+        json.dumps(
+            dict(
+                report,
+                sampled_at=report["sampled_at"] - 86400,
+                free_bytes=report["free_bytes"] + 1024**3,
+            )
+        )
+    )
+    prediction = subprocess.run(
+        [
+            *cli,
+            "doctor",
+            "--data",
+            root / "target",
+            "--baseline",
+            baseline,
+            "--warn-days",
+            "999999",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+    )
+    assert prediction.returncode == 2, prediction.stderr
+    assert json.loads(prediction.stdout)["capacity"]["days_to_reserve"] is not None
+    baseline.write_text(json.dumps(dict(report, volume=-1)))
+    assert (
+        subprocess.run(
+            [*cli, "doctor", "--data", root / "target", "--baseline", baseline],
+            env=env,
+            check=False,
+            capture_output=True,
+        ).returncode
+        == 1
+    )
+    print("Capacity estimate, low-space exit and wrong-volume rejection passed")
     sec = root / "security"
     sec.mkdir()
     test_certificate(sec / "cert", sec / "private")

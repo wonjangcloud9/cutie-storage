@@ -2360,7 +2360,7 @@ impl S3 for Engine {
         Ok(S3Response::new(ListObjectsOutput {
             name: page.name,
             prefix: page.prefix,
-            marker: page.start_after,
+            marker: Some(page.start_after.unwrap_or_default()),
             next_marker: next_marker.as_deref().map(encode),
             delimiter: page.delimiter,
             max_keys: page.max_keys,
@@ -2912,12 +2912,19 @@ impl S3 for Engine {
         r: S3Request<PutBucketLifecycleConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
         verify_xml(&r)?;
+        let rules = &r
+            .input
+            .lifecycle_configuration
+            .as_ref()
+            .ok_or_else(|| s3_error!(MalformedXML))?
+            .rules;
+        lifecycle::validate(rules)?;
+        lifecycle::check_xml(&r, rules)?;
         let i = r.input;
         let rules = i
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
-        lifecycle::validate(&rules)?;
         self.task(move |l| {
             l.bucket(&i.bucket, true, |c| {
                 c.features.lifecycle = Some(rules);

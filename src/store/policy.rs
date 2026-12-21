@@ -225,7 +225,7 @@ impl<'de> Deserialize<'de> for Condition {
                         && !matches!(&values, Many::Single(v) if v == "true" || v == "false"))
                     || values.items().iter().any(|v| {
                         tags::validate(
-                            &vec![Tag {
+                            &[Tag {
                                 key: Some(if op.set() { v.clone() } else { key.to_owned() }),
                                 value: Some(if op.set() { String::new() } else { v.clone() }),
                             }],
@@ -426,15 +426,19 @@ pub(super) fn uses_bucket_tags(b: &str, policy: &str) -> S3Result<bool> {
     }))
 }
 
+pub(super) fn grants_read(bucket: &str, policy: &str) -> S3Result<bool> {
+    Ok(parse(bucket, policy)?
+        .statement
+        .items()
+        .iter()
+        .any(|st| st.effect == "Allow"))
+}
+
 pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3Result<()> {
     verify_xml(&r)?;
     let i = r.input;
     let requires_abac = uses_bucket_tags(&i.bucket, &i.policy)?;
-    let grants = parse(&i.bucket, &i.policy)?
-        .statement
-        .items()
-        .iter()
-        .any(|st| st.effect == "Allow");
+    let grants = grants_read(&i.bucket, &i.policy)?;
     store
         .run(move |db| {
             let tx = versions::begin(db)?;

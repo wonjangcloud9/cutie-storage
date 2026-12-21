@@ -87,14 +87,63 @@ def start(args):
             shutil.rmtree(home)
 
 
+def forecast(report, args):
+    """Linear estimate from the same volume. No invented rate on the first sample."""
+    now = report["sampled_at"]
+    remaining = max(0, report["free_bytes"] - args.reserve_mib * 1024**2)
+    trend = {
+        "usable_bytes": remaining,
+        "days_to_reserve": None,
+        "status": "need baseline",
+    }
+    if args.baseline:
+        previous = json.loads(args.baseline.read_text())
+        if not isinstance(previous, dict) or any(
+            previous.get(k) != report[k] for k in ("data", "volume", "total_bytes")
+        ):
+            raise ValueError("Baseline is from a different directory or volume")
+        if (
+            not all(
+                type(previous.get(k)) is int and previous[k] >= 0
+                for k in ("free_bytes", "sampled_at")
+            )
+            or previous["free_bytes"] > report["total_bytes"]
+        ):
+            raise ValueError("Invalid baseline sample")
+        seconds = now - previous["sampled_at"]
+        if seconds < 3600:
+            raise ValueError("Baseline must be at least one hour old")
+        used = previous["free_bytes"] - report["free_bytes"]
+        trend.update(
+            interval_seconds=seconds, net_bytes_per_day=round(used * 86400 / seconds)
+        )
+        if used > 0:
+            days = remaining * seconds / (used * 86400)
+            trend.update(
+                days_to_reserve=round(days, 2),
+                status="low" if days <= args.warn_days else "projected",
+            )
+        else:
+            trend["status"] = "no net growth"
+    if remaining == 0:
+        trend.update(days_to_reserve=0, status="low")
+    return trend
+
+
 def doctor(args):
     exe = binary()
     folder = Path(args.data).resolve()
     if not (folder / "cutie.db").is_file():
         sys.exit("No cutie.db in " + str(folder))
+    if args.reserve_mib < 0 or args.warn_days < 0:
+        sys.exit("Expected non-negative reserve and warning threshold")
+    usage = shutil.disk_usage(folder)
     report = {
         "data": str(folder),
-        "free_bytes": shutil.disk_usage(folder).free,
+        "volume": folder.stat().st_dev,
+        "sampled_at": int(time.time()),
+        "total_bytes": usage.total,
+        "free_bytes": usage.free,
         "restore": "not tested",
     }
 
@@ -107,6 +156,7 @@ def doctor(args):
             sys.exit("Body verification failed")
         return result
 
+    report["capacity"] = forecast(report, args)
     report["bodies"] = check(folder)
     if args.restore:
         snapshot, digest = args.restore
@@ -127,6 +177,8 @@ def doctor(args):
             report["restore"] = check(dest, args.restore_profile)
             report["restore_seconds"] = round(time.monotonic() - start, 3)
     print(json.dumps(report, indent=2))
+    if report["capacity"]["status"] == "low":
+        sys.exit(2)
 
 
 def lookup(args):
@@ -183,6 +235,20 @@ def main():
         help="use a separate security profile for snapshot recovery",
     )
     check.add_argument("--scratch", help="parent directory for temporary restore")
+    check.add_argument(
+        "--baseline",
+        type=Path,
+        help="previous doctor JSON for the same volume, at least an hour old",
+    )
+    check.add_argument(
+        "--reserve-mib", type=int, default=0, help="free space to leave unused"
+    )
+    check.add_argument(
+        "--warn-days",
+        type=int,
+        default=7,
+        help="exit 2 if projected reserve breach is this close",
+    )
     check.set_defaults(func=doctor)
     inspect = commands.add_parser(
         "request", help="look up an x-amz-request-id in a security-profile server log"
@@ -196,7 +262,13 @@ def main():
     move.add_argument("source", choices=["minio", "s3"])
     move.add_argument("--from-url", required=True)
     move.add_argument("--to-url", required=True)
-    move.add_argument("--bucket", required=True)
+    selection = move.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--bucket")
+    selection.add_argument(
+        "--all-buckets",
+        action="store_true",
+        help="current objects of every visible source bucket, same names on target",
+    )
     move.add_argument("--target-bucket")
     move.add_argument("--prefix", default="")
     mode = move.add_mutually_exclusive_group()
@@ -223,7 +295,18 @@ def main():
         action="store_true",
         help="confirm all other destination writers and lifecycle jobs are paused",
     )
-    move.add_argument("--apply", action="store_true")
+    move.add_argument(
+        "--preserve-lock",
+        action="store_true",
+        help="replay legal holds and retention between locked buckets",
+    )
+    action = move.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true")
+    action.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="read back both sides without writes and exit 2 on differences",
+    )
     move.add_argument("--report", type=Path)
     args = parser.parse_args()
     if args.command == "migrate":
@@ -234,6 +317,12 @@ def main():
 
         if not args.policy and (args.policy_sha256 or args.allow_public_read):
             parser.error("Policy flags require --policy")
+        if args.all_buckets and (args.policy or args.versions or args.target_bucket):
+            parser.error(
+                "--all-buckets supports current objects and identical bucket names only"
+            )
+        if args.preserve_lock and not args.versions:
+            parser.error("--preserve-lock requires --versions")
         args.binary = binary
         return migrate(args)
     args.func(args)

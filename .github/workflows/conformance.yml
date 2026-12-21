@@ -82,6 +82,8 @@ jobs:
           echo "::add-mask::$secret"
           echo "CUTIE_TEST_SECRET=$secret" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/data"
+          # Match the suite’s accelerated lifecycle clock only on this disposable server.
+          CUTIE_LIFECYCLE_DAY_SECONDS=2 CUTIE_SWEEP_SECONDS=1 \
           CUTIE_ACCESS_KEY=conformance CUTIE_SECRET_KEY="$secret" CUTIE_DATA="$RUNNER_TEMP/data" \
             CUTIE_BIND=127.0.0.1:9000 ./target/release/cutie-storage > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 50); do curl -fsS http://127.0.0.1:9000/_health && exit 0; sleep 0.2; done
@@ -106,6 +108,7 @@ jobs:
           display_name = conformance
           user_id = conformance
           email = conformance@example.invalid
+          lc_debug_interval = 2
           api_name = default
           access_key = conformance
           secret_key = $CUTIE_TEST_SECRET

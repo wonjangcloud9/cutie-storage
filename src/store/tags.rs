@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS history_tags(
 CREATE TABLE IF NOT EXISTS upload_tags(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,tags TEXT NOT NULL);";
 
-pub(super) fn validate(tags: &TagSet, limit: usize) -> S3Result<()> {
+pub(super) fn validate(tags: &[Tag], limit: usize) -> S3Result<()> {
     if tags.len() > limit {
         return Err(s3_error!(InvalidTag));
     }

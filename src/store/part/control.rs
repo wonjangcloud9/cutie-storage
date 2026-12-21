@@ -92,7 +92,7 @@ pub(super) async fn authorize(req: &mut S3Request<Body>, policy: Option<&Policy>
                     key: Some(k.clone()),
                     value: Some(String::new()),
                 })
-                .collect();
+                .collect::<Vec<_>>();
             tags::validate(&tags, 50)?;
             Action::Remove(keys)
         }

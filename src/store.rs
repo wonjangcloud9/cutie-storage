@@ -929,10 +929,11 @@ impl S3 for Store {
         &self,
         r: S3Request<GetBucketPolicyStatusInput>,
     ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
-        self.setting::<String>(r.input.bucket, "policy").await?;
+        let bucket = r.input.bucket;
+        let document = self.setting::<String>(bucket.clone(), "policy").await?;
         Ok(S3Response::new(GetBucketPolicyStatusOutput {
             policy_status: Some(PolicyStatus {
-                is_public: Some(false),
+                is_public: Some(policy::grants_read(&bucket, &document)?),
             }),
         }))
     }
@@ -941,12 +942,19 @@ impl S3 for Store {
         r: S3Request<PutBucketLifecycleConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
         verify_xml(&r)?;
+        let rules = &r
+            .input
+            .lifecycle_configuration
+            .as_ref()
+            .ok_or_else(|| s3_error!(MalformedXML))?
+            .rules;
+        lifecycle::validate_expiring(rules)?;
+        lifecycle::check_xml(&r, rules)?;
         let i = r.input;
         let rules = i
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
-        lifecycle::validate_expiring(&rules)?;
         self.set_setting(i.bucket, "lifecycle", rules).await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -2084,7 +2092,7 @@ impl S3 for Store {
         Ok(S3Response::new(ListObjectsOutput {
             name: page.name,
             prefix: page.prefix,
-            marker: page.start_after,
+            marker: Some(page.start_after.unwrap_or_default()),
             next_marker,
             delimiter: page.delimiter,
             max_keys: page.max_keys,

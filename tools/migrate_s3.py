@@ -1,4 +1,4 @@
-"""Read-only source, create-only target. Revalidate completed keys on every run."""
+"""Read-only source. Revalidate target histories before appending new versions."""
 
 import hashlib
 import json
@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import closing
+from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlsplit
 
 import boto3
@@ -85,9 +86,13 @@ def checksum(server, ref, etag):
     return digest.hexdigest()
 
 
-def copy_current(source, target, src, dst, info, labels, condition=None):
+def copy_current(
+    source, target, src, dst, info, labels, condition=None, protection=None
+):
     condition = condition or {"IfNoneMatch": "*"}
     options = metadata(info)
+    if protection:
+        options.update(protection)
     if labels:
         options["Tagging"] = urlencode(labels)
     digest = hashlib.sha256()
@@ -116,14 +121,16 @@ def copy_current(source, target, src, dst, info, labels, condition=None):
     return digest.hexdigest(), result.get("VersionId")
 
 
-def transfer(source, target, src, dst, item, apply):
+def transfer(source, target, src, dst, item, apply, verify):
     existing = head(target, dst)
     info = source.head_object(**src, IfMatch=item["ETag"])
     if info.get("ObjectLockMode") or info.get("ObjectLockLegalHoldStatus") == "ON":
         return "protected"
     if info["ContentLength"] > 10000 * PART:
         return "too_large"
-    if not apply:
+    if verify and not existing:
+        return "missing"
+    if not apply and not verify:
         return "compare" if existing else "planned"
     labels = tags(source, src)
     if existing:
@@ -194,6 +201,41 @@ def history(server, bucket, prefix):
     return result
 
 
+def lock_options(server, ref, *, writing=False):
+    # HEAD can omit retention and legal hold without permission. Require both
+    # dedicated reads and never round a deadline down during SDK serialization.
+    status = server.get_object_legal_hold(**ref)["LegalHold"]["Status"]
+    if status not in ("ON", "OFF"):
+        raise ValueError("Unknown legal hold state")
+    options = {"ObjectLockLegalHoldStatus": status}
+    retention = server.get_object_retention(**ref)["Retention"]
+    if retention == {}:
+        return options
+    mode = retention["Mode"]
+    deadline = retention["RetainUntilDate"]
+    if mode not in {"COMPLIANCE", "GOVERNANCE"} or deadline.tzinfo is None:
+        raise ValueError("Invalid retention state")
+    if writing:
+        if deadline <= datetime.now(deadline.tzinfo):
+            raise ValueError("Expired retention cannot be replayed as a new deadline")
+        if deadline.microsecond:
+            deadline = deadline.replace(microsecond=0) + timedelta(seconds=1)
+    options.update(ObjectLockMode=mode, ObjectLockRetainUntilDate=deadline)
+    return options
+
+
+def check_locks(source, target, src, dst):
+    incoming = lock_options(source, src)
+    stored = lock_options(target, dst)
+    until = incoming.get("ObjectLockRetainUntilDate")
+    if until and until.microsecond:
+        incoming["ObjectLockRetainUntilDate"] = until.replace(
+            microsecond=0
+        ) + timedelta(seconds=1)
+    if incoming != stored:
+        raise ValueError("Retention or legal hold mismatch. Inspect destination")
+
+
 def verify_version(source, target, src, dst, etag, expected=None):
     original = source.head_object(**src, IfMatch=etag)
     replica = target.head_object(**dst)
@@ -208,7 +250,7 @@ def verify_version(source, target, src, dst, etag, expected=None):
     return replica["ETag"]
 
 
-def unlocked(server, bucket):
+def lock_config(server, bucket, preserve=False, destination=False):
     try:
         config = server.get_object_lock_configuration(Bucket=bucket)
     except ClientError as error:
@@ -216,10 +258,20 @@ def unlocked(server, bucket):
             "ObjectLockConfigurationNotFoundError",
             "NoSuchObjectLockConfiguration",
         }:
+            if preserve:
+                raise ValueError(
+                    "Both buckets must have Object Lock enabled"
+                ) from error
             return
         raise
-    if config["ObjectLockConfiguration"].get("ObjectLockEnabled") == "Enabled":
-        raise ValueError("Object Lock requires a retention-aware archive transfer")
+    definition = config["ObjectLockConfiguration"]
+    enabled = definition.get("ObjectLockEnabled") == "Enabled"
+    if preserve != enabled:
+        raise ValueError(
+            "Use --versions --preserve-lock only with two Object Lock buckets"
+        )
+    if destination and definition.get("Rule"):
+        raise ValueError("Target default retention could alter incoming deadlines")
 
 
 def versions(args, source, target, dest, report):
@@ -230,7 +282,7 @@ def versions(args, source, target, dest, report):
     for server, bucket in ((source, args.bucket), (target, dest)):
         if server.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
             raise ValueError("Both buckets must have versioning Enabled")
-        unlocked(server, bucket)
+        lock_config(server, bucket, args.preserve_lock, server is target)
     original = history(source, args.bucket, args.prefix)
     replica = history(target, dest, args.prefix)
     if replica.keys() - original.keys():
@@ -274,16 +326,27 @@ def versions(args, source, target, dest, report):
                         {"Bucket": dest, "Key": key, "VersionId": target_id},
                         etag,
                     )
+                    if args.preserve_lock:
+                        check_locks(
+                            source,
+                            target,
+                            src,
+                            {"Bucket": dest, "Key": key, "VersionId": target_id},
+                        )
                 record(key, version, target_id, marker, "matched")
             else:
                 if not marker:
                     info = source.head_object(**src, IfMatch=etag)
-                    if (
-                        info["ContentLength"] > 10000 * PART
-                        or info.get("ObjectLockMode")
-                        or info.get("ObjectLockLegalHoldStatus") == "ON"
+                    if info["ContentLength"] > 10000 * PART or (
+                        not args.preserve_lock
+                        and (
+                            info.get("ObjectLockMode")
+                            or info.get("ObjectLockLegalHoldStatus") == "ON"
+                        )
                     ):
                         raise ValueError("Protected or oversized version")
+                    if args.preserve_lock:
+                        lock_options(source, src, writing=True)
                     tags(source, src)
                 if not args.apply:
                     record(key, version, None, marker, "planned")
@@ -318,7 +381,16 @@ def versions(args, source, target, dest, report):
                     src = {"Bucket": args.bucket, "Key": key, "VersionId": version}
                     info = source.head_object(**src, IfMatch=etag)
                     digest, target_id = copy_current(
-                        source, target, src, dst, info, tags(source, src), condition
+                        source,
+                        target,
+                        src,
+                        dst,
+                        info,
+                        tags(source, src),
+                        condition,
+                        lock_options(source, src, writing=True)
+                        if args.preserve_lock
+                        else None,
                     )
                     if not target_id or target_id == "null":
                         raise ValueError("Target did not create a new version")
@@ -330,6 +402,8 @@ def versions(args, source, target, dest, report):
                         etag,
                         digest,
                     )
+                    if args.preserve_lock:
+                        check_locks(source, target, src, dict(dst, VersionId=target_id))
                 prior.append((target_id, marker, new_etag))
                 record(key, version, target_id, marker, "copied")
         if (
@@ -341,7 +415,7 @@ def versions(args, source, target, dest, report):
     print(json.dumps(stats))
     if report:
         print(json.dumps(stats), file=report)
-    return 0
+    return 2 if args.verify_only and counts["planned"] else 0
 
 
 def unique_fields(pairs):
@@ -429,7 +503,84 @@ def policy(args, source, target, dest, report):
     print(json.dumps(stats))
     if report:
         print(json.dumps(stats), file=report)
-    return 0
+    return 2 if args.verify_only and outcome != "matched" else 0
+
+
+def listing(server, bucket, prefix):
+    previous = None
+    for page in server.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix
+    ):
+        for item in page.get("Contents", []):
+            key = item["Key"]
+            if not key.startswith(prefix) or (previous is not None and key <= previous):
+                raise ValueError("Listing changed or keys are not ordered")
+            previous = key
+            yield item
+
+
+def current(args, source, target, bucket, dest, report):
+    versioning = source.get_bucket_versioning(Bucket=bucket).get("Status", "off")
+    stats = {
+        "mode": "apply" if args.apply else "verify" if args.verify_only else "plan",
+        "source_versioning": versioning,
+        "scope": "current objects only",
+        "bucket": bucket,
+        "target_bucket": dest,
+        "objects": 0,
+        "bytes": 0,
+        "results": {},
+    }
+
+    def record(obj, result):
+        counts = stats["results"]
+        counts[result] = counts.get(result, 0) + 1
+        if report:
+            print(
+                json.dumps(
+                    {
+                        "bucket": bucket,
+                        "target_bucket": dest,
+                        "key": obj["Key"],
+                        "size": obj["Size"],
+                        "result": result,
+                    }
+                ),
+                file=report,
+                flush=True,
+            )
+
+    # Merge two ordered listings without loading an entire bucket into memory.
+    remote = listing(target, dest, args.prefix) if args.verify_only else iter(())
+    other = next(remote, None)
+    for item in listing(source, bucket, args.prefix):
+        key = item["Key"]
+        stats["objects"] += 1
+        stats["bytes"] += item["Size"]
+        while other and other["Key"] < key:
+            record(other, "target_only")
+            other = next(remote, None)
+        if args.verify_only:
+            if not other or other["Key"] != key:
+                record(item, "missing")
+                continue
+            other = next(remote, None)
+        result = transfer(
+            source,
+            target,
+            {"Bucket": bucket, "Key": key},
+            {"Bucket": dest, "Key": key},
+            item,
+            args.apply,
+            args.verify_only,
+        )
+        record(item, result)
+    while other:
+        record(other, "target_only")
+        other = next(remote, None)
+    if report:
+        print(json.dumps(stats), file=report)
+    return stats
 
 
 def migrate(args):
@@ -437,52 +588,42 @@ def migrate(args):
     try:
         source = client(args.from_url, "MINIO" if args.source == "minio" else "SOURCE")
         target = client(args.to_url, "CUTIE")
-        dest = args.target_bucket or args.bucket
-        if args.from_url.rstrip("/") == args.to_url.rstrip("/") and args.bucket == dest:
-            raise ValueError("Source and destination are identical")
-        target.head_bucket(Bucket=dest)
+        names = (
+            [
+                b["Name"]
+                for page in source.get_paginator("list_buckets").paginate()
+                for b in page.get("Buckets", [])
+            ]
+            if args.all_buckets
+            else [args.bucket]
+        )
+        if not names:
+            raise ValueError("Source has no visible buckets")
+        for bucket in names:
+            dest = args.target_bucket or bucket
+            if args.from_url.rstrip("/") == args.to_url.rstrip("/") and bucket == dest:
+                raise ValueError("Source and destination are identical")
+            target.head_bucket(Bucket=dest)
+            if args.apply and not args.versions and not args.policy:
+                lock_config(source, bucket)
+                lock_config(target, dest)
         if args.report:
             report = args.report.open("x", encoding="utf-8")
         if args.policy:
             return policy(args, source, target, dest, report)
         if args.versions:
             return versions(args, source, target, dest, report)
-        versioning = source.get_bucket_versioning(Bucket=args.bucket).get(
-            "Status", "off"
+        summaries = [
+            current(args, source, target, name, args.target_bucket or name, report)
+            for name in names
+        ]
+        print(json.dumps({"buckets": summaries} if args.all_buckets else summaries[0]))
+        allowed = (
+            {"matched"}
+            if args.verify_only
+            else {"planned", "compare", "matched", "copied"}
         )
-        stats = {
-            "mode": "apply" if args.apply else "plan",
-            "source_versioning": versioning,
-            "scope": "current objects only",
-            "objects": 0,
-            "bytes": 0,
-            "results": {},
-        }
-        failed = False
-        pages = source.get_paginator("list_objects_v2").paginate(
-            Bucket=args.bucket, Prefix=args.prefix
-        )
-        for page in pages:
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                src = {"Bucket": args.bucket, "Key": key}
-                result = transfer(
-                    source, target, src, {"Bucket": dest, "Key": key}, obj, args.apply
-                )
-                stats["objects"] += 1
-                stats["bytes"] += obj["Size"]
-                stats["results"][result] = stats["results"].get(result, 0) + 1
-                failed |= result not in {"planned", "compare", "matched", "copied"}
-                if report:
-                    print(
-                        json.dumps({"key": key, "size": obj["Size"], "result": result}),
-                        file=report,
-                        flush=True,
-                    )
-        print(json.dumps(stats))
-        if report:
-            print(json.dumps(stats), file=report)
-        return 2 if failed else 0
+        return 2 if any(set(entry["results"]) - allowed for entry in summaries) else 0
     except (ClientError, BotoCoreError, ValueError, KeyError, OSError) as e:
         print(f"Migration stopped: {e}", file=sys.stderr)
         return 1

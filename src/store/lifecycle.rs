@@ -1,6 +1,6 @@
 //! Lifecycle rules run in the background sweep. The default engine executes
 //! AbortIncompleteMultipartUpload, Expiration (Days, Date, ExpiredObjectDeleteMarker)
-//! and NoncurrentVersionExpiration. Transitions and tag filters are refused, never
+//! and NoncurrentVersionExpiration. Tag filters match exact versions. Transitions are refused, never
 //! stored inert. As in S3, bucket policies do not apply to lifecycle actions;
 //! Object Lock does: a retained or held version is never removed.
 use super::*;
@@ -56,6 +56,119 @@ pub(super) fn validate_expiring(rules: &LifecycleRules) -> S3Result<()> {
     check(rules, true)
 }
 
+fn rule_tags(rule: &LifecycleRule) -> &[Tag] {
+    let Some(f) = &rule.filter else { return &[] };
+    if let Some(tag) = &f.tag {
+        return std::slice::from_ref(tag);
+    }
+    f.and
+        .as_ref()
+        .and_then(|a| a.tags.as_deref())
+        .unwrap_or_default()
+}
+
+// A skipped XML element must never broaden a destructive filter. Validate the
+// original tree as well as the SDK DTO and require every tag to survive decoding.
+pub(super) fn check_xml(
+    req: &S3Request<PutBucketLifecycleConfigurationInput>,
+    rules: &LifecycleRules,
+) -> S3Result<()> {
+    use quick_xml::events::Event;
+    let body = &req
+        .extensions
+        .get::<XmlBody>()
+        .ok_or_else(|| s3_error!(InvalidRequest))?
+        .0;
+    let mut reader = quick_xml::Reader::from_reader(body.as_ref());
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    loop {
+        match reader.read_event().map_err(|_| s3_error!(MalformedXML))? {
+            Event::Start(node) => {
+                let tag = node.name();
+                let name = tag.as_ref();
+                let parent = stack.last().map(|p| p.0.as_str()).unwrap_or("");
+                let valid = matches!(
+                    (parent, name),
+                    ("", "LifecycleConfiguration")
+                        | ("LifecycleConfiguration", "Rule")
+                        | (
+                            "Rule",
+                            "ID" | "Status"
+                                | "Prefix"
+                                | "Filter"
+                                | "Expiration"
+                                | "NoncurrentVersionExpiration"
+                                | "AbortIncompleteMultipartUpload"
+                        )
+                        | ("Filter", "And")
+                        | (
+                            "Filter" | "And",
+                            "Prefix" | "ObjectSizeGreaterThan" | "ObjectSizeLessThan" | "Tag"
+                        )
+                        | ("Tag", "Key" | "Value")
+                        | ("Expiration", "Date" | "Days" | "ExpiredObjectDeleteMarker")
+                        | (
+                            "NoncurrentVersionExpiration",
+                            "NoncurrentDays" | "NewerNoncurrentVersions"
+                        )
+                        | ("AbortIncompleteMultipartUpload", "DaysAfterInitiation")
+                );
+                let repeat = name == "Rule" || (parent == "And" && name == "Tag");
+                if !valid
+                    || (!repeat
+                        && stack
+                            .last_mut()
+                            .is_some_and(|p| !p.1.insert(name.to_owned())))
+                {
+                    return Err(s3_error!(MalformedXML));
+                }
+                if name == "Rule" {
+                    counts.push(0)
+                }
+                if name == "Tag" {
+                    *counts.last_mut().ok_or_else(|| s3_error!(MalformedXML))? += 1
+                }
+                stack.push((name.to_owned(), Default::default()));
+            }
+            Event::End(_) => {
+                stack.pop().ok_or_else(|| s3_error!(MalformedXML))?;
+            }
+            Event::Text(t) if t.as_ref().trim().is_empty() => (),
+            Event::Text(_) | Event::GeneralRef(_)
+                if stack.last().is_some_and(|p| {
+                    matches!(
+                        p.0.as_str(),
+                        "ID" | "Status"
+                            | "Prefix"
+                            | "ObjectSizeGreaterThan"
+                            | "ObjectSizeLessThan"
+                            | "Key"
+                            | "Value"
+                            | "Date"
+                            | "Days"
+                            | "ExpiredObjectDeleteMarker"
+                            | "NoncurrentDays"
+                            | "NewerNoncurrentVersions"
+                            | "DaysAfterInitiation"
+                    )
+                }) => {}
+            Event::Decl(_) | Event::Comment(_) => (),
+            Event::Eof
+                if stack.is_empty()
+                    && counts
+                        .iter()
+                        .copied()
+                        .eq(rules.iter().map(|r| rule_tags(r).len())) =>
+            {
+                return Ok(());
+            }
+            _ => return Err(s3_error!(MalformedXML)),
+        }
+    }
+}
+
 fn sizes(r: &LifecycleRule) -> (Option<i64>, Option<i64>) {
     let Some(f) = &r.filter else {
         return (None, None);
@@ -97,7 +210,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
         let expires = r.expiration.is_some() || r.noncurrent_version_expiration.is_some();
         if r.transitions.is_some()
             || r.noncurrent_version_transitions.is_some()
-            || tags
+            || (tags && !expiring)
             || (!expiring
                 && (expires
                     || above.is_some()
@@ -107,6 +220,36 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
             return Err(s3_error!(NotImplemented));
         }
         let abort = r.abort_incomplete_multipart_upload.as_ref();
+        if let Some(f) = &r.filter {
+            if (f.and.is_some() || f.tag.is_some())
+                && (f.prefix.is_some()
+                    || f.object_size_greater_than.is_some()
+                    || f.object_size_less_than.is_some()
+                    || (f.and.is_some() && f.tag.is_some()))
+            {
+                return Err(s3_error!(InvalidArgument));
+            }
+            if let Some(a) = &f.and {
+                let count = usize::from(a.prefix.is_some())
+                    + usize::from(above.is_some())
+                    + usize::from(below.is_some())
+                    + rule_tags(r).len();
+                if count < 2 {
+                    return Err(s3_error!(InvalidArgument));
+                }
+            }
+        }
+        if tags {
+            if rule_tags(r).is_empty()
+                || abort.is_some()
+                || r.expiration
+                    .as_ref()
+                    .is_some_and(|e| e.expired_object_delete_marker.is_some())
+            {
+                return Err(s3_error!(InvalidArgument));
+            }
+            tags::validate(rule_tags(r), 10)?;
+        }
         let expiration_valid = r.expiration.as_ref().is_none_or(|e| {
             let given = [
                 e.days.is_some(),
@@ -262,8 +405,13 @@ fn select(
     } else {
         "id"
     };
+    let required = rule_tags(r);
     let sql = match one {
         Some(_) => format!("{sql} AND key=?7 AND {id_column}=?8"),
+        // The batch limit applies to matches, not the first N non-matching keys.
+        None if !required.is_empty() => {
+            format!("{sql} AND {id_column} IS NOT NULL AND ?7 IS NULL AND ?8 IS NULL ORDER BY key")
+        }
         None => format!("{sql} AND ?7 IS NULL AND ?8 IS NULL ORDER BY key LIMIT {limit}"),
     };
     let (key, id) = one.unzip();
@@ -275,7 +423,34 @@ fn select(
         )
         .map_err(internal)?;
     for row in rows {
-        out.push(row.map_err(internal)?);
+        let (key, id): (String, String) = row.map_err(internal)?;
+        if !required.is_empty() {
+            let version = match kind {
+                Kind::Current => None,
+                Kind::Noncurrent => Some(id.as_str()),
+                _ => continue,
+            };
+            if version.is_some()
+                && !db
+                    .query_row(
+                        "SELECT etag IS NOT NULL FROM history WHERE bucket=? AND key=? AND id=?",
+                        params![b, key, id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(internal)?
+            {
+                continue;
+            }
+            let seq = versions::resolve(db, b, &key, version)?.map(|v| v.seq);
+            let actual = tags::load(db, b, &key, seq)?;
+            if !required.iter().all(|tag| actual.contains(tag)) {
+                continue;
+            }
+        }
+        out.push((key, id));
+        if out.len() >= limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -472,7 +647,7 @@ mod tests {
         });
         assert_eq!(
             validate_expiring(&tagged).unwrap_err().code().as_str(),
-            "NotImplemented"
+            "InvalidTag"
         );
         let sized = |above, below| {
             rule(move |r| {
