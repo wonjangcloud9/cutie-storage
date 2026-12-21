@@ -251,6 +251,9 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
     if controls::get::<bool>(db, b, "directory")? == Some(true) {
         return Err(s3_error!(InvalidBucketState));
     }
+    if controls::default_kms(db, b)?.is_some() {
+        return Err(s3_error!(InvalidBucketState));
+    }
     sealed_parts::kms::reject(db, b, None)?;
     sealed_parts::customer::reject(db, b, None)?;
     if db.table_exists(None, "object_tiers").map_err(internal)?
@@ -486,6 +489,9 @@ pub fn record(
             )
             .map_err(internal)?;
         sealed_parts::bodies::seal(db, "objects", row).map_err(write_error)?;
+        if let Some(arn) = controls::default_kms(db, b)? {
+            sealed_parts::kms::protect(db, b, k, &arn)?;
+        }
         let verify = controls::explicit_aes(db, b)?;
         if verify {
             sealed_parts::readback(db, "objects", row)?;

@@ -248,6 +248,28 @@ pub(in crate::store) fn requested<T>(
     Ok(Some(arn.to_owned()))
 }
 
+// record() already applied the bucket rule to every publication, including
+// internal writes. Reject incompatible overrides before the transaction commits.
+pub(in crate::store) fn finish(
+    tx: &Connection,
+    b: &str,
+    k: &str,
+    requested: Option<String>,
+    admin: bool,
+    other: bool,
+) -> S3Result<Option<String>> {
+    if let Some(default) = controls::default_kms(tx, b)? {
+        if !admin || other || requested.as_ref().is_some_and(|id| *id != default) {
+            return Err(s3_error!(AccessDenied));
+        }
+        return Ok(Some(default));
+    }
+    if let Some(arn) = &requested {
+        protect(tx, b, k, arn)?;
+    }
+    Ok(requested)
+}
+
 pub(in crate::store) fn protect(tx: &Connection, b: &str, k: &str, arn: &str) -> S3Result<()> {
     if versions::enabled(tx, b)?
         || controls::get::<bool>(tx, b, "directory")?.is_some()

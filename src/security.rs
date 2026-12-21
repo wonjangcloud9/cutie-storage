@@ -535,7 +535,9 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
             || headers.get("x-amz-acl").is_some_and(|acl| {
                 acl != "bucket-owner-full-control"
                     && !(crate::store::minio_compat() && acl == "private")
-                    && !(crate::store::compat::public_enabled() && acl == "public-read")
+                    && !(crate::store::compat::public_enabled()
+                        && matches!(op, "PutObject" | "CopyObject")
+                        && (acl == "public-read" || acl == "public-read-write"))
             })
         {
             return Err(s3_error!(AccessControlListNotSupported));

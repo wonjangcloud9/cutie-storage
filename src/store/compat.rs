@@ -38,10 +38,16 @@ pub(super) fn canned(db: &Connection, b: &str, k: Option<&str>, acl: &str) -> S3
         return Err(s3_error!(AccessDenied));
     }
     if let Some(k) = k {
-        if versions::enabled(db, b)? || acl != "public-read" {
+        if versions::enabled(db, b)? {
             return Err(s3_error!(NotImplemented));
         }
-        save(db, b, k, &vec![all_users("READ")])
+        // Object WRITE is recorded for ACL round trips. As for S3, only
+        // bucket WRITE can authorize a PutObject, including overwrites.
+        let mut grants = vec![all_users("READ")];
+        if acl == "public-read-write" {
+            grants.push(all_users("WRITE"));
+        }
+        save(db, b, k, &grants)
     } else {
         controls::save(db, b, "compat_acl", &acl)
     }
@@ -49,6 +55,7 @@ pub(super) fn canned(db: &Connection, b: &str, k: Option<&str>, acl: &str) -> S3
 #[derive(serde::Serialize, Deserialize)]
 enum Stored {
     AllUsersRead,
+    AllUsersWrite,
     CanonicalOwner(String),
 }
 pub(super) fn save(db: &Connection, b: &str, k: &str, grants: &Grants) -> S3Result<()> {
@@ -57,6 +64,8 @@ pub(super) fn save(db: &Connection, b: &str, k: &str, grants: &Grants) -> S3Resu
         .map(|g| {
             if *g == all_users("READ") {
                 Ok(Stored::AllUsersRead)
+            } else if *g == all_users("WRITE") {
+                Ok(Stored::AllUsersWrite)
             } else {
                 g.grantee
                     .as_ref()
@@ -97,6 +106,7 @@ pub(super) fn grants(db: &Connection, b: &str, k: Option<&str>) -> S3Result<Gran
             .into_iter()
             .map(|v| match v {
                 Stored::AllUsersRead => all_users("READ"),
+                Stored::AllUsersWrite => all_users("WRITE"),
                 Stored::CanonicalOwner(id) => controls::owner_acl(id).1.remove(0),
             })
             .collect());
@@ -213,7 +223,7 @@ pub(super) fn allows(
     write: bool,
     peer: Option<Peer>,
 ) -> S3Result<bool> {
-    if !public_enabled() {
+    if !public_enabled() || (write && key.is_some()) {
         return Ok(false);
     }
     let block = blocked(db, b)?;

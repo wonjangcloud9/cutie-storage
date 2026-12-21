@@ -287,10 +287,12 @@ pub(super) fn execute(
     else {
         return Err(s3_error!(NotImplemented));
     };
-    if i.acl
-        .as_ref()
-        .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
-        || i.bucket_key_enabled.is_some()
+    if i.acl.as_ref().is_some_and(|a| {
+        a.as_str() != "bucket-owner-full-control"
+            && !(minio_compat() && a.as_str() == "private")
+            && !(compat::public_enabled()
+                && matches!(a.as_str(), "public-read" | "public-read-write"))
+    }) || i.bucket_key_enabled.is_some()
         || i.grant_full_control.is_some()
         || i.grant_read.is_some()
         || i.grant_read_acp.is_some()
@@ -540,9 +542,17 @@ pub(super) fn execute(
     .map_err(write_error)?;
     let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
-    if let Some(arn) = &kms {
-        sealed_parts::kms::protect(&tx, &i.bucket, &i.key, arn)?;
-    }
+    let kms = sealed_parts::kms::finish(
+        &tx,
+        &i.bucket,
+        &i.key,
+        kms,
+        admin_kms,
+        customer.is_some()
+            || i.server_side_encryption
+                .as_ref()
+                .is_some_and(|v| v.as_str() != "aws:kms"),
+    )?;
     if let Some((key, _)) = &customer {
         sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
     }
@@ -566,6 +576,9 @@ pub(super) fn execute(
         destination_version.as_deref(),
         "ObjectCreated:Copy",
     )?;
+    if let Some(acl @ ("public-read" | "public-read-write")) = i.acl.as_ref().map(|a| a.as_str()) {
+        compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
+    }
     tx.commit().map_err(write_error)?;
     Ok(S3Response::new(CopyObjectOutput {
         server_side_encryption: if kms.is_some() {

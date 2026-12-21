@@ -122,4 +122,12 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     refused(guest.put_object, **obj, Body=b"never")
     owner.put_object_acl(**obj, ACL="private")
     refused(guest.get_object, **obj)
+    owner.put_object(**obj, Body=b"shared", ACL="public-read-write")
+    assert guest.get_object(**obj)["Body"].read() == b"shared"
+    refused(guest.put_object, **obj, Body=b"never")
+    copied = dict(**bucket, Key="copy")
+    owner.copy_object(**copied, CopySource=obj, ACL="public-read")
+    assert guest.get_object(**copied)["Body"].read() == b"shared"
+    owner.copy_object(**copied, CopySource=obj)
+    refused(guest.get_object, **copied)
 print("Guest data permissions and IAM discovery isolation passed")

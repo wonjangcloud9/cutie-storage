@@ -73,4 +73,47 @@ with tempfile.TemporaryDirectory() as folder:
 
         denied(lambda: read(a), 400, 403)
         assert read(b) == b"private"
+        defaults = dict(Bucket="kms-defaults")
+        client.create_bucket(**defaults)
+
+        def set_default(arn):
+            client.put_bucket_encryption(
+                **defaults,
+                ServerSideEncryptionConfiguration=dict(
+                    Rules=[
+                        dict(
+                            ApplyServerSideEncryptionByDefault=dict(
+                                SSEAlgorithm="aws:kms", KMSMasterKeyID=arn
+                            )
+                        )
+                    ]
+                ),
+            )
+
+        set_default(KEY_IDS[0])
+        denied(lambda: set_default(KEY_IDS[0].replace("00000001-", "00000009-")), 403)
+        assert (
+            client.put_object(**defaults, Key="wrapped", Body=b"data")["SSEKMSKeyId"]
+            == KEY_IDS[0]
+        )
+        client.copy_object(
+            **defaults, Key="copy", CopySource=dict(**defaults, Key="wrapped")
+        )
+        denied(
+            lambda: client.put_object(
+                **defaults, Key="bypass", ServerSideEncryption="AES256", Body=b"bad"
+            ),
+            403,
+        )
+        denied(lambda: client.head_object(**defaults, Key="bypass"), 404)
+        denied(lambda: client.create_multipart_upload(**defaults, Key="parts"), 501)
+        client.delete_bucket_encryption(**defaults)
+        assert client.head_object(**defaults, Key="copy")["SSEKMSKeyId"] == KEY_IDS[0]
+        assert client.get_object(**defaults, Key="wrapped")["Body"].read() == b"data"
+        assert (
+            client.put_object(**defaults, Key="normal", Body=b"plain")[
+                "ServerSideEncryption"
+            ]
+            == "AES256"
+        )
 print("Sealed copy key separation and rejected write rollback passed")

@@ -1459,13 +1459,22 @@ impl S3 for Store {
             Some(Some([kind])) if kind.as_str() == EncryptionType::NONE => true,
             _ => return Err(s3_error!(NotImplemented)),
         };
-        if default.sse_algorithm.as_str() != "AES256"
-            || default.kms_master_key_id.is_some()
-            || rule.bucket_key_enabled == Some(true)
-        {
+        if rule.bucket_key_enabled == Some(true) {
             return Err(s3_error!(NotImplemented));
         }
-        self.set_encryption(r.input.bucket, customer_keys).await?;
+        let rule = match default.sse_algorithm.as_str() {
+            "AES256" if default.kms_master_key_id.is_none() => "AES256".to_owned(),
+            "aws:kms" if minio_compat() && !customer_keys => sealed_parts::kms::requested(
+                self,
+                &r,
+                Some(&default.sse_algorithm),
+                default.kms_master_key_id.as_deref(),
+            )?
+            .ok_or_else(|| s3_error!(InvalidArgument))?,
+            _ => return Err(s3_error!(NotImplemented)),
+        };
+        self.set_encryption(r.input.bucket, customer_keys, Some(rule))
+            .await?;
         Ok(S3Response::new(Default::default()))
     }
 
@@ -1474,9 +1483,7 @@ impl S3 for Store {
         r: S3Request<DeleteBucketEncryptionInput>,
     ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
         self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
-        self.clear_setting(r.input.bucket.clone(), "customer_keys")
-            .await?;
-        self.clear_setting(r.input.bucket, "encryption").await?;
+        self.set_encryption(r.input.bucket, false, None).await?;
         Ok(S3Response::new(Default::default()))
     }
 
@@ -1485,16 +1492,17 @@ impl S3 for Store {
         r: S3Request<GetBucketEncryptionInput>,
     ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
         let algorithm = self.sse().ok_or_else(|| s3_error!(NotImplemented))?;
-        let (explicit, customer_keys) = self
+        let (explicit, customer_keys, kms) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
                 Ok((
                     controls::explicit_aes(&db, &r.input.bucket)?,
                     controls::customer_keys(&db, &r.input.bucket)?,
+                    controls::default_kms(&db, &r.input.bucket)?,
                 ))
             })
             .await?;
-        if minio_compat() && !explicit {
+        if minio_compat() && !explicit && kms.is_none() {
             return Err(controls::config_error(
                 "ServerSideEncryptionConfigurationNotFoundError",
                 hyper::StatusCode::NOT_FOUND,
@@ -1514,8 +1522,12 @@ impl S3 for Store {
                         )]),
                     }),
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                        kms_master_key_id: None,
-                        sse_algorithm: algorithm,
+                        sse_algorithm: if kms.is_some() {
+                            ServerSideEncryption::from_static("aws:kms")
+                        } else {
+                            algorithm
+                        },
+                        kms_master_key_id: kms,
                     }),
                 }],
             }),
@@ -1796,6 +1808,12 @@ impl S3 for Store {
                 "SSE-C needs CUTIE_SEAL_BODIES and no other encryption, storage class or lock"
             ));
         }
+        let admin_kms = minio_compat()
+            && r.headers.contains_key("authorization")
+            && matches!(
+                r.extensions.get::<crate::security::Principal>(),
+                Some(crate::security::Principal::Admin)
+            );
         let kms = sealed_parts::kms::requested(
             self,
             &r,
@@ -1956,7 +1974,8 @@ impl S3 for Store {
                 lock.check_bounded_retention(&tx, &i.bucket, replica.retention_days)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
-            if let Some(arn)=&kms {sealed_parts::kms::protect(&tx,&i.bucket,&i.key,arn)?;}
+            let kms = sealed_parts::kms::finish(&tx, &i.bucket, &i.key, kms, admin_kms, i.server_side_encryption.is_some() || customer.is_some())?;
+            let server_side_encryption = if kms.is_some() { Some(ServerSideEncryption::from_static("aws:kms")) } else { server_side_encryption };
             if let Some((key, _)) = &customer {
                 sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
             }
@@ -1968,8 +1987,8 @@ impl S3 for Store {
                 version_id.as_deref(),
                 "ObjectCreated:Put",
             )?;
-            if i.acl.as_ref().is_some_and(|a|a.as_str()=="public-read"){
-                compat::canned(&tx,&i.bucket,Some(&i.key),"public-read")?;
+            if let Some(acl @ ("public-read" | "public-read-write")) = i.acl.as_ref().map(|a| a.as_str()) {
+                compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
             }
             let expiration=lifecycle::expiration(&tx,&i.bucket,&i.key,None)?;
             tx.commit().map_err(write_error)?;
@@ -2687,7 +2706,8 @@ async fn bounded_body(
         || i.acl.as_ref().is_some_and(|a| {
             a.as_str() != "bucket-owner-full-control"
                 && !(minio_compat() && a.as_str() == "private")
-                && !(compat::public_enabled() && a.as_str() == "public-read")
+                && !(compat::public_enabled()
+                    && matches!(a.as_str(), "public-read" | "public-read-write"))
         })
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))

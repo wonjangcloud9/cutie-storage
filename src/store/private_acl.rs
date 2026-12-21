@@ -110,8 +110,10 @@ pub(super) fn write(
                     compat::save(&tx, b, key, &extra)?;
                     return tx.commit().map_err(write_error);
                 }
-                if acl == Some("public-read") && policy.is_none() {
-                    compat::canned(&tx, b, Some(key), "public-read")?;
+                if let Some(value @ ("public-read" | "public-read-write")) = acl
+                    && policy.is_none()
+                {
+                    compat::canned(&tx, b, Some(key), value)?;
                     return tx.commit().map_err(write_error);
                 }
                 tx.execute(

@@ -98,6 +98,9 @@ pub(super) async fn create_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
+            if controls::default_kms(&tx, &i.bucket)?.is_some() {
+                return Err(s3_error!(NotImplemented));
+            }
             if replica.is_some() {
                 versions::require_lock(&tx, &i.bucket)?;
                 if mode != Some(Mode::Sha256)
