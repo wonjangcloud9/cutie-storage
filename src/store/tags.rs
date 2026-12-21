@@ -45,7 +45,7 @@ pub(super) fn parse(header: Option<&str>) -> S3Result<TagSet> {
     let mut tags = vec![];
     if let Some(header) = header.filter(|h| !h.is_empty()) {
         for item in header.split('&') {
-            let (k, v) = item.split_once('=').ok_or_else(|| s3_error!(InvalidTag))?;
+            let (k, v) = item.split_once('=').unwrap_or((item, ""));
             tags.push(Tag {
                 key: Some(decode(k)?),
                 value: Some(decode(v)?),

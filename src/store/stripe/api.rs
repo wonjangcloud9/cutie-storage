@@ -1033,10 +1033,8 @@ impl S3 for Engine {
         r: S3Request<GetBucketPolicyStatusInput>,
     ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, false, |c| {
-                if c.features.governance.policy.is_none() {
-                    return Err(s3_error!(NoSuchBucketPolicy));
-                }
+            // This engine only accepts explicit deny policies.
+            l.bucket(&r.input.bucket, false, |_| {
                 Ok(S3Response::new(GetBucketPolicyStatusOutput {
                     policy_status: Some(PolicyStatus {
                         is_public: Some(false),

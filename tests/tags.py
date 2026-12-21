@@ -38,6 +38,13 @@ with tempfile.TemporaryDirectory() as folder:
         s3.put_object(**obj, Body=b"old")
     with start(folder) as (s3, _, _):
         assert s3.get_object_tagging(**obj)["TagSet"] == []
+        for name in ("bad.-name", "bad-.name"):
+            reject("InvalidBucketName", s3.create_bucket, Bucket=name)
+        probe = dict(**bucket, Key="empty-tag")
+        s3.put_object(**probe, Body=b"", Tagging="empty")
+        assert s3.get_object_tagging(**probe)["TagSet"] == [dict(Key="empty", Value="")]
+        reject("InvalidTag", s3.put_object, **probe, Tagging="empty&empty=")
+        s3.delete_object(**probe)
         s3.put_object_tagging(**obj, **config, ChecksumAlgorithm="SHA256")
         assert s3.get_object_tagging(**obj)["TagSet"] == tags
         assert s3.head_object(**obj)["ResponseMetadata"]["HTTPHeaders"]["x-amz-tagging-count"] == "2"

@@ -161,13 +161,21 @@ jobs:
               print("No report was produced. See the Run step log."); raise SystemExit
           suite = ET.parse(path).getroot()
           suite = suite.find("testsuite") if suite.tag == "testsuites" else suite
-          n = {k: int(suite.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
-          # A testcase can fail and also have a teardown error.
-          cases = suite.findall("testcase")
-          n["errors"] = sum(c.find("error") is not None for c in cases)
-          n["failures"] = sum(c.find("failure") is not None and c.find("error") is None for c in cases)
-          n["skipped"] = sum(c.find("skipped") is not None and c.find("error") is None and c.find("failure") is None for c in cases)
-          ran = len(cases) - n["skipped"]
+          # pytest can emit separate testcase elements for the same
+          # node's assertion failure and cleanup error. Count that node once.
+          outcomes = {}
+          for case in suite.findall("testcase"):
+              node = (case.get("classname"), case.get("name"))
+              outcomes.setdefault(node, set()).update(child.tag for child in case)
+          n = dict(errors=0, failures=0, skipped=0)
+          for tags in outcomes.values():
+              if "error" in tags:
+                  n["errors"] += 1
+              elif "failure" in tags:
+                  n["failures"] += 1
+              elif "skipped" in tags:
+                  n["skipped"] += 1
+          ran = len(outcomes) - n["skipped"]
           passed = ran - n["failures"] - n["errors"]
           print(f"## ceph/s3-tests `{os.environ['S3_TESTS_REF'][:12]}`\n")
           print("| Ran | Passed | Failed | Errors | Skipped | Pass rate |")

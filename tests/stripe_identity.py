@@ -158,6 +158,7 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
     ):
         endpoint = admin.meta.endpoint_url
         admin.create_bucket(Bucket=obj["Bucket"])
+        assert not admin.get_bucket_policy_status(Bucket=obj["Bucket"])["PolicyStatus"]["IsPublic"]
         admin.create_bucket(Bucket=outside["Bucket"])
         admin.put_object(**outside, Body=b"other")
         client("s3", key="team-writer").put_object(**obj, Body=b"hello")

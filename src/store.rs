@@ -930,10 +930,14 @@ impl S3 for Store {
         r: S3Request<GetBucketPolicyStatusInput>,
     ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
         let bucket = r.input.bucket;
-        let document = self.setting::<String>(bucket.clone(), "policy").await?;
+        let public = match self.setting::<String>(bucket.clone(), "policy").await {
+            Ok(document) => policy::grants_read(&bucket, &document)?,
+            Err(e) if e.code().as_str() == "NoSuchBucketPolicy" => false,
+            Err(e) => return Err(e),
+        };
         Ok(S3Response::new(GetBucketPolicyStatusOutput {
             policy_status: Some(PolicyStatus {
-                is_public: Some(policy::grants_read(&bucket, &document)?),
+                is_public: Some(public),
             }),
         }))
     }
