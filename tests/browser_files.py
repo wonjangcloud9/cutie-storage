@@ -86,16 +86,20 @@ with (
     click("Bucket settings")
     click("Remove limit")
     expect(p.locator("#usage")).to_contain_text("no quota")
-    large = {
-        "name": "movie.mp4",
-        "mimeType": "video/mp4",
-        "buffer": b"x" * (33 * 1024 * 1024),
-    }
+    # Pass a real file to Chrome. Sending a 33 MiB buffer over Playwright's
+    # control channel can time out before the browser even starts uploading.
+    large = Path(root) / "movie.mp4"
+    with large.open("wb") as stream:
+        for i in range(33):
+            stream.write(bytes([i]) * (1024 * 1024))
     p.set_input_files("#picker", large)
     expect(p.locator("#list")).to_contain_text("movie.mp4", timeout=30000)
-    assert s3.head_object(Bucket=bucket, Key="movie.mp4")["ContentLength"] == len(
-        large["buffer"]
-    )
+    stored = s3.get_object(Bucket=bucket, Key=large.name)
+    assert stored["ContentLength"] == large.stat().st_size
+    with large.open("rb") as source, stored["Body"] as body:
+        while chunk := source.read(1024 * 1024):
+            assert body.read(len(chunk)) == chunk
+        assert not body.read(1)
     p.click("#theme")
     p.set_viewport_size({"width": 375, "height": 812})
     assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
