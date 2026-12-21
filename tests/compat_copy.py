@@ -1,5 +1,7 @@
 """Verify that a rejected copy never creates a readable destination."""
 
+import base64
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -132,9 +134,18 @@ with tempfile.TemporaryDirectory() as folder:
                 403,
             )
             denied(lambda: client.head_object(**target), 404)
-            client.complete_multipart_upload(
+            completed = client.complete_multipart_upload(
                 **upload, **options, MultipartUpload=manifest
             )
+            headers = completed["ResponseMetadata"]["HTTPHeaders"]
+            prefix = "x-amz-server-side-encryption-customer-"
+            assert prefix + "key" not in headers
+            if options:
+                assert headers[prefix + "algorithm"] == "AES256"
+                digest = hashlib.md5(options["SSECustomerKey"], usedforsecurity=False)
+                assert headers[prefix + "key-md5"] == base64.b64encode(digest.digest()).decode()
+            else:
+                assert prefix + "key-md5" not in headers
             response = client.get_object(**target, **options)
             assert response["Body"].read() == b"payload"
             if not options:

@@ -22,6 +22,9 @@ impl Protection {
             field("x-amz-server-side-encryption-customer-key-md5")?,
         )?;
         let arn = field("x-amz-server-side-encryption-aws-kms-key-id")?.map(str::to_owned);
+        if customer.is_some() && !store.sealed_bodies {
+            return Err(s3_error!(InvalidRequest));
+        }
         let admin = store.sealed_bodies
             && minio_compat()
             && h.contains_key("authorization")
@@ -137,7 +140,13 @@ impl Protection {
         customer::scope(self.key(), || {
             kms::decode(&material, id.as_bytes(), "upload_parts")
         })
-        .map_err(|_| s3_error!(AccessDenied))?;
+        .map_err(|_| {
+            if self.key().is_some() {
+                s3_error!(InvalidArgument)
+            } else {
+                s3_error!(AccessDenied)
+            }
+        })?;
         Ok(())
     }
     pub fn seal(&self, db: &Connection, row: i64) -> S3Result<()> {

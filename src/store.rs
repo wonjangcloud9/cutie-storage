@@ -820,9 +820,23 @@ impl S3 for Store {
         &self,
         r: S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
-        multipart::complete_multipart_upload(self, r)
-            .await
-            .map(S3Response::new)
+        // The SDK output type has no SSE-C fields. Return only the validated
+        // algorithm and digest after the protected upload commits successfully.
+        let digest = r
+            .headers
+            .get("x-amz-server-side-encryption-customer-key-md5")
+            .cloned();
+        let mut response = S3Response::new(multipart::complete_multipart_upload(self, r).await?);
+        if let Some(digest) = digest {
+            response.headers.insert(
+                "x-amz-server-side-encryption-customer-algorithm",
+                hyper::header::HeaderValue::from_static("AES256"),
+            );
+            response
+                .headers
+                .insert("x-amz-server-side-encryption-customer-key-md5", digest);
+        }
+        Ok(response)
     }
     async fn list_parts(
         &self,

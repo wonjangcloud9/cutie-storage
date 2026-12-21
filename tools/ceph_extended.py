@@ -256,6 +256,8 @@ def main(suite, config, output, mode="extended"):
             AWS_EC2_METADATA_DISABLED="true",
             S3TEST_CONF=str(root / "suite.conf"),
         )
+        if sealed:
+            env["REQUESTS_CA_BUNDLE"] = str(root / "cert")
         raw_report = root / "results.xml"
         result = subprocess.run(
             [
