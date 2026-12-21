@@ -1569,7 +1569,7 @@ impl S3 for Engine {
                     max_keys: Some(max),
                     key_count: Some((contents.len() + groups.len()) as i32),
                     common_prefixes: Some(groups),
-                    delimiter: i.delimiter.as_deref().map(encode),
+                    delimiter: i.delimiter.as_deref().filter(|d| !d.is_empty()).map(encode),
                     start_after: i.start_after.as_deref().map(encode),
                     is_truncated: Some(next.is_some()),
                     continuation_token: i.continuation_token,
@@ -2544,7 +2544,7 @@ impl S3 for Engine {
                 }
                 Ok(S3Response::new(ListMultipartUploadsOutput {
                     bucket: Some(i.bucket.clone()),
-                    delimiter: i.delimiter.as_deref().map(encode),
+                    delimiter: i.delimiter.as_deref().filter(|d| !d.is_empty()).map(encode),
                     prefix: Some(encode(prefix)),
                     key_marker: i.key_marker.as_deref().map(encode),
                     upload_id_marker: i.upload_id_marker,

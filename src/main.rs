@@ -141,6 +141,23 @@ async fn run(
     let dir = env::var("CUTIE_DATA").unwrap_or_else(|_| "data".into());
     let path = std::path::Path::new(&dir).join("cutie.db");
     let mut command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("--check-bucket-policy")) {
+        use std::io::Read;
+        if args.len() != 1 {
+            return Err("expected --check-bucket-policy BUCKET < policy.json".into());
+        }
+        let bucket = args
+            .next()
+            .unwrap()
+            .into_string()
+            .map_err(|_| "invalid bucket")?;
+        let mut policy = String::new();
+        std::io::stdin().take(20481).read_to_string(&mut policy)?;
+        if !store::validate_bucket_policy(&bucket, &policy) {
+            return Err("unsupported or malformed SQLite bucket policy".into());
+        }
+        return Ok(());
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("--stripe-router")) && args.len() == 0 {
         return store::stripe::router::serve().await;
     }
@@ -822,7 +839,10 @@ async fn run(
                     };
                     let console = !virtual_bucket
                         && req.method() == "GET"
-                        && matches!(req.uri().path(), "/_cutie/" | "/_cutie/metrics");
+                        && matches!(
+                            req.uri().path(),
+                            "/_cutie/" | "/_cutie/files" | "/_cutie/metrics"
+                        );
                     let health =
                         !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_health";
                     let admin_api =

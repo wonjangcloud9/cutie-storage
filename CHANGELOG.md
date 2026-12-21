@@ -4,6 +4,9 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 
 ## [Unreleased]
 
+- Added a Korean and English file console at `/_cutie/files`. The read-only overview remains at `/_cutie/`. The new console signs S3 requests in the browser and supports multipart uploads, version recovery, expiring links, quotas and runtime keys.
+- Added the Python launcher, SQLite checks, encrypted restore rehearsal, request lookup and create-only migration of current MinIO/S3 objects. See [CLI guide](CLI.md) for scope and requirements.
+
 ## [0.1.0] - 2026-12-20
 
 Developer preview and the first tagged release. Changed and Fixed entries compare with earlier untagged builds.

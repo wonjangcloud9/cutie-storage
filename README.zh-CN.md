@@ -5,7 +5,7 @@
 
 **在自己的服务器上部署对象存储。**
 
-一个 Rust 可执行文件集成了 S3 接口、SQLite 存储和只读控制台。默认引擎在单节点运行，无需访问互联网或依赖外部服务。
+一个 Rust 可执行文件集成了 S3 接口、SQLite 存储和文件控制台。默认引擎在单节点运行，无需访问互联网或依赖外部服务。
 
 **0.1.0 · 开发者预览版** · [开发者指南](https://wonjangcloud9.github.io/cutie-storage/zh.html) · [CI](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml) · [Apache-2.0](LICENSE)
 
@@ -13,6 +13,16 @@
 
 > [!WARNING]
 > 此配置仅用于本地测试，使用 HTTP、未加密的数据库和一对管理员密钥。请妥善保管 `.env` 文件。
+
+在 macOS 或 Linux 上使用 Python 3.10+ 打开文件控制台并拖入文件。访问密钥为 cutie，密钥文本保存在启动时显示的文件中。预览使用独立的数据目录。从源码构建还需要 Rust 1.96+ 和 C 编译器。
+
+```sh
+./cutie start
+```
+
+[CLI · start / doctor / migrate / request](CLI.md)
+
+### Docker Compose / Rust
 
 在新克隆的仓库中选择一种方式。首次运行 `./init.sh` 会通过 OpenSSL 生成私密的 `.env` 文件。初次构建可能需要联网。本机构建需要 Rust 1.96 或更高版本和 C 编译器。
 
@@ -34,7 +44,7 @@ set +a
 ./target/release/cutie-storage
 ```
 
-在另一个终端中检查进程是否响应。使用 `.env` 中的密钥登录 http://127.0.0.1:9000/_cutie/ 控制台。
+在另一个终端中检查进程是否响应。使用 `.env` 中的密钥登录 http://127.0.0.1:9000/_cutie/files 控制台。
 
 ```sh
 curl -fsS http://127.0.0.1:9000/_health
@@ -75,7 +85,7 @@ PYTHON
 
 ## S3 兼容性
 
-默认引擎支持分段上传、条件写入、版本控制和对象锁定。启用版本控制后无法暂停。预览版不支持完整的 IAM 策略语法、SSE-KMS 上传和 S3 实时复制。
+默认引擎支持分段上传、条件写入、版本控制和对象锁定。未启用对象锁定时可暂停版本控制。预览版不支持完整的 IAM 策略语法、SSE-KMS 上传和 S3 实时复制。
 
 SQLite 测试涵盖 `botocore 1.45.0` 的 119 项操作。Python 直接调用全部操作。JavaScript、Java 和 Go 各直接调用 115 项，另有 4 项旧操作通过测试适配器验证。结果仅适用于已测试的选项。
 

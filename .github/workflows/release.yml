@@ -74,6 +74,10 @@ jobs:
           name="cutie-storage-$VERSION-$TARGET"
           mkdir -p "dist/$name"
           cp target/release/cutie-storage LICENSE THIRD_PARTY.txt README.md CHANGELOG.md "dist/$name/"
+          cp cutie CLI.md "dist/$name/"
+          if [ "$TARGET" = "macos-arm64" ]; then cp Start.command "dist/$name/"; fi
+          mkdir -p "dist/$name/tools"
+          cp tools/migrate_s3.py "dist/$name/tools/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

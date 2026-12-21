@@ -41,6 +41,10 @@ mod multipart;
 mod notifications;
 pub(crate) mod part;
 mod policy;
+
+pub(crate) fn validate_bucket_policy(bucket: &str, text: &str) -> bool {
+    policy::uses_bucket_tags(bucket, text).is_ok()
+}
 mod private_acl;
 mod quota;
 mod rename;
@@ -2190,12 +2194,12 @@ impl Store {
                 }
             }
             // V1 uses the last grouped prefix or key, V2 uses an opaque token.
-            let marker = (next.is_some() && i.delimiter.is_some()).then(|| encode(&last));
+            let marker = (next.is_some() && i.delimiter.as_ref().is_some_and(|d| !d.is_empty())).then(|| encode(&last));
             Ok((
                 ListObjectsV2Output {
                     name: Some(i.bucket),
                     prefix: Some(encode(p)),
-                    delimiter: i.delimiter.as_deref().map(encode),
+                    delimiter: i.delimiter.as_deref().filter(|d| !d.is_empty()).map(encode),
                     start_after: i.start_after.as_deref().map(encode),
                     encoding_type: i.encoding_type,
                     max_keys: Some(max),

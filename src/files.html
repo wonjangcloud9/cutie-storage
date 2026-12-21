@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Files · Cutie Storage</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      color-scheme: light;
+      --bg: #f6f6fb;
+      --paper: white;
+      --ink: #23223c;
+      --muted: #696980;
+      --line: #e6e5ef;
+      --violet: #6641dc;
+      --tint: #efebff;
+      --warn: #b42647;
+    }
+    :root.dark {
+      color-scheme: dark;
+      --bg: #171624;
+      --paper: #211f32;
+      --ink: #f1effe;
+      --muted: #b9b5cf;
+      --line: #38364a;
+      --violet: #b29aff;
+      --tint: #373054;
+      --warn: #ff94a9;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font:
+        14px/1.55 system-ui,
+        sans-serif;
+    }
+    header,
+    nav,
+    .row,
+    .tools,
+    .brand {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    header {
+      background: var(--paper);
+      padding: 15px 4%;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand {
+      font-size: 18px;
+      letter-spacing: -0.6px;
+      margin-right: auto;
+    }
+    svg {
+      width: 42px;
+      height: 42px;
+      flex: none;
+    }
+    button,
+    input,
+    select,
+    textarea,
+    a {
+      font: inherit;
+      color: inherit;
+      padding: 9px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      min-width: 0;
+    }
+    button,
+    a {
+      cursor: pointer;
+      text-decoration: none;
+      font-weight: 550;
+      overflow-wrap: anywhere;
+    }
+    button:hover,
+    a:hover,
+    .selected {
+      color: var(--violet);
+      background: var(--tint);
+    }
+    :focus-visible {
+      outline: 3px solid var(--violet);
+      outline-offset: 2px;
+    }
+    .primary {
+      color: white;
+      background: #6442d9;
+      border-color: #6442d9;
+    }
+    .primary:hover {
+      color: white;
+      background: #5130b9;
+    }
+    .danger,
+    #error {
+      color: var(--warn);
+    }
+    #login,
+    dialog {
+      padding: 32px;
+      width: min(440px, 92%);
+      margin: 9vh auto;
+      background: var(--paper);
+      color: inherit;
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      box-shadow: 0 16px 70px #23204510;
+    }
+    #login svg {
+      width: 82px;
+      height: 82px;
+    }
+    h1,
+    h2 {
+      letter-spacing: -0.04em;
+      line-height: 1.25;
+      overflow-wrap: anywhere;
+      margin: 8px 0 14px;
+    }
+    p,
+    small,
+    label,
+    #status {
+      color: var(--muted);
+    }
+    label {
+      display: block;
+      margin: 14px 0;
+    }
+    label input,
+    textarea,
+    #login button {
+      display: block;
+      width: 100%;
+      margin-top: 5px;
+      color: var(--ink);
+    }
+    #login button {
+      color: white;
+      margin-top: 22px;
+    }
+    #workspace {
+      display: grid;
+      grid-template-columns: 225px minmax(0, 1fr);
+      gap: 32px;
+      max-width: 1400px;
+      margin: 34px auto;
+      padding: 0 4%;
+    }
+    aside {
+      min-width: 0;
+    }
+    aside button {
+      display: block;
+      text-align: left;
+      width: 100%;
+      margin: 4px 0;
+      border-color: transparent;
+      background: none;
+    }
+    aside h2 {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--muted);
+      margin: 16px 12px;
+    }
+    #buckets {
+      max-height: 50vh;
+      overflow: auto;
+    }
+    main {
+      min-width: 0;
+    }
+    nav {
+      margin: 12px 0;
+    }
+    nav button,
+    .plain {
+      padding: 4px;
+      border: none;
+      background: none;
+      color: var(--violet);
+    }
+    .tools {
+      margin-bottom: 18px;
+    }
+    #search {
+      flex: 1;
+      min-width: 140px;
+    }
+    #list,
+    .panel {
+      border-radius: 17px;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      overflow: hidden;
+    }
+    .row {
+      width: 100%;
+      text-align: left;
+      border: none;
+      border-radius: 0;
+      padding: 15px 18px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 90px 160px;
+    }
+    .row + .row {
+      border-top: 1px solid var(--line);
+    }
+    .row:first-child {
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--bg);
+    }
+    .row span {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .row time,
+    .row small {
+      color: var(--muted);
+      font-weight: 400;
+      font-size: 13px;
+    }
+    .empty {
+      text-align: center;
+      padding: 60px 16px;
+    }
+    .empty svg {
+      width: 90px;
+      height: 90px;
+    }
+    #drop {
+      padding: 22px;
+      border: 1px dashed var(--violet);
+      border-radius: 14px;
+      text-align: center;
+      margin: 16px 0;
+      color: var(--violet);
+      width: 100%;
+      background: var(--tint);
+    }
+    .drag {
+      outline: 4px solid var(--violet);
+    }
+    dialog {
+      width: min(670px, 94%);
+      margin: auto;
+      max-height: 90vh;
+      overflow: auto;
+    }
+    dialog::backdrop {
+      background: #11112d66;
+      backdrop-filter: blur(4px);
+    }
+    #close {
+      float: right;
+      margin-left: 12px;
+    }
+    pre,
+    output,
+    code {
+      display: block;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font:
+        13px/1.6 ui-monospace,
+        monospace;
+      background: var(--bg);
+      padding: 14px;
+      border-radius: 10px;
+      margin: 12px 0;
+    }
+    video,
+    img,
+    iframe {
+      width: 100%;
+      max-height: 50vh;
+      object-fit: contain;
+      border: 0;
+    }
+    iframe {
+      height: 48vh;
+    }
+    #notice,
+    #error {
+      text-align: center;
+      overflow-wrap: anywhere;
+      background: var(--paper);
+      margin: 0;
+      padding: 0 4%;
+    }
+    #notice:not(:empty),
+    #error:not(:empty) {
+      padding-block: 10px;
+    }
+    .panel {
+      padding: 16px;
+      margin: 12px 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 760px) {
+      #workspace {
+        display: block;
+        margin-top: 10px;
+      }
+      aside {
+        margin-bottom: 20px;
+      }
+      #buckets {
+        max-height: 135px;
+      }
+      .row {
+        grid-template-columns: 1fr 75px;
+      }
+      .row time {
+        display: none;
+      }
+      header {
+        gap: 6px;
+      }
+      .brand {
+        font-size: 16px;
+      }
+      dialog {
+        padding: 18px;
+      }
+      header button {
+        padding: 6px;
+      }
+    }
+    #usage {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding: 14px 18px;
+      margin-bottom: 20px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+    }
+    #usage progress {
+      accent-color: var(--violet);
+      min-width: 80px;
+      flex: 1;
+    }
+    #usage button {
+      margin-left: auto;
+    }
+    .bar {
+      height: 8px;
+      background: var(--violet);
+      border-radius: 8px;
+      margin: 6px 0 12px;
+    }
+    #more {
+      margin-top: 12px;
+    }
+    .icon {
+      width: 19px;
+      height: 19px;
+      vertical-align: middle;
+      margin-right: 10px;
+      color: var(--muted);
+    }
+    .selected .icon,
+    button:hover .icon {
+      color: var(--violet);
+    }
+    .row span {
+      display: flex;
+      align-items: center;
+    }
+    .row .icon {
+      width: 22px;
+      height: 22px;
+      color: var(--violet);
+    }
+    .row .folder {
+      color: #e59d2d;
+      fill: #ffcf72;
+    }
+    .row .picture {
+      color: #208a7b;
+    }
+    .row .removed {
+      color: var(--warn);
+    }
+    .row {
+      padding-block: 13px;
+    }
+    main h1,
+    main nav {
+      display: inline-flex;
+      vertical-align: middle;
+    }
+    main h1 {
+      margin-right: 15px;
+    }
+    main nav {
+      max-width: 100%;
+      margin-top: 8px;
+    }
+    #usage {
+      background: linear-gradient(105deg, var(--tint), var(--paper));
+      border-color: var(--line);
+    }
+  </style>
+  <body data-readonly="@READ_ONLY@">
+    <header>
+      <strong class="brand"
+        ><svg viewBox="0 0 80 80" aria-hidden="true">
+          <g id="cat" stroke="#302360" stroke-width="3" stroke-linejoin="round">
+            <rect x="9" y="41" width="62" height="29" rx="12" fill="#805af2" />
+            <path
+              d="M11 40L15 11Q16 6 28 19Q40 15 52 19Q64 6 65 11L69 40Q70 54 55 54H25Q10 54 11 40Z"
+              fill="#c8baff"
+            />
+            <path
+              d="M28 32v5m24-5v5M34 40q3 6 6 0q3 6 6 0M20 62h25"
+              fill="none"
+              stroke-linecap="round"
+            />
+            <path d="M19 41h5m32 0h5" stroke="#fc88ac" stroke-width="5" />
+            <circle cx="59" cy="62" r="3" fill="#88ffd9" stroke="none" />
+          </g></svg
+        >Cutie Storage</strong
+      >
+      <button id="lang"></button
+      ><button id="theme" aria-label="Light / dark">◐</button
+      ><button id="logout" hidden data-ko="잠금">Lock</button>
+    </header>
+    <div id="notice" role="status"></div>
+    <div id="error" role="alert"></div>
+    <form id="login" autocomplete="off">
+      <svg viewBox="0 0 80 80"><use href="#cat" /></svg>
+      <h1 data-ko="내 저장소 열기">Open your storage</h1>
+      <p id="endpoint"></p>
+      <label
+        ><span data-ko="액세스 키">Access key</span
+        ><input id="access" required autocomplete="off" autocapitalize="none"
+      /></label>
+      <label
+        ><span data-ko="시크릿 키">Secret key</span
+        ><input id="secret" required type="password" autocomplete="off"
+      /></label>
+      <small data-ko="이 탭의 메모리에서만 키를 사용합니다."
+        >Keys stay in this tab’s memory.</small
+      >
+      <button class="primary" data-ko="파일 열기">Open files</button>
+    </form>
+    <div id="workspace" hidden>
+      <aside>
+        <h2 data-ko="버킷">Buckets</h2>
+        <div id="buckets"></div>
+        <button id="create" data-ko="＋ 새 버킷">＋ New bucket</button>
+        <hr style="border: 0; border-top: 1px solid var(--line)" />
+        <button id="connect" data-ko="연결 코드">Connect</button>
+        <button id="keys" data-ko="접근 키">Access keys</button>
+        <button id="traffic" data-ko="요청 통계">Traffic</button>
+        <a
+          href="/_cutie/"
+          style="display: block; border: 0; background: none"
+          data-ko="저장소 현황 ↗"
+          >Overview ↗</a
+        >
+      </aside>
+      <main>
+        <h1 data-ko="내 파일">My files</h1>
+        <nav id="path"></nav>
+        <div id="usage" hidden></div>
+        <div class="tools">
+          <input id="search" type="search" aria-label="Prefix" /><button
+            id="refresh"
+            data-ko="새로고침"
+          >
+            Refresh
+          </button>
+          <button id="history" data-ko="버전 기록">Versions</button
+          ><button id="upload" class="primary" data-ko="↑ 업로드">
+            ↑ Upload
+          </button>
+        </div>
+        <div id="list"></div>
+        <button id="more" hidden data-ko="더 보기">Load more</button>
+        <button id="drop" data-ko="파일을 여기에 놓거나 클릭해서 선택하세요">
+          Drop files here or click to browse
+        </button>
+        <input type="file" id="picker" multiple hidden />
+        <p id="status"></p>
+      </main>
+    </div>
+    <dialog id="modal">
+      <button id="close" aria-label="Close">✕</button>
+      <h2 id="title"></h2>
+      <div id="detail"></div>
+      <p id="feedback" role="alert"></p>
+    </dialog>
+    <!-- prettier-ignore -->
+    <script type="module">@SCRIPT@</script>
+  </body>
+</html>

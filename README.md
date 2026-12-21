@@ -5,7 +5,7 @@
 
 **Object storage on your own server.**
 
-Run an S3 endpoint, SQLite storage and a read-only console in one Rust binary. The default engine runs on a single node without internet access or external services.
+Run an S3 endpoint, SQLite storage and a file console in one Rust binary. The default engine runs on a single node without internet access or external services.
 
 **0.1.0 · Developer preview** · [Developer guide](https://wonjangcloud9.github.io/cutie-storage/index.html) · [CI](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml) · [Apache-2.0](LICENSE)
 
@@ -13,6 +13,16 @@ Run an S3 endpoint, SQLite storage and a read-only console in one Rust binary. T
 
 > [!WARNING]
 > Use this configuration for local testing only. It uses HTTP, an unencrypted database and one administrator key pair. Keep `.env` private.
+
+With Python 3.10+ on macOS or Linux, open the file console and drop in a file. Use access key cutie and the secret from the file printed at startup. This preview uses its own local data directory. Building from source also requires Rust 1.96+ and a C compiler.
+
+```sh
+./cutie start
+```
+
+[CLI · start / doctor / migrate / request](CLI.md)
+
+### Docker Compose / Rust
 
 In a fresh checkout, choose one method. Run `./init.sh` once to generate a private `.env` file with OpenSSL. The first build may require internet access. The native build needs Rust 1.96 or later and a C compiler.
 
@@ -34,7 +44,7 @@ set +a
 ./target/release/cutie-storage
 ```
 
-In a second terminal, check that the process responds. Sign in to the console at http://127.0.0.1:9000/_cutie/ with the keys from `.env`.
+In a second terminal, check that the process responds. Sign in to the console at http://127.0.0.1:9000/_cutie/files with the keys from `.env`.
 
 ```sh
 curl -fsS http://127.0.0.1:9000/_health
@@ -75,7 +85,7 @@ PYTHON
 
 ## S3 compatibility
 
-The default engine supports multipart uploads, conditional writes, versioning and Object Lock. Versioning cannot be suspended once enabled. Full IAM policy syntax, SSE-KMS uploads and real-time S3 replication are outside the preview’s scope.
+The default engine supports multipart uploads, conditional writes, versioning and Object Lock. Versioning can be suspended unless Object Lock is enabled. Full IAM policy syntax, SSE-KMS uploads and real-time S3 replication are outside the preview’s scope.
 
 SQLite tests cover 119 operations from `botocore 1.45.0`. Python calls all 119 directly. JavaScript, Java and Go each call 115 directly and use test adapters for four legacy operations. Coverage applies to tested options only.
 
