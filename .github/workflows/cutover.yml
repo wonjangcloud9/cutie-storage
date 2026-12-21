@@ -1,0 +1,60 @@
+name: MinIO cutover and local cluster
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'cutie'
+      - 'src/**'
+      - 'tools/migrate_s3.py'
+      - 'tests/cutie_cli.py'
+      - 'tests/browser_files.py'
+      - 'tests/stripe_cluster.py'
+      - '.github/workflows/cutover.yml'
+permissions:
+  contents: read
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      NO_PROXY: 127.0.0.1,localhost
+      CUTIE_BIN: ${{ github.workspace }}/target/release/cutie-storage
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Build the server and isolated test dependencies
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+          cargo build --release --locked
+          python -m venv .venv
+          .venv/bin/python -m pip install boto3==1.45.0 botocore==1.45.0 playwright==1.66.1
+          google-chrome --version
+      - name: Compile pinned MinIO and verify the etcd archive
+        working-directory: ${{ runner.temp }}
+        run: |
+          GOTOOLCHAIN=auto GOBIN="$RUNNER_TEMP/bin" go install github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c
+          curl -fsSL --retry 3 -O https://github.com/etcd-io/etcd/releases/download/v3.7.5/etcd-v3.7.5-linux-amd64.tar.gz
+          echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  etcd-v3.7.5-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf etcd-v3.7.5-linux-amd64.tar.gz
+          echo "MINIO_BIN=$RUNNER_TEMP/bin/minio" >> "$GITHUB_ENV"
+          echo "ETCD_BIN=$RUNNER_TEMP/etcd-v3.7.5-linux-amd64/etcd" >> "$GITHUB_ENV"
+      - name: Check migration, recovery, console and permissions
+        run: |
+          test -x "$MINIO_BIN"
+          .venv/bin/python tests/cutie_cli.py
+          .venv/bin/python tests/browser_files.py
+      - name: Exercise Raft failover and shard replacement on one runner
+        run: |
+          .venv/bin/python -u tests/stripe_cluster.py --matrix "$RUNNER_TEMP/operations.json" --seconds 90 --segments
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: distributed-operation-coverage
+          path: ${{ runner.temp }}/operations.json
+          if-no-files-found: error

@@ -15,6 +15,19 @@ macOS와 Linux에서 Python 3.10 이상으로 실행합니다. 배포 패키지�
 
 로컬 테스트 전용입니다. 루프백 HTTP와 암호화하지 않은 SQLite를 사용합니다. 기존 서버 설정이나 `.env`는 읽지 않습니다. `--temp`로 시작하면 정상 종료 시 임시 데이터와 키도 삭제됩니다. `--no-open`은 브라우저 자동 실행을 끄며 `--port 0`은 빈 포트를 선택합니다.
 
+## Homebrew preview
+
+The formula in this checkout builds a pinned Git revision. From a clean checkout containing the formula, use a local tap. Keep that checkout available for future tap updates. The formula has not been submitted to Homebrew Core.
+
+```sh
+brew tap wonjangcloud9/cutie-storage "$PWD"
+brew install --build-from-source wonjangcloud9/cutie-storage/cutie-storage
+brew test wonjangcloud9/cutie-storage/cutie-storage
+cutie start
+```
+
+For migration, invoke the installed script with Python from an environment containing boto3, for example `.venv/bin/python "$(brew --prefix cutie-storage)/libexec/cutie" migrate --help`.
+
 ## File console
 
 Run `./cutie start` on Linux or macOS with Python 3.10+. Source checkouts need Cargo, Rust 1.96+ and a C compiler. An unpacked binary bundle uses its sibling executable. Sign in with access key `cutie` and the contents of the printed secret file. Local preview data is unencrypted in `~/.cutie-storage/local/data`. The launcher ignores server environment settings and binds only to loopback. Use `--temp` for disposable files, `--no-open` for a headless terminal or `--port 0` for an available port.
