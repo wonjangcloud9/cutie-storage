@@ -74,3 +74,52 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     client.put_object(**obj, Body=b"replacement")
     check(url + "/file", (403,))
 print("Compatibility permissions, overwrite and signed POST rejection passed")
+
+# The guest has a distinct SigV4 verifier and no administrative routes.
+import boto3
+from botocore.exceptions import ClientError
+
+
+def refused(operation, **kwargs):
+    try:
+        operation(**kwargs)
+    except ClientError as error:
+        assert error.response["ResponseMetadata"]["HTTPStatusCode"] in (400, 403, 501), error
+    else:
+        raise AssertionError(operation.__name__)
+
+
+with tempfile.TemporaryDirectory() as root, patch.dict(
+    os.environ, CUTIE_MINIO_COMPAT="1", CUTIE_COMPAT_PUBLIC="1",
+    CUTIE_DEV_GUEST_KEY="guest", CUTIE_DEV_GUEST_SECRET=secrets.token_hex(32),
+    CUTIE_DEV_ACCOUNT_ID="123456789012"
+), start(root, secret=secret) as (owner, _, _):
+    def identity(service, access, password):
+        return boto3.client(service, endpoint_url=owner.meta.endpoint_url, region_name="us-east-1",
+                            aws_access_key_id=access, aws_secret_access_key=password)
+
+    guest = identity("s3", "guest", os.environ["CUTIE_DEV_GUEST_SECRET"])
+    iam = identity("iam", "test", secret)
+    assert iam.get_user()["User"]["Arn"] == "arn:aws:iam::123456789012:root"
+    refused(iam.create_user, UserName="unavailable")
+    refused(identity("iam", "guest", os.environ["CUTIE_DEV_GUEST_SECRET"]).get_user)
+    refused(identity("iam", "test", secrets.token_hex(32)).get_user)
+    refused(guest.create_bucket, **bucket)
+    owner.create_bucket(**bucket)
+    owner.put_object(**obj, Body=b"private")
+    refused(guest.get_object, **obj)
+    refused(guest.put_object, **obj, Body=b"never")
+    refused(guest.list_objects_v2, **bucket)
+    owner.put_bucket_acl(**bucket, ACL="public-read-write")
+    assert guest.list_objects_v2(**bucket)["KeyCount"] == 1
+    guest.put_object(**obj, Body=b"guest")
+    refused(guest.delete_object, **obj)
+    refused(guest.put_object_acl, **obj, ACL="public-read")
+    refused(guest.get_object, **obj)
+    owner.put_object_acl(**obj, ACL="public-read")
+    assert guest.get_object(**obj)["Body"].read() == b"guest"
+    owner.put_bucket_acl(**bucket, ACL="private")
+    refused(guest.put_object, **obj, Body=b"never")
+    owner.put_object_acl(**obj, ACL="private")
+    refused(guest.get_object, **obj)
+print("Guest data permissions and IAM discovery isolation passed")

@@ -13,6 +13,24 @@ pub(super) fn read(db: &Connection, b: &str) -> S3Result<(Owner, Grants)> {
     {
         return Err(s3_error!(InternalError));
     }
+    if compat::public_enabled()
+        && let Ok(alias) = std::env::var("CUTIE_DEV_OWNER")
+    {
+        if alias.is_empty()
+            || alias.len() > 64
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let (mut owner, mut grants) = controls::owner_acl(alias.clone());
+        owner.display_name = Some(alias.clone());
+        if let Some(g) = grants[0].grantee.as_mut() {
+            g.display_name = Some(alias);
+        }
+        return Ok((owner, grants));
+    }
     Ok(acl)
 }
 
@@ -126,7 +144,10 @@ pub(super) fn write(
         &tx,
         b,
         "private_acl_owner",
-        &owner.id.ok_or_else(|| s3_error!(InternalError))?,
+        &controls::private_acl(&tx)?
+            .0
+            .id
+            .ok_or_else(|| s3_error!(InternalError))?,
     )?;
     tx.commit().map_err(write_error)
 }

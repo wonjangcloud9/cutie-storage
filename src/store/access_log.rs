@@ -1,6 +1,7 @@
 //! S3 server access logging, separate from the external audit journal.
 //! Capture only signed requests. Never copy a raw URI or credential to a bucket.
 use super::*;
+pub(crate) mod ceph;
 use s3s::access::S3AccessContext;
 use sha2::Sha256;
 use std::{
@@ -8,6 +9,12 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
+const LOG_KEY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~');
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS bucket_logs(
  source TEXT PRIMARY KEY REFERENCES buckets(name) ON DELETE CASCADE,
@@ -90,7 +97,13 @@ pub(crate) fn capture_operation(
             operation: operation.to_owned(),
             actor: format!("{:x}", Sha256::digest(access_key.as_bytes())),
             key: key
-                .map(|k| format!("{:x}", Sha256::digest(k.as_bytes())))
+                .map(|k| {
+                    if !probe.stripe && ceph::enabled() {
+                        percent_encoding::utf8_percent_encode(k, LOG_KEY).to_string()
+                    } else {
+                        format!("{:x}", Sha256::digest(k.as_bytes()))
+                    }
+                })
                 .unwrap_or_else(|| "-".into()),
         });
     }
@@ -108,13 +121,63 @@ pub(super) fn target_valid(db: &Connection, target: &str) -> S3Result<bool> {
 
 pub(super) async fn configure(store: &Store, r: S3Request<PutBucketLoggingInput>) -> S3Result<()> {
     verify_xml(&r)?;
+    let settings = if ceph::enabled() {
+        Some(ceph::settings(
+            &r.extensions
+                .get::<XmlBody>()
+                .ok_or_else(|| s3_error!(InvalidRequest))?
+                .0,
+        )?)
+    } else {
+        None
+    };
     let source = r.input.bucket;
     let destination = r.input.bucket_logging_status.logging_enabled;
+    persist(store, source, destination, settings)
+        .await
+        .map(|_| ())
+}
+async fn persist(
+    store: &Store,
+    source: String,
+    destination: Option<LoggingEnabled>,
+    settings: Option<ceph::Settings>,
+) -> S3Result<Option<String>> {
     let index = store.logs.clone();
     store
         .run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &source)?;
+            let mut flushed = None;
+            if let Some(new_settings) = &settings {
+                // Reapplying the same route must preserve the open batch.
+                if let Some(new) = &destination
+                    && let Some(old) = get(&tx, &source)?
+                    && new.target_bucket == old.target_bucket
+                    && new.target_prefix == old.target_prefix
+                    && new.target_object_key_format.is_some()
+                        == old.target_object_key_format.is_some()
+                    && controls::get::<ceph::Settings>(&tx, &source, "ceph_log")?.as_ref()
+                        == Some(new_settings)
+                {
+                    ceph::authorize(&tx, &source, &new.target_bucket, &new.target_prefix)?;
+                    return Ok(None);
+                }
+                // Revocation must not prevent the owner from disabling logging.
+                // Delete the undeliverable batch with its route, never redirect it.
+                let mut revoked = false;
+                if destination.is_none()
+                    && let Some(old) = get(&tx, &source)?
+                {
+                    match ceph::authorize(&tx, &source, &old.target_bucket, &old.target_prefix) {
+                        Err(e) if e.code().as_str() == "AccessDenied" => revoked = true,
+                        result => result?,
+                    }
+                }
+                if !revoked {
+                    flushed = ceph::flush(&tx, &source)?;
+                }
+            }
             if let Some(config) = destination {
                 if config.target_grants.is_some()
                     || config
@@ -133,6 +196,10 @@ pub(super) async fn configure(store: &Store, r: S3Request<PutBucketLoggingInput>
                     || config.target_prefix.chars().any(char::is_control)
                 {
                     return Err(s3_error!(InvalidArgument));
+                }
+                if let Some(settings) = settings {
+                    ceph::authorize(&tx, &source, &config.target_bucket, &config.target_prefix)?;
+                    controls::save(&tx, &source, "ceph_log", &settings)?;
                 }
                 let revision: String = tx
                     .query_row(
@@ -159,7 +226,7 @@ pub(super) async fn configure(store: &Store, r: S3Request<PutBucketLoggingInput>
                 tx.commit().map_err(write_error)?;
                 index.remove(&source);
             }
-            Ok(())
+            Ok(flushed)
         })
         .await
 }
@@ -248,6 +315,26 @@ impl Probe {
         }
     }
 
+    pub(crate) async fn submit_batch(self, store: &Store, status: u16) {
+        if let Some(matches) = self.matches.get() {
+            for counters in matches {
+                counters.submit(status);
+            }
+        }
+        if self.record.get().is_some()
+            && let Err(e) = store
+                .run(move |db| {
+                    deliver_one(
+                        db,
+                        self.record.get().ok_or_else(|| s3_error!(InternalError))?,
+                        status,
+                    )
+                })
+                .await
+        {
+            eprintln!("Access log delivery failed: {}", e.code().as_str());
+        }
+    }
     pub(crate) fn submit(self, queue: &tokio::sync::mpsc::Sender<(Probe, u16)>, status: u16) {
         if let Some(matches) = self.matches.get() {
             for counters in matches {
@@ -311,7 +398,14 @@ fn deliver_one(db: &mut Connection, record: &Record, status: u16) -> S3Result<()
         "{owner} {} [{timestamp}] - {} {id} {operation} {} \"-\" {status} - - - - - \"-\" \"-\" - - SigV4 - - - - - - -\n",
         record.source, record.actor, record.key
     );
-    let data = line.as_bytes();
+    if ceph::enabled() {
+        ceph::append(&tx, record, status, operation, &timestamp, &line)?;
+    } else {
+        publish(&tx, &target, &key, line.as_bytes())?;
+    }
+    tx.commit().map_err(write_error)
+}
+fn publish(tx: &rusqlite::Transaction<'_>, target: &str, key: &str, data: &[u8]) -> S3Result<()> {
     let tag = format!("{:x}", Md5::digest(data));
     tx.execute(
         "INSERT INTO objects(bucket,key,updated,etag,mime,metadata,data)
@@ -330,6 +424,6 @@ fn deliver_one(db: &mut Connection, record: &Record, status: u16) -> S3Result<()
         params![target, key, STANDARD.encode(Sha256::digest(data))],
     )
     .map_err(write_error)?;
-    versions::record(&tx, &target, &key, None)?;
-    tx.commit().map_err(write_error)
+    versions::record(tx, target, key, None)?;
+    Ok(())
 }

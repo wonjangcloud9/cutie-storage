@@ -497,6 +497,14 @@ fn blocked_customer_key(op: &str, name: &str) -> bool {
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     if crate::store::minio_compat() {
         let algo = headers.get("x-amz-server-side-encryption");
+        if algo.is_some()
+            && headers.keys().any(|k| {
+                k.as_str()
+                    .starts_with("x-amz-server-side-encryption-customer-")
+            })
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
         if algo.is_some_and(|s| s != "aws:kms" && s != "AES256" && s != "aws:kms:dsse") {
             return Err(s3_error!(InvalidArgument));
         }
@@ -542,9 +550,11 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     }
     // Only these signed writes can request AES256. The store must also
     // have per-body encryption active. Reject even partial customer/KMS fields.
-    if headers
-        .keys()
-        .any(|key| blocked_customer_key(op, key.as_str()))
+    let customer_copy = op == "CopyObject" && crate::store::minio_compat();
+    if !customer_copy
+        && headers
+            .keys()
+            .any(|key| blocked_customer_key(op, key.as_str()))
     {
         return Err(s3_error!(AccessDenied));
     }
@@ -552,11 +562,38 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     if headers.get_all(SSE).iter().count() > 1 {
         return Err(s3_error!(InvalidRequest));
     }
+    let explicit_kms = crate::store::minio_compat()
+        && matches!(op, "PutObject" | "CopyObject")
+        && headers.get(SSE).is_some_and(|v| v == "aws:kms")
+        && headers
+            .get_all("x-amz-server-side-encryption-aws-kms-key-id")
+            .iter()
+            .count()
+            == 1;
     if headers.keys().any(|h| {
         let name = h.as_str();
+        if explicit_kms && matches!(name, SSE | "x-amz-server-side-encryption-aws-kms-key-id") {
+            return false;
+        }
         if name == SSE
             && matches!(op, "PutObject" | "CopyObject" | "CreateMultipartUpload")
             && headers.get(SSE).is_some_and(|v| v == "AES256")
+        {
+            return false;
+        }
+        if customer_copy
+            && headers.get_all(name).iter().count() == 1
+            && name
+                .strip_prefix("x-amz-copy-source-")
+                .or_else(|| name.strip_prefix("x-amz-"))
+                .is_some_and(|k| {
+                    matches!(
+                        k,
+                        "server-side-encryption-customer-algorithm"
+                            | "server-side-encryption-customer-key"
+                            | "server-side-encryption-customer-key-md5"
+                    )
+                })
         {
             return false;
         }
@@ -608,6 +645,53 @@ fn anonymous(cx: &mut S3AccessContext<'_>) -> S3Result<()> {
     check_storage_headers(cx.headers(), op)?;
     cx.extensions_mut().insert(Anonymous);
     Ok(())
+}
+
+pub(crate) struct GuestAccess;
+#[async_trait::async_trait]
+impl S3Access for GuestAccess {
+    async fn check(&self, cx: &mut S3AccessContext<'_>) -> S3Result<()> {
+        if cx.credentials().is_none()
+            || !cx.headers().contains_key("authorization")
+            || cx
+                .extensions_mut()
+                .get::<crate::store::compat::Peer>()
+                .is_none()
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+        sts::permanent_only(cx.headers(), cx.uri())?;
+        check_owner(cx.headers(), None)?;
+        let op = cx.s3_op().name();
+        match op {
+            "GetObject" | "HeadObject" => anonymous(cx),
+            "ListObjects" | "ListObjectsV2" | "PutObject" => {
+                if op == "PutObject"
+                    && (cx.uri().query().is_some_and(|v| v != "x-id=PutObject")
+                        || cx.headers().keys().any(|h| {
+                            let k = h.as_str();
+                            k.starts_with("x-amz-")
+                                && !matches!(
+                                    k,
+                                    "x-amz-content-sha256"
+                                        | "x-amz-date"
+                                        | "x-amz-sdk-checksum-algorithm"
+                                        | "x-amz-checksum-crc32"
+                                        | "x-amz-checksum-crc32c"
+                                        | "x-amz-checksum-sha256"
+                                        | "x-amz-checksum-crc64nvme"
+                                )
+                        }))
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
+                check_storage_headers(cx.headers(), op)?;
+                cx.extensions_mut().insert(Anonymous);
+                Ok(())
+            }
+            _ => Err(s3_error!(AccessDenied)),
+        }
+    }
 }
 
 pub struct DevelopmentAccess;

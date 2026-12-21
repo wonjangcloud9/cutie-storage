@@ -106,6 +106,9 @@ pub(super) async fn authorize(req: &mut S3Request<Body>, policy: Option<&Policy>
 }
 
 fn parse(bytes: &[u8]) -> S3Result<TagSet> {
+    parse_set(bytes, "TagResourceRequest", "Tags")
+}
+pub(crate) fn parse_set(bytes: &[u8], root_name: &str, list_name: &str) -> S3Result<TagSet> {
     let mut reader = quick_xml::Reader::from_reader(bytes);
     reader.config_mut().expand_empty_elements = true;
     let mut stack = Vec::new();
@@ -118,9 +121,9 @@ fn parse(bytes: &[u8]) -> S3Result<TagSet> {
                 let name = el.name();
                 let tag = name.as_ref();
                 match (stack.last().map(String::as_str), tag) {
-                    (None, "TagResourceRequest") if !root => root = true,
-                    (Some("TagResourceRequest"), "Tags") if !list => list = true,
-                    (Some("Tags"), "Tag") => tags.push(Tag {
+                    (None, name) if name == root_name && !root => root = true,
+                    (Some(p), name) if p == root_name && name == list_name && !list => list = true,
+                    (Some(p), "Tag") if p == list_name => tags.push(Tag {
                         key: None,
                         value: None,
                     }),

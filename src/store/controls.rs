@@ -251,7 +251,7 @@ pub(super) fn valid_config_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
         && !matches!(id, "." | "..")
 }
-fn config_error(name: &'static str, status: hyper::StatusCode) -> S3Error {
+pub(super) fn config_error(name: &'static str, status: hyper::StatusCode) -> S3Error {
     let mut err = S3Error::new(s3s::S3ErrorCode::Custom(name.into()));
     err.set_status_code(status);
     err

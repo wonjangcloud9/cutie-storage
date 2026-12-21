@@ -551,6 +551,7 @@ async fn run(
     ));
     let browser_post = (profile.is_none() && env::var("CUTIE_LEGACY_POST").as_deref() == Ok("1"))
         .then(|| Arc::new(form_post::Browser::new(&key, &secret)));
+    let admin_key = key.clone();
     let mut keys = SimpleAuth::from_single(key.clone(), secret);
     let policy = profile
         .map(|p| p.policy(key, &mut keys, archive.clone()))
@@ -653,6 +654,11 @@ async fn run(
         builder.set_host(d.clone());
     }
     let (keys, sts) = security::sts::build(keys, policy.as_ref());
+    let iam = if policy.is_none() {
+        security::sts::iam::build(keys.clone())?
+    } else {
+        None
+    };
     builder.set_auth(keys);
     if let Some(db) = &db {
         builder.set_route(store::part::Route::new(db.clone(), policy.as_ref()));
@@ -662,6 +668,11 @@ async fn run(
     } else {
         builder.set_access(security::DevelopmentAccess);
     }
+    let guest = if tls.is_none() {
+        store::compat::Guest::build(db.as_ref(), &admin_key)?
+    } else {
+        None
+    };
     let s3 = builder.build();
     let limits = transport::Limits::configured()?;
     store::validate_wal_limit()?;
@@ -799,6 +810,8 @@ async fn run(
         let stripe_engine = stripe_engine.clone();
         let cors = cors.clone();
         let browser_post = browser_post.clone();
+        let iam = iam.clone();
+        let guest = guest.clone();
         let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
         let accounts = accounts.clone();
         let (reads, writes, control) = (reads.clone(), writes.clone(), control.clone());
@@ -851,6 +864,8 @@ async fn run(
                 let stripe_engine = stripe_engine.clone();
                 let cors = cors.clone();
                 let browser_post = browser_post.clone();
+                let iam = iam.clone();
+                let guest = guest.clone();
                 let (s3, sts, db, auth) = (s3.clone(), sts.clone(), db.clone(), auth.clone());
                 let accounts = accounts.clone();
                 let audit = audit.clone();
@@ -961,8 +976,7 @@ async fn run(
                             {
                                 let original = req.body_mut().store_all_limited(store::LIMIT).await;
                                 if let Ok(raw) = original
-                                    && memchr::memmem::find(&raw, b"name=\"AWSAccessKeyId\"")
-                                        .is_some()
+                                    && form_post::legacy(&raw)
                                 {
                                     return Ok(post
                                         .handle(db, &mut req, &boundary)
@@ -1074,6 +1088,17 @@ async fn run(
                             if !virtual_bucket
                                 && req.method() == "POST"
                                 && req.uri().path() == "/"
+                                && let Some(iam) = iam
+                            {
+                                req.body_mut()
+                                    .set_limit(Some(security::sts::MAX_BODY as u64));
+                                return security::sts::iam::call(&iam, req)
+                                    .await
+                                    .map(security::sts::query_response);
+                            }
+                            if !virtual_bucket
+                                && req.method() == "POST"
+                                && req.uri().path() == "/"
                                 && let Some(sts) = sts
                             {
                                 req.body_mut()
@@ -1091,8 +1116,13 @@ async fn run(
                             if let Some(tracker) = &probe {
                                 req.extensions_mut().insert(tracker.clone());
                             }
+                            let service = guest
+                                .as_ref()
+                                .filter(|v| v.matches(req.headers()))
+                                .map_or(&s3, |g| &g.service);
                             let mut response =
-                                unknown_length::dispatch(&s3, req, secure, virtual_bucket).await?;
+                                unknown_length::dispatch(service, req, secure, virtual_bucket)
+                                    .await?;
                             if response
                                 .headers_mut()
                                 .remove(store::CREATE_CONFLICT)
@@ -1111,7 +1141,13 @@ async fn run(
                                 );
                             }
                             if let (Some(tracker), Some(log_queue)) = (probe, log_queue) {
-                                tracker.submit(&log_queue, response.status().as_u16());
+                                if store::access_log::ceph::enabled()
+                                    && let Some(db) = &db
+                                {
+                                    tracker.submit_batch(db, response.status().as_u16()).await;
+                                } else {
+                                    tracker.submit(&log_queue, response.status().as_u16());
+                                }
                             }
                             store::cors::apply(cors.as_ref(), browser, response.headers_mut())
                                 .await;

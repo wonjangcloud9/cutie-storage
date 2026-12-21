@@ -7,6 +7,8 @@ pub(crate) fn public_enabled() -> bool {
     minio_compat() && std::env::var("CUTIE_COMPAT_PUBLIC").as_deref() == Ok("1")
 }
 pub(super) const SCHEMA:&str="
+CREATE TABLE IF NOT EXISTS ceph_pending(source TEXT NOT NULL REFERENCES bucket_logs(source) ON DELETE CASCADE,created INTEGER NOT NULL,line TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ceph_pending_source ON ceph_pending(source);
 CREATE TABLE IF NOT EXISTS compat_acl(bucket TEXT NOT NULL,key TEXT NOT NULL,grants_json TEXT NOT NULL,
 PRIMARY KEY(bucket,key),FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE);
 CREATE TRIGGER IF NOT EXISTS compat_acl_replace AFTER UPDATE OF etag,updated ON objects
@@ -154,10 +156,14 @@ pub(super) enum Extra {
     All,
     Ip(std::net::IpAddr),
     Account,
+    Logging,
 }
 pub(super) fn extra(b: &str, s: &str) -> Option<Extra> {
     if !public_enabled() || s.len() > 20480 {
         return None;
+    }
+    if access_log::ceph::policy(b, s) {
+        return Some(Extra::Logging);
     }
     let doc: Document = serde_json::from_str(s).ok()?;
     let [st] = doc.statement.as_slice() else {
@@ -229,4 +235,54 @@ pub(super) fn allows(
         return Ok(false);
     }
     Ok(grants(db, b, key)?.contains(&all_users(if write { "WRITE" } else { "READ" })))
+}
+
+/// Separate verifier with no management routes. The guest has only the
+/// public data permissions checked in the same transaction as each operation.
+pub(crate) struct Guest {
+    credential: String,
+    pub service: s3s::service::S3Service,
+}
+impl Guest {
+    pub fn build(
+        store: Option<&Store>,
+        admin: &str,
+    ) -> Result<Option<std::sync::Arc<Self>>, &'static str> {
+        let (key, secret) = (
+            std::env::var("CUTIE_DEV_GUEST_KEY"),
+            std::env::var("CUTIE_DEV_GUEST_SECRET"),
+        );
+        if key.is_err() && secret.is_err() {
+            return Ok(None);
+        }
+        let (Ok(key), Ok(secret)) = (key, secret) else {
+            return Err("guest credentials are incomplete");
+        };
+        if !public_enabled() || !crate::valid_credentials(&key, &secret) || key == admin {
+            return Err("guest requires isolated development credentials");
+        }
+        let mut builder = s3s::service::S3ServiceBuilder::new(
+            store.ok_or("guest requires local storage")?.clone(),
+        );
+        let mut config = s3s::config::S3Config::default();
+        config.enable_sig_v2 = false;
+        config.allow_presigned_url = false;
+        config.allow_post_signature = false;
+        config.sig_v4_allowed_services = vec!["s3".into()];
+        config.unsigned_amz_header_allowlist.clear();
+        builder.set_config(std::sync::Arc::new(crate::unknown_length::Config::new(
+            config,
+        )));
+        builder.set_access(crate::security::GuestAccess);
+        let credential = format!("AWS4-HMAC-SHA256 Credential={key}/");
+        builder.set_auth(s3s::auth::SimpleAuth::from_single(key, secret));
+        Ok(Some(std::sync::Arc::new(Self {
+            credential,
+            service: builder.build(),
+        })))
+    }
+    pub fn matches(&self, h: &hyper::HeaderMap) -> bool {
+        h.get("authorization")
+            .is_some_and(|v| v.as_bytes().starts_with(self.credential.as_bytes()))
+    }
 }

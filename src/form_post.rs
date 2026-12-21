@@ -9,6 +9,25 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub fn legacy(raw: &[u8]) -> bool {
+    let preamble = &raw[..raw.len().min(132 * 1024)];
+    let head =
+        &preamble[..memchr::memmem::find(preamble, b"name=\"file\"").unwrap_or(preamble.len())];
+    let head = head.to_ascii_lowercase();
+    memchr::memmem::find(&head, b"name=\"x-amz-algorithm\"").is_none()
+        && (crate::store::compat::public_enabled()
+            || memchr::memmem::find(&head, b"name=\"awsaccesskeyid\"").is_some())
+}
+
+fn encoded(s: &str) -> String {
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(s, ESCAPE).to_string()
+}
+
 type Fields = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, StatusCode>;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -113,10 +132,11 @@ impl Browser {
         hmac::verify(&self.signing, policy.as_bytes(), &signature).map_err(|_| DENIED)?;
         let policy: Value =
             serde_json::from_slice(&STANDARD.decode(policy).map_err(|_| BAD)?).map_err(|_| BAD)?;
-        if OffsetDateTime::parse(policy["expiration"].as_str().ok_or(BAD)?, &Rfc3339)
-            .map_err(|_| BAD)?
-            <= OffsetDateTime::now_utc()
-        {
+        let expiry = policy["expiration"]
+            .as_str()
+            .filter(|v| v.as_bytes().get(10) == Some(&b'T'))
+            .ok_or(BAD)?;
+        if OffsetDateTime::parse(expiry, &Rfc3339).map_err(|_| BAD)? <= OffsetDateTime::now_utc() {
             return Err(DENIED);
         }
         if fields
@@ -169,10 +189,9 @@ impl Browser {
             }
             covered.insert(name);
         }
-        if fields
-            .keys()
-            .any(|k| !covered.contains(k) && !k.starts_with("x-ignore-"))
-        {
+        if fields.keys().any(|k| {
+            !covered.contains(k) && !k.starts_with("x-ignore-") && k != "x-amz-checksum-sha256"
+        }) {
             return Err(DENIED);
         }
         Ok(())
@@ -207,7 +226,45 @@ impl Browser {
             return Err(BAD);
         }
         let (mut fields, file) = form(boundary, &raw)?;
-        self.verify(&mut fields, bucket, file.len() as u64)?;
+        let anonymous = !["policy", "signature", "awsaccesskeyid"]
+            .iter()
+            .any(|k| fields.contains_key(*k));
+        let mut extensions = hyper::http::Extensions::new();
+        if anonymous {
+            if !crate::store::compat::public_enabled() || fields.contains_key("bucket") {
+                return Err(DENIED);
+            }
+            extensions.insert(crate::security::Anonymous);
+        } else {
+            self.verify(&mut fields, bucket, file.len() as u64)?;
+        }
+        if let Some(checksum) = fields.remove("x-amz-checksum-sha256") {
+            use sha2::{Digest, Sha256};
+            if checksum != STANDARD.encode(Sha256::digest(file)) {
+                return Err(BAD);
+            }
+        }
+        let redirect = fields.remove("success_action_redirect");
+        if let Some(url) = &redirect {
+            let host = req
+                .headers()
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .ok_or(BAD)?;
+            if anonymous
+                || url != &format!("http://{host}/{bucket}")
+                || !host
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| addr.ip().is_loopback())
+            {
+                return Err(DENIED);
+            }
+        }
+        let status = match fields.remove("success_action_status").as_deref() {
+            Some("201") => StatusCode::CREATED,
+            Some("200") => StatusCode::OK,
+            _ => StatusCode::NO_CONTENT,
+        };
         let mut input = PutObjectInput::builder()
             .bucket(bucket.to_owned())
             .key(fields.remove("key").ok_or(BAD)?)
@@ -216,9 +273,31 @@ impl Browser {
         input.content_length = Some(file.len() as i64);
         input.body = Some(Body::from(file.to_vec()).into());
         input.content_type = fields.remove("content-type");
-        if fields.remove("acl").is_some_and(|s| s != "private") {
-            return Err(DENIED);
+        if let Some(acl) = fields.remove("acl")
+            && acl != "private"
+        {
+            if acl != "public-read" || !crate::store::compat::public_enabled() {
+                return Err(DENIED);
+            }
+            input.acl = Some(acl.into());
         }
+        if let Some(raw) = fields.remove("tagging") {
+            let tags = crate::store::part::control::parse_set(raw.as_bytes(), "Tagging", "TagSet")
+                .map_err(|_| BAD)?;
+            input.tagging = Some(
+                tags.iter()
+                    .map(|t| {
+                        format!(
+                            "{}={}",
+                            encoded(t.key.as_deref().unwrap_or_default()),
+                            encoded(t.value.as_deref().unwrap_or_default())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+        let key = input.key.clone();
         fields.remove("bucket");
         for (name, value) in fields {
             if name.starts_with("x-ignore-") {
@@ -238,7 +317,7 @@ impl Browser {
                 method: hyper::Method::POST,
                 uri: req.uri().clone(),
                 headers: Default::default(),
-                extensions: Default::default(),
+                extensions,
                 credentials: None,
                 region: None,
                 service: None,
@@ -246,13 +325,31 @@ impl Browser {
             })
             .await
             .map_err(|e| e.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))?;
-        let mut resp = Response::builder().status(StatusCode::NO_CONTENT);
+        let mut resp = Response::builder().status(status);
+        let mut body = Body::empty();
         if let Some(s3s::dto::ETag::Strong(etag)) = result.output.e_tag {
+            if let Some(url) = redirect {
+                resp = resp.status(StatusCode::SEE_OTHER).header(
+                    header::LOCATION,
+                    format!(
+                        "{url}?bucket={bucket}&key={}&etag=%22{}%22",
+                        encoded(&key),
+                        encoded(&etag)
+                    ),
+                );
+            } else if status == StatusCode::CREATED {
+                resp = resp.header(header::CONTENT_TYPE, "application/xml");
+                body = Body::from(format!(
+                    "<PostResponse><Location>/{bucket}/{}</Location><Bucket>{bucket}</Bucket><Key>{}</Key><ETag>&quot;{etag}&quot;</ETag></PostResponse>",
+                    encoded(&key),
+                    quick_xml::escape::escape(&key)
+                ));
+            }
             resp = resp.header(header::ETAG, format!("\"{etag}\""));
         }
         if let Some(v) = result.output.version_id {
             resp = resp.header("x-amz-version-id", v);
         }
-        resp.body(Body::empty()).map_err(|_| BAD)
+        resp.body(body).map_err(|_| BAD)
     }
 }

@@ -687,6 +687,46 @@ pub(super) fn delete_one(
     if i.bypass_governance_retention == Some(true) {
         policy::check(tx, b, k, "s3:BypassGovernanceRetention")?;
     }
+    if minio_compat()
+        && (i.if_match.is_some()
+            || i.if_match_size.is_some()
+            || i.if_match_last_modified_time.is_some())
+    {
+        let id = i.version_id.as_deref();
+        if matches!(i.if_match, Some(ETagCondition::ETag(_)))
+            || i.if_match_size.is_some()
+            || i.if_match_last_modified_time.is_some()
+        {
+            policy::read(tx, b, k, id)?;
+        }
+        let sql = if enabled(tx, b)? {
+            "SELECT etag,updated,coalesce(length(data),0) FROM history WHERE bucket=? AND key=? AND (?3 IS NULL OR id=?3) ORDER BY seq DESC LIMIT 1"
+        } else {
+            "SELECT etag,updated,length(data) FROM objects WHERE bucket=? AND key=? AND (?3 IS NULL OR ?3='null')"
+        };
+        let row = tx
+            .query_row(sql, params![b, k, id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+            .map_err(internal)?;
+        let Some((etag, updated, size)) = row else {
+            return Ok(DeleteObjectOutput::default());
+        };
+        if i.if_match_size.is_some_and(|v| v != size)
+            || i.if_match_last_modified_time
+                .as_ref()
+                .is_some_and(|t| time::OffsetDateTime::from(t.clone()).unix_timestamp() != updated)
+            || matches!(&i.if_match,Some(ETagCondition::ETag(expected)) if !etag.is_some_and(|v|ETag::Strong(v).strong_cmp(expected)))
+        {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        return remove(tx, i);
+    }
     // A specific ETag condition needs read access as well as delete access.
     // Check policy before comparing, including for each batch entry.
     if matches!(i.if_match, Some(ETagCondition::ETag(_))) {

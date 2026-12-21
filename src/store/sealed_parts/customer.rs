@@ -3,7 +3,8 @@
 //! it; only an authenticated envelope that opens with the right key.
 //!
 //! Scope: PutObject, GetObject and HeadObject on a live object in a bucket
-//! without versioning, directory mode or tiering. Copies, renames, multipart
+//! without versioning, directory mode or tiering. Compatibility mode also supports CopyObject.
+//! Renames, multipart
 //! uploads and offline body key rotation refuse SSE-C objects.
 use super::*;
 use std::cell::RefCell;

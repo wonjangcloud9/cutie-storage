@@ -9,7 +9,7 @@ name: S3 conformance report
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'src/**']
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -214,6 +214,18 @@ jobs:
           assert int(suite.get("tests")) == 67
           assert all(int(suite.get(k)) == 0 for k in ("skipped", "failures", "errors"))
           PY
+      - name: Exercise prior failures and skipped Ceph extensions
+        if: always() && hashFiles('s3tests.conf') != ''
+        run: |
+          set -euo pipefail
+          pids=()
+          for mode in compat sealed extended; do
+            s3-tests/.venv/bin/python tools/ceph_extended.py s3-tests s3tests.conf "ceph-$mode.xml" "$mode" &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          exit "$status"
       - name: Stop the server
         if: always()
         run: pkill -f target/release/cutie-storage || true
@@ -224,6 +236,7 @@ jobs:
           path: |
             s3-tests.xml
             minio-regressions.xml
+            ceph-*.xml
             ${{ runner.temp }}/server.log
           if-no-files-found: warn
           retention-days: 30

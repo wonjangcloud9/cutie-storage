@@ -461,6 +461,7 @@ pub(super) async fn upload_part_copy(
                     part_number: None,
                     version_id: None,
                 },
+                false,
             )?;
             let range = copy_range(i.copy_source_range.as_deref(), source.size)?;
             if range.len() > part_limit {

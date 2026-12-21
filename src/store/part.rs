@@ -1,7 +1,7 @@
 //! GetPart binds a signed upload ID to a staged or completed part. Never
 //! fall back to a GET of the current object if that ID is no longer present.
 use super::*;
-mod control;
+pub(crate) mod control;
 pub(crate) mod response;
 use crate::security::{PartAccess, Policy, RouteTarget, authorize_route};
 use hyper::{HeaderMap, Method, Uri, http::Extensions};
@@ -86,6 +86,13 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> S3Result<Option<&'a str>> {
 // so unsupported writes cannot fall through to a bucket operation.
 #[derive(Clone)]
 struct DefaultStorageClass(String);
+#[derive(Clone)]
+struct Flush(String);
+fn flush(method: &Method, uri: &Uri) -> bool {
+    matches!(*method, Method::POST | Method::PUT)
+        && matches!(uri.query(), Some("logging" | "logging="))
+        && access_log::ceph::enabled()
+}
 
 fn storage_class_query(uri: &Uri) -> bool {
     fields(uri).any(|(k, _)| decode(k).is_ok_and(|key| key == "default-storage-class"))
@@ -100,7 +107,8 @@ impl S3Route for Route {
         headers: &HeaderMap,
         _: &mut Extensions,
     ) -> bool {
-        response::matches(method, uri, headers)
+        flush(method, uri)
+            || response::matches(method, uri, headers)
             || directory::listing(method, uri, headers)
             || control::matches(uri, headers)
             || storage_class_query(uri)
@@ -131,6 +139,21 @@ impl S3Route for Route {
             .map(|b| b.0.as_str());
         let path = s3s::path::parse_virtual_hosted_style(host_bucket, &decode(req.uri.path())?)
             .map_err(|_| s3_error!(InvalidArgument))?;
+        if flush(&req.method, &req.uri) {
+            if self.policy.is_some()
+                || req.credentials.is_none()
+                || req.service.as_deref() != Some("s3")
+                || !req.headers.contains_key("authorization")
+            {
+                return Err(s3_error!(AccessDenied));
+            }
+            req.extensions.insert(Flush(
+                path.as_bucket()
+                    .ok_or_else(|| s3_error!(InvalidRequest))?
+                    .to_string(),
+            ));
+            return Ok(());
+        }
         if storage_class_query(&req.uri) {
             let bucket = path.as_bucket().ok_or_else(|| s3_error!(InvalidRequest))?;
             let mut seen = false;
@@ -210,6 +233,15 @@ impl S3Route for Route {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+        if let Some(Flush(b)) = req.extensions.remove::<Flush>() {
+            let Backend::Sql(store) = &self.db else {
+                return Err(s3_error!(NotImplemented));
+            };
+            if req.method == Method::PUT {
+                return access_log::ceph::put(store, b, req).await;
+            }
+            return access_log::ceph::commit(store, b).await;
+        }
         if let Some(callback) = req.extensions.remove::<response::Callback>() {
             return response::deliver(callback);
         }

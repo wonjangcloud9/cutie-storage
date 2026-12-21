@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(crate) mod iam;
 mod ldap;
 mod oidc;
 pub(super) use ldap::{LdapDirectory, LdapTrust, compile as compile_ldap};
