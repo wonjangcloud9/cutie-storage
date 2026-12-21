@@ -1,4 +1,4 @@
-//! Process-local STS sessions. Only the exact issuing key determines scope.
+//! Scoped STS sessions. Only the exact issuing key determines scope.
 //! The STS service never dispatches to storage, and vice versa.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,8 +20,8 @@ pub(super) use ldap::{LdapDirectory, LdapTrust, compile as compile_ldap};
 pub(crate) use oidc::Service;
 pub(super) use oidc::{Trust, compile};
 
-const PER_KEY: usize = 64;
-const TOTAL: usize = 4096;
+pub(crate) const PER_KEY: usize = 64;
+pub(crate) const TOTAL: usize = 4096;
 pub(crate) const MAX_BODY: usize = 4096;
 
 // STS clients expect an AWS Query envelope, even for signature failures.
@@ -66,12 +66,16 @@ struct Session {
     deadline: expiry::Deadline,
 }
 
-/// Live sessions, and the database that keeps them across restarts when the
-/// default engine serves writes.
+enum Backend {
+    Database(Box<crate::store::Store>),
+    Stripe(crate::store::stripe::Engine),
+}
+
+/// Live sessions and the optional durable backend selected at startup.
 #[derive(Clone, Default)]
 pub(super) struct Sessions(
     Arc<Mutex<HashMap<String, Session>>>,
-    Arc<std::sync::OnceLock<crate::store::Store>>,
+    Arc<std::sync::OnceLock<Backend>>,
 );
 
 fn hex32(text: &str) -> Option<[u8; 32]> {
@@ -86,6 +90,7 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
 }
 
 /// One stored session. `token` is the hex SHA-256 of the session token.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Saved {
     pub access_key: String,
     pub parent: String,
@@ -98,6 +103,43 @@ pub(crate) struct Saved {
 }
 
 impl Policy {
+    pub(crate) async fn enable_stripe_sessions(
+        &self,
+        engine: crate::store::stripe::Engine,
+    ) -> Result<(), String> {
+        let initial = engine
+            .sts_sessions()
+            .await
+            .map_err(|_| "reading stripe STS catalog")?;
+        let mut seen: std::collections::HashSet<_> =
+            initial.iter().map(|r| r.access_key.clone()).collect();
+        self.restore_sessions(initial, None)?;
+        self.sessions
+            .1
+            .set(Backend::Stripe(engine.clone()))
+            .map_err(|_| "duplicate STS backend")?;
+        if engine.shared_sessions() {
+            let policy = self.clone();
+            // Poll independently of incoming requests. Unknown credentials must
+            // never be able to trigger a consensus read. Preserve local monotonic deadlines.
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let Ok(mut rows) = engine.sts_sessions().await else {
+                        eprintln!("stripe STS refresh unavailable");
+                        continue;
+                    };
+                    let current = rows.iter().map(|r| r.access_key.clone()).collect();
+                    rows.retain(|r| !seen.contains(&r.access_key));
+                    if policy.restore_sessions(rows, None).is_ok() {
+                        seen = current;
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// Restores stored sessions and, unless `read_only`, stores new ones.
     /// A restored session is checked against the current profile on every use,
     /// so removing its user or role from the profile still revokes it.
@@ -107,6 +149,7 @@ impl Policy {
         store: Option<crate::store::Store>,
     ) -> Result<usize, String> {
         let mut sessions = self.sessions.0.lock().map_err(|_| "session lock")?;
+        sessions.retain(|_, s| s.deadline.active());
         let mut restored = 0;
         for s in saved {
             let Some(token) = hex32(&s.token) else {
@@ -115,7 +158,8 @@ impl Policy {
             let Ok(deadline) = expiry::Deadline::at(s.expires as u64) else {
                 continue;
             };
-            if !deadline.active() || sessions.len() >= TOTAL {
+            if !deadline.active() || sessions.len() >= TOTAL || sessions.contains_key(&s.access_key)
+            {
                 continue;
             }
             let assumed = match (s.role, s.arn, s.user_id) {
@@ -150,7 +194,10 @@ impl Policy {
             restored += 1;
         }
         if let Some(store) = store {
-            let _ = self.sessions.1.set(store);
+            self.sessions
+                .1
+                .set(Backend::Database(Box::new(store)))
+                .map_err(|_| "duplicate STS backend")?;
         }
         Ok(restored)
     }
@@ -163,7 +210,7 @@ impl Policy {
         assumed: Option<roles::Identity>,
     ) -> S3Result<String> {
         let (xml, id) = self.issue(user, seconds, assumed)?;
-        let Some(store) = self.sessions.1.get() else {
+        let Some(backend) = self.sessions.1.get() else {
             return Ok(xml);
         };
         let saved = {
@@ -184,7 +231,11 @@ impl Policy {
                 expires: s.deadline.unix as i64,
             }
         };
-        if let Err(e) = store.save_session(saved).await {
+        let result = match backend {
+            Backend::Database(store) => store.save_session(saved).await,
+            Backend::Stripe(engine) => engine.save_session(saved).await,
+        };
+        if let Err(e) = result {
             // Credentials that would vanish at the next restart are not handed out.
             if let Ok(mut sessions) = self.sessions.0.lock() {
                 sessions.remove(&id);

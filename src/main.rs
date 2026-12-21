@@ -626,6 +626,19 @@ async fn run(
             eprintln!("restored {restored} STS sessions");
         }
     }
+    if let Some(value) = env::var_os("CUTIE_STRIPE_STS") {
+        if value != "1" {
+            return Err("CUTIE_STRIPE_STS must be 1 or unset".into());
+        }
+        let engine = stripe_engine
+            .as_ref()
+            .ok_or("CUTIE_STRIPE_STS requires stripe-v1")?;
+        policy
+            .as_ref()
+            .ok_or("stripe STS requires a security profile")?
+            .enable_stripe_sessions(engine.clone())
+            .await?;
+    }
     // Keep every x-amz-copy-source* header inside SigV4, including presigned URLs.
     let mut config = s3s::config::S3Config::default();
     config.enable_sig_v2 = false;

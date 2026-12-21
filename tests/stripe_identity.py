@@ -103,6 +103,7 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         path.mkdir()
     os.environ.update(
         CUTIE_ENGINE="stripe-v1",
+        CUTIE_STRIPE_STS="1",
         CUTIE_DATA=str(catalog),
         CUTIE_SECURITY_FILE=str(config),
         CUTIE_VOLUMES=json.dumps(list(map(str, volumes))),
@@ -161,6 +162,26 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         admin.put_object(**outside, Body=b"other")
         client("s3", key="team-writer").put_object(**obj, Body=b"hello")
         grant = client("sts", key="team-writer").get_session_token(DurationSeconds=900)["Credentials"]
+        if os.environ.get("CUTIE_TEST_RAFT"):
+            peer_path = root / "peer-gateway"
+            peer_path.mkdir()
+            subprocess.run([release, "--join-stripes"], check=True,
+                           env=dict(os.environ, CUTIE_DATA=str(peer_path)))
+            with server(peer_path, security=profile, error_log=audit) as (peer_admin, _):
+                peer_grant = client("sts", key="team-writer").get_session_token(DurationSeconds=900)["Credentials"]
+                endpoint = peer_admin.meta.endpoint_url
+                remote = client("s3", peer_grant)
+                for attempt in range(40):
+                    try:
+                        assert remote.get_object(**obj)["Body"].read() == b"hello"
+                        break
+                    except ClientError as exc:
+                        if attempt == 39 or exc.response["ResponseMetadata"]["HTTPStatusCode"] != 403:
+                            raise
+                        time.sleep(0.2)
+                deny(remote.get_object, **outside)
+                endpoint = admin.meta.endpoint_url
+            print("Live STS session propagated to a second gateway")
         writer = client("s3", grant)
         writer.put_object(**obj, Body=b"updated")
         deny(writer.put_object, **outside, Body=b"denied")
@@ -245,6 +266,14 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         deny(writer.delete_bucket_cors, **target)
     publish(second)
     with server(catalog, security=profile) as (admin, _):
+        endpoint = admin.meta.endpoint_url
+        for saved in (grant, local, credentials):
+            restored = client("s3", saved)
+            assert restored.get_object(**obj)["Body"].read() == b"updated"
+            deny(restored.get_object, **outside)
+            deny(client("s3", dict(saved, SessionToken="wrong")).get_object, **obj)
+        deny(client("s3", credentials).put_object, **obj, Body=b"denied")
+        print("Restored scoped STS credentials after restart and rejected wrong tokens")
         assert admin.get_bucket_cors(**target)["CORSRules"] == rules
         tls = ssl.create_default_context(cafile=str(profile / "cert"))
         url = admin.meta.endpoint_url + "/team-files/evidence"
@@ -274,6 +303,32 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
             assert reply.read() == b"updated"
         admin.delete_bucket_cors(**target)
         preflight(origin, False)
+    users[0]["session_tokens"] = False
+    (profile / "profile.json").write_text(json.dumps(settings))
+    with server(catalog, security=profile) as (admin, _):
+        endpoint = admin.meta.endpoint_url
+        deny(client("s3", grant).get_object, **obj)
+        assert client("s3", local).get_object(**obj)["Body"].read() == b"updated"
+    users[0]["session_tokens"] = True
+    (profile / "profile.json").write_text(json.dumps(settings))
+    del os.environ["CUTIE_STRIPE_STS"]
+    with server(catalog, security=profile) as (admin, _):
+        endpoint = admin.meta.endpoint_url
+        deny(client("s3", local).get_object, **obj)
+    if not os.environ.get("CUTIE_TEST_RAFT"):
+        os.environ["CUTIE_STRIPE_STS"] = "1"
+        path = catalog / "sts-sessions-v1"
+        raw = path.read_bytes()
+        for value in (grant["AccessKeyId"], grant["SecretAccessKey"], grant["SessionToken"]):
+            assert value.encode() not in raw
+        path.write_bytes(raw[:-1])
+        try:
+            with server(catalog, security=profile, capture_errors=True):
+                raise AssertionError("corrupt STS record accepted")
+        except RuntimeError as e:
+            assert str(e) == "Server did not start"
+        path.write_bytes(raw)
+        del os.environ["CUTIE_STRIPE_STS"]
     log = (root / "audit").read_text()
     assert "AssumeRoleWithWebIdentity" in log
     assert all(value not in log for value in (subject, original, new_token, credentials["SessionToken"]))

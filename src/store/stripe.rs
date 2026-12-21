@@ -19,6 +19,7 @@ mod disk;
 mod import;
 pub(crate) mod network;
 pub(crate) mod router;
+mod sessions;
 
 type Failure = Box<dyn std::error::Error>;
 const PAGE: usize = 4 * 1024 * 1024;
