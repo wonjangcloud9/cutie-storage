@@ -89,7 +89,7 @@ struct DefaultStorageClass(String);
 #[derive(Clone)]
 struct Flush(String);
 fn flush(method: &Method, uri: &Uri) -> bool {
-    matches!(*method, Method::POST | Method::PUT)
+    matches!(*method, Method::GET | Method::POST | Method::PUT)
         && matches!(uri.query(), Some("logging" | "logging="))
         && access_log::ceph::enabled()
 }
@@ -239,6 +239,9 @@ impl S3Route for Route {
             };
             if req.method == Method::PUT {
                 return access_log::ceph::put(store, b, req).await;
+            }
+            if req.method == Method::GET {
+                return access_log::ceph::configuration(store, b).await;
             }
             return access_log::ceph::commit(store, b).await;
         }

@@ -187,7 +187,7 @@ fn sizes(r: &LifecycleRule) -> (Option<i64>, Option<i64>) {
     }
 }
 
-fn prefix(r: &LifecycleRule) -> &str {
+pub(super) fn prefix(r: &LifecycleRule) -> &str {
     r.prefix
         .as_deref()
         .or_else(|| {
@@ -218,7 +218,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
         let expires = r.expiration.is_some() || r.noncurrent_version_expiration.is_some();
         if let Some(steps) = &r.transitions {
             if !expiring
-                || !minio_compat()
+                || (!minio_compat() && !external_tier::cloud(r))
                 || tags
                 || above.is_some()
                 || below.is_some()
@@ -232,12 +232,14 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
                 if n <= last || n > 36500 || step.date.is_some() {
                     return Err(s3_error!(InvalidArgument));
                 }
-                tiering::local_class(
-                    step.storage_class
-                        .as_ref()
-                        .ok_or_else(|| s3_error!(InvalidArgument))?
-                        .as_str(),
-                )?;
+                let class = step
+                    .storage_class
+                    .as_ref()
+                    .ok_or_else(|| s3_error!(InvalidArgument))?
+                    .as_str();
+                if class != "CLOUDTIER" {
+                    tiering::local_class(class)?;
+                }
                 last = n;
             }
         }
@@ -444,19 +446,29 @@ fn select(
             )
         }
         Kind::Marker => {
-            if r.expiration
-                .as_ref()
-                .is_none_or(|e| e.expired_object_delete_marker != Some(true))
-            {
+            let Some(e) = &r.expiration else {
                 return Ok(());
-            }
+            };
+            let cutoff = match (e.expired_object_delete_marker, e.days) {
+                (Some(true), _) => now,
+                (_, Some(days))
+                    if minio_compat()
+                        && rule_tags(r).is_empty()
+                        && above.is_none()
+                        && below.is_none() =>
+                {
+                    now - i64::from(days) * day()
+                }
+                _ => return Ok(()),
+            };
             (
                 "SELECT key,id FROM history h WHERE bucket=?1 AND substr(key,1,length(?2))=?2
-                 AND ?3 IS ?3 AND ?4 IS ?4 AND ?5 IS ?5 AND ?6 IS ?6 AND etag IS NULL
+                 AND ?3 IS ?3 AND ?4 IS ?4 AND updated<=?5 AND ?6 IS ?6 AND etag IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM tier_archives WHERE marker=h.seq)
                  AND NOT EXISTS(SELECT 1 FROM history s WHERE s.bucket=h.bucket AND s.key=h.key
                       AND s.seq<>h.seq)"
                     .into(),
-                0,
+                cutoff,
                 0,
             )
         }
@@ -715,6 +727,9 @@ fn transition(db: &mut Connection) -> S3Result<()> {
         let rules: LifecycleRules = serde_json::from_str(&raw).map_err(internal)?;
         validate_expiring(&rules)?;
         for rule in rules.iter().filter(|r| r.status.as_str() == "Enabled") {
+            if external_tier::cloud(rule) {
+                continue;
+            }
             if versions::enabled(&tx, &b)? {
                 for old in [false, true] {
                     let steps: Vec<_> = if old {

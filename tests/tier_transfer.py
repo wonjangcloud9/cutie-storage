@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from ceph_extended import server, launch
-from tier import endpoint, export, restore, sweep
+from tier import endpoint, export, restore, sweep, send, checksum, PART
 from datetime import datetime, timezone, timedelta
 
 
@@ -127,4 +127,78 @@ with tempfile.TemporaryDirectory() as tmp:
             assert sweep(*args, True) == 0
         refused(hot.get_object, **obj)
         assert hot.get_object(Bucket="active", Key="keep")["Body"].read() == b"keep"
+        # Nine parts. Do not allocate a whole test object in memory.
+        import hashlib
+        with tempfile.TemporaryFile() as body:
+            sha = hashlib.sha256()
+            for i in range(65):
+                block = bytes([i]) * (PART // 8)
+                body.write(block)
+                sha.update(block)
+            large = dict(Bucket="active", Key="large")
+            size = body.tell()
+            body.seek(0)
+            v = send(hot, large, body, size, sha.hexdigest(), {})["VersionId"]
+            export(hot, cold, dict(**large, VersionId=v), "archive", base/"large", 1, True)
+            refused(hot.get_object, **large)
+            restore(hot, cold, base/"large", large)
+            assert checksum(hot.get_object(**large)) == sha.hexdigest()
+            print("65 MiB multipart archive and restore passed")
 print("External S3 archive, retention check, version retirement and verified restore passed")
+
+
+def until(fn, seconds=60):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if fn():
+            return
+        time.sleep(0.25)
+    raise AssertionError("tier state did not converge")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp)
+    hotroot, coldroot = base / "primary", base / "secondary"
+    env = {}
+    with server(hotroot, True, env):
+        pass
+    env.pop("CUTIE_MINIO_COMPAT")
+    receipts = base / "receipts"
+    receipts.mkdir(mode=0o700)
+    with archive_server(coldroot) as cfg:
+        cold = connect(cfg, coldroot, "CUTIE_COLD")
+        cold.create_bucket(Bucket="vault", ObjectLockEnabledForBucket=True)
+        env.update({k:v for k,v in os.environ.items() if k.startswith("CUTIE_COLD_")})
+        env.update(CUTIE_TIER_EXPORT="1", CUTIE_TIER_WORKER=str(Path("tools/tier.py").absolute()),
+                   CUTIE_TIER_PYTHON=sys.executable, CUTIE_TIER_RECEIPTS=str(receipts),
+                   CUTIE_TIER_BUCKET="vault", CUTIE_TIER_RETENTION_DAYS="2",
+                   CUTIE_HOT_CA=str(hotroot / "cert"))
+        obj = dict(Bucket="primary", Key="cold/기록")
+        with launch(env) as primary:
+            hot = connect(primary, hotroot, "CUTIE_HOT")
+            hot.create_bucket(Bucket="primary")
+            hot.put_bucket_versioning(Bucket="primary", VersioningConfiguration={"Status":"Enabled"})
+            rule = dict(ID="external", Prefix="cold/", Status="Enabled",
+                        Transitions=[dict(Days=1, StorageClass="CLOUDTIER")])
+            hot.put_bucket_lifecycle_configuration(Bucket="primary", LifecycleConfiguration={"Rules":[rule]})
+            hot.put_object(Bucket="primary", Key="stay", Body=b"hot")
+            original = hot.put_object(**obj, Body=b"automatic")["VersionId"]
+            until(lambda: hot.head_object(**obj).get("StorageClass") == "CLOUDTIER")
+            assert len(list(receipts.glob("*.json"))) == 1
+            assert hot.get_object(Bucket="primary", Key="stay")["Body"].read() == b"hot"
+            refused(hot.get_object, **obj)
+        with launch(env) as primary:
+            hot = connect(primary, hotroot, "CUTIE_HOT")
+            hot.restore_object(**obj, VersionId=original, RestoreRequest={"Days":3})
+            until(lambda: 'ongoing-request="false"' in hot.head_object(**obj).get("Restore",""))
+            assert hot.get_object(**obj)["Body"].read() == b"automatic"
+            assert hot.get_object(**obj, VersionId=original)["Body"].read() == b"automatic"
+            assert "expiry-date" in hot.head_object(**obj, VersionId=original)["Restore"]
+            until(lambda: hot.head_object(**obj).get("StorageClass") == "CLOUDTIER")
+            hot.restore_object(**obj, RestoreRequest={"Days":2})
+            until(lambda: 'ongoing-request="false"' in hot.head_object(**obj).get("Restore",""))
+            hot.put_object(**obj, Body=b"newer")
+            hot.delete_bucket_lifecycle(Bucket="primary")
+            time.sleep(6)
+            assert hot.get_object(**obj)["Body"].read() == b"newer"
+            print("Lifecycle cloud migration, restart, RestoreObject, expiry and concurrent replacement passed")

@@ -728,6 +728,89 @@ pub(super) fn part_digest(tag: &str) -> S3Result<[u8; 16]> {
     Ok(bytes)
 }
 
+// An administrator retry can acknowledge an unchanged, live multipart upload.
+// The foreign keys remove this evidence on overwrite. Never assemble a new body.
+fn replay(
+    db: &Connection,
+    i: &CompleteMultipartUploadInput,
+    parts: &[CompletedPart],
+) -> S3Result<CompleteMultipartUploadOutput> {
+    let missing = || s3_error!(NoSuchUpload);
+    if i.upload_id.ends_with("-enc1")
+        || i.if_match.is_some()
+        || i.if_none_match.is_some()
+        || versions::enabled(db, &i.bucket)?
+    {
+        return Err(missing());
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT c.number,c.etag,p.crc32,p.sha256 FROM completed_parts c
+ JOIN object_parts p ON p.bucket=c.bucket AND p.key=c.live AND p.number=c.number
+ WHERE c.upload=? AND c.bucket=? AND c.live=? ORDER BY c.number",
+        )
+        .map_err(internal)?;
+    let mut rows = stmt
+        .query(params![i.upload_id, i.bucket, i.key])
+        .map_err(internal)?;
+    for part in parts {
+        let row = rows.next().map_err(internal)?.ok_or_else(missing)?;
+        let crc: Option<Crc> = row.get(2).map_err(internal)?;
+        let sha: Option<String> = row.get(3).map_err(internal)?;
+        if part.part_number != Some(row.get(0).map_err(internal)?)
+            || part.e_tag != Some(ETag::Strong(row.get(1).map_err(internal)?))
+            || part.checksum_sha1.is_some()
+            || part.checksum_sha256.is_some() && part.checksum_sha256 != sha
+            || Crc::from_wire(
+                part.checksum_crc32.as_deref(),
+                part.checksum_crc32c.as_deref(),
+                part.checksum_crc64nvme.as_deref(),
+            )?
+            .is_some_and(|v| Some(v) != crc)
+        {
+            return Err(missing());
+        }
+    }
+    if rows.next().map_err(internal)?.is_some() {
+        return Err(missing());
+    }
+    policy::read(db, &i.bucket, &i.key, None)?;
+    policy::put_object(
+        db,
+        &i.bucket,
+        &i.key,
+        &tags::load(db, &i.bucket, &i.key, None)?,
+        policy::Preconditions::staging().encryption(explicit_upload(&i.upload_id)),
+    )?;
+    let (etag,size,crc,sha)=db.query_row("SELECT etag,length(data),crc32,sha256 FROM objects LEFT JOIN object_checksums USING(bucket,key) WHERE bucket=? AND key=?",params![i.bucket,i.key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<Crc>>(2)?,r.get::<_,Option<String>>(3)?))).map_err(internal)?;
+    let kind = (crc.is_some() || sha.is_some())
+        .then(|| stored_checksum_type(crc.as_ref(), sha.as_deref()));
+    if i.mpu_object_size.is_some_and(|s| s != size)
+        || i.checksum_type.is_some() && i.checksum_type != kind
+        || i.checksum_sha256.is_some() && i.checksum_sha256 != sha
+        || Crc::from_wire(
+            i.checksum_crc32.as_deref(),
+            i.checksum_crc32c.as_deref(),
+            i.checksum_crc64nvme.as_deref(),
+        )?
+        .is_some_and(|v| Some(v) != crc)
+    {
+        return Err(missing());
+    }
+    let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
+    Ok(CompleteMultipartUploadOutput {
+        bucket: Some(i.bucket.clone()),
+        key: Some(i.key.clone()),
+        e_tag: Some(ETag::Strong(etag)),
+        checksum_type: kind,
+        checksum_sha256: sha,
+        checksum_crc32,
+        checksum_crc32c,
+        checksum_crc64nvme,
+        ..Default::default()
+    })
+}
+
 pub(super) async fn complete_multipart_upload(
     store: &Store,
     r: S3Request<CompleteMultipartUploadInput>,
@@ -735,10 +818,11 @@ pub(super) async fn complete_multipart_upload(
     let server_side_encryption = store.sse();
     let mut protection = sealed_parts::upload::Protection::parse(store, &r)?;
     let reserve = store.reserve.clone();
+    let tier_restore = external_tier::token(&r, "x-amz-cutie-tier-restore")?;
     let limit = store.multipart_limit;
     let replica = r.extensions.get::<crate::security::Replica>().copied();
     let owner = principal(store, &r)?;
-    let i = r.input;
+    let mut i = r.input;
     if r.headers.keys().any(|h| {
         h.as_str().starts_with("x-amz-checksum-") && r.headers.get_all(h).iter().count() > 1
     }) {
@@ -759,6 +843,7 @@ pub(super) async fn complete_multipart_upload(
     }
     let parts = i
         .multipart_upload
+        .take()
         .and_then(|m| m.parts)
         .filter(|p| !p.is_empty() && p.len() <= 10000)
         .ok_or_else(|| s3_error!(MalformedXML))?;
@@ -772,7 +857,14 @@ pub(super) async fn complete_multipart_upload(
             let tx = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(write_error)?;
-            let (mode, explicit) = session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref())?;
+            let (mode, explicit) = match session(&tx, &i.upload_id, &i.bucket, &i.key, owner.as_deref()){
+             Err(e) if minio_compat() && owner.is_none() && replica.is_none() && tier_restore.is_none() && protection.customer.is_none() && protection.arn.is_none() && e.code()==&s3s::S3ErrorCode::NoSuchUpload =>{
+             let mut output=replay(&tx,&i,&parts)?;
+             output.server_side_encryption=server_side_encryption;
+             return Ok((output,serde_json::json!({"retry":true})));
+             }
+             r=>r?,
+            };
             protection.check(&tx,&i.upload_id)?;
             let algorithm = mode.map(Mode::algorithm);
             let staged_tags = tags::staged(&tx, &i.upload_id)?;
@@ -1024,6 +1116,7 @@ pub(super) async fn complete_multipart_upload(
             let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
             let indexed = Instant::now();
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            external_tier::finish(&tx,&i.bucket,&i.key,version_id.as_deref(),tier_restore.as_deref())?;
             if protection.active() {
                 if controls::default_kms(&tx,&i.bucket)?.is_some_and(|arn| Some(&arn)!=protection.arn.as_ref()) {return Err(s3_error!(AccessDenied));}
                 sealed_parts::kms::finish(&tx,&i.bucket,&i.key,protection.arn.clone(),protection.admin,protection.key().is_some())?;

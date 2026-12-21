@@ -631,7 +631,7 @@ pub fn resolve(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<
             if id.is_some() {
                 s3_error!(NoSuchVersion)
             } else {
-                s3_error!(NoSuchKey)
+                absent()
             }
         })?;
     if marker {
@@ -666,6 +666,7 @@ pub fn delete(
     event_only: bool,
     replica: bool,
     retire: bool,
+    receipt: Option<String>,
 ) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
     if event_only {
@@ -700,6 +701,9 @@ pub fn delete(
                 |r| r.get(0),
             )
             .map_err(internal)?;
+        if !latest && receipt.is_some() {
+            return Err(s3_error!(PreconditionFailed));
+        }
         if latest {
             delete_one(
                 &tx,
@@ -709,6 +713,9 @@ pub fn delete(
                     ..Default::default()
                 },
             )?;
+        }
+        if let Some(digest) = receipt {
+            external_tier::retired(&tx, b, k, &v.id, v.seq, &digest)?;
         }
     }
     let out = delete_one(&tx, i)?;
@@ -1112,6 +1119,13 @@ pub fn configure(
     let c = i
         .object_lock_configuration
         .ok_or_else(|| s3_error!(InvalidRequest))?;
+    if minio_compat()
+        && c.object_lock_enabled
+            .as_ref()
+            .is_some_and(|v| v.as_str() != "Enabled")
+    {
+        return Err(s3_error!(MalformedXML));
+    }
     if i.token.is_some() || c.object_lock_enabled.as_ref().map(|v| v.as_str()) != Some("Enabled") {
         return Err(s3_error!(InvalidRequest));
     }
@@ -1119,6 +1133,22 @@ pub fn configure(
         let r = rule
             .default_retention
             .ok_or_else(|| s3_error!(InvalidRequest))?;
+        if minio_compat() {
+            if r.days.is_some() == r.years.is_some()
+                || !matches!(
+                    r.mode.as_ref().map(|v| v.as_str()),
+                    Some("GOVERNANCE" | "COMPLIANCE")
+                )
+            {
+                return Err(s3_error!(MalformedXML));
+            }
+            if r.days.or(r.years).is_some_and(|v| v <= 0) {
+                return Err(controls::config_error(
+                    "InvalidRetentionPeriod",
+                    hyper::StatusCode::BAD_REQUEST,
+                ));
+            }
+        }
         match (r.days, r.years) {
             (Some(1..=36500), None) | (None, Some(1..=100)) => {}
             _ => return Err(s3_error!(InvalidArgument)),
@@ -1329,4 +1359,17 @@ fn replace_lock(
         return Err(s3_error!(InternalError));
     }
     copy_body(tx, (&reader, "history", seq), ("history", seq), size, false)
+}
+
+pub(super) fn absent() -> S3Error {
+    let mut err = s3_error!(NoSuchKey);
+    if minio_compat() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "x-amz-delete-marker",
+            hyper::header::HeaderValue::from_static("false"),
+        );
+        err.set_headers(headers);
+    }
+    err
 }

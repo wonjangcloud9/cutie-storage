@@ -53,6 +53,7 @@ mod scrub;
 mod select;
 mod sessions;
 pub use scrub::{TICK as SCRUB_TICK, rate as scrub_rate};
+pub(crate) mod external_tier;
 mod replication;
 pub(crate) mod representation;
 pub(crate) mod sealed_parts;
@@ -198,6 +199,7 @@ impl Store {
         db.execute_batch(inventory::SCHEMA)?;
         db.execute_batch(rename::SCHEMA)?;
         db.execute_batch(tiering::SCHEMA)?;
+        db.execute_batch(external_tier::SCHEMA)?;
         db.execute_batch(analytics::SCHEMA)?;
         db.execute_batch(cors::SCHEMA)?;
         sealed_parts::register(&db)?;
@@ -425,7 +427,12 @@ impl S3 for Store {
         r: S3Request<RestoreObjectInput>,
     ) -> S3Result<S3Response<RestoreObjectOutput>> {
         config_xml::verify(&r, "RestoreRequest")?;
-        self.run(move |db| tiering::restore(db, r.input)).await?;
+        let admin = matches!(
+            r.extensions.get::<crate::security::Principal>(),
+            Some(crate::security::Principal::Admin)
+        );
+        self.run(move |db| tiering::restore(db, r.input, admin))
+            .await?;
         Ok(S3Response::new(Default::default()))
     }
     async fn put_bucket_replication(
@@ -1014,6 +1021,15 @@ impl S3 for Store {
             Err(e) if e.code().as_str() == "NoSuchBucketPolicy" => false,
             Err(e) => return Err(e),
         };
+        let public = public
+            || (compat::public_enabled()
+                && self
+                    .snapshot(move |db| {
+                        Ok(compat::grants(&db, &bucket, None)?
+                            .iter()
+                            .any(|g| g.grantee.as_ref().is_some_and(|x| x.uri.is_some())))
+                    })
+                    .await?);
         Ok(S3Response::new(GetBucketPolicyStatusOutput {
             policy_status: Some(PolicyStatus {
                 is_public: Some(public),
@@ -1065,6 +1081,7 @@ impl S3 for Store {
                 }
             }
         }
+        external_tier::validate(&rules)?;
         lifecycle::validate_expiring(&rules)?;
         lifecycle::check_xml(&r, &rules)?;
         let i = r.input;
@@ -1892,6 +1909,7 @@ impl S3 for Store {
         &self,
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let tier_restore = external_tier::token(&r, "x-amz-cutie-tier-restore")?;
         let peer = r.extensions.get::<compat::Peer>().cloned();
         let anonymous = r.extensions.get::<crate::security::Anonymous>().is_some();
         let replica = r.extensions.get::<crate::security::Replica>().copied();
@@ -2092,6 +2110,7 @@ impl S3 for Store {
                 lock.check_bounded_retention(&tx, &i.bucket, replica.retention_days)?;
             }
             let version_id = versions::record(&tx, &i.bucket, &i.key, lock)?;
+            external_tier::finish(&tx,&i.bucket,&i.key,version_id.as_deref(),tier_restore.as_deref())?;
             let kms = sealed_parts::kms::finish(&tx, &i.bucket, &i.key, kms, admin_kms, i.server_side_encryption.is_some() || customer.is_some())?;
             let server_side_encryption = if kms.is_some() { Some(ServerSideEncryption::from_static("aws:kms")) } else { server_side_encryption };
             if let Some((key, _)) = &customer {
@@ -2145,8 +2164,28 @@ impl S3 for Store {
     }
     async fn get_object(
         &self,
-        r: S3Request<GetObjectInput>,
+        mut r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        if external_tier::enabled()
+            && matches!(
+                r.extensions.get::<crate::security::Principal>(),
+                Some(crate::security::Principal::Admin)
+            )
+            && let Some(a) = external_tier::status(
+                self,
+                r.input.bucket.clone(),
+                r.input.key.clone(),
+                r.input.version_id.clone(),
+            )
+            .await?
+        {
+            if a.until.is_none() {
+                return Err(s3_error!(InvalidObjectState));
+            }
+            if r.input.version_id.as_ref() == Some(&a.original) {
+                r.input.version_id = Some(a.restored.ok_or_else(|| s3_error!(InvalidObjectState))?);
+            }
+        }
         if let Some(response) = part::response::receive(self, &r).await? {
             return Ok(response);
         }
@@ -2204,8 +2243,36 @@ impl S3 for Store {
     }
     async fn head_object(
         &self,
-        r: S3Request<HeadObjectInput>,
+        mut r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
+        let mut external = None;
+        if external_tier::enabled()
+            && matches!(
+                r.extensions.get::<crate::security::Principal>(),
+                Some(crate::security::Principal::Admin)
+            )
+            && let Some(a) = external_tier::status(
+                self,
+                r.input.bucket.clone(),
+                r.input.key.clone(),
+                r.input.version_id.clone(),
+            )
+            .await?
+        {
+            if a.until.is_none() {
+                return Ok(S3Response::new(HeadObjectOutput {
+                    storage_class: Some(StorageClass::from_static("CLOUDTIER")),
+                    restore: a.pending.then(|| "ongoing-request=\"true\"".to_owned()),
+                    version_id: Some(a.original),
+                    content_length: Some(a.bytes),
+                    ..Default::default()
+                }));
+            }
+            if r.input.version_id.as_ref() == Some(&a.original) {
+                r.input.version_id = Some(a.restored.ok_or_else(|| s3_error!(InvalidObjectState))?);
+            }
+            external = tiering::restored(a.until)?;
+        }
         let checksums = crate::security::fields::Fields::checksums(&r);
         let customer = sealed_parts::customer::parse(
             r.input.sse_customer_algorithm.as_deref(),
@@ -2276,7 +2343,7 @@ impl S3 for Store {
             ssekms_key_id: o.ssekms_key_id,
             sse_customer_algorithm: o.sse_customer_algorithm,
             sse_customer_key_md5: o.sse_customer_key_md5,
-            restore: o.restore,
+            restore: external.or(o.restore),
             storage_class: o.storage_class,
             archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,
@@ -2320,6 +2387,10 @@ impl S3 for Store {
         // explicit version, admin signature and a TLS writer for retirement.
         const ARCHIVE: &str = "x-amz-if-match-archive-version";
         let retire = r.headers.contains_key(ARCHIVE);
+        let receipt = external_tier::token(&r, "x-amz-cutie-tier-receipt")?;
+        if receipt.is_some() && !retire {
+            return Err(s3_error!(InvalidRequest));
+        }
         if retire
             && (std::env::var("CUTIE_TIER_EXPORT").as_deref() != Ok("1")
                 || self.key.is_none()
@@ -2371,7 +2442,7 @@ impl S3 for Store {
             .get::<crate::security::EventConsumer>()
             .is_some();
         let replica = r.extensions.get::<crate::security::Replica>().is_some();
-        self.run(move |db| versions::delete(db, r.input, event_only, replica, retire))
+        self.run(move |db| versions::delete(db, r.input, event_only, replica, retire, receipt))
             .await
             .map(S3Response::new)
     }
@@ -2392,6 +2463,8 @@ impl S3 for Store {
         if i.request_payer.is_some() {
             return Err(s3_error!(NotImplemented));
         }
+        // The V1 client decodes keys and markers, but consumes Prefix literally.
+        let prefix = i.prefix.clone();
         let (page, next_marker) = self
             .list_page(
                 ListObjectsV2Input {
@@ -2413,7 +2486,11 @@ impl S3 for Store {
             .await?;
         Ok(S3Response::new(ListObjectsOutput {
             name: page.name,
-            prefix: page.prefix,
+            prefix: if minio_compat() {
+                prefix.or_else(|| Some(String::new()))
+            } else {
+                page.prefix
+            },
             marker: Some(page.start_after.unwrap_or_default()),
             next_marker,
             delimiter: page.delimiter,

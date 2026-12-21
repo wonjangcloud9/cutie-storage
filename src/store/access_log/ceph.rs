@@ -91,6 +91,8 @@ pub(super) fn authorize(db: &Connection, src: &str, target: &str, prefix: &str) 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Settings {
     journal: bool,
+    #[serde(default)]
+    partitioned: bool,
     roll: Option<i64>,
     prefix: Option<String>,
     suffix: Option<String>,
@@ -214,10 +216,15 @@ pub(in crate::store) fn flush(
     tx: &rusqlite::Transaction<'_>,
     src: &str,
 ) -> S3Result<Option<String>> {
-    roll(tx, src, false)
+    roll(tx, src, false, false)
 }
 
-fn roll(tx: &rusqlite::Transaction<'_>, src: &str, explicit: bool) -> S3Result<Option<String>> {
+pub(super) fn roll(
+    tx: &rusqlite::Transaction<'_>,
+    src: &str,
+    explicit: bool,
+    updating: bool,
+) -> S3Result<Option<String>> {
     bucket(tx, src)?;
     let Some((target, prefix)) = tx
         .query_row(
@@ -231,16 +238,27 @@ fn roll(tx: &rusqlite::Transaction<'_>, src: &str, explicit: bool) -> S3Result<O
         return Ok(None);
     };
     let mut data = String::new();
-    let mut sources=tx.prepare("SELECT DISTINCT p.source FROM ceph_pending p JOIN bucket_logs l ON l.source=p.source WHERE l.target=? AND l.prefix=? ORDER BY p.source").map_err(internal)?;
+    // An explicit destination flush combines matching routes. Automatic
+    // standard logs and route changes close only the affected source.
+    let cfg = controls::get::<Settings>(tx, src, "ceph_log")?.unwrap_or_default();
+    let shared = !updating && (explicit || cfg.journal) && !cfg.partitioned;
+    let mut sources=tx.prepare("SELECT DISTINCT p.source FROM ceph_pending p JOIN bucket_logs l ON l.source=p.source WHERE l.target=? AND l.prefix=? AND (p.source=? OR (? AND EXISTS(SELECT 1 FROM bucket_settings s WHERE s.bucket=p.source AND s.kind='ceph_log' AND json_extract(s.value,'$.journal')=? AND coalesce(json_extract(s.value,'$.partitioned'),0)=0))) ORDER BY p.source").map_err(internal)?;
     let participants = sources
-        .query_map(params![target, prefix], |r| r.get::<_, String>(0))
+        .query_map(params![target, prefix, src, shared, cfg.journal], |r| {
+            r.get::<_, String>(0)
+        })
         .map_err(internal)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(internal)?;
     if participants.is_empty() && !explicit {
         return Ok(None);
     }
-    authorize(tx, src, &target, &prefix)?;
+    if let Err(err) = authorize(tx, src, &target, &prefix) {
+        if updating && participants.is_empty() && err.code().as_str() == "AccessDenied" {
+            return Ok(None);
+        }
+        return Err(err);
+    }
     for b in participants {
         authorize(tx, &b, &target, &prefix)?;
         let mut lines = tx
@@ -261,13 +279,22 @@ fn roll(tx: &rusqlite::Transaction<'_>, src: &str, explicit: bool) -> S3Result<O
     if !target_valid(tx, &target)? {
         return Err(s3_error!(InvalidTargetBucketForLogging));
     }
+    let prefix = if cfg.partitioned {
+        let id = std::env::var("CUTIE_DEV_OWNER").map_err(internal)?;
+        format!("{prefix}{id}/default/{src}/")
+    } else {
+        prefix
+    };
     let key: String = tx
         .query_row(
-            "SELECT ?||strftime('%Y-%m-%d-%H-%M-%S','now')||'-'||upper(hex(randomblob(16)))",
-            [prefix],
+            "SELECT ?||CASE WHEN ? THEN strftime('%Y/%m/%d/','now') ELSE '' END||strftime('%Y-%m-%d-%H-%M-%S','now')||'-'||upper(hex(randomblob(16)))",
+            params![prefix,cfg.partitioned],
             |r| r.get(0),
         )
         .map_err(internal)?;
+    if key.len() > 1024 {
+        return Err(s3_error!(KeyTooLongError));
+    }
     publish(tx, &target, &key, data.as_bytes())?;
 
     Ok(Some(key))
@@ -277,7 +304,7 @@ pub(in crate::store) async fn commit(store: &Store, b: String) -> S3Result<S3Res
     let key = store
         .run(move |db| {
             let tx = versions::begin(db)?;
-            let result = roll(&tx, &b, true)?;
+            let result = roll(&tx, &b, true, false)?;
             tx.commit().map_err(write_error)?;
             Ok(result)
         })
@@ -299,6 +326,8 @@ struct Status {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct Destination {
+    #[serde(rename = "TargetGrants")]
+    grants: Option<OwnerGrants>,
     target_bucket: String,
     target_prefix: String,
     target_object_key_format: Option<KeyFormat>,
@@ -315,7 +344,39 @@ struct Destination {
 #[serde(deny_unknown_fields)]
 struct KeyFormat {
     #[serde(rename = "SimplePrefix")]
-    _simple: (),
+    simple: Option<()>,
+    #[serde(rename = "PartitionedPrefix")]
+    partitioned: Option<Partition>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Partition {
+    #[serde(rename = "PartitionDateSource")]
+    source: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerGrants {
+    #[serde(rename = "Grant")]
+    grant: OwnerGrant,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+struct OwnerGrant {
+    grantee: Owner,
+    permission: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owner {
+    #[serde(rename = "@xmlns:xsi", alias = "@xsi")]
+    _namespace: Option<String>,
+    #[serde(rename = "@type")]
+    kind: String,
+    #[serde(rename = "DisplayName")]
+    _name: Option<String>,
+    #[serde(rename = "ID")]
+    id: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +423,33 @@ pub(in crate::store) async fn put(
     }
     let status: Status =
         quick_xml::de::from_reader(raw.as_ref()).map_err(|_| s3_error!(MalformedXML))?;
+    let mut cfg = settings(raw)?;
+    if let Some(d) = &status.logging_enabled {
+        if let Some(grants) = &d.grants {
+            let g = &grants.grant;
+            if g.permission != "FULL_CONTROL"
+                || g.grantee.kind != "CanonicalUser"
+                || g.grantee.id != std::env::var("CUTIE_DEV_OWNER").map_err(internal)?
+            {
+                return Err(s3_error!(NotImplemented));
+            }
+        }
+        if let Some(format) = &d.target_object_key_format
+            && format.simple.is_some() == format.partitioned.is_some()
+        {
+            return Err(s3_error!(MalformedXML));
+        }
+        if let Some(part) = d
+            .target_object_key_format
+            .as_ref()
+            .and_then(|f| f.partitioned.as_ref())
+        {
+            if part.source != "DeliveryTime" || d.target_prefix.len() > 700 {
+                return Err(s3_error!(InvalidArgument));
+            }
+            cfg.partitioned = true;
+        }
+    }
     let destination = status.logging_enabled.map(|d| LoggingEnabled {
         target_bucket: d.target_bucket,
         target_prefix: d.target_prefix,
@@ -371,10 +459,74 @@ pub(in crate::store) async fn put(
             partitioned_prefix: None,
         }),
     });
-    let key = persist(store, b, destination, Some(settings(raw)?)).await?;
+    let key = persist(store, b, destination, Some(cfg)).await?;
     let text = quick_xml::escape::escape(key.as_deref().unwrap_or_default());
     let xml = format!(
         "<PutBucketLoggingResult><FlushedLoggingObject>{text}</FlushedLoggingObject></PutBucketLoggingResult>"
     );
     Ok(S3Response::new(s3s::Body::from(xml)))
+}
+
+pub(in crate::store) async fn configuration(
+    store: &Store,
+    b: String,
+) -> S3Result<S3Response<s3s::Body>> {
+    store.snapshot(move |db| status_xml(&db, &b)).await
+}
+fn status_xml(db: &Connection, b: &str) -> S3Result<S3Response<s3s::Body>> {
+    use quick_xml::escape::escape;
+
+    let mut modified = None;
+    let mut xml =
+        String::from("<BucketLoggingStatus xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    if let Some(route) = get(db, b)? {
+        let cfg = controls::get::<Settings>(db, b, "ceph_log")?.unwrap_or_default();
+        let target = escape(&route.target_bucket);
+        let prefix = escape(&route.target_prefix);
+        let kind = if cfg.journal { "Journal" } else { "Standard" };
+        let roll = cfg.roll.unwrap_or(3600);
+        modified = controls::get::<i64>(db, b, "ceph_log_time")?;
+        let format = if cfg.partitioned {
+            "<PartitionedPrefix><PartitionDateSource>DeliveryTime</PartitionDateSource></PartitionedPrefix>"
+        } else {
+            "<SimplePrefix/>"
+        };
+        xml.push_str(&format!("<LoggingEnabled><TargetBucket>{target}</TargetBucket><TargetPrefix>{prefix}</TargetPrefix><LoggingType>{kind}</LoggingType><ObjectRollTime>{roll}</ObjectRollTime><RecordsBatchSize>0</RecordsBatchSize><TargetObjectKeyFormat>{format}</TargetObjectKeyFormat>"));
+        if cfg.prefix.is_some() || cfg.suffix.is_some() {
+            xml.push_str("<Filter><S3Key>");
+            for (name, value) in [("prefix", cfg.prefix), ("suffix", cfg.suffix)] {
+                if let Some(value) = value {
+                    xml.push_str(&format!(
+                        "<FilterRule><Name>{name}</Name><Value>{}</Value></FilterRule>",
+                        escape(&value)
+                    ));
+                }
+            }
+            xml.push_str("</S3Key></Filter>");
+        }
+        xml.push_str("</LoggingEnabled>");
+    }
+    xml.push_str("</BucketLoggingStatus>");
+    let mut response = S3Response::new(s3s::Body::from(xml));
+    if let Some(stamp) = modified {
+        let mut date = Vec::new();
+        time(stamp)
+            .format(TimestampFormat::HttpDate, &mut date)
+            .map_err(internal)?;
+        response.headers.insert(
+            "last-modified",
+            hyper::header::HeaderValue::from_bytes(&date).map_err(internal)?,
+        );
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+#[test]
+fn logging_owner_grant() {
+    let raw = r#"<BucketLoggingStatus xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LoggingEnabled><TargetBucket>dest</TargetBucket><TargetPrefix>log/</TargetPrefix><TargetGrants><Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="CanonicalUser"><DisplayName>name</DisplayName><ID>id</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></TargetGrants></LoggingEnabled></BucketLoggingStatus>"#;
+    let status: Status = quick_xml::de::from_str(raw).unwrap();
+    let grant = status.logging_enabled.unwrap().grants.unwrap().grant;
+    assert_eq!(grant.grantee.kind, "CanonicalUser");
+    assert_eq!(grant.grantee.id, "id");
 }

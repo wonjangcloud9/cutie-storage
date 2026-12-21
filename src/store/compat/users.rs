@@ -68,12 +68,12 @@ pub fn name(db: &Connection, uid: &str) -> S3Result<String> {
     .map_err(|_| s3_error!(InvalidArgument))
 }
 
-fn user(path: &str, account: &str, name: &str, id: &str, created: &str) -> String {
+pub(crate) fn user(path: &str, account: &str, name: &str, id: &str, created: &str) -> String {
     format!(
         "<Path>{path}</Path><UserName>{name}</UserName><UserId>{id}</UserId><Arn>arn:aws:iam::{account}:user{path}{name}</Arn><CreateDate>{created}</CreateDate>"
     )
 }
-fn random<const N: usize>() -> S3Result<String> {
+pub(crate) fn random<const N: usize>() -> S3Result<String> {
     use aws_lc_rs::rand::{SystemRandom, generate};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     Ok(URL_SAFE_NO_PAD.encode(
@@ -83,7 +83,7 @@ fn random<const N: usize>() -> S3Result<String> {
     ))
 }
 pub async fn query(
-    store: &Store,
+    store: Option<&Store>,
     action: &str,
     fields: &std::collections::HashMap<&str, &str>,
 ) -> S3Result<String> {
@@ -121,7 +121,10 @@ pub async fn query(
         if fields.keys().any(|v| *v != "PathPrefix") {
             return Err(s3_error!(InvalidArgument));
         }
-        return store
+        if let Some(engine) = vault::cluster() {
+            return engine.iam_query(action, name, path, access).await;
+        }
+        return store.ok_or_else(||s3_error!(AccessDenied))?
             .snapshot(move |db| {
                 let mut stmt = db
                     .prepare("SELECT name,uid,created,path FROM dev_users WHERE account=?1 AND substr(path,1,length(?2))=?2 ORDER BY name")
@@ -164,7 +167,10 @@ pub async fn query(
     {
         return Err(s3_error!(InvalidArgument));
     }
-    store.run(move|db|{
+    if let Some(engine) = vault::cluster() {
+        return engine.iam_query(action, name, path, access).await;
+    }
+    store.ok_or_else(||s3_error!(AccessDenied))?.run(move|db|{
         let tx=versions::begin(db)?;
         let now:String=tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')",[],|r|r.get(0)).map_err(internal)?;
         let found=tx.query_row("SELECT uid,created,path FROM dev_users WHERE account=? AND name=?",params![account,name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(internal)?;

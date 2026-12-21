@@ -1,5 +1,6 @@
 """Move one immutable Cutie version into a separate Object Lock S3 bucket."""
 import argparse
+from contextlib import contextmanager
 import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -7,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 from urllib.parse import urlsplit
 
 import boto3
@@ -14,7 +16,7 @@ from botocore.config import Config
 
 FIELDS = ("ContentType", "ContentEncoding", "ContentDisposition", "ContentLanguage",
           "CacheControl", "Metadata")
-LIMIT = 64 * 1024 * 1024
+PART = 8 * 1024 * 1024
 
 
 def require(value, message):
@@ -36,12 +38,55 @@ def endpoint(prefix):
                                       retries={"total_max_attempts": 1}))
 
 
-def read(result, limit=LIMIT):
+def blocks(stream, prefix=b""):
+    while True:
+        piece = stream.read(PART - len(prefix))
+        if not piece and not prefix:
+            return
+        yield prefix + piece
+        prefix = b""
+
+
+def checksum(result, headers=None):
+    value = hashlib.sha256()
+    size = 0
     with result["Body"] as stream:
-        require(result["ContentLength"] <= limit, "object exceeds tier limit")
-        body = stream.read(limit + 1)
-        require(len(body) == result["ContentLength"], "incomplete read")
-        return body
+        for part in blocks(stream):
+            if headers is not None and not size:
+                headers.append(part[:65536].split(b"\n", 1)[0])
+            value.update(part)
+            size += len(part)
+    require(size == result["ContentLength"], "incomplete read")
+    return value.hexdigest()
+
+
+def send(client, dest, stream, length, expected, attributes, prefix=b"", create=False):
+    """Validate before committing, even when data spans multiple requests."""
+    condition = {"IfNoneMatch": "*"} if create else {}
+    chunks = blocks(stream, prefix)
+    if length <= PART:
+        data = next(chunks, b"")
+        require(len(data) == length and not next(chunks, None) and digest(data) == expected,
+                "transfer digest mismatch")
+        return client.put_object(**dest, **attributes, **condition, Body=data,
+                                 ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
+    stage = client.create_multipart_upload(**dest, **attributes, ChecksumAlgorithm="SHA256")
+    upload = dict(**dest, UploadId=stage["UploadId"])
+    parts = []
+    running = hashlib.sha256()
+    count = 0
+    try:
+        for number, data in enumerate(chunks, 1):
+            running.update(data)
+            count += len(data)
+            check = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            result = client.upload_part(**upload, PartNumber=number, Body=data, ChecksumSHA256=check)
+            parts.append(dict(PartNumber=number, ETag=result["ETag"], ChecksumSHA256=check))
+        require(count == length and running.hexdigest() == expected, "transfer digest mismatch")
+        return client.complete_multipart_upload(**upload, **condition, MultipartUpload={"Parts": parts})
+    except BaseException:
+        client.abort_multipart_upload(**upload)
+        raise
 
 
 def digest(body):
@@ -53,22 +98,27 @@ def version(v):
     return v
 
 
+@contextmanager
 def pinned(cold, receipt, until=None):
     require(receipt["endpoint"] == cold.meta.endpoint_url, "archive endpoint mismatch")
     target = dict(Bucket=receipt["bucket"], Key=receipt["key"], VersionId=version(receipt["version"]))
     result = cold.get_object(**target)
-    data = read(result, LIMIT + 65536)
-    require(result.get("VersionId") == target["VersionId"] and digest(data) == receipt["sha256"],
+    headers = []
+    require(result.get("VersionId") == target["VersionId"] and checksum(result, headers) == receipt["sha256"],
             "archive version or digest mismatch")
     if until:
         lock = cold.get_object_retention(**target)["Retention"]
         require(lock["Mode"] == "COMPLIANCE" and lock["RetainUntilDate"] >= until,
                 "insufficient archive retention")
-    header, raw = data.split(b"\n", 1)
-    manifest = json.loads(header)
-    require(manifest["format"] == 1 and digest(raw) == manifest["sha256"]
-            and manifest["source"] == receipt["source"], "invalid archive manifest")
-    return manifest, raw
+    result = cold.get_object(**target)
+    with result["Body"] as stream:
+        head = stream.read(65536)
+        header, raw = head.split(b"\n", 1)
+        require(headers == [header], "archive header changed")
+        manifest = json.loads(header)
+        require(manifest["format"] == 1 and manifest["source"] == receipt["source"]
+                and result.get("VersionId") == target["VersionId"], "invalid archive manifest")
+        yield manifest, stream, raw, result["ContentLength"] - len(header) - 1
 
 
 def persist(path, receipt):
@@ -88,49 +138,81 @@ def persist(path, receipt):
             os.unlink(tmp.name)
 
 
-def export(hot, cold, source, archive, receipt, days, move=False):
+def export(hot, cold, source, archive, receipt, days, move=False, automatic=False):
     require(hot.meta.endpoint_url != cold.meta.endpoint_url, "use a separate endpoint")
     require(1 <= days <= 36500, "invalid retention")
     version(source["VersionId"])
     item = hot.get_object(**source)
-    body = read(item)
+    body_hash = checksum(item)
     require(item["VersionId"] == source["VersionId"] and not item.get("TagCount")
             and not item.get("Expires") and not item.get("WebsiteRedirectLocation")
             and not item.get("ObjectLockMode") and item.get("ObjectLockLegalHoldStatus") != "ON"
             and not item.get("SSEKMSKeyId") and not item.get("MissingMeta"), "unsupported metadata or protection")
     require(not hot.get_object_tagging(**source)["TagSet"], "tagged object")
-    manifest = dict(format=1, source=source, origin=hot.meta.endpoint_url, sha256=digest(body),
+    manifest = dict(format=1, source=source, origin=hot.meta.endpoint_url, sha256=body_hash,
                     attributes={k: item[k] for k in FIELDS if k in item})
     header = json.dumps(manifest, sort_keys=True).encode()
     require(len(header) < 65536, "metadata too large")
-    data = header + b"\n" + body
-    key = "cutie-tier/v1/" + digest(data)
+    prefix = header + b"\n"
+    combined = hashlib.sha256(prefix)
+    with hot.get_object(**source)["Body"] as stream:
+        for part in blocks(stream):
+            combined.update(part)
+    key = "cutie-tier/v1/" + combined.hexdigest()
     until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=days)
-    result = cold.put_object(Bucket=archive, Key=key, Body=data,
-                             ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode(),
-                             ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=until)
+    with hot.get_object(**source)["Body"] as stream:
+        result = send(cold, dict(Bucket=archive, Key=key), stream, len(prefix)+item["ContentLength"],
+                      combined.hexdigest(), dict(ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=until),
+                      prefix=prefix)
     proof = dict(endpoint=cold.meta.endpoint_url, bucket=archive, key=key, source=source,
-                 version=version(result.get("VersionId")), sha256=digest(data))
-    pinned(cold, proof, until)
+                 version=version(result.get("VersionId")), sha256=combined.hexdigest())
+    with pinned(cold, proof, until) as (stored, stream, raw, length):
+        require(stored == manifest and length == item["ContentLength"], "archive metadata mismatch")
+        check = hashlib.sha256(raw)
+        for part in blocks(stream):
+            check.update(part)
+        require(check.hexdigest() == body_hash, "archive body mismatch")
     persist(receipt, proof)
     if move:
-        def guard(request, **_):
-            request.headers["x-amz-if-match-archive-version"] = source["VersionId"]
-        event = "before-sign.s3.DeleteObject"
-        hot.meta.events.register(event, guard)
+        encoded = json.dumps(proof, sort_keys=True).encode()
+        require(receipt.read_bytes() == encoded, "receipt changed")
+        retire(hot, source, digest(encoded) if automatic else None)
+
+
+def retire(hot, source, token):
+    def guard(request, **_):
+        request.headers["x-amz-if-match-archive-version"] = source["VersionId"]
+        if token:
+            request.headers["x-amz-cutie-tier-receipt"] = token
+    event = "before-sign.s3.DeleteObject"
+    hot.meta.events.register(event, guard)
+    try:
+        result = hot.delete_object(**source)
+        require(result.get("VersionId") == source["VersionId"], "check source before retrying")
+    finally:
+        hot.meta.events.unregister(event, guard)
+
+
+def restore(hot, cold, receipt, dest, token=None):
+    content = receipt.read_bytes()
+    proof = json.loads(content)
+    if token:
+        require(digest(content) == token and all(proof["source"][k] == v for k, v in dest.items()),
+                "receipt does not belong to restore request")
+    with pinned(cold, proof) as (manifest, stream, raw, length):
+        require(set(manifest["attributes"]) <= set(FIELDS), "unexpected metadata")
+        def authorize(request, **_):
+            request.headers["x-amz-cutie-tier-restore"] = token
+        event = "before-sign.s3." + ("CompleteMultipartUpload" if length > PART else "PutObject")
+        if token:
+            hot.meta.events.register(event, authorize)
         try:
-            result = hot.delete_object(**source)
-            require(result.get("VersionId") == source["VersionId"], "check source before retrying")
+            result = send(hot, dest, stream, length, manifest["sha256"], manifest["attributes"], raw, True)
         finally:
-            hot.meta.events.unregister(event, guard)
-
-
-def restore(hot, cold, receipt, dest):
-    manifest, data = pinned(cold, json.loads(receipt.read_bytes()))
-    require(set(manifest["attributes"]) <= set(FIELDS), "unexpected metadata")
-    result = hot.put_object(**dest, **manifest["attributes"], Body=data, IfNoneMatch="*")
+            if token:
+                hot.meta.events.unregister(event, authorize)
     check = hot.get_object(**dest, VersionId=version(result.get("VersionId")))
-    require(digest(read(check)) == manifest["sha256"], "restore verification failed")
+    require(checksum(check) == manifest["sha256"], "restore verification failed")
 
 
 def sweep(hot, cold, bucket, prefix, directory, archive, days, after, limit, apply):
@@ -141,7 +223,7 @@ def sweep(hot, cold, bucket, prefix, directory, archive, days, after, limit, app
     count = 0
     for page in hot.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=prefix):
         for row in page.get("Versions", []):
-            if not row["IsLatest"] or row["LastModified"] > cutoff or row["Size"] > LIMIT:
+            if not row["IsLatest"] or row["LastModified"] > cutoff:
                 continue
             if row["VersionId"] == "null" or row.get("StorageClass") not in (None, "STANDARD", "STANDARD_IA"):
                 continue
@@ -159,7 +241,32 @@ def sweep(hot, cold, bucket, prefix, directory, archive, days, after, limit, app
     return count
 
 
+def worker():
+    _, bucket, key, original, token = json.loads(os.environ["CUTIE_TIER_JOB"])
+    hot, cold = endpoint("CUTIE_HOT"), endpoint("CUTIE_COLD")
+    source = dict(Bucket=bucket, Key=key, VersionId=version(original))
+    folder = Path(os.environ["CUTIE_TIER_RECEIPTS"])
+    require(folder.is_absolute() and folder.is_dir() and not folder.stat().st_mode & 0o077,
+            "private absolute receipts directory required")
+    receipt = folder / (digest(json.dumps(source, sort_keys=True).encode()) + ".json")
+    if token:
+        restore(hot, cold, receipt, dict(Bucket=bucket, Key=key), token)
+    else:
+        # Never trust an orphan receipt as authority to retire a version.
+        # Inspect interrupted moves manually before retrying.
+        require(not receipt.exists(), "inspect orphan receipt before resuming")
+        export(hot, cold, source, os.environ["CUTIE_TIER_BUCKET"], receipt,
+               int(os.environ["CUTIE_TIER_RETENTION_DAYS"]), move=True, automatic=True)
+
+
 def main():
+    if sys.argv[1:] == ["worker"]:
+        try:
+            worker()
+        except Exception as error:
+            print("tier worker failed:", type(error).__name__, file=sys.stderr)
+            raise SystemExit(1) from None
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=["copy", "move", "restore", "sweep"])
     parser.add_argument("bucket")

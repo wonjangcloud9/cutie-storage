@@ -155,10 +155,13 @@ pub(super) fn touch(db: &Connection, b: &str, k: &str, generation: &str) -> S3Re
     Ok(())
 }
 
-pub(super) fn restore(db: &mut Connection, i: RestoreObjectInput) -> S3Result<()> {
+pub(super) fn restore(db: &mut Connection, i: RestoreObjectInput, admin: bool) -> S3Result<()> {
     let tx = versions::begin(db)?;
     bucket(&tx, &i.bucket)?;
     policy::read(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    if admin && external_tier::enabled() && external_tier::request(&tx, &i)? {
+        return tx.commit().map_err(write_error);
+    }
     tags::target(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let days = i.restore_request.as_ref().and_then(|r| r.days);
     if let Some(v) = versions::resolve(&tx, &i.bucket, &i.key, i.version_id.as_deref())? {

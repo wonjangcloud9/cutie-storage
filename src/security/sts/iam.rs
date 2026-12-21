@@ -23,7 +23,7 @@ pub(crate) async fn call(
     service.call(req).await
 }
 
-struct Root(String, crate::store::Store, String);
+struct Root(String, Option<crate::store::Store>, String);
 impl s3s::S3 for Root {}
 
 pub(crate) fn build(
@@ -48,7 +48,9 @@ pub(crate) fn build(
     {
         return Err("development account requires loopback compatibility mode and a 12 digit ID");
     }
-    let store = store.ok_or("development IAM needs a local database")?;
+    if store.is_none() && crate::store::compat::users::vault::cluster().is_none() {
+        return Err("IAM requires storage");
+    }
     let mut builder = S3ServiceBuilder::new(Root(account.clone(), store.clone(), admin.clone()));
     let mut cfg = s3s::config::S3Config::default();
     cfg.enable_sig_v2 = false;
@@ -136,7 +138,7 @@ impl S3Route for Root {
             | "DeleteAccessKey" | "ListUsers"
                 if crate::store::compat::users::enabled() =>
             {
-                crate::store::compat::users::query(&self.1, action, &fields).await?
+                crate::store::compat::users::query(self.1.as_ref(), action, &fields).await?
             }
             "ListUsers" | "ListGroups" | "ListRoles"
                 if fields.keys().all(|k| *k == "PathPrefix") =>

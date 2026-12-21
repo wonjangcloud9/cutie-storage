@@ -257,6 +257,46 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
 
 
+def verify_iam(clients, profile, raft):
+    def connect(index, kind, issued=None):
+        return boto3.client(kind, endpoint_url=clients[index].meta.endpoint_url,
+                            verify=str(profile / "cert"), region_name="us-east-1",
+                            aws_access_key_id=issued["AccessKeyId"] if issued else "test",
+                            aws_secret_access_key=issued["SecretAccessKey"] if issued else secret,
+                            config=Config(retries={"total_max_attempts": 1}))
+    def denied(fn, **kw):
+        try:
+            fn(**kw)
+        except ClientError as exc:
+            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] in (400, 403), exc
+            return
+        raise AssertionError("unexpected authorization")
+
+    iam = [connect(i, "iam") for i in range(3)]
+    clients[0].create_bucket(Bucket="iam-source")
+    obj = dict(Bucket="iam-source", Key="data")
+    clients[0].put_object(**obj, Body=b"shared")
+    user = dict(UserName="observer")
+    uid = iam[0].create_user(**user)["User"]["UserId"]
+    assert iam[1].get_user(**user)["User"]["UserId"] == uid
+    key = iam[1].create_access_key(**user)["AccessKey"]
+    reader = connect(2, "s3", key)
+    assert reader.get_object(**obj)["Body"].read() == b"shared"
+    denied(reader.put_object, **obj, Body=b"denied")
+    denied(connect(1, "iam", key).list_users)
+    denied(reader.list_objects_v2, Bucket="other-bucket")
+    leader = eventually(raft.leader)
+    kill(raft.procs[leader])
+    eventually(raft.leader)
+    assert reader.get_object(**obj)["Body"].read() == b"shared"
+    iam[0].delete_access_key(**user, AccessKeyId=key["AccessKeyId"])
+    denied(reader.get_object, **obj)
+    assert not iam[2].list_access_keys(**user)["AccessKeyMetadata"]
+    iam[1].delete_user(**user)
+    assert not iam[0].list_users()["Users"]
+    print("Distributed IAM issued, authorized and revoked across three TLS gateways after leader loss")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=0)
@@ -264,6 +304,7 @@ def main():
     parser.add_argument(
         "--matrix", type=Path, help="Verify SDK operations on the disposable Raft cluster and write JSON"
     )
+    parser.add_argument("--iam", action="store_true")
     parser.add_argument("--gc", action="store_true")
     args = parser.parse_args()
     if not __debug__ or not 0 <= args.seconds <= 86400:
@@ -305,6 +346,12 @@ def main():
                 env=dict(os.environ, CUTIE_TEST_RAFT="1", CUTIE_TEST_DISK=str(root / "node-0")),
                 check=True,
             )
+        if args.iam:
+            wrap = root / "iam.key"
+            wrap.write_bytes(os.urandom(32))
+            wrap.chmod(0o600)
+            os.environ.update(CUTIE_IAM_KEY_FILE=str(wrap), CUTIE_IAM_ACCOUNT_ID="123456789012",
+                              CUTIE_IAM_BINDINGS=json.dumps({"observer": {"role": "reader", "buckets": ["iam-source"]}}))
         roots = [root / f"gateway{i}" for i in range(3)]
         clients, gateways = [], []
         log = stack.enter_context(open(root / "audit", "w"))
@@ -321,6 +368,9 @@ def main():
             )
             clients.append(s3)
             gateways.append(proc)
+        if args.iam:
+            verify_iam(clients, profile, raft)
+            return
         if args.gc:
             verify_gc(root, clients, raft, nodes, addrs, stack, key)
             return

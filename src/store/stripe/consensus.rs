@@ -223,7 +223,7 @@ impl Cluster {
         };
         // An absent STS catalog is valid before the first issuance. Never
         // treat a malformed response or a missing segment as an empty store.
-        if name == super::sessions::NAME
+        if matches!(name, super::sessions::NAME | super::iam::NAME)
             && v["header"]["revision"].is_string()
             && v["kvs"].is_null()
             && v["count"].as_str().unwrap_or("0") == "0"

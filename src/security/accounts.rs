@@ -74,7 +74,7 @@ impl Accounts {
         self.users.read().ok()?.get(access_key).map(|(u, _)| *u)
     }
 
-    pub(super) fn secret(&self, access_key: &str) -> Option<SecretKey> {
+    pub(crate) fn secret(&self, access_key: &str) -> Option<SecretKey> {
         self.users
             .read()
             .ok()?
@@ -144,6 +144,16 @@ impl Accounts {
                 (Box::leak(Box::new(u)), SecretKey::from(r.secret.clone())),
             );
         }
+    }
+
+    // Remove cached roles and secrets when another gateway revoked the key.
+    // These entries are created only after reading the current Raft catalog.
+    pub(crate) fn retain_iam(&self, live: &HashSet<&str>) -> Result<(), ()> {
+        self.users
+            .write()
+            .map_err(|_| ())?
+            .retain(|id, _| !id.starts_with("CTIAM") || live.contains(id.as_str()));
+        Ok(())
     }
 
     pub(crate) fn remove(&self, access_key: &str) {

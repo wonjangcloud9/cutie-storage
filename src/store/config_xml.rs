@@ -68,7 +68,9 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                             | ("Grant", "Grantee" | "Permission")
                     ),
                     _ if root == "RestoreRequest" => {
-                        minio_compat() && parent == "RestoreRequest" && name == "Days"
+                        (minio_compat() || external_tier::enabled())
+                            && parent == "RestoreRequest"
+                            && name == "Days"
                     }
                     _ if root == "IntelligentTieringConfiguration" => matches!(
                         (parent, name),

@@ -16,6 +16,7 @@ use std::{
 mod api;
 mod consensus;
 mod disk;
+mod iam;
 mod import;
 pub(crate) mod network;
 pub(crate) mod router;

@@ -175,7 +175,8 @@ async fn persist(
                     }
                 }
                 if !revoked {
-                    flushed = ceph::flush(&tx, &source)?;
+                    flushed =
+                        ceph::roll(&tx, &source, destination.is_some(), destination.is_some())?;
                 }
             }
             if let Some(config) = destination {
@@ -200,6 +201,10 @@ async fn persist(
                 if let Some(settings) = settings {
                     ceph::authorize(&tx, &source, &config.target_bucket, &config.target_prefix)?;
                     controls::save(&tx, &source, "ceph_log", &settings)?;
+                    let now: i64 = tx
+                        .query_row("SELECT unixepoch()", [], |r| r.get(0))
+                        .map_err(internal)?;
+                    controls::save(&tx, &source, "ceph_log_time", &now)?;
                 }
                 let revision: String = tx
                     .query_row(

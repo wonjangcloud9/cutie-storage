@@ -260,6 +260,11 @@ impl S3Auth for Keys {
         if let Some(secret) = self.permanent.lookup(key) {
             return Ok(secret.clone());
         }
+        if key.starts_with("CTIAM")
+            && let Some(engine) = crate::store::compat::users::vault::cluster()
+        {
+            return engine.iam_secret(key.to_owned()).await;
+        }
         if let Some(secret) = self.accounts.as_ref().and_then(|a| a.secret(key)) {
             return Ok(secret);
         }

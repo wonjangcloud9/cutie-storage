@@ -401,7 +401,7 @@ impl Store {
                 })
                 .optional()
                 .map_err(internal)?
-                .ok_or_else(|| s3_error!(NoSuchKey))?;
+                .ok_or_else(versions::absent)?;
             let tag = ETag::Strong(etag);
             let modified = time(updated);
             let part = conditions.part_number;
@@ -413,6 +413,9 @@ impl Store {
                 return Err(s3_error!(InvalidArgument));
             }
             let mut parts_count = None;
+            let part_checksums =
+                minio_compat() && body && part.is_some() && tag.value().contains('-');
+            let kind = stored_checksum_type(crc32.as_ref(), sha256.as_deref());
             let mut crc32 = crc32;
             let mut sha256 = sha256;
             let missing_part = || {
@@ -438,7 +441,7 @@ impl Store {
                 (_, _, Some(r)) => byte_span(r, n)?,
                 _ => 0..n,
             };
-            let include_checksum = checksum_mode && range.is_none();
+            let include_checksum = (checksum_mode || part_checksums) && range.is_none();
             let content_range = ((range.is_some() || parts_count.is_some()) && !span.is_empty())
                 .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
             let count = if policy::denied(&db, &b, &k, tags::read_action(requested.as_deref()))? {
@@ -490,18 +493,10 @@ impl Store {
             } else {
                 None
             };
-            let checksum_type =
-                if include_checksum && part.is_none() && (crc32.is_some() || sha256.is_some()) {
-                    let composite = crc32.as_ref().is_some_and(Crc::composite)
-                        || sha256.as_ref().is_some_and(|s| s.contains('-'));
-                    Some(ChecksumType::from_static(if composite {
-                        "COMPOSITE"
-                    } else {
-                        "FULL_OBJECT"
-                    }))
-                } else {
-                    None
-                };
+            let checksum_type = (include_checksum
+                && (part.is_none() || part_checksums)
+                && (crc32.is_some() || sha256.is_some()))
+            .then_some(kind);
             let (crc32, crc32c, crc64nvme) = Crc::fields(crc32);
             let StoredMetadata(metadata, cache_control, content_disposition, extra) =
                 decode(&metadata)?;

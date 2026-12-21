@@ -14,13 +14,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     role: String,
     buckets: Vec<String>,
 }
 struct Vault {
+    cluster: Option<crate::store::stripe::Engine>,
     key: LessSafeKey,
     registry: Option<Arc<Accounts>>,
     bindings: BTreeMap<String, Binding>,
@@ -34,6 +35,7 @@ pub fn production() -> bool {
 }
 pub async fn configure(
     store: Option<&Store>,
+    cluster: Option<crate::store::stripe::Engine>,
     registry: Option<Arc<Accounts>>,
     readonly: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,9 +43,15 @@ pub async fn configure(
     if !production() && !dev {
         return Ok(());
     }
-    let store = store.ok_or("IAM requires SQLite")?;
+    if cluster
+        .as_ref()
+        .is_some_and(|e| !e.shared_sessions() || !production())
+    {
+        return Err("distributed IAM requires TLS and etcd".into());
+    }
     if readonly
-        || production() != (registry.is_some() && store.key.is_some())
+        || production()
+            != (registry.is_some() && (cluster.is_some() || store.is_some_and(|s| s.key.is_some())))
         || (production() && (dev || std::env::var_os("CUTIE_DEV_ACCOUNT_ID").is_some()))
         || (!production() && (!enabled() || registry.is_some()))
     {
@@ -72,8 +80,7 @@ pub async fn configure(
     let mut bytes = Zeroizing::new([0u8; 32]);
     file.read_exact(&mut *bytes)?;
     if store
-        .key
-        .as_ref()
+        .and_then(|s| s.key.as_ref())
         .is_some_and(|k| crate::security::sqlcipher_key(&bytes).is_ok_and(|other| other == *k))
     {
         return Err("use a separate IAM wrapping key".into());
@@ -88,12 +95,21 @@ pub async fn configure(
     };
     VAULT
         .set(Vault {
+            cluster: cluster.clone(),
             key,
             registry,
             bindings,
         })
         .map_err(|_| "already configured")?;
     let account = account().map_err(|_| "missing account")?;
+    if let Some(engine) = cluster {
+        engine
+            .iam_check()
+            .await
+            .map_err(|_| "inconsistent or unavailable IAM catalog")?;
+        return Ok(());
+    }
+    let store = store.ok_or("IAM database unavailable")?;
     store.snapshot(move|db|{
  let mut stmt=db.prepare("SELECT name,uid,access,secret FROM dev_users JOIN dev_keys USING(uid) WHERE account=?").map_err(internal)?;
  let mut rows=stmt.query([&account]).map_err(internal)?;
@@ -113,7 +129,7 @@ fn context(account: &str, uid: &str, id: &str) -> String {
         if production() { "tls" } else { "dev" }
     )
 }
-pub(super) fn seal(account: &str, uid: &str, id: &str, secret: &str) -> S3Result<String> {
+pub(crate) fn seal(account: &str, uid: &str, id: &str, secret: &str) -> S3Result<String> {
     let mut nonce = [0; 12];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -132,7 +148,7 @@ pub(super) fn seal(account: &str, uid: &str, id: &str, secret: &str) -> S3Result
         STANDARD.encode([nonce.as_slice(), &data].concat())
     ))
 }
-pub(super) fn open(account: &str, uid: &str, id: &str, value: &str) -> S3Result<String> {
+pub(crate) fn open(account: &str, uid: &str, id: &str, value: &str) -> S3Result<String> {
     let invalid = || s3_error!(InvalidAccessKeyId);
     let mut data = Zeroizing::new(
         STANDARD
@@ -151,7 +167,7 @@ pub(super) fn open(account: &str, uid: &str, id: &str, value: &str) -> S3Result<
         .map_err(|_| invalid())?;
     Ok(std::str::from_utf8(raw).map_err(|_| invalid())?.to_owned())
 }
-pub(super) fn authorization(
+pub(crate) fn authorization(
     name: &str,
     id: &str,
     secret: &str,
@@ -177,8 +193,39 @@ pub(super) fn authorization(
         .map_err(|_| s3_error!(AccessDenied))?;
     Ok(Some((registry, record)))
 }
-pub(super) fn revoke(id: &str) {
+pub(crate) fn revoke(id: &str) {
     if let Some(r) = VAULT.get().and_then(|v| v.registry.as_ref()) {
         r.remove(id)
     }
+}
+
+pub(crate) fn cluster() -> Option<&'static crate::store::stripe::Engine> {
+    VAULT.get()?.cluster.as_ref()
+}
+pub(crate) fn binding_digest() -> S3Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&vault()?.bindings).map_err(internal)?)
+    ))
+}
+pub(crate) fn retain_iam(live: &std::collections::HashSet<&str>) -> S3Result<()> {
+    vault()?
+        .registry
+        .as_ref()
+        .ok_or_else(|| s3_error!(AccessDenied))?
+        .retain_iam(live)
+        .map_err(|_| s3_error!(ServiceUnavailable))
+}
+pub(crate) fn register(name: &str, id: &str, secret: &str) -> S3Result<()> {
+    let registry = vault()?
+        .registry
+        .as_ref()
+        .ok_or_else(|| s3_error!(AccessDenied))?;
+    if registry.secret(id).is_none() {
+        let (_, record) =
+            authorization(name, id, secret)?.ok_or_else(|| s3_error!(AccessDenied))?;
+        registry.insert(&record);
+    }
+    Ok(())
 }

@@ -654,7 +654,13 @@ async fn run(
         builder.set_host(d.clone());
     }
     let (keys, sts) = security::sts::build(keys, policy.as_ref());
-    store::compat::users::vault::configure(db.as_ref(), accounts.clone(), read_only).await?;
+    store::compat::users::vault::configure(
+        db.as_ref(),
+        stripe_engine.clone(),
+        accounts.clone(),
+        read_only,
+    )
+    .await?;
     let iam = if policy.is_none() || store::compat::users::vault::production() {
         security::sts::iam::build(keys.clone(), admin_key.clone(), db.clone())?
     } else {
@@ -710,6 +716,7 @@ async fn run(
                 .into(),
         );
     }
+    store::external_tier::start(db.as_ref(), listener.local_addr()?.port(), sweep, read_only)?;
     let health_task = health_listener().await?;
     println!(
         "Cutie Storage • {} {} • console /_cutie/",
