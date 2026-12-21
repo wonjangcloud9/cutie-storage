@@ -322,6 +322,11 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
             let size: u32 = item.get(2).map_err(internal)?;
             store_large_version(db, b, &key, row, size as usize, None, false)?;
         }
+        if db.table_exists(None, "local_tiers").map_err(internal)? {
+            db.execute("INSERT INTO history_tiers SELECT h.seq,l.class,l.step,0,l.until FROM history h JOIN local_tiers l USING(bucket,key) WHERE h.bucket=? AND h.id='null'",[b]).map_err(write_error)?;
+            db.execute("DELETE FROM local_tiers WHERE bucket=?", [b])
+                .map_err(write_error)?;
+        }
         db.execute(
             "INSERT INTO history_parts
             SELECT h.seq,p.number,p.start,p.size,p.crc32,p.sha256
@@ -968,9 +973,20 @@ pub fn list(
                 is_latest,
                 e_tag: Some(ETag::Strong(tag)),
                 size: row.get(4).map_err(internal)?,
-                storage_class: Some(ObjectVersionStorageClass::from_static(tiering::class(
-                    db, b, &last,
-                )?)),
+                storage_class: Some(ObjectVersionStorageClass::from_static(if versioned {
+                    let seq = db
+                        .query_row(
+                            "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
+                            params![b, last, last_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(internal)?;
+                    tiering::historical(db, seq)?
+                        .map(|v| v.0)
+                        .unwrap_or("STANDARD")
+                } else {
+                    tiering::class(db, b, &last)?
+                })),
                 ..Default::default()
             });
         } else {

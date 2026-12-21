@@ -156,6 +156,7 @@ fn execute(db: &mut Connection, i: RenameObjectInput, s: &Store, request: &str) 
         b,
         k,
         download::Conditions {
+            guest: None,
             anonymous: false,
             customer: None,
             directory: None,
@@ -175,6 +176,7 @@ fn execute(db: &mut Connection, i: RenameObjectInput, s: &Store, request: &str) 
         b,
         dest,
         download::Conditions {
+            guest: None,
             anonymous: false,
             customer: None,
             directory: None,

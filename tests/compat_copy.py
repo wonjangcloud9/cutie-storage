@@ -9,7 +9,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from ceph_extended import KEY_IDS, server
+from ceph_extended import KEY_IDS, server, launch
 
 
 def denied(action, *codes):
@@ -23,7 +23,8 @@ def denied(action, *codes):
 
 with tempfile.TemporaryDirectory() as folder:
     root = Path(folder) / "primary"
-    with server(root, sealed=True) as cfg:
+    saved = {}
+    with server(root, sealed=True, restart_env=saved) as cfg:
         client = boto3.client(
             "s3",
             endpoint_url="https://127.0.0.1:" + cfg["port"],
@@ -106,7 +107,51 @@ with tempfile.TemporaryDirectory() as folder:
             403,
         )
         denied(lambda: client.head_object(**defaults, Key="bypass"), 404)
-        denied(lambda: client.create_multipart_upload(**defaults, Key="parts"), 501)
+
+        def multipart(bucket, key, options, wrong):
+            target = dict(Bucket=bucket, Key=key)
+            session = client.create_multipart_upload(**target, **options)
+            upload = dict(**target, UploadId=session["UploadId"])
+            assert upload["UploadId"].endswith("-enc1")
+            denied(
+                lambda: client.upload_part(
+                    **upload, **wrong, PartNumber=1, Body=b"bad"
+                ),
+                400,
+                403,
+            )
+            part = client.upload_part(
+                **upload, **options, PartNumber=1, Body=b"payload"
+            )
+            manifest = dict(Parts=[dict(ETag=part["ETag"], PartNumber=1)])
+            denied(
+                lambda: client.complete_multipart_upload(
+                    **upload, **wrong, MultipartUpload=manifest
+                ),
+                400,
+                403,
+            )
+            denied(lambda: client.head_object(**target), 404)
+            client.complete_multipart_upload(
+                **upload, **options, MultipartUpload=manifest
+            )
+            response = client.get_object(**target, **options)
+            assert response["Body"].read() == b"payload"
+            if not options:
+                assert response["SSEKMSKeyId"] == KEY_IDS[0]
+
+        multipart(
+            bucket,
+            "customer-parts",
+            dict(SSECustomerAlgorithm="AES256", SSECustomerKey=a),
+            dict(SSECustomerAlgorithm="AES256", SSECustomerKey=b),
+        )
+        multipart(
+            defaults["Bucket"],
+            "parts",
+            {},
+            dict(SSECustomerAlgorithm="AES256", SSECustomerKey=b),
+        )
         client.delete_bucket_encryption(**defaults)
         assert client.head_object(**defaults, Key="copy")["SSEKMSKeyId"] == KEY_IDS[0]
         assert client.get_object(**defaults, Key="wrapped")["Body"].read() == b"data"
@@ -116,4 +161,30 @@ with tempfile.TemporaryDirectory() as folder:
             ]
             == "AES256"
         )
-print("Sealed copy key separation and rejected write rollback passed")
+        pending = dict(Bucket=bucket, Key="resume")
+        options = dict(SSECustomerAlgorithm="AES256", SSECustomerKey=a)
+        stage = dict(
+            **pending,
+            UploadId=client.create_multipart_upload(**pending, **options)["UploadId"],
+        )
+        first = client.upload_part(**stage, PartNumber=1, Body=b"resume", **options)
+        parts = dict(Parts=[dict(ETag=first["ETag"], PartNumber=1)])
+    with launch(saved) as cfg:
+        client = boto3.client(
+            "s3",
+            endpoint_url="https://127.0.0.1:" + cfg["port"],
+            region_name="us-east-1",
+            aws_access_key_id=cfg["access_key"],
+            aws_secret_access_key=cfg["secret_key"],
+            verify=str(root / "cert"),
+        )
+        denied(
+            lambda: client.complete_multipart_upload(**stage, MultipartUpload=parts),
+            400,
+            403,
+        )
+        client.complete_multipart_upload(**stage, MultipartUpload=parts, **options)
+        assert client.get_object(**pending, **options)["Body"].read() == b"resume"
+print(
+    "Sealed copy, multipart key separation, restart and rejected write rollback passed"
+)

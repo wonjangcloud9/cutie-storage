@@ -65,7 +65,11 @@ pub(super) fn resolve(
         .map_err(internal)?
         .ok_or_else(|| s3_error!(NoSuchKey))?;
     conditions.check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
-    if let Some((generation, cold)) = tiering::state(tx, source, key)? {
+    if let Some(seq) = seq {
+        if matches!(tiering::historical(tx, seq)?, Some(("GLACIER", None))) {
+            return Err(s3_error!(InvalidObjectState));
+        }
+    } else if let Some((generation, cold)) = tiering::state(tx, source, key)? {
         if cold {
             return Err(s3_error!(InvalidObjectState));
         }
@@ -291,7 +295,10 @@ pub(super) fn execute(
         a.as_str() != "bucket-owner-full-control"
             && !(minio_compat() && a.as_str() == "private")
             && !(compat::public_enabled()
-                && matches!(a.as_str(), "public-read" | "public-read-write"))
+                && matches!(
+                    a.as_str(),
+                    "public-read" | "public-read-write" | "authenticated-read"
+                ))
     }) || i.bucket_key_enabled.is_some()
         || i.grant_full_control.is_some()
         || i.grant_read.is_some()
@@ -360,6 +367,7 @@ pub(super) fn execute(
         &key,
         version_id.as_deref(),
         download::Conditions {
+            guest: None,
             anonymous: false,
             customer: source_key.clone(),
             directory: None,
@@ -576,7 +584,9 @@ pub(super) fn execute(
         destination_version.as_deref(),
         "ObjectCreated:Copy",
     )?;
-    if let Some(acl @ ("public-read" | "public-read-write")) = i.acl.as_ref().map(|a| a.as_str()) {
+    if let Some(acl @ ("public-read" | "public-read-write" | "authenticated-read")) =
+        i.acl.as_ref().map(|a| a.as_str())
+    {
         compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
     }
     tx.commit().map_err(write_error)?;

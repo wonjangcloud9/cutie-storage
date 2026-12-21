@@ -219,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           pids=()
-          for mode in compat sealed extended; do
+          for mode in compat sealed extended transitions; do
             s3-tests/.venv/bin/python tools/ceph_extended.py s3-tests s3tests.conf "ceph-$mode.xml" "$mode" &
             pids+=("$!")
           done

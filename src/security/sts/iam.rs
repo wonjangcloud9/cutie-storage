@@ -1,5 +1,4 @@
-//! Read-only AWS Query discovery for a single local development account.
-//! No IAM mutations or profile credentials on this endpoint.
+//! AWS Query for an isolated local development account. No profile credentials.
 use super::*;
 
 // IAM Query signs the body hash but does not normally send the S3 hash header.
@@ -24,10 +23,13 @@ pub(crate) async fn call(
     service.call(req).await
 }
 
-struct Root(String);
+struct Root(String, crate::store::Store);
 impl s3s::S3 for Root {}
 
-pub(crate) fn build(keys: Keys) -> Result<Option<Arc<S3Service>>, &'static str> {
+pub(crate) fn build(
+    keys: Keys,
+    store: Option<crate::store::Store>,
+) -> Result<Option<Arc<S3Service>>, &'static str> {
     let Some(raw) = std::env::var_os("CUTIE_DEV_ACCOUNT_ID") else {
         return Ok(None);
     };
@@ -40,7 +42,8 @@ pub(crate) fn build(keys: Keys) -> Result<Option<Arc<S3Service>>, &'static str> 
     {
         return Err("development account requires loopback compatibility mode and a 12 digit ID");
     }
-    let mut builder = S3ServiceBuilder::new(Root(account.clone()));
+    let store = store.ok_or("development IAM needs a local database")?;
+    let mut builder = S3ServiceBuilder::new(Root(account.clone(), store.clone()));
     let mut cfg = s3s::config::S3Config::default();
     cfg.enable_sig_v2 = false;
     cfg.allow_presigned_url = false;
@@ -52,7 +55,7 @@ pub(crate) fn build(keys: Keys) -> Result<Option<Arc<S3Service>>, &'static str> 
         cfg,
     ))));
     builder.set_auth(keys);
-    builder.set_route(Root(account));
+    builder.set_route(Root(account, store));
     Ok(Some(Arc::new(builder.build())))
 }
 
@@ -120,6 +123,12 @@ impl S3Route for Root {
                 "<User><Path>/</Path><UserName>root</UserName><UserId>{0}</UserId><Arn>arn:aws:iam::{0}:root</Arn></User>",
                 self.0
             ),
+            "GetUser" | "CreateUser" | "DeleteUser" | "ListAccessKeys" | "CreateAccessKey"
+            | "DeleteAccessKey" | "ListUsers"
+                if crate::store::compat::users::enabled() =>
+            {
+                crate::store::compat::users::query(&self.1, action, &fields).await?
+            }
             "ListUsers" | "ListGroups" | "ListRoles"
                 if fields.keys().all(|k| *k == "PathPrefix") =>
             {

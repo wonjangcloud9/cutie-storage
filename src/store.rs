@@ -231,6 +231,9 @@ impl Store {
         }
         if compat::public_enabled() {
             db.execute_batch(compat::SCHEMA)?;
+            if compat::users::enabled() {
+                db.execute_batch(compat::users::SCHEMA)?;
+            }
         }
         db.execute_batch(tags::SCHEMA)?;
         db.execute_batch(annotations::SCHEMA)?;
@@ -887,7 +890,10 @@ impl S3 for Store {
         if r.input.acl.as_ref().is_some_and(|v| {
             !(minio_compat() && v.as_str() == "private"
                 || compat::public_enabled()
-                    && matches!(v.as_str(), "public-read" | "public-read-write"))
+                    && matches!(
+                        v.as_str(),
+                        "public-read" | "public-read-write" | "authenticated-read"
+                    ))
         }) || r
             .headers
             .keys()
@@ -1323,10 +1329,12 @@ impl S3 for Store {
         r: S3Request<PutBucketAclInput>,
     ) -> S3Result<S3Response<PutBucketAclOutput>> {
         private_acl::verify(&r)?;
+        let access = compat::access(&r.extensions);
         let i = r.input;
         self.run(move |db| {
             private_acl::write(
                 db,
+                access.as_deref(),
                 &i.bucket,
                 None,
                 i.acl.as_ref().map(|v| v.as_str()),
@@ -1341,10 +1349,12 @@ impl S3 for Store {
         r: S3Request<PutObjectAclInput>,
     ) -> S3Result<S3Response<PutObjectAclOutput>> {
         private_acl::verify(&r)?;
+        let access = compat::access(&r.extensions);
         let i = r.input;
         self.run(move |db| {
             private_acl::write(
                 db,
+                access.as_deref(),
                 &i.bucket,
                 Some((&i.key, i.version_id.as_deref())),
                 i.acl.as_ref().map(|v| v.as_str()),
@@ -1358,9 +1368,11 @@ impl S3 for Store {
         &self,
         r: S3Request<GetBucketAclInput>,
     ) -> S3Result<S3Response<GetBucketAclOutput>> {
+        let access = compat::access(&r.extensions);
         let (owner, grants) = self
             .snapshot(move |db| {
                 bucket(&db, &r.input.bucket)?;
+                compat::require(&db, &r.input.bucket, access.as_deref(), "READ_ACP")?;
                 let (owner, mut grants) = private_acl::read(&db, &r.input.bucket)?;
                 grants.splice(..0, compat::grants(&db, &r.input.bucket, None)?);
                 Ok((owner, grants))
@@ -1381,7 +1393,15 @@ impl S3 for Store {
                 tags::target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
                 let (owner, mut grants) = private_acl::read(&db, &i.bucket)?;
                 if i.version_id.is_none() {
-                    grants.splice(..0, compat::grants(&db, &i.bucket, Some(&i.key))?);
+                    let extra = compat::grants(&db, &i.bucket, Some(&i.key))?;
+                    if extra.iter().any(|g| {
+                        g.grantee
+                            .as_ref()
+                            .is_some_and(|v| v.id.is_some() && v.id == owner.id)
+                    }) {
+                        grants.clear();
+                    }
+                    grants.splice(..0, extra);
                 }
                 Ok((owner, grants))
             })
@@ -1546,7 +1566,13 @@ impl S3 for Store {
         &self,
         r: S3Request<HeadBucketInput>,
     ) -> S3Result<S3Response<HeadBucketOutput>> {
-        self.run(move |db| bucket(db, &r.input.bucket)).await?;
+        let access = compat::access(&r.extensions);
+        self.run(move |db| {
+            compat::check_list(db, &r.input.bucket)?;
+            compat::require(db, &r.input.bucket, access.as_deref(), "READ")?;
+            bucket(db, &r.input.bucket)
+        })
+        .await?;
         Ok(S3Response::new(HeadBucketOutput {
             bucket_region: Some("us-east-1".into()),
             ..Default::default()
@@ -1775,6 +1801,7 @@ impl S3 for Store {
         &self,
         mut r: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
+        let peer = r.extensions.get::<compat::Peer>().cloned();
         let anonymous = r.extensions.get::<crate::security::Anonymous>().is_some();
         let replica = r.extensions.get::<crate::security::Replica>().copied();
         let evidence = r
@@ -1799,7 +1826,7 @@ impl S3 for Store {
                 || r.input
                     .storage_class
                     .as_ref()
-                    .is_some_and(|v| !minio_compat() || v.as_str() != "STANDARD")
+                    .is_some_and(|v| !minio_compat() || tiering::local_class(v.as_str()).is_err())
                 || r.input.object_lock_mode.is_some()
                 || r.input.object_lock_legal_hold_status.is_some())
         {
@@ -1878,7 +1905,7 @@ impl S3 for Store {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(write_error)?;
             bucket(&tx, &i.bucket)?;
-            if anonymous && (!compat::allows(&tx,&i.bucket,None,true,None)? || versions::enabled(&tx,&i.bucket)?) {return Err(s3_error!(AccessDenied));}
+            if anonymous && (!compat::allows(&tx,&i.bucket,None,true,peer)? || versions::enabled(&tx,&i.bucket)?) {return Err(s3_error!(AccessDenied));}
             policy::put_object(&tx, &i.bucket, &i.key, &tags, preconditions)?;
             if replica.is_some() {
                 versions::require_lock(&tx, &i.bucket)?;
@@ -1987,7 +2014,10 @@ impl S3 for Store {
                 version_id.as_deref(),
                 "ObjectCreated:Put",
             )?;
-            if let Some(acl @ ("public-read" | "public-read-write")) = i.acl.as_ref().map(|a| a.as_str()) {
+            if let Some(class)=i.storage_class.as_ref().map(|v|v.as_str()).filter(|s|matches!(*s,"STANDARD_IA"|"GLACIER")){
+                tiering::assign(&tx,&i.bucket,&i.key,class)?;
+            }
+            if let Some(acl @ ("public-read" | "public-read-write" | "authenticated-read")) = i.acl.as_ref().map(|a| a.as_str()) {
                 compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
             }
             let expiration=lifecycle::expiration(&tx,&i.bucket,&i.key,None)?;
@@ -2050,6 +2080,7 @@ impl S3 for Store {
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
                     customer: customer.clone(),
+                    guest: compat::access(&r.extensions),
                     anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
@@ -2101,6 +2132,7 @@ impl S3 for Store {
                 checksums || i.checksum_mode.is_some(),
                 download::Conditions {
                     customer: customer.clone(),
+                    guest: compat::access(&r.extensions),
                     anonymous: r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: r
                         .extensions
@@ -2153,6 +2185,7 @@ impl S3 for Store {
             ssekms_key_id: o.ssekms_key_id,
             sse_customer_algorithm: o.sse_customer_algorithm,
             sse_customer_key_md5: o.sse_customer_key_md5,
+            restore: o.restore,
             storage_class: o.storage_class,
             archive_status: archived.then(|| ArchiveStatus::from_static("ARCHIVE_ACCESS")),
             tag_count: o.tag_count,
@@ -2250,7 +2283,7 @@ impl S3 for Store {
                 false,
                 r.extensions
                     .get::<compat::Peer>()
-                    .copied()
+                    .cloned()
                     .filter(|_| r.extensions.get::<crate::security::Anonymous>().is_some()),
             )
             .await?;
@@ -2281,7 +2314,7 @@ impl S3 for Store {
                     .is_some(),
                 r.extensions
                     .get::<compat::Peer>()
-                    .copied()
+                    .cloned()
                     .filter(|_| r.extensions.get::<crate::security::Anonymous>().is_some()),
             )
             .await?;
@@ -2313,6 +2346,7 @@ impl Store {
         };
         self.snapshot(move |db| {
             bucket(&db, &i.bucket)?;
+            compat::check_list(&db,&i.bucket)?;
             if anonymous.is_some() && !compat::allows(&db,&i.bucket,None,false,anonymous)?{return Err(s3_error!(AccessDenied));}
             let owner = if i.fetch_owner.unwrap_or(false) {
                 Some(controls::private_acl(&db)?.0)
@@ -2707,7 +2741,10 @@ async fn bounded_body(
             a.as_str() != "bucket-owner-full-control"
                 && !(minio_compat() && a.as_str() == "private")
                 && !(compat::public_enabled()
-                    && matches!(a.as_str(), "public-read" | "public-read-write"))
+                    && matches!(
+                        a.as_str(),
+                        "public-read" | "public-read-write" | "authenticated-read"
+                    ))
         })
         || (i.content_encoding.is_some()
             && !(trailer.is_some() && i.content_encoding.as_deref() == Some("aws-chunked")))

@@ -4,8 +4,8 @@
 //!
 //! Scope: PutObject, GetObject and HeadObject on a live object in a bucket
 //! without versioning, directory mode or tiering. Compatibility mode also supports CopyObject.
-//! Renames, multipart
-//! uploads and offline body key rotation refuse SSE-C objects.
+//! Compatibility multipart uploads require the key on every data request.
+//! Renames and offline body key rotation refuse SSE-C objects.
 use super::*;
 use std::cell::RefCell;
 
@@ -62,7 +62,7 @@ pub(super) fn decode(material: &str, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     })
 }
 
-fn wrap(key: &[u8; 32], aad: &[u8], raw: &mut [u8]) -> Result<String> {
+pub(super) fn wrap(key: &[u8; 32], aad: &[u8], raw: &mut [u8]) -> Result<String> {
     if raw.len() != 32 {
         return Err(Error::InvalidQuery);
     }
@@ -193,7 +193,13 @@ pub(crate) fn check(
         )),
         (Some((row, material)), Some(key)) => {
             let aad = bodies::binding(db, "objects", row).map_err(internal)?;
-            open_with(key, &material, &aad).map_err(|_| s3_error!(AccessDenied))?;
+            open_with(key, &material, &aad).map_err(|_| {
+                if minio_compat() {
+                    s3_error!(InvalidArgument)
+                } else {
+                    s3_error!(AccessDenied)
+                }
+            })?;
             Ok(true)
         }
     }

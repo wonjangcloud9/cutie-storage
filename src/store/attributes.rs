@@ -4,11 +4,12 @@ pub(super) fn read(
     db: &Connection,
     i: GetObjectAttributesInput,
 ) -> S3Result<GetObjectAttributesOutput> {
-    if i.sse_customer_algorithm.is_some()
-        || i.sse_customer_key.is_some()
-        || i.sse_customer_key_md5.is_some()
-        || i.request_payer.is_some()
-    {
+    let key = sealed_parts::customer::parse(
+        i.sse_customer_algorithm.as_deref(),
+        i.sse_customer_key.as_deref(),
+        i.sse_customer_key_md5.as_deref(),
+    )?;
+    if (key.is_some() && !minio_compat()) || i.request_payer.is_some() {
         return Err(s3_error!(NotImplemented));
     }
     let names: Vec<_> = i
@@ -39,6 +40,7 @@ pub(super) fn read(
     policy::read(db, b, k, i.version_id.as_deref())?;
     let v = versions::resolve(db, b, k, i.version_id.as_deref())?;
     let seq = v.as_ref().map(|v| v.seq);
+    sealed_parts::customer::check(db, b, k, seq.is_some(), key.as_ref().map(|p| &p.0))?;
     let sql = if seq.is_some() {
         "SELECT updated,etag,length(data),crc32,sha256 FROM history WHERE bucket=? AND key=? AND seq=?"
     } else {
@@ -63,7 +65,11 @@ pub(super) fn read(
         version_id: v.map(|v| v.id).or(i.version_id),
         object_size: wants("ObjectSize").then_some(size),
         storage_class: if wants("StorageClass") {
-            Some(StorageClass::from_static(tiering::class(db, b, k)?))
+            Some(StorageClass::from_static(if let Some(seq) = seq {
+                tiering::historical(db, seq)?.map_or("STANDARD", |v| v.0)
+            } else {
+                tiering::class(db, b, k)?
+            }))
         } else {
             None
         },
@@ -85,6 +91,7 @@ pub(super) fn read(
         && let Some((_, n)) = etag.split_once('-')
     {
         let count = download::copy_parts(db, b, k, seq, size as usize, n)?.len() as i32;
+        sealed_parts::customer::check(db, b, k, seq.is_some(), key.as_ref().map(|p| &p.0))?;
         let sql = if seq.is_some() {
             "SELECT number,size,crc32,sha256 FROM history_parts WHERE seq=?3 AND number>?4 ORDER BY number LIMIT ?5"
         } else {

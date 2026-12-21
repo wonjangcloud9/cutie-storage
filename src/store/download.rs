@@ -8,6 +8,7 @@ pub(super) const CHUNK: usize = 256 * 1024;
 pub(super) struct Conditions {
     // An unsigned request (see security::Anonymous).
     pub anonymous: bool,
+    pub guest: Option<String>,
     // SSE-C key sent with a GET or HEAD.
     pub customer: Option<sealed_parts::customer::Key>,
     pub directory: Option<crate::security::sts::Directory>,
@@ -350,7 +351,8 @@ impl Store {
                 notifications::require_message(&db, &b, &k)?;
             }
             if conditions.anonymous
-                && (conditions.version_id.is_some() || !policy::public(&db, &b, &k)?)
+                && (conditions.version_id.is_some()
+                    || !policy::public(&db, &b, &k, conditions.guest.as_deref())?)
             {
                 return Err(s3_error!(AccessDenied));
             }
@@ -413,21 +415,26 @@ impl Store {
             let mut parts_count = None;
             let mut crc32 = crc32;
             let mut sha256 = sha256;
+            let missing_part = || {
+                if minio_compat() {
+                    s3_error!(InvalidPart)
+                } else {
+                    s3_error!(InvalidRange)
+                }
+            };
             let span = match (part, tag.value().split_once('-'), range.as_ref()) {
                 (Some(number), Some((_, count)), _) => {
                     let selected = match layout(&db, &b, &k, seq, Lookup::Part(number), n, count)? {
                         Layout::Missing => return Err(s3_error!(NotImplemented)),
                         Layout::Invalid => return Err(s3_error!(InternalError)),
-                        Layout::Present { selected, .. } => {
-                            selected.ok_or_else(|| s3_error!(InvalidRange))?
-                        }
+                        Layout::Present { selected, .. } => selected.ok_or_else(missing_part)?,
                     };
                     parts_count = Some(selected.count);
                     crc32 = selected.crc32;
                     sha256 = selected.sha256;
                     selected.span
                 }
-                (Some(number), None, _) if number != 1 => return Err(s3_error!(InvalidRange)),
+                (Some(number), None, _) if number != 1 => return Err(missing_part()),
                 (_, _, Some(r)) => byte_span(r, n)?,
                 _ => 0..n,
             };
@@ -444,14 +451,29 @@ impl Store {
             } else {
                 None
             };
-            let tier = tiering::state(&db, &b, &k)?;
-            let archived = tier.as_ref().is_some_and(|(_, cold)| *cold);
+            let tier = if seq.is_some() {
+                None
+            } else {
+                tiering::state(&db, &b, &k)?
+            };
+            let local = if let Some(seq) = seq {
+                tiering::historical(&db, seq)?
+            } else {
+                tiering::local(&db, &b, &k)?
+            };
+            let archived = matches!(local, Some(("GLACIER", None)))
+                || tier.as_ref().is_some_and(|(_, cold)| *cold);
             if body && archived {
                 return Err(s3_error!(InvalidObjectState));
             }
-            let storage_class = tier
-                .as_ref()
-                .map(|_| StorageClass::from_static(tiering::CLASS));
+
+            let restore = tiering::restored(local.and_then(|(_, until)| until))?;
+            let storage_class = local
+                .map(|(c, _)| StorageClass::from_static(c))
+                .or_else(|| {
+                    tier.as_ref()
+                        .map(|_| StorageClass::from_static(tiering::CLASS))
+                });
             let ssekms_key_id = sealed_parts::kms::identifier(&db, &b, &k, rowid)?;
             let access = tier
                 .filter(|_| body)
@@ -490,6 +512,7 @@ impl Store {
                     .filter(|_| protected)
                     .map(|key| STANDARD.encode(<md5::Md5 as md5::Digest>::digest(key.as_ref()))),
                 ssekms_key_id,
+                restore,
                 storage_class,
                 expiration,
                 tag_count: (count > 0).then_some(count as i32),
@@ -518,7 +541,7 @@ impl Store {
                 expires: extra.expires,
                 ..Default::default()
             };
-            Ok((output, payload, archived, access))
+            Ok((output, payload, archived && local.is_none(), access))
         });
         let (mut output, payload, archived, access) = snapshot.await?;
         output.server_side_encryption = if output.ssekms_key_id.is_some() {

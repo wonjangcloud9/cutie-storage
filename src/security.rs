@@ -497,6 +497,9 @@ fn blocked_customer_key(op: &str, name: &str) -> bool {
 fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     if crate::store::minio_compat() {
         let algo = headers.get("x-amz-server-side-encryption");
+        if algo.is_some() && matches!(op, "HeadObject" | "GetObject") {
+            return Err(s3_error!(InvalidArgument));
+        }
         if algo.is_some()
             && headers.keys().any(|k| {
                 k.as_str()
@@ -510,8 +513,6 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         }
         if headers.contains_key("x-amz-server-side-encryption-aws-kms-key-id")
             && (algo.is_none_or(|v| v != "aws:kms") || matches!(op, "GetObject" | "HeadObject"))
-            || (op == "CreateMultipartUpload"
-                && headers.keys().any(|h| blocked_customer_key(op, h.as_str())))
         {
             return Err(s3_error!(InvalidArgument));
         }
@@ -520,10 +521,13 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         if headers.get_all("x-amz-storage-class").iter().count() > 1 {
             return Err(s3_error!(InvalidRequest));
         }
-        if headers
-            .get("x-amz-storage-class")
-            .is_some_and(|v| v != "STANDARD" && !(op == "PutObject" && v == "INTELLIGENT_TIERING"))
-        {
+        if headers.get("x-amz-storage-class").is_some_and(|v| {
+            v != "STANDARD"
+                && !(op == "PutObject"
+                    && (v == "INTELLIGENT_TIERING"
+                        || (crate::store::minio_compat()
+                            && (v == "STANDARD_IA" || v == "GLACIER"))))
+        }) {
             return Err(s3_error!(NotImplemented));
         }
         if headers.get_all("x-amz-acl").iter().count() > 1 {
@@ -537,7 +541,9 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
                     && !(crate::store::minio_compat() && acl == "private")
                     && !(crate::store::compat::public_enabled()
                         && matches!(op, "PutObject" | "CopyObject")
-                        && (acl == "public-read" || acl == "public-read-write"))
+                        && (acl == "public-read"
+                            || acl == "public-read-write"
+                            || acl == "authenticated-read"))
             })
         {
             return Err(s3_error!(AccessControlListNotSupported));
@@ -552,8 +558,14 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
     }
     // Only these signed writes can request AES256. The store must also
     // have per-body encryption active. Reject even partial customer/KMS fields.
-    let customer_copy = op == "CopyObject" && crate::store::minio_compat();
+    let customer_copy =
+        matches!(op, "CopyObject" | "UploadPartCopy") && crate::store::minio_compat();
+    let multipart = matches!(
+        op,
+        "CreateMultipartUpload" | "UploadPart" | "CompleteMultipartUpload" | "UploadPartCopy"
+    ) && crate::store::minio_compat();
     if !customer_copy
+        && !multipart
         && headers
             .keys()
             .any(|key| blocked_customer_key(op, key.as_str()))
@@ -565,7 +577,7 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         return Err(s3_error!(InvalidRequest));
     }
     let explicit_kms = crate::store::minio_compat()
-        && matches!(op, "PutObject" | "CopyObject")
+        && (multipart || matches!(op, "PutObject" | "CopyObject"))
         && headers.get(SSE).is_some_and(|v| v == "aws:kms")
         && headers
             .get_all("x-amz-server-side-encryption-aws-kms-key-id")
@@ -601,7 +613,14 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         }
         // SSE-C on single-part writes and reads; the store checks the rest.
         if name.starts_with("x-amz-server-side-encryption-customer-")
-            && matches!(op, "PutObject" | "GetObject" | "HeadObject")
+            && (matches!(op, "PutObject" | "GetObject" | "HeadObject")
+                || ((multipart || (crate::store::minio_compat() && op == "GetObjectAttributes"))
+                    && matches!(
+                        name,
+                        "x-amz-server-side-encryption-customer-algorithm"
+                            | "x-amz-server-side-encryption-customer-key"
+                            | "x-amz-server-side-encryption-customer-key-md5"
+                    )))
             && headers.get_all(name).iter().count() == 1
         {
             return false;
@@ -664,8 +683,20 @@ impl S3Access for GuestAccess {
         }
         sts::permanent_only(cx.headers(), cx.uri())?;
         check_owner(cx.headers(), None)?;
+        let access = cx
+            .credentials()
+            .ok_or_else(|| s3_error!(AccessDenied))?
+            .access_key
+            .clone();
+        cx.extensions_mut()
+            .get_mut::<crate::store::compat::Peer>()
+            .ok_or_else(|| s3_error!(AccessDenied))?
+            .1 = Some(access);
         let op = cx.s3_op().name();
         match op {
+            "HeadBucket" | "GetBucketAcl" | "PutBucketAcl" => {
+                check_storage_headers(cx.headers(), op)
+            }
             "GetObject" | "HeadObject" => anonymous(cx),
             "ListObjects" | "ListObjectsV2" | "PutObject" => {
                 if op == "PutObject"

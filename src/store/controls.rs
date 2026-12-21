@@ -148,6 +148,9 @@ impl Store {
     ) -> S3Result<T> {
         self.snapshot(move |db| {
             bucket(&db, &b)?;
+            if kind == "policy" {
+                policy::management(&db, &b)?;
+            }
             get(&db, &b, kind)?.ok_or_else(|| match kind {
                 "tags" => s3_error!(NoSuchTagSet),
                 "website" => s3_error!(NoSuchWebsiteConfiguration),
@@ -176,6 +179,9 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            if kind == "policy" {
+                policy::management(&tx, &b)?;
+            }
             allow_legacy_tagging(&tx, &b, kind)?;
             save(&tx, &b, kind, &value)?;
             tx.commit().map_err(write_error)
@@ -232,6 +238,9 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            if kind == "policy" {
+                policy::management(&tx, &b)?;
+            }
             allow_legacy_tagging(&tx, &b, kind)?;
             tx.execute(
                 "DELETE FROM bucket_settings WHERE bucket=? AND kind=?",

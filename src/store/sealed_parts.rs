@@ -4,6 +4,7 @@
 pub(crate) mod bodies;
 pub(crate) mod customer;
 pub(crate) mod kms;
+pub(crate) mod upload;
 use super::*;
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
@@ -410,6 +411,12 @@ pub(crate) fn rotate(db: &Connection) -> Result<()> {
     register(db)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON")?;
     let tx = db.unchecked_transaction()?;
+    if tx
+        .prepare("SELECT 1 FROM uploads WHERE id LIKE '%-enc1'")?
+        .exists([])?
+    {
+        return Err(Error::InvalidQuery);
+    }
     let existing = enabled(&tx)?;
     if !existing {
         install(&tx)?;

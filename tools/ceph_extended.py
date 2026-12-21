@@ -62,7 +62,7 @@ def logging_model(base):
 
 
 @contextmanager
-def server(root, sealed=False):
+def server(root, sealed=False, restart_env=None):
     root.mkdir()
     secret = secrets.token_hex(32)
     env = dict(
@@ -132,9 +132,20 @@ def server(root, sealed=False):
     else:
         env["CUTIE_DEV_OWNER"] = "conformance"
         env["CUTIE_CEPH_LOGS"] = "1"
-        env["CUTIE_DEV_GUEST_KEY"] = "guest"
+        env["CUTIE_DEV_IAM_USERS"] = "1"
+        env["CUTIE_DEV_GUEST_KEY"] = "alt"
         env["CUTIE_DEV_GUEST_SECRET"] = secrets.token_hex(32)
         (root / "guest").write_text(env["CUTIE_DEV_GUEST_SECRET"])
+    if restart_env is not None:
+        restart_env.update(env)
+    with launch(env) as cfg:
+        yield cfg
+
+
+@contextmanager
+def launch(env):
+    sealed = "CUTIE_SECURITY_FILE" in env
+    secret = env["CUTIE_SECRET_KEY"]
     proc = subprocess.Popen(
         [ROOT / "target/release/cutie-storage"],
         env=env,
@@ -160,13 +171,17 @@ def server(root, sealed=False):
 
 
 def main(suite, config, output, mode="extended"):
-    if mode not in ("extended", "sealed", "compat"):
-        raise SystemExit("expected extended, sealed or compat")
-    extended = mode == "extended"
-    sealed = mode == "sealed"
+    if mode not in ("extended", "sealed", "compat", "transitions"):
+        raise SystemExit("expected extended, sealed, transitions or compat")
+    extended = mode in ("extended", "transitions")
+    sealed = mode in ("sealed", "transitions")
     manifest = "ceph_extended" if extended else "ceph_failures"
     names = (ROOT / f"tests/{manifest}.txt").read_text().splitlines()
     assert len(set(names)) == len(names) == (94 if extended else 348)
+    if extended:
+        names = [
+            n for n in names if (n == "test_lifecycle_transition_encrypted") == sealed
+        ]
     if not extended:
         markers = (
             "_sse",
@@ -214,7 +229,7 @@ def main(suite, config, output, mode="extended"):
         cfg["s3 main"].update(primary)
         if not sealed:
             cfg["s3 alt"].update(
-                access_key="guest", secret_key=(root / "primary/guest").read_text()
+                access_key="alt", secret_key=(root / "primary/guest").read_text()
             )
         if sealed:
             cfg["s3 main"].update(kms_keyid=KEY_IDS[0], kms_keyid2=KEY_IDS[1])
@@ -237,6 +252,7 @@ def main(suite, config, output, mode="extended"):
             PATH=os.environ["PATH"],
             HOME=folder,
             AWS_DATA_PATH=folder,
+            TZ="UTC",
             AWS_EC2_METADATA_DISABLED="true",
             S3TEST_CONF=str(root / "suite.conf"),
         )
@@ -285,6 +301,12 @@ def main(suite, config, output, mode="extended"):
         if extended:
             selected = set((ROOT / "tests/ceph_expanded.txt").read_text().splitlines())
             assert len(selected) == 117
+            selected = {
+                n
+                for n in selected
+                if (n.split("[")[0] == "test_lifecycle_transition_encrypted") == sealed
+            }
+            assert len(selected) == (24 if sealed else 93)
             assert {n.split("[")[0] for n in selected} == set(names)
         expected = required & selected
         if expected - passed:

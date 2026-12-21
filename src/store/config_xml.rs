@@ -55,7 +55,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                 let parent = stack.last().map(String::as_str).unwrap_or("");
                 let valid = match (parent, name) {
                     ("", n) => n == root && seen.is_empty(),
-                    ("Owner" | "Grantee", "DisplayName") if multiple => true,
+                    ("Owner" | "Grantee", "DisplayName") | ("Grantee", "URI") if multiple => true,
                     _ if root == "AccessControlPolicy" => matches!(
                         (parent, name),
                         ("AccessControlPolicy", "Owner" | "AccessControlList")
@@ -63,7 +63,9 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                             | ("AccessControlList", "Grant")
                             | ("Grant", "Grantee" | "Permission")
                     ),
-                    _ if root == "RestoreRequest" => false,
+                    _ if root == "RestoreRequest" => {
+                        minio_compat() && parent == "RestoreRequest" && name == "Days"
+                    }
                     _ if root == "IntelligentTieringConfiguration" => matches!(
                         (parent, name),
                         (
@@ -176,6 +178,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                                 | "AccessTier"
                                 | "Permission"
                                 | "DisplayName"
+                                | "URI"
                                 | "Suffix"
                                 | "Payer"
                                 | "DefaultStorageClass"

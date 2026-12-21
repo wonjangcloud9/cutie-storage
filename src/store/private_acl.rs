@@ -59,6 +59,7 @@ pub(super) fn verify<T>(r: &S3Request<T>) -> S3Result<()> {
 
 pub(super) fn write(
     db: &mut Connection,
+    access: Option<&str>,
     b: &str,
     obj: Option<(&str, Option<&str>)>,
     acl: Option<&str>,
@@ -66,6 +67,7 @@ pub(super) fn write(
 ) -> S3Result<()> {
     let tx = versions::begin(db)?;
     bucket(&tx, b)?;
+    compat::require(&tx, b, access, "WRITE_ACP")?;
     let ownership = controls::get::<String>(&tx, b, "ownership")?;
     if !(enabled() && ownership.as_deref() == Some("BucketOwnerPreferred")
         || minio_compat() && ownership.is_none())
@@ -79,6 +81,12 @@ pub(super) fn write(
     if compat::public_enabled() {
         if let Some((key, None)) = obj {
             if !versions::enabled(&tx, b)? {
+                if acl.is_none()
+                    && let Some(p) = &policy
+                    && compat::owner_permission(&tx, b, key, &owner, p)?
+                {
+                    return tx.commit().map_err(write_error);
+                }
                 if let Some(p) = &policy
                     && acl.is_none()
                     // Accept the authenticated development account name as an
@@ -110,7 +118,8 @@ pub(super) fn write(
                     compat::save(&tx, b, key, &extra)?;
                     return tx.commit().map_err(write_error);
                 }
-                if let Some(value @ ("public-read" | "public-read-write")) = acl
+                if let Some(value @ ("public-read" | "public-read-write" | "authenticated-read")) =
+                    acl
                     && policy.is_none()
                 {
                     compat::canned(&tx, b, Some(key), value)?;
@@ -123,7 +132,24 @@ pub(super) fn write(
                 .map_err(write_error)?;
             }
         } else if obj.is_none() {
-            if let Some(value @ ("public-read" | "public-read-write")) = acl
+            controls::save(
+                &tx,
+                b,
+                "compat_grants",
+                &Vec::<(String, String, String)>::new(),
+            )?;
+            if acl.is_none()
+                && let Some(p) = &policy
+            {
+                tx.execute(
+                    "DELETE FROM bucket_settings WHERE bucket=? AND kind='compat_acl'",
+                    [b],
+                )
+                .map_err(write_error)?;
+                compat::bucket_grants(&tx, b, &owner, p)?;
+                return tx.commit().map_err(write_error);
+            }
+            if let Some(value @ ("public-read" | "public-read-write" | "authenticated-read")) = acl
                 && policy.is_none()
             {
                 compat::canned(&tx, b, None, value)?;

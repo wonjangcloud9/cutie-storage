@@ -122,7 +122,7 @@ pub(in crate::store) fn decode(
     table: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if customer::is(material) {
-        if table != "objects" {
+        if !matches!(table, "objects" | "upload_parts") {
             return Err(Error::InvalidQuery);
         }
         return customer::decode(material, aad);
@@ -133,7 +133,7 @@ pub(in crate::store) fn decode(
             .map(Zeroizing::new)
             .map_err(|_| Error::InvalidQuery);
     }
-    if table != "objects" {
+    if !matches!(table, "objects" | "upload_parts") {
         return Err(Error::InvalidQuery);
     }
     let (arn, encoded) = fields(material)?;

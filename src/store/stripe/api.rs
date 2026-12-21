@@ -228,6 +228,7 @@ macro_rules! fetch {
                 i.key,
                 download::Conditions {
                     customer: None,
+                    guest: None,
                     anonymous: false,
                     directory: $r
                         .extensions
@@ -2433,6 +2434,7 @@ impl S3 for Engine {
             })?;
             download::Conditions {
                 customer: None,
+                guest: None,
                 anonymous: false,
                 directory: None,
                 event_only: false,
@@ -2704,6 +2706,7 @@ impl S3 for Engine {
             .await?;
         download::Conditions {
             customer: None,
+            guest: None,
             anonymous: false,
             directory: None,
             event_only: false,

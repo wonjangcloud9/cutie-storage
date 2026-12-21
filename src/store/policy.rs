@@ -431,7 +431,10 @@ pub(super) fn uses_bucket_tags(b: &str, policy: &str) -> S3Result<bool> {
 
 pub(super) fn grants_read(bucket: &str, policy: &str) -> S3Result<bool> {
     if let Some(grant) = compat::extra(bucket, policy) {
-        return Ok(matches!(grant, compat::Extra::All));
+        return Ok(matches!(
+            grant,
+            compat::Extra::All | compat::Extra::List(true) | compat::Extra::Ip(_)
+        ));
     }
     Ok(parse(bucket, policy)?
         .statement
@@ -443,6 +446,11 @@ pub(super) fn grants_read(bucket: &str, policy: &str) -> S3Result<bool> {
 pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3Result<()> {
     verify_xml(&r)?;
     let i = r.input;
+    let block_owner = i.confirm_remove_self_bucket_access == Some(true)
+        && matches!(
+            compat::extra(&i.bucket, &i.policy),
+            Some(compat::Extra::AdminOnly)
+        );
     let requires_abac = uses_bucket_tags(&i.bucket, &i.policy)?;
     let grants = grants_read(&i.bucket, &i.policy)?;
     store
@@ -459,6 +467,10 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
             {
                 return Err(s3_error!(AccessDenied));
             }
+            management(&tx, &i.bucket)?;
+            if block_owner {
+                controls::save(&tx, &i.bucket, "policy_owner_denied", &true)?;
+            }
             controls::save(&tx, &i.bucket, "policy", &i.policy)?;
             tx.commit().map_err(write_error)
         })
@@ -466,8 +478,10 @@ pub(super) async fn put(store: &Store, r: S3Request<PutBucketPolicyInput>) -> S3
 }
 
 /// Anonymous GET and HEAD need an Allow of s3:GetObject on the key and no Deny.
-pub(super) fn public(db: &Connection, b: &str, k: &str) -> S3Result<bool> {
-    if compat::allows(db, b, Some(k), false, None)? {
+pub(super) fn public(db: &Connection, b: &str, k: &str, access: Option<&str>) -> S3Result<bool> {
+    if compat::delegated(db, b, Some(k), access, "READ")?
+        || compat::allows(db, b, Some(k), false, None)?
+    {
         return Ok(!denied(db, b, k, "s3:GetObject")?);
     }
     let Some(s) = controls::get::<String>(db, b, "policy")? else {
@@ -726,6 +740,13 @@ pub(super) fn stripe_policy(
                 return Err(s3_error!(AccessDenied));
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn management(db: &Connection, b: &str) -> S3Result<()> {
+    if controls::get::<bool>(db, b, "policy_owner_denied")? == Some(true) {
+        return Err(s3_error!(AccessDenied));
     }
     Ok(())
 }

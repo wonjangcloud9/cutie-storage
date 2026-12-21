@@ -131,3 +131,82 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     owner.copy_object(**copied, CopySource=obj)
     refused(guest.get_object, **copied)
 print("Guest data permissions and IAM discovery isolation passed")
+
+with tempfile.TemporaryDirectory() as root, patch.dict(
+    os.environ, CUTIE_MINIO_COMPAT="1", CUTIE_COMPAT_PUBLIC="1",
+    CUTIE_DEV_GUEST_KEY="guest", CUTIE_DEV_GUEST_SECRET=secrets.token_hex(32),
+    CUTIE_DEV_ACCOUNT_ID="123456789012", CUTIE_DEV_IAM_USERS="1",
+    CUTIE_LIFECYCLE_DAY_SECONDS="2", CUTIE_SWEEP_SECONDS="1"
+):
+    import time
+    bucket = dict(Bucket="scoped-iam")
+    obj = dict(**bucket, Key="logs/report")
+    with start(root, secret=secret) as (owner, _, _):
+        owner.create_bucket(**bucket)
+        iam = identity("iam", "test", secret)
+        user = iam.create_user(UserName="reader")["User"]
+        assert iam.get_user(UserName="reader")["User"]["UserId"] == user["UserId"]
+        assert [u["UserName"] for u in iam.list_users()["Users"]] == ["reader"]
+        keys = iam.create_access_key(UserName="reader")["AccessKey"]
+        principal = identity("s3", keys["AccessKeyId"], keys["SecretAccessKey"])
+        refused(principal.list_objects_v2, **bucket)
+        refused(principal.put_object, **obj, Body=b"forbidden")
+        refused(principal.put_bucket_acl, **bucket, ACL="public-read")
+        acl = owner.get_bucket_acl(**bucket)
+        acl["Grants"].append(dict(Grantee=dict(Type="CanonicalUser", ID=user["UserId"]), Permission="READ"))
+        owner.put_bucket_acl(**bucket, AccessControlPolicy=dict(Owner=acl["Owner"], Grants=acl["Grants"]))
+        principal.head_bucket(**bucket)
+        owner.put_object(**obj, Body=b"archive", ACL="authenticated-read")
+        assert principal.get_object(**obj)["Body"].read() == b"archive"
+        check(owner.meta.endpoint_url+"/scoped-iam/logs/report", [403])
+        refused(principal.put_object, **obj, Body=b"forbidden")
+    with start(root, secret=secret) as (owner, _, _):
+        principal = identity("s3", keys["AccessKeyId"], keys["SecretAccessKey"])
+        iam = identity("iam", "test", secret)
+        assert principal.list_objects_v2(**bucket)["KeyCount"] == 1
+        owner.put_bucket_acl(**bucket, ACL="private")
+        refused(principal.list_objects_v2, **bucket)
+        iam.delete_access_key(UserName="reader", AccessKeyId=keys["AccessKeyId"])
+        refused(principal.get_object, **obj)
+        iam.delete_user(UserName="reader")
+        assert not iam.list_users()["Users"]
+        owner.put_bucket_lifecycle_configuration(**bucket, LifecycleConfiguration={"Rules":[
+            dict(ID="cold", Prefix="logs/", Status="Enabled", Transitions=[dict(Days=1,StorageClass="GLACIER")])]})
+        for _ in range(40):
+            if owner.head_object(**obj).get("StorageClass")=="GLACIER":
+                break
+            time.sleep(.2)
+        assert owner.head_object(**obj)["StorageClass"] == "GLACIER"
+        refused(owner.get_object, **obj)
+        owner.restore_object(**obj, RestoreRequest={"Days": 1})
+        assert "expiry-date" in owner.head_object(**obj)["Restore"]
+        assert owner.get_object(**obj)["Body"].read() == b"archive"
+        time.sleep(2.2)
+        refused(owner.get_object, **obj)
+        owner.put_object(**obj,Body=b"new")
+        assert owner.get_object(**obj)["Body"].read() == b"new"
+print("IAM restart, scoped grants, revocation, class transition and temporary restore passed")
+
+with tempfile.TemporaryDirectory() as root, patch.dict(
+    os.environ, CUTIE_MINIO_COMPAT="1", CUTIE_LIFECYCLE_DAY_SECONDS="2", CUTIE_SWEEP_SECONDS="1"
+), start(root, secret=secret) as (owner, _, _):
+    bucket = dict(Bucket="historical-archive")
+    owner.create_bucket(**bucket)
+    owner.put_bucket_versioning(**bucket, VersioningConfiguration={"Status":"Enabled"})
+    target = dict(**bucket, Key="versions/item")
+    old = dict(**target, VersionId=owner.put_object(**target, Body=b"old")["VersionId"])
+    owner.put_object(**target, Body=b"new")
+    owner.put_bucket_lifecycle_configuration(**bucket, LifecycleConfiguration={"Rules":[
+        dict(ID="old", Status="Enabled", Prefix="versions/",
+             NoncurrentVersionTransitions=[dict(NoncurrentDays=1, StorageClass="GLACIER")])]})
+    for _ in range(50):
+        if owner.head_object(**old).get("StorageClass")=="GLACIER":
+            break
+        time.sleep(.2)
+    assert owner.head_object(**old)["StorageClass"]=="GLACIER"
+    refused(owner.get_object, **old)
+    assert owner.get_object(**target)["Body"].read()==b"new"
+    owner.restore_object(**old, RestoreRequest={"Days": 2})
+    assert owner.get_object(**old)["Body"].read()==b"old"
+    assert owner.get_object(**target)["Body"].read()==b"new"
+print("Version-specific archive and restore preserved the current object")

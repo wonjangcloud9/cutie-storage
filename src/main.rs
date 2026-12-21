@@ -655,7 +655,7 @@ async fn run(
     }
     let (keys, sts) = security::sts::build(keys, policy.as_ref());
     let iam = if policy.is_none() {
-        security::sts::iam::build(keys.clone())?
+        security::sts::iam::build(keys.clone(), db.clone())?
     } else {
         None
     };
@@ -1108,7 +1108,8 @@ async fn run(
                             if store::compat::public_enabled()
                                 && let Some(addr) = peer
                             {
-                                req.extensions_mut().insert(store::compat::Peer(addr.ip()));
+                                req.extensions_mut()
+                                    .insert(store::compat::Peer(addr.ip(), None));
                             }
                             let probe = db.as_ref().and_then(store::Store::probe).or_else(|| {
                                 stripe_engine.as_ref().map(store::stripe::Engine::probe)

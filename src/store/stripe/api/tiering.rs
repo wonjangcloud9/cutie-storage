@@ -124,6 +124,9 @@ pub(super) fn configure(
     Ok(())
 }
 pub(super) fn restore(c: &mut Catalog, i: RestoreObjectInput) -> S3Result<()> {
+    if i.restore_request.as_ref().is_some_and(|r| r.days.is_some()) {
+        return Err(s3_error!(NotImplemented));
+    }
     governance::check_read(c, &i.key, i.version_id.as_deref())?;
     governance::check(c, &i.key, "s3:PutObject")?;
     let interval = c.features.rule.as_ref().and_then(Rule::interval);
