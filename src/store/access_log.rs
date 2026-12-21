@@ -390,6 +390,11 @@ fn deliver_one(db: &mut Connection, record: &Record, status: u16) -> S3Result<()
         "HeadObject" => "REST.HEAD.OBJECT",
         "PutObject" => "REST.PUT.OBJECT",
         "DeleteObject" => "REST.DELETE.OBJECT",
+        "CopyObject" if ceph::enabled() => "REST.PUT.OBJECT",
+        "CreateMultipartUpload" | "CompleteMultipartUpload" if ceph::enabled() => {
+            "REST.POST.UPLOAD"
+        }
+        "UploadPart" | "UploadPartCopy" if ceph::enabled() => "REST.PUT.PART",
         "CopyObject" => "REST.COPY.OBJECT",
         "ListObjects" | "ListObjectsV2" => "REST.GET.BUCKET",
         _ => &record.operation,

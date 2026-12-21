@@ -1,4 +1,4 @@
-//! AWS Query for an isolated local development account. No profile credentials.
+//! Admin-only IAM Query. Keep STS and IAM signature scopes separate.
 use super::*;
 
 // IAM Query signs the body hash but does not normally send the S3 hash header.
@@ -23,27 +23,33 @@ pub(crate) async fn call(
     service.call(req).await
 }
 
-struct Root(String, crate::store::Store);
+struct Root(String, crate::store::Store, String);
 impl s3s::S3 for Root {}
 
 pub(crate) fn build(
     keys: Keys,
+    admin: String,
     store: Option<crate::store::Store>,
 ) -> Result<Option<Arc<S3Service>>, &'static str> {
-    let Some(raw) = std::env::var_os("CUTIE_DEV_ACCOUNT_ID") else {
+    let production = crate::store::compat::users::vault::production();
+    let Some(raw) = std::env::var_os(if production {
+        "CUTIE_IAM_ACCOUNT_ID"
+    } else {
+        "CUTIE_DEV_ACCOUNT_ID"
+    }) else {
         return Ok(None);
     };
     let account = raw
         .into_string()
         .map_err(|_| "invalid development account")?;
-    if !crate::store::compat::public_enabled()
+    if (!production && !crate::store::compat::public_enabled())
         || account.len() != 12
         || !account.bytes().all(|c| c.is_ascii_digit())
     {
         return Err("development account requires loopback compatibility mode and a 12 digit ID");
     }
     let store = store.ok_or("development IAM needs a local database")?;
-    let mut builder = S3ServiceBuilder::new(Root(account.clone(), store.clone()));
+    let mut builder = S3ServiceBuilder::new(Root(account.clone(), store.clone(), admin.clone()));
     let mut cfg = s3s::config::S3Config::default();
     cfg.enable_sig_v2 = false;
     cfg.allow_presigned_url = false;
@@ -55,7 +61,7 @@ pub(crate) fn build(
         cfg,
     ))));
     builder.set_auth(keys);
-    builder.set_route(Root(account, store));
+    builder.set_route(Root(account, store, admin));
     Ok(Some(Arc::new(builder.build())))
 }
 
@@ -69,7 +75,10 @@ impl S3Route for Root {
             || req.uri.path() != "/"
             || req.uri.query().is_some()
             || req.service.as_deref() != Some("iam")
-            || req.credentials.is_none()
+            || req
+                .credentials
+                .as_ref()
+                .is_none_or(|c| c.access_key != self.2)
             || !req.headers.contains_key("authorization")
             || req.headers.contains_key("x-amz-security-token")
             || req

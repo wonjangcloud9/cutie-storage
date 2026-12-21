@@ -1,6 +1,7 @@
-//! Isolated development account only. An issued key never enters the admin
+//! Single-account IAM. An issued key never enters the admin
 //! verifier. User IDs survive key rotation but not user deletion/recreation.
 use super::*;
+pub(crate) mod vault;
 use s3s::auth::{S3Auth, SecretKey};
 
 pub const SCHEMA:&str="
@@ -8,7 +9,8 @@ CREATE TABLE IF NOT EXISTS dev_users(account TEXT NOT NULL, name TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS dev_keys(access TEXT PRIMARY KEY, uid TEXT NOT NULL REFERENCES dev_users(uid) ON DELETE CASCADE, secret TEXT NOT NULL, created TEXT NOT NULL);";
 
 pub fn enabled() -> bool {
-    public_enabled() && std::env::var("CUTIE_DEV_IAM_USERS").as_deref() == Ok("1")
+    vault::production()
+        || public_enabled() && std::env::var("CUTIE_DEV_IAM_USERS").as_deref() == Ok("1")
 }
 pub struct Verifier(pub Store, pub String, pub String);
 #[async_trait::async_trait]
@@ -23,13 +25,18 @@ impl S3Auth for Verifier {
         let account = account()?;
         let key = key.to_owned();
         self.0.snapshot(move|db|{
-            let value:String=db.query_row("SELECT secret FROM dev_keys JOIN dev_users USING(uid) WHERE access=? AND account=?",params![key,account],|r|r.get(0)).map_err(|_|s3_error!(InvalidAccessKeyId))?;
-            Ok(SecretKey::from(value))
+            let (uid,value):(String,String)=db.query_row("SELECT uid,secret FROM dev_keys JOIN dev_users USING(uid) WHERE access=? AND account=?",params![key,account],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|s3_error!(InvalidAccessKeyId))?;
+            Ok(SecretKey::from(vault::open(&account,&uid,&key,&value)?))
         }).await
     }
 }
-fn account() -> S3Result<String> {
-    std::env::var("CUTIE_DEV_ACCOUNT_ID").map_err(|_| s3_error!(AccessDenied))
+pub(crate) fn account() -> S3Result<String> {
+    std::env::var(if vault::production() {
+        "CUTIE_IAM_ACCOUNT_ID"
+    } else {
+        "CUTIE_DEV_ACCOUNT_ID"
+    })
+    .map_err(|_| s3_error!(AccessDenied))
 }
 
 pub fn identity(db: &Connection, access: &str) -> S3Result<String> {
@@ -161,6 +168,7 @@ pub async fn query(
         let tx=versions::begin(db)?;
         let now:String=tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')",[],|r|r.get(0)).map_err(internal)?;
         let found=tx.query_row("SELECT uid,created,path FROM dev_users WHERE account=? AND name=?",params![account,name],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(internal)?;
+        let mut issue=None;
         let result=if action=="CreateUser" {
             if found.is_some(){return Err(controls::config_error("EntityAlreadyExists",hyper::StatusCode::CONFLICT));}
             if tx.query_row("SELECT count(*) FROM dev_users WHERE account=?",[&account],|r|r.get::<_,i64>(0)).map_err(internal)? >=100{return Err(s3_error!(InvalidRequest));}
@@ -181,7 +189,9 @@ pub async fn query(
                     if tx.query_row("SELECT count(*) FROM dev_keys WHERE uid=?",[&uid],|r|r.get::<_,i64>(0)).map_err(internal)? >=2{return Err(s3_error!(InvalidRequest));}
                     let id=format!("CTIAM{}",random::<15>()?);
                     let secret=random::<30>()?;
-                    tx.execute("INSERT INTO dev_keys VALUES(?,?,?,?)",params![id,uid,secret,now]).map_err(write_error)?;
+                    issue=vault::authorization(&name,&id,&secret)?;
+                    let envelope=vault::seal(&account,&uid,&id,&secret)?;
+                    tx.execute("INSERT INTO dev_keys VALUES(?,?,?,?)",params![id,uid,envelope,now]).map_err(write_error)?;
                     format!("<AccessKey><UserName>{name}</UserName><AccessKeyId>{id}</AccessKeyId><SecretAccessKey>{secret}</SecretAccessKey><Status>Active</Status><CreateDate>{now}</CreateDate></AccessKey>")
                 }
                 "DeleteAccessKey"=>{
@@ -197,6 +207,8 @@ pub async fn query(
             }
         };
         tx.commit().map_err(write_error)?;
+        if let Some((registry,record))=issue {registry.insert(&record);}
+        if action=="DeleteAccessKey" {vault::revoke(&access);}
         Ok(result)
     }).await
 }

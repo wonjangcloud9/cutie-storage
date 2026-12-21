@@ -665,6 +665,7 @@ pub fn delete(
     i: DeleteObjectInput,
     event_only: bool,
     replica: bool,
+    retire: bool,
 ) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
     if event_only {
@@ -678,6 +679,36 @@ pub fn delete(
             None => check_write(&tx, &i.bucket, &i.key, None, Some(ETagCondition::Any))?,
             Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))) => (),
             _ => return Err(s3_error!(AccessDenied)),
+        }
+    }
+    if retire {
+        // A marker keeps an older version from becoming visible. Both
+        // deletes roll back together on retention, policy or disk errors.
+        let (b, k) = (&i.bucket, &i.key);
+        if !enabled(&tx, b)? || suspended(&tx, b)? || replica || event_only {
+            return Err(s3_error!(InvalidBucketState));
+        }
+        let v =
+            resolve(&tx, b, k, i.version_id.as_deref())?.ok_or_else(|| s3_error!(NoSuchVersion))?;
+        if !tags::load(&tx, b, k, Some(v.seq))?.is_empty() {
+            return Err(s3_error!(InvalidObjectState));
+        }
+        let latest: bool = tx
+            .query_row(
+                "SELECT max(seq)=? FROM history WHERE bucket=? AND key=?",
+                params![v.seq, b, k],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if latest {
+            delete_one(
+                &tx,
+                DeleteObjectInput {
+                    bucket: b.clone(),
+                    key: k.clone(),
+                    ..Default::default()
+                },
+            )?;
         }
     }
     let out = delete_one(&tx, i)?;
@@ -883,7 +914,7 @@ pub fn list(
     bucket(db, &i.bucket)?;
     let b = &i.bucket;
     let encode = list_encoder(i.encoding_type.as_ref())?;
-    let owner = controls::private_acl(db)?.0;
+    let owner = private_acl::read(db, b)?.0;
     let max = i.max_keys.unwrap_or(1000).min(1000);
     if max < 0 || (i.key_marker.is_none() && i.version_id_marker.is_some()) {
         return Err(s3_error!(InvalidArgument));

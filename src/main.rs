@@ -654,8 +654,9 @@ async fn run(
         builder.set_host(d.clone());
     }
     let (keys, sts) = security::sts::build(keys, policy.as_ref());
-    let iam = if policy.is_none() {
-        security::sts::iam::build(keys.clone(), db.clone())?
+    store::compat::users::vault::configure(db.as_ref(), accounts.clone(), read_only).await?;
+    let iam = if policy.is_none() || store::compat::users::vault::production() {
+        security::sts::iam::build(keys.clone(), admin_key.clone(), db.clone())?
     } else {
         None
     };
@@ -1088,6 +1089,12 @@ async fn run(
                             if !virtual_bucket
                                 && req.method() == "POST"
                                 && req.uri().path() == "/"
+                                && (!secure
+                                    || req
+                                        .headers()
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .is_some_and(|h| h.contains("/iam/aws4_request")))
                                 && let Some(iam) = iam
                             {
                                 req.body_mut()

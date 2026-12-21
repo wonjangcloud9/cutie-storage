@@ -139,6 +139,11 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     CUTIE_LIFECYCLE_DAY_SECONDS="2", CUTIE_SWEEP_SECONDS="1"
 ):
     import time
+    from pathlib import Path
+    wrapping = Path(root) / "iam.key"
+    wrapping.write_bytes(os.urandom(32))
+    wrapping.chmod(0o600)
+    os.environ["CUTIE_IAM_KEY_FILE"] = str(wrapping)
     bucket = dict(Bucket="scoped-iam")
     obj = dict(**bucket, Key="logs/report")
     with start(root, secret=secret) as (owner, _, _):
@@ -148,6 +153,9 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
         assert iam.get_user(UserName="reader")["User"]["UserId"] == user["UserId"]
         assert [u["UserName"] for u in iam.list_users()["Users"]] == ["reader"]
         keys = iam.create_access_key(UserName="reader")["AccessKey"]
+        for file in Path(root).rglob("cutie.db*"):
+            if file.is_file():
+                assert keys["SecretAccessKey"].encode() not in file.read_bytes()
         principal = identity("s3", keys["AccessKeyId"], keys["SecretAccessKey"])
         refused(principal.list_objects_v2, **bucket)
         refused(principal.put_object, **obj, Body=b"forbidden")

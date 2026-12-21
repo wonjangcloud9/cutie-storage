@@ -405,6 +405,9 @@ pub(super) fn bucket_grants(
         .as_ref()
         .filter(|l| l.len() <= 100)
         .ok_or_else(|| s3_error!(InvalidArgument))?;
+    if grants.is_empty() {
+        return controls::save(db, b, "compat_acl", &"empty");
+    }
     if grants.len() == 2 && grants.contains(&all_users("READ")) {
         let base = private_acl::read(db, b)?.1;
         if !grants.contains(&base[0]) {
@@ -415,6 +418,39 @@ pub(super) fn bucket_grants(
     let mut entries = Entries::new();
     let mut primary = false;
     for grant in grants {
+        if let Some(g) = grant
+            .grantee
+            .as_ref()
+            .filter(|g| g.type_.as_str() == "AmazonCustomerByEmail")
+        {
+            let email = g
+                .email_address
+                .as_ref()
+                .filter(|s| !s.is_empty() && g.id.is_none() && g.uri.is_none())
+                .ok_or_else(|| s3_error!(InvalidArgument))?;
+            let id = std::env::var("CUTIE_DEV_GUEST_KEY")
+                .ok()
+                .filter(|_| std::env::var("CUTIE_DEV_GUEST_EMAIL").as_ref() == Ok(email))
+                .ok_or_else(|| {
+                    controls::config_error(
+                        "UnresolvableGrantByEmailAddress",
+                        hyper::StatusCode::BAD_REQUEST,
+                    )
+                })?;
+            let perm = grant
+                .permission
+                .as_ref()
+                .map(|p| p.as_str())
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "READ" | "WRITE" | "READ_ACP" | "WRITE_ACP" | "FULL_CONTROL"
+                    )
+                })
+                .ok_or_else(|| s3_error!(InvalidArgument))?;
+            entries.push((id.clone(), id, perm.to_owned()));
+            continue;
+        }
         let g = grant
             .grantee
             .as_ref()
@@ -548,4 +584,34 @@ pub(super) fn check_list(db: &Connection, b: &str) -> S3Result<()> {
         return Err(s3_error!(AccessDenied));
     }
     Ok(())
+}
+
+/// Only one canonical ID per signed header, in development compatibility mode.
+pub(super) fn initial_grants(db: &Connection, b: &str, h: &hyper::HeaderMap) -> S3Result<()> {
+    let mut entries = Entries::new();
+    for name in h.keys().filter(|k| k.as_str().starts_with("x-amz-grant-")) {
+        let perm = match name.as_str() {
+            "x-amz-grant-read" => "READ",
+            "x-amz-grant-write" => "WRITE",
+            "x-amz-grant-read-acp" => "READ_ACP",
+            "x-amz-grant-write-acp" => "WRITE_ACP",
+            "x-amz-grant-full-control" => "FULL_CONTROL",
+            _ => return Err(s3_error!(InvalidArgument)),
+        };
+        if h.get_all(name).iter().count() != 1 {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let raw = h[name]
+            .to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("id="))
+            .ok_or_else(|| s3_error!(InvalidArgument))?;
+        let id = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw);
+        entries.push((id.to_owned(), users::name(db, id)?, perm.to_owned()));
+    }
+    controls::save(db, b, "compat_acl", &"empty")?;
+    controls::save(db, b, "compat_grants", &entries)
 }

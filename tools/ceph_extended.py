@@ -132,8 +132,12 @@ def server(root, sealed=False, restart_env=None):
     else:
         env["CUTIE_DEV_OWNER"] = "conformance"
         env["CUTIE_CEPH_LOGS"] = "1"
+        (root / "iam.key").write_bytes(os.urandom(32))
+        (root / "iam.key").chmod(0o600)
+        env["CUTIE_IAM_KEY_FILE"] = str(root / "iam.key")
         env["CUTIE_DEV_IAM_USERS"] = "1"
         env["CUTIE_DEV_GUEST_KEY"] = "alt"
+        env["CUTIE_DEV_GUEST_EMAIL"] = "alt@example.invalid"
         env["CUTIE_DEV_GUEST_SECRET"] = secrets.token_hex(32)
         (root / "guest").write_text(env["CUTIE_DEV_GUEST_SECRET"])
     if restart_env is not None:

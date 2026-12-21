@@ -55,7 +55,11 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                 let parent = stack.last().map(String::as_str).unwrap_or("");
                 let valid = match (parent, name) {
                     ("", n) => n == root && seen.is_empty(),
-                    ("Owner" | "Grantee", "DisplayName") | ("Grantee", "URI") if multiple => true,
+                    ("Owner" | "Grantee", "DisplayName") | ("Grantee", "URI" | "EmailAddress")
+                        if multiple =>
+                    {
+                        true
+                    }
                     _ if root == "AccessControlPolicy" => matches!(
                         (parent, name),
                         ("AccessControlPolicy", "Owner" | "AccessControlList")
@@ -179,6 +183,7 @@ pub(super) fn verify<T>(request: &S3Request<T>, root: &str) -> S3Result<()> {
                                 | "Permission"
                                 | "DisplayName"
                                 | "URI"
+                                | "EmailAddress"
                                 | "Suffix"
                                 | "Payer"
                                 | "DefaultStorageClass"

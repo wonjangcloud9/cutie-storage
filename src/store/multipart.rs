@@ -414,6 +414,9 @@ pub(super) fn copy_range(range: Option<&str>, size: usize) -> S3Result<std::ops:
         value.parse::<usize>().map_err(|_| invalid())
     };
     let (first, last) = (parse(first)?, parse(last)?);
+    if minio_compat() && first <= last && last >= size {
+        return Err(s3_error!(InvalidRange));
+    }
     if first > last || last >= size {
         return Err(invalid());
     }

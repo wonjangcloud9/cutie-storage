@@ -6,6 +6,8 @@ on:
       - 'cutie'
       - 'src/**'
       - 'tools/migrate_s3.py'
+      - 'tools/tier.py'
+      - 'tests/tier_transfer.py'
       - 'tests/cutie_cli.py'
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
@@ -49,6 +51,7 @@ jobs:
         run: |
           test -x "$MINIO_BIN"
           .venv/bin/python tests/cutie_cli.py
+          .venv/bin/python tests/tier_transfer.py
           .venv/bin/python tests/browser_files.py
       - name: Exercise Raft failover and shard replacement on one runner
         run: |

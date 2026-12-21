@@ -42,19 +42,54 @@ TLS 보안 프로필, SQLCipher, `CUTIE_SEAL_BODIES=1`, `CUTIE_MINIO_COMPAT=1`�
 - 서버는 고객 키 자체를 저장하지 않습니다. 각 파트와 최종 객체의 데이터 키를 별도로 보호합니다. 진행 중인 암호화 업로드가 있으면 오프라인 파트 키 교체를 거부합니다. 완료 또는 취소 후 교체하세요.
 - 버전 관리, 디렉터리 모드, Intelligent-Tiering과 함께 사용하는 구성은 지원하지 않습니다. 진행 중인 업로드는 구버전 바이너리로 처리하지 마세요.
 
+### TLS 서버의 IAM Query
+
+단일 계정의 SQLite 쓰기 서버에서 사용합니다. `CUTIE_SECURITY_FILE`로 TLS와 SQLCipher를 설정하고 별도의 난수 32바이트를 권한 0600인 파일에 저장하세요. 데이터 디렉터리 외부에 두고 DB 키와 따로 보관합니다. 아래 예시는 기존 파일을 덮어쓰지 않습니다.
+
+```sh
+umask 077
+python3 -c 'import secrets,sys; open(sys.argv[1],"xb").write(secrets.token_bytes(32))' /secure/cutie-iam.key
+export CUTIE_IAM_KEY_FILE=/secure/cutie-iam.key
+export CUTIE_IAM_ACCOUNT_ID=123456789012
+export CUTIE_IAM_BINDINGS='{"analyst":{"role":"reader","buckets":["reports"]}}'
+```
+
+관리자 영구 키로 같은 HTTPS 엔드포인트의 IAM Query API를 호출합니다. `CreateUser` 후 `CreateAccessKey`를 호출하고 발급 응답을 즉시 비밀 저장소에 보관하세요. 키는 한 번만 표시됩니다. `ListUsers`, `GetUser`, `ListAccessKeys`, `DeleteAccessKey`, `DeleteUser`를 지원합니다. 사용자당 키 2개를 이용해 새 키를 검증한 다음 이전 키를 폐기합니다. 폐기 전에 인증을 마친 요청은 완료될 수 있습니다.
+
+바인딩은 이름별로 `reader`, `writer`, `object_manager` 역할과 버킷 목록을 지정합니다. 등록하지 않은 이름은 키를 발급받지 못합니다. 프로필 전용 보호 버킷과 인벤토리 대상은 지정하지 마세요. 이름을 재사용하면 바인딩도 재사용됩니다. 설정 변경은 재시작 시 반영됩니다. 기존 키의 바인딩을 제거하려면 먼저 키를 폐기하세요. 발급한 키는 기존 S3 역할 검사에 연결됩니다. 전체 AWS IAM 정책 문법, 다른 계정, stripe-v1 및 읽기 전용 서버에는 적용되지 않습니다.
+
+새 IAM 비밀 키는 SQL에 전달하기 전에 AES-256-GCM으로 암호화하며 계정, 사용자 ID, 키 ID 및 실행 모드에 연결합니다. 활성 키를 해독할 수 없으면 서버가 시작되지 않습니다. 복구에는 DB 백업 외에 별도로 보관한 IAM 키 파일과 설정이 필요합니다. 이전 백업을 복원하면 폐기했던 키가 다시 활성화될 수 있으므로 격리 상태에서 목록과 폐기를 확인하세요. 키 파일을 교체하려면 발급한 키를 모두 폐기하고 서버를 중단한 뒤 교체하고 다시 발급하세요.
+
 ### 개발용 IAM과 ACL
 
-**격리된 로컬 시험 전용입니다.** HTTP 개발 서버에서 발급한 비밀 키는 암호화되지 않은 로컬 데이터베이스에 남습니다. 외부 공개, 운영 키 재사용, 공유 디스크, 운영 데이터와의 혼용을 피하세요. 백업에도 비밀 키가 포함됩니다.
+**격리된 로컬 시험 전용입니다.** 개발용 IAM 사용자 발급에도 별도의 CUTIE_IAM_KEY_FILE이 필요합니다. 기존 평문 키가 있으면 구버전에서 먼저 폐기하고 새로 발급하세요. 개발용 HTTP 통신은 암호화되지 않습니다. 외부 공개, 운영 키 재사용, 공유 디스크, 운영 데이터와의 혼용을 피하세요. 이전 백업에는 평문 키가 남을 수 있습니다.
 
 `CUTIE_MINIO_COMPAT=1`, `CUTIE_COMPAT_PUBLIC=1`, 12자리 `CUTIE_DEV_ACCOUNT_ID`, 별도의 `CUTIE_DEV_GUEST_KEY`와 `CUTIE_DEV_GUEST_SECRET`을 설정한 뒤 `CUTIE_DEV_IAM_USERS=1`로 활성화합니다. 기본값은 꺼짐입니다. IAM Query는 사용자 생성·조회·목록·삭제와 액세스 키 생성·목록·삭제를 지원합니다. 경로와 사용자명은 제한된 문자만 허용하며 계정당 사용자 100명, 사용자당 키 2개로 제한됩니다. 키를 먼저 폐기한 뒤 사용자를 삭제합니다.
 
-사용자 ID에 버킷 ACL 권한을 부여할 수 있습니다. 버킷 READ는 목록 조회, WRITE는 객체 업로드, READ_ACP와 WRITE_ACP는 버킷 ACL 조회와 설정에 적용됩니다. 객체 읽기는 별도 권한이 필요합니다. 발급한 키는 관리자 기능 및 IAM에 접근할 수 없습니다. AWS IAM의 전체 정책 평가, 조직, 교차 계정 위임, 모든 객체 작업을 지원하지 않습니다.
+사용자 ID에 버킷 ACL 권한을 부여할 수 있습니다. 개발용 보조 계정에 CUTIE_DEV_GUEST_EMAIL을 지정하면 버킷 ACL의 해당 이메일을 사용자 ID로 변환합니다. 버킷 생성 시 권한 헤더마다 사용자 ID 한 개를 지원합니다. 버킷 READ는 목록 조회, WRITE는 객체 업로드, READ_ACP와 WRITE_ACP는 버킷 ACL 조회와 설정에 적용됩니다. 객체 읽기는 별도 권한이 필요합니다. 발급한 키는 관리자 기능 및 IAM에 접근할 수 없습니다. AWS IAM의 전체 정책 평가, 조직, 교차 계정 위임, 모든 객체 작업을 지원하지 않습니다.
 
 ### 계층 전환과 임시 복원
 
 SQLite에서 `STANDARD`, `STANDARD_IA`, `GLACIER`를 **논리적 저장 등급**으로 관리합니다. 본문과 암호문은 같은 데이터베이스에 남습니다. 비용 절감, 물리 디스크 간 이동, 외부 클라우드 복제를 보장하지 않습니다. 이 기능은 stripe-v1 자동 회수와 별개입니다.
 
 접두사와 일수 기반의 현재 버전 및 이전 버전 전환을 처리합니다. GLACIER 상태에서는 본문 읽기와 복사가 차단됩니다. `RestoreObject`의 `Days`로 임시 복원하고 `HeadObject`의 `Restore` 응답에서 만료 시각을 확인합니다. 이전 버전은 해당 버전 ID로 복원합니다. 기존 기록에 사용한 호환 옵션을 유지하세요. 가속 시계는 일회용 시험에만 사용하세요.
+
+### 별도 S3 저장소로 버전 이동
+
+[tools/tier.py](tools/tier.py)는 외부 S3 버킷에 본문과 복원용 메타데이터를 함께 기록합니다. Python 3.11 이상과 boto3가 필요합니다. 원본은 버전 관리가 활성화된 Cutie TLS SQLite 버킷, 대상은 독립적인 Object Lock 버킷입니다. 대상의 암호화와 접근 제한은 별도로 설정합니다. 도구가 읽은 평문은 TLS를 통해 대상에 전송됩니다. COMPLIANCE 보존 기간에는 관리자도 보관본을 삭제할 수 없으므로 시험용 저장소에서 기간과 비용을 먼저 확인하세요.
+
+원본 서버에서 `CUTIE_TIER_EXPORT=1`을 명시적으로 켜야 버전 정리가 가능합니다. 도구에서 `CUTIE_HOT_URL`, `CUTIE_HOT_ACCESS_KEY`, `CUTIE_HOT_SECRET_KEY`와 대상의 `CUTIE_COLD_URL`, `CUTIE_COLD_ACCESS_KEY`, `CUTIE_COLD_SECRET_KEY`를 설정하세요. 사설 인증 기관을 사용하면 각각 `CUTIE_HOT_CA`와 `CUTIE_COLD_CA`에 인증서 경로를 지정합니다. 관리 키를 명령줄이나 로그에 남기지 마세요. 영수증 디렉터리를 만들고 소유자만 접근하도록 설정하세요.
+
+```sh
+python3 tools/tier.py copy reports daily/a receipts/a.json --version VERSION --archive vault --retention-days 30
+python3 tools/tier.py restore reports recovered/a receipts/a.json
+python3 tools/tier.py sweep reports daily/ receipts --after-days 90 --archive vault --retention-days 30 --limit 20
+```
+
+- `copy`는 원본을 유지합니다. `move`는 새 영수증 경로를 사용하며 보관본의 버전, SHA-256, 보존 기간 검증과 영수증 동기화 후 지정한 원본 버전만 삭제합니다. 최신 버전이면 삭제 마커도 같은 트랜잭션에 생성합니다. 이전 버전은 그대로 남습니다.
+- `sweep`은 지정한 접두사의 오래된 최신 버전을 조회합니다. 기본은 미리보기입니다. 정기 작업에서 같은 명령에 `--apply`를 추가하면 실제 이동합니다. 보관 영수증이 있는데 원본 버전도 남아 있으면 중단합니다. 실패한 작업은 잠긴 보관본이 남을 수 있으므로 영수증과 양쪽 버전을 확인하세요. 영수증은 별도로 백업합니다.
+- `restore`는 검증한 본문과 지원하는 메타데이터를 새 버전으로 복구하고 다시 읽어 확인합니다. 현재 객체가 있으면 덮어쓰지 않습니다. 버전 ID, ACL, 생성 시각 및 멀티파트 구성을 그대로 재현하지 않습니다.
+- 파일당 64 MiB까지 지원합니다. 태그, 보존 잠금, SSE-C, 명시적 KMS 키 등은 지원하지 않습니다. 사용 중인 애플리케이션의 자동 읽기나 S3 RestoreObject에 연결되지 않습니다. 이 도구를 사용하기 전에 복원과 권한 검증을 완료하세요.
 
 ## 분산 저장 공간 자동 회수
 
