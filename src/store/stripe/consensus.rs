@@ -255,6 +255,9 @@ impl Cluster {
         if let Some(rev) = self.fence {
             compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
         }
+        if self.gc && self.fence.is_some() {
+            self.guard_commit(&mut compare)?;
+        }
         let mut success = vec![];
         let mut total = 0;
         for (name, bytes) in writes {

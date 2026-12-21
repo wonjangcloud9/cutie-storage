@@ -40,10 +40,14 @@ impl Cluster {
             key,
             owner: STANDARD.encode(token),
         };
+        let mut success = vec![json!({"request_put":{"key":pin.key,"value":pin.owner}})];
+        if exclusive {
+            success.push(json!({"request_put":{"key":self.gc_key("epoch"),"value":pin.owner}}));
+        }
         let response=self.request("txn",json!({
             "compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":self.fence.ok_or_else(invalid)?.to_string()},
                        {"key":self.gc_key("sweep"),"target":"MOD","result":"EQUAL","mod_revision":"0"}],
-            "success":[{"request_put":{"key":pin.key,"value":pin.owner}}]
+            "success":success
         }))?;
         if response["succeeded"] != true {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -51,6 +55,27 @@ impl Cluster {
         Ok(pin)
     }
 
+    // The server may process a timed-out commit after its caller dropped the pin.
+    // Preserve these comparisons across retries, including segmented writes.
+    pub(super) fn guard_commit(&self, compare: &mut Vec<Value>) -> io::Result<()> {
+        let epoch = self.gc_key("epoch");
+        let result = self.request("range", json!({"key":epoch,"keys_only":true}))?;
+        if !result["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        let revision = match result.get("kvs") {
+            None if result.get("count").is_none() || result["count"] == "0" => "0",
+            Some(Value::Array(rows)) if rows.len() == 1 => {
+                rows[0]["mod_revision"].as_str().ok_or_else(invalid)?
+            }
+            _ => return Err(invalid()),
+        };
+        compare.push(json!({"key":epoch,"target":"MOD","result":"EQUAL","mod_revision":revision}));
+        compare.push(
+            json!({"key":self.gc_key("sweep"),"target":"MOD","result":"EQUAL","mod_revision":"0"}),
+        );
+        Ok(())
+    }
     fn busy(&self) -> io::Result<bool> {
         let result=self.request("range",json!({"key":self.gc_key("pin/"),"range_end":self.gc_key("pin0"),"limit":"1","keys_only":true}))?;
         if !result["header"]["revision"].is_string() {

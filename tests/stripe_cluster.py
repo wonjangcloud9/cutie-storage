@@ -193,12 +193,13 @@ class Raft:
         return leaders[0]
 
 
-def verify_gc(root, clients, raft):
+def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     a, b = clients[:2]
     def control(operation, suffix, **fields):
         key = base64.b64encode(("/cutie/stripe-v1/test/gc/" + suffix).encode()).decode()
+        payload = fields if operation == "txn" else dict(key=key, **fields)
         req = Request(raft.clients[0] + "/v3/kv/" + operation,
-                      data=json.dumps(dict(key=key, **fields)).encode(),
+                      data=json.dumps(payload).encode(),
                       headers={"Content-Type": "application/json"})
         with urlopen(req, context=raft.ctx, timeout=5) as response:
             return json.load(response)
@@ -229,8 +230,21 @@ def verify_gc(root, clients, raft):
 
     time.sleep(2.5)
     count(6)
+    before = control("range", "epoch").get("kvs", [{"mod_revision": "0"}])[0]
+    stop(nodes[2])
     control("deleterange", "pin/test")
+
+    def partial():
+        assert [len(list((root / f"node-{i}").glob("*.shard"))) for i in range(3)] == [5, 5, 6]
+        assert not control("range", "sweep").get("kvs")
+
+    eventually(partial)
+    start_node(stack, root / "node-2", key, 2, addrs[2])
     eventually(lambda: count(5))
+    # A delayed publication from before the sweep must lose its compare.
+    epoch = control("range", "epoch")["kvs"][0]
+    stale = dict(key=epoch["key"], target="MOD", result="EQUAL", mod_revision=before["mod_revision"])
+    assert not control("txn", "", compare=[stale], success=[{"request_range": {"key": epoch["key"]}}]).get("succeeded")
     assert a.get_object(Bucket=bucket, Key="alias")["Body"].read() == b"first"
     assert b.get_object(**obj, VersionId=version)["Body"].read() == b"historical"
     assert a.get_object(**obj)["Body"].read() == b"current"
@@ -301,14 +315,14 @@ def main():
                 [release, "--join-stripes" if i else "--init-stripes"], env=env, check=True, timeout=20
             )
             if args.gc:
-                os.environ["CUTIE_STRIPE_GC_SECONDS"] = "2" if i==2 else "0"
+                os.environ["CUTIE_STRIPE_GC_SECONDS"] = "2" if i == 2 else "0"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )
             clients.append(s3)
             gateways.append(proc)
         if args.gc:
-            verify_gc(root, clients, raft)
+            verify_gc(root, clients, raft, nodes, addrs, stack, key)
             return
         router = subprocess.Popen(
             [release, "--stripe-router"],
