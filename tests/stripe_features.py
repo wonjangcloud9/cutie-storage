@@ -10,6 +10,7 @@ from unittest.mock import patch
 from botocore.exceptions import ClientError
 from recovery import release, server
 from sealed_parts import setup
+import versioning_suspend
 
 
 def reject(code, call, **kwargs):
@@ -53,6 +54,27 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
     tags = dict(TagSet=[dict(Key="stage", Value="draft")])
     until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
     with server(catalog, security=profile) as (s3, _):
+        versions = versioning_suspend.exercise(s3)
+        # Removing the current null version brings the previous one back.
+        s3.delete_object(Bucket="suspend", Key="k", VersionId=versions[1])
+        s3.delete_object(Bucket="suspend", Key="k", VersionId="null")
+        assert s3.get_object(Bucket="suspend", Key="k")["Body"].read() == b"b"
+        s3.put_bucket_versioning(Bucket="suspend", VersioningConfiguration={"Status": "Enabled"})
+        newer = s3.put_object(Bucket="suspend", Key="k", Body=b"e")["VersionId"]
+        s3.put_bucket_versioning(Bucket="suspend", VersioningConfiguration={"Status": "Suspended"})
+        # Copies and completed uploads replace the null version as well.
+        part = dict(Bucket="suspend", Key="joined")
+        for body in (b"one", b"two"):
+            upload = dict(**part, UploadId=s3.create_multipart_upload(**part)["UploadId"])
+            etag = s3.upload_part(**upload, PartNumber=1, Body=body)["ETag"]
+            done = s3.complete_multipart_upload(**upload, MultipartUpload={"Parts": [dict(PartNumber=1, ETag=etag)]})
+            assert done["VersionId"] == "null"
+            assert s3.copy_object(Bucket="suspend", Key="copied", CopySource=part)["VersionId"] == "null"
+        for name in ("joined", "copied"):
+            assert versioning_suspend.listing(s3, "suspend", name) == [("null", "data", True)]
+            assert s3.get_object(Bucket="suspend", Key=name)["Body"].read() == b"two"
+    with server(catalog, security=profile) as (s3, _):
+        versioning_suspend.verify_restart(s3, versions[0], newer)
         s3.create_bucket(**b, ObjectLockEnabledForBucket=True)
         assert s3.get_bucket_versioning(**b)["Status"] == "Enabled"
         assert s3.get_bucket_location(**b)["LocationConstraint"] is None

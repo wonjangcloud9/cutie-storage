@@ -469,6 +469,10 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     time.sleep(1)
     begin = time.monotonic()
     control("put", "sweep", value="MQ==", lease=lease("grant", TTL="4")["ID"])
+    # A request that started before the lock may finish, also on a marker that a
+    # background job opened. A real sweep waits for those markers as well.
+    end = base64.b64encode(b"/cutie/stripe-v1/test/gc/pin0").decode()
+    eventually(lambda: check(not control("range", "pin/", range_end=end).get("kvs")))
     a.put_object(Bucket=bucket, Key="after-crash", Body=b"available")
     assert time.monotonic() - begin > 3
     for row in b.list_object_versions(Bucket=bucket)["Versions"]:

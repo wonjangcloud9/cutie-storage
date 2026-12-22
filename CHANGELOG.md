@@ -14,6 +14,7 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 - All `stripe-v1` catalog writes, including batch deletion, copies, tags and bucket settings, retry when another gateway published first.
 - With reclamation enabled, `stripe-v1` gateways send bodies above 4 MiB to the shard nodes while they arrive instead of writing a temporary file first. A slow upload does not hold up reclamation, and the pages of a broken upload are reclaimed.
 - `stripe-v1` reads fetch two data shards and ask for parity only when one is damaged, unreachable or 100 ms late. A hung shard node no longer delays reads for seconds. Reads repair damaged data shards. Damaged parity is repaired by the periodic scan.
+- `stripe-v1` buckets can suspend versioning. New writes and delete markers then replace the single `null` version of a key and other versions stay. Buckets with Object Lock or replication refuse it. An unknown versioning status now returns MalformedXML instead of NotImplemented.
 - Gateways reuse etcd connections instead of opening one per metadata request.
 - etcd and shard addresses may be DNS names. Added `/_ready`, `CUTIE_DRAIN_SECONDS`, `CUTIE_NODE_ORDINAL`, `CUTIE_NODE_SLOTS` and `--attach-stripes`. A busy shard server now queues connections instead of closing them.
 - Added a Korean and English file console at `/_cutie/files`. The read-only overview remains at `/_cutie/`. The new console signs S3 requests in the browser and supports multipart uploads, version recovery, expiring links, quotas and runtime keys.

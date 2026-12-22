@@ -32,7 +32,10 @@ pub(super) struct Features {
     aes: bool,
     #[serde(default)]
     governance: governance::Settings,
+    // Stays set while versioning is suspended, because old versions remain.
     versioned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
     locked: bool,
     defaults: Option<(String, Option<i32>, Option<i32>)>,
     pub(super) history: table::Table<Vec<Entry>>,
@@ -960,7 +963,7 @@ impl S3 for Engine {
         replication::validate(&i.replication_configuration)?;
         self.task(move |l| {
             l.update(&i.bucket, |c| {
-                if !c.features.versioned {
+                if !c.features.versioned || c.features.suspended {
                     return Err(s3_error!(InvalidRequest));
                 }
                 c.features.governance.replication = Some(i.replication_configuration.clone());
@@ -1914,10 +1917,13 @@ impl S3 for Engine {
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
                 Ok(GetBucketVersioningOutput {
-                    status: c
-                        .features
-                        .versioned
-                        .then(|| BucketVersioningStatus::from_static("Enabled")),
+                    status: c.features.versioned.then(|| {
+                        BucketVersioningStatus::from_static(if c.features.suspended {
+                            "Suspended"
+                        } else {
+                            "Enabled"
+                        })
+                    }),
                     ..Default::default()
                 })
             })
@@ -1941,9 +1947,17 @@ impl S3 for Engine {
                     || v.mfa_delete
                         .as_ref()
                         .is_some_and(|m| m.as_str() != "Disabled")
-                    || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
                 {
                     return Err(s3_error!(NotImplemented));
+                }
+                let suspend = match v.status.as_ref().map(|s| s.as_str()) {
+                    Some("Enabled") => false,
+                    Some("Suspended") => true,
+                    _ => return Err(s3_error!(MalformedXML)),
+                };
+                // Both need every write to keep its predecessor.
+                if suspend && (c.features.locked || c.features.governance.replication.is_some()) {
+                    return Err(s3_error!(InvalidBucketState));
                 }
                 if c.objects.all()?.any(|(_, e)| {
                     e.info.clock.is_some() || e.parts.iter().any(|p| p.material.is_some())
@@ -1959,6 +1973,7 @@ impl S3 for Engine {
                     }
                     c.features.versioned = true;
                 }
+                c.features.suspended = suspend;
                 Ok(Default::default())
             })
         })
@@ -2011,7 +2026,7 @@ impl S3 for Engine {
         let i = r.input;
         self.task(move |l| {
             l.update(&i.bucket, |c| {
-                if !c.features.versioned {
+                if !c.features.versioned || c.features.suspended {
                     return Err(s3_error!(InvalidBucketState));
                 }
                 let cfg = <std::option::Option<s3s::dto::ObjectLockConfiguration> as Clone>::clone(

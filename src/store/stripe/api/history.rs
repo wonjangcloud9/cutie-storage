@@ -113,10 +113,7 @@ pub(super) fn publish(
         }
     }
     if c.features.versioned {
-        e.info.version = Some(id().map_err(internal)?);
-        if let Some(old) = c.objects.remove(&key)? {
-            c.features.history.or_default(&key)?.push(old);
-        }
+        e.info.version = Some(succeed(c, &key)?);
     }
     let version = e.info.version.clone();
     if let Some(name) = event {
@@ -127,8 +124,33 @@ pub(super) fn publish(
     c.objects.insert(key, e)?;
     Ok(version)
 }
+const NULL: &str = "null";
+// Move the current body to the history and name its successor. While versioning
+// is suspended, a key has one null version, which each write replaces.
+fn succeed(c: &mut Catalog, key: &str) -> S3Result<String> {
+    let suspended = c.features.suspended;
+    let old = c.objects.remove(key)?;
+    if old.is_some() || c.features.history.contains_key(key)? {
+        let stack = c.features.history.or_default(key)?;
+        stack.extend(old);
+        if suspended {
+            for e in stack.iter().filter(|e| matches_id(e, NULL)) {
+                e.info.can_delete()?;
+            }
+            stack.retain(|e| !matches_id(e, NULL));
+        }
+        if stack.is_empty() {
+            c.features.history.remove(key)?;
+        }
+    }
+    if suspended {
+        Ok(NULL.into())
+    } else {
+        id().map_err(internal)
+    }
+}
 fn matches_id(e: &Entry, id: &str) -> bool {
-    e.info.version.as_deref().unwrap_or("null") == id
+    e.info.version.as_deref().unwrap_or(NULL) == id
 }
 pub(super) fn lookup<'a>(
     c: &'a mut Catalog,
@@ -168,18 +190,14 @@ pub(super) fn remove(
     }
     check_write(c, key, cond, None)?;
     if version.is_none() && c.features.versioned {
-        let marker = id().map_err(internal)?;
+        let marker = succeed(c, key)?;
         c.features.delivery.queue(
             key,
             "ObjectRemoved:DeleteMarkerCreated",
             Some(&marker),
             None,
         )?;
-        let history = c.features.history.or_default(key)?;
-        if let Some(e) = c.objects.remove(key)? {
-            history.push(e)
-        }
-        history.push(Entry {
+        c.features.history.or_default(key)?.push(Entry {
             info: Info {
                 marker: true,
                 version: Some(marker.clone()),
