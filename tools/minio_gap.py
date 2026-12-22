@@ -4,10 +4,14 @@
   minio_gap.py record XML...              rewrite tests/minio_baseline.txt from MinIO reports
   minio_gap.py gap [--check] XML...       compare Cutie reports with the recorded baseline
   minio_gap.py verify SUITE OUT           run only the baseline against Cutie, then gap --check
+  minio_gap.py stripe SUITE OUT           run the baseline against the stripe-v1 engine
+
+stripe fails when a case of tests/minio_stripe.txt does not pass any more. With
+CUTIE_GAP_RECORD=1 it rewrites that list instead.
 
 Profiles: minio-http, minio-alt (HTTP, second user with the readwrite policy),
 minio-tls (HTTPS, KMS, second user), compat (Cutie over HTTP), sealed (Cutie
-over HTTPS with body encryption). Compat and sealed use the servers of
+over HTTPS with body encryption), stripe (the stripe-v1 engine). Compat and sealed use the servers of
 ceph_extended.py. MinIO needs MINIO_BIN, and MC_BIN to create the second user.
 Every server listens on loopback with random keys and a temporary directory.
 """
@@ -29,6 +33,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests/minio_baseline.txt"
+STRIPE = ROOT / "tests/minio_stripe.txt"
 EXCEPTIONS = ROOT / "tests/minio_gap.txt"
 SUITE_REF = "5b3987116eca0b4b8fa57d6b10f3db57bab196b6"
 MINIO = "github.com/minio/minio@v0.0.0-20260212201848-7aac2a2c5b7c"
@@ -171,10 +176,10 @@ def minio(root, tls=False, second=False):
 
 
 @contextmanager
-def cutie(root, sealed):
+def cutie(root, sealed, stripe=False):
     import ceph_extended
 
-    with ceph_extended.server(root, sealed) as primary:
+    with ceph_extended.server(root, sealed, stripe=stripe) as primary:
         cfg = dict(primary)
         if sealed:
             cfg.update(
@@ -192,6 +197,7 @@ def servers(name, root):
         "minio-tls": lambda: minio(root, tls=True, second=True),
         "compat": lambda: cutie(root, False),
         "sealed": lambda: cutie(root, True),
+        "stripe": lambda: cutie(root, True, True),
     }[name]()
 
 
@@ -325,6 +331,23 @@ def verify(suite, out):
     gap(reports, True)
 
 
+def stripe(suite, out):
+    """The stripe-v1 engine lacks whole features, so hold what it has reached."""
+    names = entries(BASELINE)
+    run(suite, out, ["stripe"], names)
+    ours = passed(out / "stripe.xml") & set(names)
+    print(f"MinIO passes {len(names)}; stripe-v1 passes {len(ours)}")
+    if os.environ.get("CUTIE_GAP_RECORD") == "1":
+        header = "# Cases of minio_baseline.txt that the stripe-v1 engine passes.\n"
+        STRIPE.write_text(header + "\n".join(sorted(ours)) + "\n")
+        return
+    held = set(entries(STRIPE))
+    if ours - held:
+        print("Not recorded yet: " + ", ".join(sorted(ours - held)))
+    if held - ours:
+        raise SystemExit("stripe-v1 regressions: " + ", ".join(sorted(held - ours)))
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     # Names to repeat, separated by spaces, while working on one of them.
@@ -333,6 +356,8 @@ if __name__ == "__main__":
         run(Path(args[1]).resolve(), Path(args[2]), args[3:], chosen)
     elif len(args) == 3 and args[0] == "verify":
         verify(Path(args[1]).resolve(), Path(args[2]))
+    elif len(args) == 3 and args[0] == "stripe":
+        stripe(Path(args[1]).resolve(), Path(args[2]))
     elif len(args) >= 2 and args[0] == "record":
         record(args[1:])
     elif len(args) >= 2 and args[0] == "gap":

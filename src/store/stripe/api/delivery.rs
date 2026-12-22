@@ -160,7 +160,7 @@ fn csv(c: &Catalog, source: &str, plan: &Plan) -> S3Result<(Vec<u8>, String)> {
                 }
                 _ if marker => String::new(),
                 "Size" => e.len().to_string(),
-                "StorageClass" => e.info.class().into(),
+                "StorageClass" => e.class().into(),
                 "ETag" => e.etag.clone(),
                 _ => return Err(s3_error!(InternalError)),
             });

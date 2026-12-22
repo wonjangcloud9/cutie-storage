@@ -54,6 +54,7 @@ impl Engine {
                 disposition: stored.2,
                 encoding: stored.3.encoding,
                 language: stored.3.language,
+                class: None,
             };
             let reader = sealed_parts::Reader::open(&db, "objects", row.get(0)?)?;
             let mut pages = Vec::new();

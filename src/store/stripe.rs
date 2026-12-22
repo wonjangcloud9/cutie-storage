@@ -74,6 +74,9 @@ struct Catalog {
     #[serde(default)]
     features: api::Features,
     generation: String,
+    // Zero for buckets from before this field.
+    #[serde(default)]
+    created: u64,
     objects: table::Table<Entry>,
     uploads: BTreeMap<String, Upload>,
 }
@@ -85,6 +88,9 @@ struct Headers {
     disposition: Option<String>,
     encoding: Option<String>,
     language: Option<String>,
+    // A label that the client chose. It changes nothing about the storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Entry {
@@ -98,6 +104,12 @@ struct Entry {
 impl Entry {
     fn len(&self) -> u64 {
         self.parts.iter().map(|p| p.size).sum()
+    }
+    fn class(&self) -> &str {
+        match &self.headers.class {
+            Some(class) if self.info.class() == "STANDARD" => class,
+            _ => self.info.class(),
+        }
     }
     fn modified(&self) -> Timestamp {
         (UNIX_EPOCH + Duration::from_secs(self.updated)).into()
@@ -588,6 +600,7 @@ impl Layout {
     fn create_catalog(&self) -> io::Result<Catalog> {
         Ok(Catalog {
             generation: id()?,
+            created: now(),
             ..Default::default()
         })
     }
@@ -644,6 +657,17 @@ impl Layout {
         self.record("buckets", index)
     }
     fn remove_bucket(&self, b: &str) -> S3Result<()> {
+        // As in MinIO, removing a bucket aborts its uploads, but only if nothing
+        // else keeps the bucket. The update also deletes their part records.
+        if minio_compat() && !self.bucket(b, false, |c| Ok(c.uploads.is_empty()))? {
+            self.update(b, |c| {
+                if c.holds_objects()? {
+                    return Err(s3_error!(BucketNotEmpty));
+                }
+                c.uploads.clear();
+                Ok(())
+            })?;
+        }
         let name = bucket_file(b)?;
         let _lock = self.gate.lock().map_err(internal)?;
         let (rev, mut index): (i64, BTreeSet<String>) =
@@ -652,11 +676,7 @@ impl Layout {
             return Err(s3_error!(NoSuchBucket));
         }
         let (version, c) = self.catalog(&name).map_err(internal)?;
-        if !c.objects.is_empty()
-            || !c.uploads.is_empty()
-            || c.features.entries()?.next().is_some()
-            || c.features.has_pending_events()
-        {
+        if !c.uploads.is_empty() || c.holds_objects()? {
             return Err(s3_error!(BucketNotEmpty));
         }
         if let Some(raft) = &self.raft {

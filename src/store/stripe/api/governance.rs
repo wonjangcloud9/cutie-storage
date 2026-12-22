@@ -70,8 +70,9 @@ impl Engine {
     ) -> S3Result<S3Response<T>> {
         self.task(move |l| {
             l.update(&bucket, |c| {
-                if !private_acl::enabled()
-                    || c.features.governance.ownership.as_deref() != Some("BucketOwnerPreferred")
+                let ownership = c.features.governance.ownership.as_deref();
+                if !(private_acl::enabled() && ownership == Some("BucketOwnerPreferred")
+                    || minio_compat() && ownership.is_none())
                 {
                     return Err(s3_error!(AccessControlListNotSupported));
                 }

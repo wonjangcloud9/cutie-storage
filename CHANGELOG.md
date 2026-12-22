@@ -18,6 +18,9 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 - Gateways and shard nodes keep authenticated connections open between requests instead of opening one per shard. Every request still answers a fresh challenge. Old and new versions work together.
 - SHA-256 uses the processor's instructions on ARM (Apple silicon, Graviton). x86 already did. Both engines benefit.
 - The scan of `stripe-v1` shard nodes checks several parts at once, continues after a part that is beyond repair and no longer holds up reclamation while it runs. After a failed scan the next one starts in one minute, then two, four and so on up to the configured interval.
+- `stripe-v1` accepts `BypassGovernanceRetention` for deletes and retention changes, and policies can deny it. COMPLIANCE retention and legal holds still cannot be lifted.
+- `stripe-v1` answers more like S3 and MinIO: bucket creation dates, tag counts, delete marker headers, 404 instead of 412 for `If-Match` on a missing object, and a refusal to copy an object onto itself unchanged. With `CUTIE_MINIO_COMPAT=1` it also takes the `REDUCED_REDUNDANCY` label and `private` ACLs, and aborts uploads when their bucket is deleted.
+- The MinIO comparison now covers `stripe-v1` too. It passes 366 of the 495 cases that MinIO passes. `MINIO.md` lists what is missing.
 - Gateways reuse etcd connections instead of opening one per metadata request.
 - etcd and shard addresses may be DNS names. Added `/_ready`, `CUTIE_DRAIN_SECONDS`, `CUTIE_NODE_ORDINAL`, `CUTIE_NODE_SLOTS` and `--attach-stripes`. A busy shard server now queues connections instead of closing them.
 - Added a Korean and English file console at `/_cutie/files`. The read-only overview remains at `/_cutie/`. The new console signs S3 requests in the browser and supports multipart uploads, version recovery, expiring links, quotas and runtime keys.

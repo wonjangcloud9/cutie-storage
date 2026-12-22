@@ -339,8 +339,8 @@ def check(condition):
 def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     a, b = clients[:2]
     def control(operation, suffix, **fields):
-        key = base64.b64encode(("/cutie/stripe-v1/test/gc/" + suffix).encode()).decode()
-        payload = fields if operation == "txn" else dict(key=key, **fields)
+        name = base64.b64encode(("/cutie/stripe-v1/test/gc/" + suffix).encode()).decode()
+        payload = fields if operation == "txn" else {"key": name, **fields}
         req = Request(raft.clients[0] + "/v3/kv/" + operation,
                       data=json.dumps(payload).encode(),
                       headers={"Content-Type": "application/json"})
@@ -482,6 +482,34 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     assert all(int(lease("timetolive", ID=i).get("TTL", 0)) > 40 for i in pins)
     print(f"{writes} write/read pairs crossed running sweeps without an error")
     b.delete_bucket(Bucket=bucket)
+    # In MinIO mode, which only b uses, a bucket takes its uploads along. Their
+    # part records live outside the catalog and must not stay behind.
+    def records():
+        first, end = (base64.b64encode(b"/cutie/stripe-v1/test/staged" + c).decode() for c in (b"/", b"0"))
+        return len(control("range", "", key=first, range_end=end).get("kvs", []))
+
+    eventually(lambda: count(0))
+    before = records()
+    bucket = "gc-aborted"
+    a.create_bucket(Bucket=bucket)
+    a.put_object(Bucket=bucket, Key="keeper", Body=b"kept")
+    upload = dict(Bucket=bucket, Key="pending")
+    upload["UploadId"] = a.create_multipart_upload(**upload)["UploadId"]
+    for number in (1, 2):
+        b.upload_part(**upload, PartNumber=number, Body=b"part %d" % number)
+    assert records() > before
+    for client in (a, b):
+        try:
+            client.delete_bucket(Bucket=bucket)
+        except ClientError as exc:
+            assert exc.response["Error"]["Code"] == "BucketNotEmpty", exc
+        else:
+            raise AssertionError("a bucket with an object was deleted")
+    assert len(a.list_parts(**upload)["Parts"]) == 2, "a refused removal aborted an upload"
+    a.delete_object(Bucket=bucket, Key="keeper")
+    b.delete_bucket(Bucket=bucket)
+    assert records() == before
+    eventually(lambda: count(0))
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
 
 
@@ -596,6 +624,7 @@ def main():
                 os.environ.pop("CUTIE_STRIPE_REPAIR_SECONDS", None)
                 if i == 2:
                     os.environ["CUTIE_STRIPE_REPAIR_SECONDS"] = "1"
+                os.environ["CUTIE_MINIO_COMPAT"] = "1" if i == 1 else "0"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )

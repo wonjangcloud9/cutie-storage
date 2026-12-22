@@ -42,6 +42,11 @@ pub(super) struct Features {
     tags: BTreeMap<String, String>,
 }
 impl Catalog {
+    pub(super) fn holds_objects(&self) -> S3Result<bool> {
+        Ok(!self.objects.is_empty()
+            || self.features.entries()?.next().is_some()
+            || self.features.has_pending_events())
+    }
     pub(super) fn expire(&mut self) {
         if let Some(rules) = &self.features.lifecycle {
             let current = now();
@@ -98,6 +103,9 @@ fn check_write(
         return Err(s3_error!(InvalidRequest));
     }
     let old = c.objects.get(key)?;
+    if yes.is_some() && old.is_none() {
+        return Err(s3_error!(NoSuchKey));
+    }
     if no.is_some_and(|cond| {
         old.is_some_and(|e| match cond {
             ETagCondition::Any => true,
@@ -113,6 +121,10 @@ fn check_write(
     }
     Ok(())
 }
+const REDUCED: &str = "REDUCED_REDUNDANCY";
+fn known_class(name: &str) -> bool {
+    name == "STANDARD" || minio_compat() && name == REDUCED
+}
 fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
     representation::unique(h)?;
     if h.keys().any(|k| {
@@ -122,14 +134,13 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
             || s.starts_with("x-amz-copy-source")
             || matches!(
                 s,
-                "x-amz-acl"
-                    | "x-amz-cutie-transform-token"
-                    | "x-amz-bypass-governance-retention"
-                    | "expires"
+                "x-amz-cutie-transform-token" | "x-amz-bypass-governance-retention" | "expires"
             )
     }) || h
-        .get("x-amz-storage-class")
-        .is_some_and(|v| v != "STANDARD")
+        .get("x-amz-acl")
+        .is_some_and(|v| !(minio_compat() && v == "private"))
+        || h.get("x-amz-storage-class")
+            .is_some_and(|v| !v.to_str().is_ok_and(known_class))
         || h.get("x-amz-server-side-encryption")
             .is_some_and(|v| v != "AES256")
     {
@@ -139,12 +150,15 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
 }
 macro_rules! headers {
     ($i:ident) => {{
-        if $i.acl.is_some()
+        // Every object is private to the owner already.
+        if $i
+            .acl
+            .is_some_and(|a| !(minio_compat() && a.as_str() == "private"))
             || $i.expires.is_some()
             || $i
                 .storage_class
                 .as_ref()
-                .is_some_and(|c| c.as_str() != "STANDARD")
+                .is_some_and(|c| !known_class(c.as_str()))
         {
             return Err(s3_error!(NotImplemented));
         }
@@ -155,6 +169,10 @@ macro_rules! headers {
             disposition: $i.content_disposition,
             encoding: $i.content_encoding,
             language: $i.content_language,
+            class: $i
+                .storage_class
+                .filter(|c| c.as_str() != "STANDARD")
+                .map(|c| c.as_str().to_owned()),
         }
     }};
 }
@@ -266,11 +284,9 @@ macro_rules! fetch {
         let result = $output {
             checksum_sha256: verified.and_then(|part| part.sha.clone()),
             checksum_crc32: verified.and_then(|part| part.crc.clone()),
-            storage_class: e
-                .info
-                .clock
-                .as_ref()
-                .map(|_| StorageClass::from_static(e.info.class())),
+            storage_class: (e.class() != "STANDARD")
+                .then(|| StorageClass::from(e.class().to_owned())),
+            tag_count: (!e.info.tags.is_empty()).then_some(e.info.tags.len() as i32),
             version_id: e.info.version.clone(),
             parts_count: i.part_number.map(|_| e.parts.len() as i32),
             object_lock_legal_hold_status: if admin { e.info.legal() } else { None },
@@ -1367,15 +1383,19 @@ impl S3 for Engine {
             let index: BTreeSet<String> = l.load("buckets").map_err(internal)?;
             let mut filtered = Vec::new();
             for b in index {
-                if l.bucket(&b, false, |c| Ok(c.features.directory.is_none()))? {
-                    filtered.push(b);
+                let (general, created) = l.bucket(&b, false, |c| {
+                    Ok((c.features.directory.is_none(), c.created))
+                })?;
+                if general {
+                    filtered.push((b, created));
                 }
             }
             let buckets = filtered
                 .into_iter()
-                .filter(|b| b.starts_with(i.prefix.as_deref().unwrap_or("")))
-                .map(|b| Bucket {
+                .filter(|(b, _)| b.starts_with(i.prefix.as_deref().unwrap_or("")))
+                .map(|(b, created)| Bucket {
                     name: Some(b),
+                    creation_date: (created != 0).then(|| time(created as i64)),
                     ..Default::default()
                 })
                 .collect();
@@ -1450,7 +1470,7 @@ impl S3 for Engine {
                 }
                 let version_id = publish(c, i.key.clone(), entry, Some("ObjectCreated:Put"))?;
                 Ok(S3Response::new(PutObjectOutput {
-                    version_id,
+                    version_id: write_version(version_id),
                     e_tag: Some(ETag::Strong(etag.clone())),
                     server_side_encryption: aes(),
                     checksum_crc32: i.checksum_crc32.clone(),
@@ -1497,16 +1517,20 @@ impl S3 for Engine {
     }
     async fn delete_object(
         &self,
-        r: S3Request<DeleteObjectInput>,
+        mut r: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
+        representation::unique(&r.headers)?;
+        r.headers.remove("x-amz-bypass-governance-retention");
         reject_features(&r.headers)?;
         let i = r.input;
         if i.if_match_size.is_some() || i.if_match_last_modified_time.is_some() {
             return Err(s3_error!(NotImplemented));
         }
+        let bypass = i.bypass_governance_retention == Some(true);
         self.task(move |l| {
             l.update(&i.bucket, |c| {
-                remove(c, &i.key, i.version_id.clone(), i.if_match.clone()).map(S3Response::new)
+                remove(c, &i.key, i.version_id.clone(), i.if_match.clone(), bypass)
+                    .map(S3Response::new)
             })
         })
         .await
@@ -1582,7 +1606,7 @@ impl S3 for Engine {
                         e_tag: Some(ETag::Strong(e.etag.clone())),
                         last_modified: Some(e.modified()),
                         size: Some(e.len() as i64),
-                        storage_class: Some(ObjectStorageClass::from_static(e.info.class())),
+                        storage_class: Some(ObjectStorageClass::from(e.class().to_owned())),
                         ..Default::default()
                     });
                 }
@@ -1884,7 +1908,7 @@ impl S3 for Engine {
                     Some("ObjectCreated:CompleteMultipartUpload"),
                 )?;
                 Ok(S3Response::new(CompleteMultipartUploadOutput {
-                    version_id,
+                    version_id: write_version(version_id),
                     bucket: Some(i.bucket.clone()),
                     key: Some(i.key.clone()),
                     e_tag: Some(ETag::Strong(etag)),
@@ -2070,7 +2094,7 @@ impl S3 for Engine {
         let i = r.input;
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
-                require_lock(c)?;
+                require_object_lock(c)?;
                 governance::check(c, &i.key, "s3:GetObjectLegalHold")?;
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
                 Ok(GetObjectLegalHoldOutput {
@@ -2094,17 +2118,20 @@ impl S3 for Engine {
         let i = r.input;
         self.task(move |l| {
             l.update(&i.bucket, |c| {
-                require_lock(c)?;
+                require_object_lock(c)?;
                 governance::check(c, &i.key, "s3:PutObjectLegalHold")?;
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
-                info.hold = Some(hold(
-                    <std::option::Option<s3s::dto::ObjectLockLegalHold> as Clone>::clone(
-                        &i.legal_hold,
+                info.hold = Some(
+                    hold(
+                        <std::option::Option<s3s::dto::ObjectLockLegalHold> as Clone>::clone(
+                            &i.legal_hold,
+                        )
+                        .and_then(|h| h.status)
+                        .ok_or_else(|| s3_error!(InvalidRequest))?
+                        .as_str(),
                     )
-                    .and_then(|h| h.status)
-                    .ok_or_else(|| s3_error!(InvalidRequest))?
-                    .as_str(),
-                )?);
+                    .map_err(malformed)?,
+                );
                 Ok(Default::default())
             })
         })
@@ -2118,7 +2145,7 @@ impl S3 for Engine {
         let i = r.input;
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
-                require_lock(c)?;
+                require_object_lock(c)?;
                 governance::check(c, &i.key, "s3:GetObjectRetention")?;
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
                 Ok(GetObjectRetentionOutput {
@@ -2140,26 +2167,29 @@ impl S3 for Engine {
         let i = r.input;
         self.task(move |l| {
             l.update(&i.bucket, |c| {
-                require_lock(c)?;
+                require_object_lock(c)?;
                 governance::check(c, &i.key, "s3:PutObjectRetention")?;
-                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
-                if i.bypass_governance_retention == Some(true) {
-                    return Err(s3_error!(NotImplemented));
+                let bypass = i.bypass_governance_retention == Some(true);
+                if bypass {
+                    governance::check(c, &i.key, "s3:BypassGovernanceRetention")?;
                 }
+                let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
                 let r = <std::option::Option<s3s::dto::ObjectLockRetention> as Clone>::clone(
                     &i.retention,
                 )
                 .ok_or_else(|| s3_error!(InvalidRequest))?;
                 let next = match (r.mode, r.retain_until_date) {
                     (None, None) => None,
-                    (Some(mode), Some(date)) => {
-                        Some((lock_mode(mode.as_str())?, versions::deadline(date)?))
-                    }
+                    (Some(mode), Some(date)) => Some((
+                        lock_mode(mode.as_str()).map_err(malformed)?,
+                        versions::deadline(date)?,
+                    )),
                     _ => return Err(s3_error!(InvalidRequest)),
                 };
                 if let Some((mode, time)) = &info.retention
                     && *time > versions::now()
                     && next.as_ref().is_none_or(|(m, t)| mode != m || t < time)
+                    && !(bypass && mode == "GOVERNANCE")
                 {
                     return Err(s3_error!(AccessDenied));
                 }
@@ -2318,10 +2348,7 @@ impl S3 for Engine {
                 return Err(s3_error!(NotImplemented));
             }
         }
-
-        if i.bypass_governance_retention == Some(true) {
-            return Err(s3_error!(NotImplemented));
-        }
+        let bypass = i.bypass_governance_retention == Some(true);
         let result = self
             .task(move |l| {
                 l.update(&i.bucket, |c| {
@@ -2336,10 +2363,9 @@ impl S3 for Engine {
                                 ETag::Strong(value) if value == "*" => ETagCondition::Any,
                                 other => ETagCondition::ETag(other),
                             }),
-                            bypass_governance_retention: i.bypass_governance_retention,
                             ..Default::default()
                         };
-                        match remove(c, &input.key, input.version_id, input.if_match) {
+                        match remove(c, &input.key, input.version_id, input.if_match, bypass) {
                             Ok(out) if i.delete.quiet != Some(true) => {
                                 deleted.push(DeletedObject {
                                     key: Some(item.key),
@@ -2493,9 +2519,20 @@ impl S3 for Engine {
                 l.verify_part(part, &mut BTreeSet::new())
                     .map_err(internal)?;
             }
+            let class = headers.class.clone();
+            if *bucket == *i.bucket
+                && *key == *i.key
+                && version_id.is_none()
+                && !replace
+                && class == e.headers.class
+            {
+                return Err(s3_error!(InvalidRequest));
+            }
             if replace {
                 e.headers = headers
             }
+            // As in S3, a copy never inherits the class of its source.
+            e.headers.class = class;
             if copy_tags {
                 info.tags = e.info.tags;
             }
@@ -2512,7 +2549,7 @@ impl S3 for Engine {
                 check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
                 let version_id = publish(c, i.key.clone(), e.clone(), Some("ObjectCreated:Copy"))?;
                 Ok(S3Response::new(CopyObjectOutput {
-                    version_id,
+                    version_id: write_version(version_id),
                     copy_source_version_id: copy_source_version_id.clone(),
                     server_side_encryption: aes(),
                     copy_object_result: Some(result.clone()),
@@ -2586,7 +2623,9 @@ impl S3 for Engine {
                         initiated: (u.created != 0).then(|| time(u.created as i64)),
                         key: Some(encode(key)),
                         upload_id: last_id.clone(),
-                        storage_class: Some(StorageClass::from_static("STANDARD")),
+                        storage_class: Some(StorageClass::from(
+                            u.headers.class.clone().unwrap_or("STANDARD".into()),
+                        )),
                         checksum_algorithm: u.algorithm.clone().map(Into::into),
                         ..Default::default()
                     });
@@ -2645,7 +2684,7 @@ impl S3 for Engine {
                     version_id: e.info.version.clone(),
                     object_size: wants("ObjectSize").then_some(e.len() as i64),
                     storage_class: wants("StorageClass")
-                        .then(|| StorageClass::from_static(e.info.class())),
+                        .then(|| StorageClass::from(e.class().to_owned())),
                     e_tag: wants("ETag").then(|| ETag::Strong(e.etag.clone())),
                     ..Default::default()
                 };
@@ -2940,6 +2979,12 @@ impl S3 for Engine {
         let explicit = self
             .task(move |l| l.bucket(&r.input.bucket, false, |c| Ok(c.features.aes)))
             .await?;
+        if minio_compat() && !explicit {
+            return Err(controls::config_error(
+                "ServerSideEncryptionConfigurationNotFoundError",
+                hyper::StatusCode::NOT_FOUND,
+            ));
+        }
         Ok(S3Response::new(GetBucketEncryptionOutput {
             server_side_encryption_configuration: Some(ServerSideEncryptionConfiguration {
                 rules: vec![ServerSideEncryptionRule {

@@ -62,7 +62,7 @@ def logging_model(base):
 
 
 @contextmanager
-def server(root, sealed=False, restart_env=None):
+def server(root, sealed=False, restart_env=None, stripe=False):
     root.mkdir()
     secret = secrets.token_hex(32)
     env = dict(
@@ -140,6 +140,20 @@ def server(root, sealed=False, restart_env=None):
         env["CUTIE_DEV_GUEST_EMAIL"] = "alt@example.invalid"
         env["CUTIE_DEV_GUEST_SECRET"] = secrets.token_hex(32)
         (root / "guest").write_text(env["CUTIE_DEV_GUEST_SECRET"])
+    if stripe:
+        volumes = [root / f"volume-{i}" for i in range(3)]
+        for path in (root / "data", *volumes):
+            path.mkdir()
+        env.update(
+            CUTIE_ENGINE="stripe-v1", CUTIE_VOLUMES=json.dumps(list(map(str, volumes)))
+        )
+        del env["CUTIE_SEAL_BODIES"]
+        subprocess.run(
+            [ROOT / "target/release/cutie-storage", "--init-stripes"],
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
     if restart_env is not None:
         restart_env.update(env)
     with launch(env) as cfg:

@@ -22,7 +22,7 @@ fn target<'a>(
     }
     let entry = lookup(c, key, version)?;
     if write {
-        entry.info.can_delete()?;
+        entry.info.can_delete(false)?;
     }
     if let Some(v) = condition
         && v != entry.etag

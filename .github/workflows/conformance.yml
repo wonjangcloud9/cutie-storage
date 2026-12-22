@@ -9,10 +9,10 @@ name: S3 conformance report
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/minio_stripe.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
   push:
     branches: [main]
-    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/minio_stripe.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -238,6 +238,13 @@ jobs:
           mkdir -p minio-gap
           s3-tests/.venv/bin/python tools/minio_gap.py verify s3-tests minio-gap | tee minio-gap/summary.txt
           { echo '```'; cat minio-gap/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Hold the cases that the stripe-v1 engine passes
+        if: always() && hashFiles('s3tests.conf') != ''
+        run: |
+          set -o pipefail
+          mkdir -p minio-gap
+          s3-tests/.venv/bin/python tools/minio_gap.py stripe s3-tests minio-gap | tee minio-gap/stripe.txt
+          { echo '```'; cat minio-gap/stripe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Stop the server
         if: always()
         run: pkill -f target/release/cutie-storage || true
@@ -251,6 +258,7 @@ jobs:
             ceph-*.xml
             minio-gap/*.xml
             minio-gap/summary.txt
+            minio-gap/stripe.txt
             ${{ runner.temp }}/server.log
           if-no-files-found: warn
           retention-days: 30

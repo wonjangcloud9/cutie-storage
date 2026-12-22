@@ -73,12 +73,13 @@ impl Info {
         }
         Ok(())
     }
-    pub(super) fn can_delete(&self) -> S3Result<()> {
+    /// `bypass` lifts GOVERNANCE retention, never COMPLIANCE or a legal hold.
+    pub(super) fn can_delete(&self, bypass: bool) -> S3Result<()> {
         if self.hold == Some(true)
             || self
                 .retention
                 .as_ref()
-                .is_some_and(|r| r.1 > versions::now())
+                .is_some_and(|r| r.1 > versions::now() && !(bypass && r.0 == "GOVERNANCE"))
         {
             return Err(s3_error!(AccessDenied));
         }
@@ -90,6 +91,23 @@ pub(super) fn require_lock(c: &Catalog) -> S3Result<()> {
         return Err(s3_error!(ObjectLockConfigurationNotFoundError));
     }
     Ok(())
+}
+// MinIO answers object requests to a bucket without a lock this way.
+pub(super) fn require_object_lock(c: &Catalog) -> S3Result<()> {
+    require_lock(c).map_err(|e| {
+        if minio_compat() {
+            s3_error!(InvalidRequest)
+        } else {
+            e
+        }
+    })
+}
+pub(super) fn malformed(e: S3Error) -> S3Error {
+    if minio_compat() {
+        s3_error!(MalformedXML)
+    } else {
+        e
+    }
 }
 pub(super) fn publish(
     c: &mut Catalog,
@@ -135,7 +153,7 @@ fn succeed(c: &mut Catalog, key: &str) -> S3Result<String> {
         stack.extend(old);
         if suspended {
             for e in stack.iter().filter(|e| matches_id(e, NULL)) {
-                e.info.can_delete()?;
+                e.info.can_delete(false)?;
             }
             stack.retain(|e| !matches_id(e, NULL));
         }
@@ -152,6 +170,26 @@ fn succeed(c: &mut Catalog, key: &str) -> S3Result<String> {
 fn matches_id(e: &Entry, id: &str) -> bool {
     e.info.version.as_deref().unwrap_or(NULL) == id
 }
+// Say that a delete marker is why the object is missing.
+fn marked(e: &Entry, mut err: S3Error) -> S3Result<S3Error> {
+    let mut date = Vec::new();
+    e.modified()
+        .format(TimestampFormat::HttpDate, &mut date)
+        .map_err(internal)?;
+    let id = e.info.version.as_deref().unwrap_or(NULL);
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        "x-amz-delete-marker",
+        hyper::header::HeaderValue::from_static("true"),
+    );
+    headers.insert("x-amz-version-id", id.parse().map_err(internal)?);
+    headers.insert(
+        "last-modified",
+        hyper::header::HeaderValue::from_bytes(&date).map_err(internal)?,
+    );
+    err.set_headers(headers);
+    Ok(err)
+}
 pub(super) fn lookup<'a>(
     c: &'a mut Catalog,
     k: &str,
@@ -166,10 +204,17 @@ pub(super) fn lookup<'a>(
         }
         .ok_or_else(|| s3_error!(NoSuchVersion))?
     } else {
+        if !c.objects.contains_key(k)? {
+            let past = c.features.history.get(k)?;
+            return Err(match past.and_then(|list| list.last()) {
+                Some(e) if e.info.marker => marked(e, s3_error!(NoSuchKey))?,
+                _ => versions::absent(),
+            });
+        }
         c.objects.get_mut(k)?.ok_or_else(|| s3_error!(NoSuchKey))?
     };
     if e.info.marker {
-        return Err(s3_error!(MethodNotAllowed));
+        return Err(marked(e, s3_error!(MethodNotAllowed))?);
     }
     Ok(e)
 }
@@ -180,15 +225,22 @@ pub(super) fn remove(
     key: &str,
     version: Option<String>,
     cond: Option<ETagCondition>,
+    bypass: bool,
 ) -> S3Result<DeleteObjectOutput> {
     governance::check(c, key, "s3:DeleteObject")?;
     if version.is_some() {
         governance::check(c, key, "s3:DeleteObjectVersion")?
     }
+    if bypass {
+        governance::check(c, key, "s3:BypassGovernanceRetention")?
+    }
     if version.is_some() && cond.is_some() {
         return Err(s3_error!(NotImplemented));
     }
-    check_write(c, key, cond, None)?;
+    check_write(c, key, cond, None).map_err(|e| match e.code().as_str() {
+        "NoSuchKey" => s3_error!(PreconditionFailed),
+        _ => e,
+    })?;
     if version.is_none() && c.features.versioned {
         let marker = succeed(c, key)?;
         c.features.delivery.queue(
@@ -220,7 +272,7 @@ pub(super) fn remove(
         .get(key)?
         .filter(|e| version.as_deref().is_none_or(|v| matches_id(e, v)))
     {
-        e.info.can_delete()?;
+        e.info.can_delete(bypass)?;
         c.features
             .delivery
             .queue(key, "ObjectRemoved:Delete", version.as_deref(), None)?;
@@ -229,7 +281,7 @@ pub(super) fn remove(
         && let Some(stack) = c.features.history.get_mut(key)?
         && let Some(idx) = stack.iter().position(|e| matches_id(e, v))
     {
-        stack[idx].info.can_delete()?;
+        stack[idx].info.can_delete(bypass)?;
         c.features
             .delivery
             .queue(key, "ObjectRemoved:Delete", version.as_deref(), None)?;
@@ -359,7 +411,7 @@ pub(super) fn versions_page(
                     last_modified,
                     e_tag: Some(ETag::Strong(e.etag.clone())),
                     size: Some(e.len() as i64),
-                    storage_class: Some(ObjectVersionStorageClass::from_static("STANDARD")),
+                    storage_class: Some(ObjectVersionStorageClass::from(e.class().to_owned())),
                     ..Default::default()
                 })
             }

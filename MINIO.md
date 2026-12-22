@@ -21,6 +21,18 @@ s3-tests/.venv/bin/python tools/minio_gap.py verify s3-tests minio-gap
 
 목록을 다시 만들려면 `MINIO_BIN`과 `MC_BIN`에 실행 파일을 지정하고 `run s3-tests minio-gap minio-http minio-alt minio-tls`로 측정한 뒤 생성된 XML 세 개를 `record`에 전달하세요.
 
+### stripe-v1 엔진의 차이
+
+위 결과는 기본 SQLite 엔진의 값입니다. 실험용 `stripe-v1` 엔진은 같은 495개 중 366개를 통과합니다. HTTPS 서버 한 대와 로컬 볼륨 3개에서 측정했습니다. [통과 목록](tests/minio_stripe.txt)에서 빠지는 시험이 생기면 CI가 중단합니다.
+
+- 고객 키 암호화(SSE-C)와 버킷 기본 KMS 키를 지원하지 않습니다.
+- 수명 주기는 미완료 업로드 정리만 지원하고 객체 만료를 지원하지 않습니다.
+- 브라우저 POST 양식, 공개 ACL과 허용(Allow) 버킷 정책을 지원하지 않습니다.
+
+```sh
+s3-tests/.venv/bin/python tools/minio_gap.py stripe s3-tests minio-gap
+```
+
 ### 호환 옵션
 
 세 옵션의 기본값은 모두 꺼짐입니다. CI는 일회용 SQLite 저장소에만 세 옵션을 함께 적용합니다.

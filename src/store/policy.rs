@@ -709,6 +709,7 @@ pub(super) fn stripe_policy(
                         | "s3:DeleteObjectVersionTagging"
                         | "s3:GetObjectRetention"
                         | "s3:PutObjectRetention"
+                        | "s3:BypassGovernanceRetention"
                         | "s3:GetObjectLegalHold"
                         | "s3:PutObjectLegalHold"
                         | "s3:AbortMultipartUpload"
