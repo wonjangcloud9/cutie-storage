@@ -303,11 +303,13 @@ fn deliver(l: &Layout, source: &str, rule: &str, target: &str, expected: &Job) -
             }
             let etag = format!("{:x}", Md5::digest(&file.data));
             let sha = STANDARD.encode(Sha256::digest(&file.data));
+            let wrap = dst.features.default_kms().map(customer::Wrap::Kms);
             let part = l.stage(
                 ingest::Body::memory(file.data),
                 etag.clone(),
                 None,
                 Some(sha),
+                customer::body_key(wrap)?.as_ref(),
             )?;
             let headers = Headers {
                 mime: Some(file.mime.into()),

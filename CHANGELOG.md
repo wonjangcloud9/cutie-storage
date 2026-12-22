@@ -20,7 +20,9 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 - The scan of `stripe-v1` shard nodes checks several parts at once, continues after a part that is beyond repair and no longer holds up reclamation while it runs. After a failed scan the next one starts in one minute, then two, four and so on up to the configured interval.
 - `stripe-v1` accepts `BypassGovernanceRetention` for deletes and retention changes, and policies can deny it. COMPLIANCE retention and legal holds still cannot be lifted.
 - `stripe-v1` answers more like S3 and MinIO: bucket creation dates, tag counts, delete marker headers, 404 instead of 412 for `If-Match` on a missing object, and a refusal to copy an object onto itself unchanged. With `CUTIE_MINIO_COMPAT=1` it also takes the `REDUCED_REDUNDANCY` label and `private` ACLs, and aborts uploads when their bucket is deleted.
-- The MinIO comparison now covers `stripe-v1` too. It passes 366 of the 495 cases that MinIO passes. `MINIO.md` lists what is missing.
+- `stripe-v1` supports SSE-C for objects, copies, parts and versions. Each part has its own key, which only the client's key opens. The server stores no trace of the client's key, and scans still find and repair damaged shards. A bucket must allow SSE-C first.
+- `stripe-v1` supports SSE-KMS on uploads and copies, and a default KMS key per bucket. Objects with a KMS key can be copied now.
+- The MinIO comparison now covers `stripe-v1` too. It passes 427 of the 495 cases that MinIO passes. `MINIO.md` lists what is missing.
 - Gateways reuse etcd connections instead of opening one per metadata request.
 - etcd and shard addresses may be DNS names. Added `/_ready`, `CUTIE_DRAIN_SECONDS`, `CUTIE_NODE_ORDINAL`, `CUTIE_NODE_SLOTS` and `--attach-stripes`. A busy shard server now queues connections instead of closing them.
 - Added a Korean and English file console at `/_cutie/files`. The read-only overview remains at `/_cutie/`. The new console signs S3 requests in the browser and supports multipart uploads, version recovery, expiring links, quotas and runtime keys.

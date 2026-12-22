@@ -68,7 +68,7 @@ def archive_server(path):
             if api.poll() is not None:
                 raise RuntimeError("MinIO exited")
             try:
-                with urlopen("https://" + address + "/minio/health/ready", context=ctx, timeout=1):
+                with urlopen("https://" + address + "/minio/health/cluster", context=ctx, timeout=1):
                     break
             except OSError:
                 time.sleep(0.1)

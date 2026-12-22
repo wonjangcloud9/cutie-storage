@@ -219,6 +219,7 @@ impl Layout {
         let mut pages: Option<Vec<Page>> = None;
         let mut hash = Md5::new();
         let (mut at, mut repaired) = (0, 0);
+        let opaque = unit.part.needs_customer();
         loop {
             if !running() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -232,8 +233,12 @@ impl Layout {
                     pages = Some(self.pages(unit.part)?);
                 }
                 let pages = pages.as_deref().unwrap_or_default();
-                let key = self.part_cipher(unit.part)?;
-                let key = key.as_ref().unwrap_or(&self.key);
+                let key = if opaque {
+                    None
+                } else {
+                    self.part_cipher(unit.part)?
+                };
+                let key = (!opaque).then(|| key.as_ref().unwrap_or(&self.key));
                 let end = pages.len().min(at + BATCH_BYTES as usize / PAGE);
                 std::thread::scope(|scope| {
                     let mut tasks = VecDeque::with_capacity(window);
@@ -258,7 +263,9 @@ impl Layout {
             };
             let result = match { slice }() {
                 Ok(false) => continue,
-                Ok(true) if format!("{:x}", hash.finalize()) != unit.part.etag => Err(invalid()),
+                Ok(true) if !opaque && format!("{:x}", hash.finalize()) != unit.part.etag => {
+                    Err(invalid())
+                }
                 Ok(true) => Ok((at + 1, repaired)),
                 Err(e) => Err(e),
             };

@@ -218,11 +218,13 @@ impl Layout {
         if !self.bucket(&target.bucket, false, |c| permitted(c))? {
             return Ok(());
         }
+        let body_key = customer::body_key(self.default_wrap(&target.bucket)?)?;
         let part = self.stage(
             ingest::Body::memory(data),
             etag.clone(),
             None,
             Some(sha.clone()),
+            body_key.as_ref(),
         )?;
         self.update(&target.bucket, |c| {
             if permitted(c)? {

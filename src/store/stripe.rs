@@ -18,6 +18,7 @@ mod consensus;
 mod intake;
 pub(super) use consensus::LOST_PIN;
 pub(super) use intake::Intake;
+mod customer;
 mod disk;
 mod endpoint;
 mod iam;
@@ -60,7 +61,7 @@ impl IngestTarget for Engine {
         true
     }
     async fn intake(&self, size: usize) -> S3Result<Option<Intake>> {
-        Intake::open(&self.layout, size).await
+        Intake::open(&self.layout, size, None).await
     }
 }
 #[derive(Serialize, Deserialize, Default)]
@@ -130,6 +131,11 @@ struct Upload {
     /// Parts are separate records. `parts` then holds only older ones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     external: bool,
+    /// Opens with the key that every part of an SSE-C upload must use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    customer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kms: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct PartRef {

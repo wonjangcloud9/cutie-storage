@@ -30,7 +30,7 @@ impl Layout {
     ) -> io::Result<Page> {
         self.write_with(bytes, &self.key, upload)
     }
-    fn write_with(
+    pub(super) fn write_with(
         &self,
         bytes: Vec<u8>,
         key: &LessSafeKey,
@@ -82,7 +82,7 @@ impl Layout {
         &self,
         page: &Page,
         strict: bool,
-        key: &LessSafeKey,
+        key: Option<&LessSafeKey>,
     ) -> io::Result<(Vec<u8>, bool)> {
         if page.len == 0 || page.len > PAGE {
             return Err(invalid());
@@ -139,7 +139,11 @@ impl Layout {
         };
         let mut data = [a.as_slice(), b.as_slice()].concat();
         data.truncate(page.len + 28);
-        let plain = unseal(key, &format!("{}/page/{}", self.id, page.id), data)?;
+        // Without a key only the shards are checked, against authenticated hashes.
+        let plain = match key {
+            Some(key) => unseal(key, &format!("{}/page/{}", self.id, page.id), data)?,
+            None => Vec::new(),
+        };
         let mut repaired = false;
         for (i, shard) in shards.iter().enumerate() {
             let Some(shard) = shard.as_ref().filter(|_| rewrite[i]) else {
@@ -167,7 +171,9 @@ impl Layout {
         etag: String,
         crc: Option<String>,
         sha: Option<String>,
+        customer: Option<&customer::BodyKey>,
     ) -> S3Result<PartRef> {
+        let cipher = customer.map_or(&*self.key, |k| &*k.cipher);
         self.check_volumes().map_err(internal)?;
         let size = body.len() as u64;
         let window = window().map_err(internal)?;
@@ -185,7 +191,7 @@ impl Layout {
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_page(pending, None).map_err(internal)?)
+                pages.push(self.write_with(pending, cipher, None).map_err(internal)?)
             }
         } else {
             // Leaving the scope waits for every started page, also on error.
@@ -200,7 +206,7 @@ impl Layout {
                             pages.push(joined(task).map_err(internal)?);
                         }
                         let page = std::mem::replace(&mut pending, Vec::with_capacity(PAGE));
-                        tasks.push_back(scope.spawn(move || self.write_page(page, None)));
+                        tasks.push_back(scope.spawn(move || self.write_with(page, cipher, None)));
                     }
                     Ok(())
                 })?;
@@ -210,14 +216,18 @@ impl Layout {
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_page(pending, None).map_err(internal)?)
+                pages.push(self.write_with(pending, cipher, None).map_err(internal)?)
             }
         }
         let id = id().map_err(internal)?;
+        let material = customer
+            .map(|k| k.material(&self.binding(&id)))
+            .transpose()
+            .map_err(internal)?;
         self.record(&format!("part-{id}"), &pages)
             .map_err(internal)?;
         Ok(PartRef {
-            material: None,
+            material,
             id,
             size,
             etag,
@@ -237,6 +247,7 @@ impl Layout {
         entry: Entry,
         pin: Option<Arc<consensus::Pin>>,
         range: std::ops::Range<u64>,
+        customer: Option<customer::Key>,
     ) -> download::PendingBody {
         if range.is_empty() {
             return download::PendingBody::Complete(Default::default());
@@ -264,7 +275,7 @@ impl Layout {
                         if pos >= range.end {
                             break;
                         }
-                        let key = layout.part_cipher(&part)?.map(Arc::new);
+                        let key = layout.unlock(&part, customer.as_ref())?.map(Arc::new);
                         for page in layout.pages(&part)? {
                             if tx.is_closed() {
                                 return Ok(());
@@ -285,7 +296,7 @@ impl Layout {
                                 }
                                 tasks.push_back(scope.spawn(move || {
                                     let key = key.as_deref().unwrap_or(&layout.key);
-                                    let (bytes, _) = layout.read_page(&page, false, key)?;
+                                    let (bytes, _) = layout.read_page(&page, false, Some(key))?;
                                     Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
                                 }));
                             }
@@ -322,17 +333,23 @@ impl Layout {
         let mut repaired = 0;
         live.insert(format!("part-{}", part.id));
         let mut hash = Md5::new();
-        let key = self.part_cipher(part)?;
+        let opaque = part.needs_customer();
+        let key = if opaque {
+            None
+        } else {
+            self.part_cipher(part)?
+        };
+        let key = (!opaque).then(|| key.as_ref().unwrap_or(&self.key));
         for p in self.pages(part)? {
             if !running() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             live.insert(format!("{}.shard", p.id));
-            let (plain, fixed) = self.read_page(&p, true, key.as_ref().unwrap_or(&self.key))?;
+            let (plain, fixed) = self.read_page(&p, true, key)?;
             repaired += usize::from(fixed);
             hash.update(plain);
         }
-        if format!("{:x}", hash.finalize()) != part.etag {
+        if !opaque && format!("{:x}", hash.finalize()) != part.etag {
             return Err(invalid());
         }
         Ok(repaired)
@@ -412,6 +429,7 @@ impl Entry {
             let current = part
                 .material
                 .as_deref()
+                .filter(|m| !sealed_parts::customer::is(m))
                 .map(|m| {
                     sealed_parts::kms::fields(m)
                         .map(|v| v.0.to_owned())
@@ -428,7 +446,7 @@ impl Entry {
 }
 
 impl Layout {
-    fn binding(&self, id: &str) -> Vec<u8> {
+    pub(super) fn binding(&self, id: &str) -> Vec<u8> {
         format!("cutie/stripe-v1/{}/part/{id}", self.id).into_bytes()
     }
     pub(super) fn part_cipher(&self, part: &PartRef) -> io::Result<Option<LessSafeKey>> {
@@ -484,7 +502,7 @@ impl Layout {
                 );
                 let mut pages = vec![];
                 for p in self.pages(part)? {
-                    let (bytes, _) = self.read_page(&p, true, &self.key)?;
+                    let (bytes, _) = self.read_page(&p, true, Some(&self.key))?;
                     pages.push(self.write_with(bytes, &dek, None)?);
                 }
                 part.id = id()?;

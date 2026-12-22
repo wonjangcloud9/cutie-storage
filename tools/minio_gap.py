@@ -147,7 +147,7 @@ def minio(root, tls=False, second=False):
         for _ in range(100):
             try:
                 urllib.request.urlopen(
-                    url + "/minio/health/ready", timeout=2, context=context
+                    url + "/minio/health/cluster", timeout=2, context=context
                 ).close()
                 break
             except OSError:

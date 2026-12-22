@@ -510,6 +510,22 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     b.delete_bucket(Bucket=bucket)
     assert records() == before
     eventually(lambda: count(0))
+    # A large SSE-C body goes to the shards while it arrives, already under its
+    # own key. Only b accepts it. Sweeps and scans run without that key.
+    bucket = "gc-customer"
+    b.create_bucket(Bucket=bucket)
+    secret = dict(SSECustomerAlgorithm="AES256", SSECustomerKey=os.urandom(32))
+    obj = dict(Bucket=bucket, Key="large", **secret)
+    body = os.urandom(17 * 1024**2 + 3)
+    b.put_object(**obj, Body=body)
+    b.put_object(**obj, Body=body)
+    eventually(lambda: count(5))
+    time.sleep(3)
+    assert a.get_object(**obj)["Body"].read() == body
+    count(5)
+    b.delete_object(Bucket=bucket, Key="large")
+    eventually(lambda: count(0))
+    b.delete_bucket(Bucket=bucket)
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
 
 
@@ -625,6 +641,7 @@ def main():
                 if i == 2:
                     os.environ["CUTIE_STRIPE_REPAIR_SECONDS"] = "1"
                 os.environ["CUTIE_MINIO_COMPAT"] = "1" if i == 1 else "0"
+                os.environ["CUTIE_NEW_BUCKET_SSE_C"] = "1"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )

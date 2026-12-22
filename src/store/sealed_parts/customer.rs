@@ -30,7 +30,7 @@ pub(crate) fn scope<T>(key: Option<&Key>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-pub(super) fn is(material: &str) -> bool {
+pub(crate) fn is(material: &str) -> bool {
     material.starts_with(PREFIX)
 }
 
@@ -40,7 +40,7 @@ fn context(aad: &[u8]) -> Vec<u8> {
     data
 }
 
-fn open_with(key: &[u8; 32], material: &str, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn open_with(key: &[u8; 32], material: &str, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let encoded = material.strip_prefix(PREFIX).ok_or(Error::InvalidQuery)?;
     let mut bytes = Zeroizing::new(STANDARD.decode(encoded).map_err(|_| Error::InvalidQuery)?);
     if bytes.len() != 12 + 32 + TAG {
@@ -62,7 +62,7 @@ pub(super) fn decode(material: &str, aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     })
 }
 
-pub(super) fn wrap(key: &[u8; 32], aad: &[u8], raw: &mut [u8]) -> Result<String> {
+pub(crate) fn wrap(key: &[u8; 32], aad: &[u8], raw: &mut [u8]) -> Result<String> {
     if raw.len() != 32 {
         return Err(Error::InvalidQuery);
     }

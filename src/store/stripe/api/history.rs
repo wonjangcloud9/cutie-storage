@@ -117,6 +117,16 @@ pub(super) fn publish(
 ) -> S3Result<Option<String>> {
     governance::check_put(c, &key, &e.info)?;
     e.info.check(c)?;
+    let kms = e.kms_arn().map_err(internal)?;
+    if c.features.versioned && kms.is_some() {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    if let Some(arn) = c.features.default_kms()
+        && kms != Some(arn)
+    {
+        // The default changed while the body arrived. A retry applies it.
+        return Err(s3_error!(OperationAborted));
+    }
     if c.features.locked {
         e.info.hold.get_or_insert(false);
         if e.info.retention.is_none()

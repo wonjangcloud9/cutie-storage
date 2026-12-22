@@ -1040,7 +1040,7 @@ s3.get_object(Bucket="vault", Key="report", SSECustomerAlgorithm="AES256", SSECu
 | 일반 객체에 키를 보냄 | 400 InvalidRequest |
 | 키 없이 덮어쓰기·삭제 | 허용 |
 
-- 본문별 암호화(`CUTIE_SEAL_BODIES=1`)를 켠 기본 엔진에서 PutObject, GetObject, HeadObject만 지원한다. 버전 관리·디렉터리 모드 버킷, 멀티파트, 복사 원본, 이름 변경은 거부한다. SSE-C 객체가 있는 버킷은 버전 관리를 켤 수 없다. stripe-v1은 501을 반환한다.
+- 본문별 암호화(`CUTIE_SEAL_BODIES=1`)를 켠 기본 엔진에서 PutObject, GetObject, HeadObject만 지원한다. 버전 관리·디렉터리 모드 버킷, 멀티파트, 복사 원본, 이름 변경은 거부한다. SSE-C 객체가 있는 버킷은 버전 관리를 켤 수 없다. stripe-v1은 버전 관리 버킷에서도 지원하며, 복사와 멀티파트는 MinIO 호환 모드에서 지원한다.
 - 스크럽은 키가 없어 SSE-C 본문을 건너뛴다. 오프라인 본문 키 교체(`--rotate-body-keys`)와 아카이브 비교 도구도 SSE-C 객체가 있으면 실패한다. 스냅숏과 백업은 암호문 그대로 복사한다. [시험](../tests/sse_c.py)은 3 MiB 범위 읽기, 잘못된 키, 재시작과 로그에 키가 남지 않는지 확인한다.
 
 ## 쓰기 승격의 신뢰 경계

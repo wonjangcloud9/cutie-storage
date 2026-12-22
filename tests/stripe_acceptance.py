@@ -18,7 +18,10 @@ SUITES = (
     "stripe_events",
     "stripe_network",
     "stripe_tiering",
+    "stripe_customer",
 )
+# These start their own volumes or nodes.
+LOCAL = ("stripe", "stripe_network", "stripe_customer")
 
 
 def main():
@@ -33,7 +36,7 @@ def main():
         sys.exit("Assertions must be enabled")
     with tempfile.TemporaryDirectory() as tmp:
         distributed = os.environ.get("CUTIE_TEST_RAFT") == "1"
-        suites = [s for s in SUITES if not distributed or s not in ("stripe", "stripe_network")]
+        suites = [s for s in SUITES if not distributed or s not in LOCAL]
         for suite in suites:
             report = Path(tmp) / suite
             script = f"tests/{suite}.py"

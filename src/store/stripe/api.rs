@@ -30,6 +30,10 @@ pub(super) struct Features {
     website: Option<String>,
     #[serde(default)]
     aes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    customer_keys: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kms: Option<String>,
     #[serde(default)]
     governance: governance::Settings,
     // Stays set while versioning is suspended, because old versions remain.
@@ -58,6 +62,16 @@ impl Catalog {
     }
 }
 impl Features {
+    pub(super) fn default_kms(&self) -> Option<String> {
+        self.kms.clone()
+    }
+    pub(super) fn customer_keys(&self) -> bool {
+        self.customer_keys
+    }
+    // Both read objects later, when no client is there to send a key.
+    pub(super) fn needs_readable_bodies(&self) -> bool {
+        self.directory.is_some() || self.governance.replication.is_some()
+    }
     pub(super) fn entries(&self) -> S3Result<impl Iterator<Item = &Entry>> {
         Ok(self.history.all()?.flat_map(|(_, list)| list))
     }
@@ -121,6 +135,16 @@ fn check_write(
     }
     Ok(())
 }
+// The upload decides the lock of a part.
+fn reject_copied(h: &hyper::HeaderMap) -> S3Result<()> {
+    if h.keys().any(|k| {
+        let s = k.as_str();
+        s.starts_with("x-amz-object-lock-")
+    }) {
+        return Err(s3_error!(NotImplemented));
+    }
+    Ok(())
+}
 const REDUCED: &str = "REDUCED_REDUNDANCY";
 fn known_class(name: &str) -> bool {
     name == "STANDARD" || minio_compat() && name == REDUCED
@@ -131,6 +155,13 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
         let s = k.as_str();
         s.starts_with("x-amz-grant-")
             || s.starts_with("x-amz-server-side-encryption-")
+                && !matches!(
+                    s,
+                    "x-amz-server-side-encryption-customer-algorithm"
+                        | "x-amz-server-side-encryption-customer-key"
+                        | "x-amz-server-side-encryption-customer-key-md5"
+                        | "x-amz-server-side-encryption-aws-kms-key-id"
+                )
             || s.starts_with("x-amz-copy-source")
             || matches!(
                 s,
@@ -142,11 +173,30 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
         || h.get("x-amz-storage-class")
             .is_some_and(|v| !v.to_str().is_ok_and(known_class))
         || h.get("x-amz-server-side-encryption")
-            .is_some_and(|v| v != "AES256")
+            .is_some_and(|v| v != "AES256" && v != "aws:kms")
     {
         return Err(s3_error!(NotImplemented));
     }
     Ok(())
+}
+// Takes the key out of the input, so nothing later can log or store it.
+macro_rules! customer {
+    ($i:expr) => {
+        sealed_parts::customer::parse(
+            $i.sse_customer_algorithm.take().as_deref(),
+            $i.sse_customer_key.take().as_deref(),
+            $i.sse_customer_key_md5.take().as_deref(),
+        )?
+    };
+}
+macro_rules! source_customer {
+    ($i:expr) => {
+        sealed_parts::customer::parse(
+            $i.copy_source_sse_customer_algorithm.take().as_deref(),
+            $i.copy_source_sse_customer_key.take().as_deref(),
+            $i.copy_source_sse_customer_key_md5.take().as_deref(),
+        )?
+    };
 }
 macro_rules! headers {
     ($i:ident) => {{
@@ -187,6 +237,7 @@ impl Engine {
         let version = conditions.version_id.clone();
         let session = conditions.directory.clone();
         let part = conditions.part_number;
+        let key = conditions.customer.clone();
         let entry = self
             .task(move |l| {
                 l.bucket(&b, false, |c| {
@@ -201,6 +252,7 @@ impl Engine {
                     let entry = lookup(c, &k, version.as_deref())?;
                     l.check_entry_key(entry)
                         .map_err(|_| s3_error!(AccessDenied))?;
+                    l.check_customer(entry, key.as_ref())?;
                     Ok(entry.clone())
                 })
             })
@@ -233,22 +285,17 @@ impl Engine {
 macro_rules! fetch {
     ($s:ident,$r:ident,$output:ident) => {{
         reject_features(&$r.headers)?;
-        if $r.headers.keys().any(|h| {
-            h.as_str()
-                .starts_with("x-amz-server-side-encryption-customer-")
-        }) {
-            return Err(s3_error!(
-                NotImplemented,
-                "stripe-v1 does not support SSE-C"
-            ));
-        }
-        let i = $r.input;
+        let mut i = $r.input;
+        let protection = customer::Protection {
+            customer: customer!(i),
+            ..Default::default()
+        };
         let (e, span, content_range) = $s
             .lookup(
                 i.bucket,
                 i.key,
                 download::Conditions {
-                    customer: None,
+                    customer: protection.key().cloned(),
                     guest: None,
                     anonymous: false,
                     directory: $r
@@ -306,12 +353,14 @@ macro_rules! fetch {
             server_side_encryption: if kms.is_some() {
                 Some(ServerSideEncryption::from_static("aws:kms"))
             } else {
-                aes()
+                protection.sse()
             },
+            sse_customer_algorithm: protection.algorithm(),
+            sse_customer_key_md5: protection.digest(),
             ssekms_key_id: kms,
             ..Default::default()
         };
-        (result, e, span)
+        (result, e, span, protection.customer)
     }};
 }
 #[async_trait::async_trait]
@@ -578,6 +627,7 @@ impl S3 for Engine {
                 if entry.info.clock.is_some() {
                     return Err(s3_error!(InvalidBucketState));
                 }
+                l.check_customer(entry, None)?;
                 l.update_key(entry, &arn).map_err(internal)?;
                 Ok(S3Response::new(Default::default()))
             })
@@ -1344,6 +1394,9 @@ impl S3 for Engine {
             let mut catalog = l.create_catalog().map_err(internal)?;
             if directory {
                 catalog.features.directory = Some(now());
+            } else {
+                catalog.features.customer_keys =
+                    minio_compat() && std::env::var("CUTIE_NEW_BUCKET_SSE_C").as_deref() == Ok("1");
             }
             catalog.features.governance.ownership = r
                 .input
@@ -1434,15 +1487,39 @@ impl S3 for Engine {
             r.input.storage_class = None;
         }
         reject_features(&r.headers)?;
+        let customer = customer!(r.input);
+        let mut protection = customer::Protection::parse(&r, customer)?;
+        if auto_archive && !protection.is_default() {
+            return Err(s3_error!(NotImplemented));
+        }
+        // The shared receiver knows AES256 only. The key is applied here.
+        r.input.server_side_encryption = None;
+        r.input.ssekms_key_id = None;
         let encoding = representation::encoding(
             r.input.content_encoding.take(),
             r.trailing_headers.is_some(),
         )?;
         let bucket = r.input.bucket.clone();
-        let generation = self
-            .task(move |l| l.bucket(&bucket, false, |c| Ok(c.generation.clone())))
+        let (generation, default) = self
+            .task({
+                let sealed = protection.customer.is_some();
+                move |l| {
+                    l.bucket(&bucket, false, |c| {
+                        if sealed {
+                            c.admits_customer()?;
+                        }
+                        Ok((c.generation.clone(), c.features.kms.clone()))
+                    })
+                }
+            })
             .await?;
-        let (mut i, data, etag) = admitted_body(self, r, self.put_limit, true).await?;
+        protection.complete(default)?;
+        let body_key = customer::body_key(protection.wrap())?;
+        let target = customer::Sealed {
+            engine: self,
+            key: body_key.as_ref(),
+        };
+        let (mut i, data, etag) = admitted_body(&target, r, self.put_limit, true).await?;
         i.content_encoding = encoding;
         let info = info!(i);
         let headers = headers!(i);
@@ -1452,10 +1529,14 @@ impl S3 for Engine {
                 etag.clone(),
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
+                body_key.as_ref(),
             )?;
             l.update(&i.bucket, |c| {
                 if c.generation != generation {
                     return Err(s3_error!(NoSuchBucket));
+                }
+                if protection.customer.is_some() {
+                    c.admits_customer()?;
                 }
                 check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
                 let mut entry = Entry {
@@ -1472,7 +1553,10 @@ impl S3 for Engine {
                 Ok(S3Response::new(PutObjectOutput {
                     version_id: write_version(version_id),
                     e_tag: Some(ETag::Strong(etag.clone())),
-                    server_side_encryption: aes(),
+                    server_side_encryption: protection.sse(),
+                    ssekms_key_id: protection.kms.clone(),
+                    sse_customer_algorithm: protection.algorithm(),
+                    sse_customer_key_md5: protection.digest(),
                     checksum_crc32: i.checksum_crc32.clone(),
                     checksum_crc32c: i.checksum_crc32c.clone(),
                     checksum_crc64nvme: i.checksum_crc64nvme.clone(),
@@ -1496,9 +1580,11 @@ impl S3 for Engine {
             return Ok(result);
         }
         let pin = self.stream_pin().await?;
-        let (mut output, e, span) = fetch!(self, r, GetObjectOutput);
+        let (mut output, e, span, customer) = fetch!(self, r, GetObjectOutput);
         self.refresh(b, k, &e).await?;
-        output.body = Some(self.layout.clone().stream(e, pin, span).ready().await?);
+        let key = customer.map(|(key, _)| key);
+        let body = self.layout.clone().stream(e, pin, span, key);
+        output.body = Some(body.ready().await?);
         Ok(S3Response::new(output))
     }
     async fn head_object(
@@ -1508,7 +1594,7 @@ impl S3 for Engine {
         if r.extensions.get::<crate::security::Anonymous>().is_some() {
             return Err(s3_error!(AccessDenied));
         }
-        let (mut output, e, _) = fetch!(self, r, HeadObjectOutput);
+        let (mut output, e, _, _) = fetch!(self, r, HeadObjectOutput);
         output.archive_status = e
             .info
             .archived()
@@ -1636,6 +1722,8 @@ impl S3 for Engine {
         let owner = governance::principal(&r)?;
         Fields::initiate(&mut r)?;
         reject_features(&r.headers)?;
+        let customer = customer!(r.input);
+        let asked = customer::Protection::parse(&r, customer)?;
         let i = r.input;
         let algorithm = i.checksum_algorithm.as_ref().map(|a| a.as_str().to_owned());
         if !matches!(algorithm.as_deref(), None | Some("CRC32" | "SHA256"))
@@ -1652,6 +1740,15 @@ impl S3 for Engine {
                 governance::check_put(c, &i.key, &info)?;
                 info.check(c)?;
                 let id = id().map_err(internal)?;
+                let mut protection = asked.clone();
+                protection.complete(c.features.kms.clone())?;
+                let lock = match protection.key() {
+                    Some(key) => {
+                        c.admits_customer()?;
+                        Some(l.upload_lock(&id, key).map_err(internal)?)
+                    }
+                    None => None,
+                };
                 c.uploads.insert(
                     id.clone(),
                     Upload {
@@ -1663,13 +1760,18 @@ impl S3 for Engine {
                         algorithm: algorithm.clone(),
                         parts: Default::default(),
                         external: l.raft.is_some(),
+                        customer: lock,
+                        kms: protection.kms.clone(),
                     },
                 );
                 Ok(S3Response::new(CreateMultipartUploadOutput {
                     bucket: Some(i.bucket.clone()),
                     key: Some(i.key.clone()),
                     upload_id: Some(id),
-                    server_side_encryption: aes(),
+                    server_side_encryption: protection.sse(),
+                    ssekms_key_id: protection.kms.clone(),
+                    sse_customer_algorithm: protection.algorithm(),
+                    sse_customer_key_md5: protection.digest(),
                     checksum_algorithm: i.checksum_algorithm.clone(),
                     ..Default::default()
                 }))
@@ -1679,10 +1781,12 @@ impl S3 for Engine {
     }
     async fn upload_part(
         &self,
-        r: S3Request<UploadPartInput>,
+        mut r: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
         let owner = governance::principal(&r)?;
         reject_features(&r.headers)?;
+        let customer = customer!(r.input);
+        let mut protection = customer::Protection::parse(&r, customer)?;
         let number = r.input.part_number;
         if !(1..=10000).contains(&number) {
             return Err(s3_error!(InvalidArgument));
@@ -1711,19 +1815,27 @@ impl S3 for Engine {
             req.input.key.clone(),
             upload.clone(),
         );
-        self.task(move |l| {
-            l.bucket(&bucket, false, |c| {
-                if c.uploads
-                    .get(&session)
-                    .is_none_or(|u| u.key != key || !u.visible(&initial))
-                {
-                    return Err(s3_error!(NoSuchUpload));
-                }
-                Ok(())
+        let sent = protection.key().cloned();
+        let default = self
+            .task(move |l| {
+                l.bucket(&bucket, false, |c| {
+                    let u = c
+                        .uploads
+                        .get(&session)
+                        .filter(|u| u.key == key && u.visible(&initial))
+                        .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                    l.check_upload(&session, u, sent.as_ref())?;
+                    Ok(u.kms.clone())
+                })
             })
-        })
-        .await?;
-        let (i, data, etag) = admitted_body(self, req, self.part_limit, false).await?;
+            .await?;
+        protection.follow(default)?;
+        let body_key = customer::body_key(protection.wrap())?;
+        let target = customer::Sealed {
+            engine: self,
+            key: body_key.as_ref(),
+        };
+        let (i, data, etag) = admitted_body(&target, req, self.part_limit, false).await?;
         if i.checksum_crc32c.is_some() || i.checksum_crc64nvme.is_some() {
             return Err(s3_error!(NotImplemented));
         }
@@ -1733,6 +1845,7 @@ impl S3 for Engine {
                 etag.clone(),
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
+                body_key.as_ref(),
             )?;
             l.put_part(&i.bucket, &upload, number, &part, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
@@ -1741,6 +1854,7 @@ impl S3 for Engine {
                     .get(&upload)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                l.check_upload(&upload, u, protection.key())?;
                 if matches!(u.algorithm.as_deref(), Some("CRC32")) && part.crc.is_none()
                     || matches!(u.algorithm.as_deref(), Some("SHA256")) && part.sha.is_none()
                 {
@@ -1750,7 +1864,10 @@ impl S3 for Engine {
             })?;
             Ok(S3Response::new(UploadPartOutput {
                 e_tag: Some(ETag::Strong(etag)),
-                server_side_encryption: aes(),
+                server_side_encryption: protection.sse(),
+                ssekms_key_id: protection.kms.clone(),
+                sse_customer_algorithm: protection.algorithm(),
+                sse_customer_key_md5: protection.digest(),
                 checksum_crc32: i.checksum_crc32,
                 checksum_sha256: i.checksum_sha256,
                 ..Default::default()
@@ -1840,7 +1957,8 @@ impl S3 for Engine {
         {
             return Err(s3_error!(NotImplemented));
         }
-        let i = r.input;
+        let mut i = r.input;
+        let customer = customer!(i);
         let requested = i
             .multipart_upload
             .and_then(|m| m.parts)
@@ -1854,6 +1972,16 @@ impl S3 for Engine {
                     .remove(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                // The parts carry their own keys, so completion needs none.
+                if let Some((key, _)) = &customer {
+                    l.check_upload(&i.upload_id, &u, Some(key))?;
+                }
+                let kms = u.kms.clone();
+                let sse = match (&u.customer, &kms) {
+                    (Some(_), _) => None,
+                    (None, Some(_)) => Some(ServerSideEncryption::from_static("aws:kms")),
+                    (None, None) => aes(),
+                };
                 u.parts = l.parts(&i.upload_id, &u).map_err(internal)?;
                 u.info.upload = Some(i.upload_id.clone());
                 let mut parts = vec![];
@@ -1912,7 +2040,8 @@ impl S3 for Engine {
                     bucket: Some(i.bucket.clone()),
                     key: Some(i.key.clone()),
                     e_tag: Some(ETag::Strong(etag)),
-                    server_side_encryption: aes(),
+                    server_side_encryption: sse,
+                    ssekms_key_id: kms,
                     ..Default::default()
                 }))
             })
@@ -1983,9 +2112,16 @@ impl S3 for Engine {
                 if suspend && (c.features.locked || c.features.governance.replication.is_some()) {
                     return Err(s3_error!(InvalidBucketState));
                 }
-                if c.objects.all()?.any(|(_, e)| {
-                    e.info.clock.is_some() || e.parts.iter().any(|p| p.material.is_some())
-                }) {
+                // KMS keys can be replaced in place, which a version must not allow.
+                let managed = |e: &Entry| {
+                    let mut parts = e.parts.iter();
+                    parts.any(|p| p.material.is_some() && !p.needs_customer())
+                };
+                if c.features.kms.is_some()
+                    || c.objects
+                        .all()?
+                        .any(|(_, e)| e.info.clock.is_some() || managed(e))
+                {
                     return Err(s3_error!(InvalidBucketState));
                 }
                 if !c.features.versioned {
@@ -2447,7 +2583,7 @@ impl S3 for Engine {
     }
     async fn copy_object(
         &self,
-        r: S3Request<CopyObjectInput>,
+        mut r: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         representation::unique(&r.headers)?;
         if r.headers.get_all("x-amz-copy-source").iter().count() != 1 {
@@ -2458,14 +2594,15 @@ impl S3 for Engine {
         {
             return Err(s3_error!(NotImplemented));
         }
-        let i = r.input;
+        let customer = customer!(r.input);
+        let mut protection = customer::Protection::parse(&r, customer)?;
+        let mut i = r.input;
+        let source_key = source_customer!(i);
         if i.checksum_algorithm.is_some()
             || i.annotation_directive.is_some()
             || i.bucket_key_enabled.is_some()
             || i.request_payer.is_some()
             || i.website_redirect_location.is_some()
-            || i.sse_customer_algorithm.is_some()
-            || i.copy_source_sse_customer_algorithm.is_some()
         {
             return Err(s3_error!(NotImplemented));
         }
@@ -2493,9 +2630,9 @@ impl S3 for Engine {
             let mut e = l.bucket(&bucket, false, |c| {
                 governance::check_read(c, &key, version_id.as_deref())?;
                 let entry = lookup(c, &key, version_id.as_deref())?;
-                if entry.kms_arn().map_err(internal)?.is_some() {
-                    return Err(s3_error!(NotImplemented));
-                }
+                l.check_entry_key(entry)
+                    .map_err(|_| s3_error!(AccessDenied))?;
+                l.check_customer(entry, source_key.as_ref().map(|(key, _)| key))?;
                 entry.info.accessible()?;
                 Ok(entry.clone())
             })?;
@@ -2514,19 +2651,36 @@ impl S3 for Engine {
                 if_unmodified_since: i.copy_source_if_unmodified_since,
             }
             .check_copy(&ETag::Strong(e.etag.clone()), &e.modified())?;
-            // Validate the immutable source graph before referencing it from a new key.
-            for part in &e.parts {
-                l.verify_part(part, &mut BTreeSet::new())
-                    .map_err(internal)?;
-            }
+            let sealed = protection.customer.is_some();
+            let default = l.bucket(&i.bucket, false, |c| {
+                if sealed {
+                    c.admits_customer()?;
+                }
+                Ok(c.features.kms.clone())
+            })?;
+            protection.complete(default)?;
+            let wrap = protection.wrap();
+            let rekeyed = wrap.is_some() || e.parts.iter().any(|p| p.material.is_some());
             let class = headers.class.clone();
             if *bucket == *i.bucket
                 && *key == *i.key
                 && version_id.is_none()
                 && !replace
+                && !rekeyed
                 && class == e.headers.class
             {
                 return Err(s3_error!(InvalidRequest));
+            }
+            for part in &mut e.parts {
+                if rekeyed {
+                    *part = l
+                        .rekey(part, source_key.as_ref().map(|(key, _)| key), wrap.as_ref())
+                        .map_err(internal)?;
+                } else {
+                    // Validate the immutable source before a new key refers to it.
+                    l.verify_part(part, &mut BTreeSet::new())
+                        .map_err(internal)?;
+                }
             }
             if replace {
                 e.headers = headers
@@ -2546,12 +2700,18 @@ impl S3 for Engine {
                 ..Default::default()
             };
             l.update(&i.bucket, |c| {
+                if sealed {
+                    c.admits_customer()?;
+                }
                 check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
                 let version_id = publish(c, i.key.clone(), e.clone(), Some("ObjectCreated:Copy"))?;
                 Ok(S3Response::new(CopyObjectOutput {
                     version_id: write_version(version_id),
                     copy_source_version_id: copy_source_version_id.clone(),
-                    server_side_encryption: aes(),
+                    server_side_encryption: protection.sse(),
+                    ssekms_key_id: protection.kms.clone(),
+                    sse_customer_algorithm: protection.algorithm(),
+                    sse_customer_key_md5: protection.digest(),
                     copy_object_result: Some(result.clone()),
                     ..Default::default()
                 }))
@@ -2653,7 +2813,8 @@ impl S3 for Engine {
         &self,
         r: S3Request<GetObjectAttributesInput>,
     ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
-        let i = r.input;
+        let mut i = r.input;
+        let customer = customer!(i);
         self.task(move |l| {
             l.bucket(&i.bucket, false, |c| {
                 let names: Vec<_> = i
@@ -2678,6 +2839,7 @@ impl S3 for Engine {
                 }
                 governance::check_read(c, &i.key, i.version_id.as_deref())?;
                 let e = lookup(c, &i.key, i.version_id.as_deref())?;
+                l.check_customer(e, customer.as_ref().map(|(key, _)| key))?;
                 let wants = |s: &str| names.contains(&s);
                 let mut out = GetObjectAttributesOutput {
                     last_modified: Some(e.modified()),
@@ -2732,25 +2894,22 @@ impl S3 for Engine {
     }
     async fn upload_part_copy(
         &self,
-        r: S3Request<UploadPartCopyInput>,
+        mut r: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
         let pin = self.stream_pin().await?;
         let owner = governance::principal(&r)?;
-        let i = r.input;
+        reject_copied(&r.headers)?;
+        let customer = customer!(r.input);
+        let mut protection = customer::Protection::parse(&r, customer)?;
+        let mut i = r.input;
+        let source_key = source_customer!(i);
         if !(1..=10000).contains(&i.part_number)
             || r.headers.get_all("x-amz-copy-source").iter().count() != 1
             || r.headers.get_all("x-amz-copy-source-range").iter().count() > 1
         {
             return Err(s3_error!(InvalidArgument));
         }
-        if i.request_payer.is_some()
-            || i.sse_customer_algorithm.is_some()
-            || i.copy_source_sse_customer_algorithm.is_some()
-            || r.headers.keys().any(|h| {
-                h.as_str().starts_with("x-amz-server-side-encryption")
-                    || h.as_str().starts_with("x-amz-object-lock-")
-            })
-        {
+        if i.request_payer.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         let CopySource::Bucket {
@@ -2763,27 +2922,34 @@ impl S3 for Engine {
         };
         let initial = owner.clone();
         let (dest, object, upload) = (i.bucket.clone(), i.key.clone(), i.upload_id.clone());
-        let (source, algorithm) = self
+        let keys = (
+            source_key.as_ref().map(|(key, _)| key).cloned(),
+            protection.key().cloned(),
+        );
+        let (source, algorithm, default) = self
             .task(move |l| {
                 let mode = l.bucket(&dest, false, |c| {
-                    c.uploads
+                    let u = c
+                        .uploads
                         .get(&upload)
                         .filter(|u| u.key == object && u.visible(&initial))
-                        .map(|u| u.algorithm.clone())
-                        .ok_or_else(|| s3_error!(NoSuchUpload))
+                        .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                    l.check_upload(&upload, u, keys.1.as_ref())?;
+                    Ok((u.algorithm.clone(), u.kms.clone()))
                 })?;
                 let entry = l.bucket(&bucket, false, |c| {
                     governance::check_read(c, &key, version_id.as_deref())?;
                     let entry = lookup(c, &key, version_id.as_deref())?;
-                    if entry.kms_arn().map_err(internal)?.is_some() {
-                        return Err(s3_error!(NotImplemented));
-                    }
+                    l.check_entry_key(entry)
+                        .map_err(|_| s3_error!(AccessDenied))?;
+                    l.check_customer(entry, keys.0.as_ref())?;
                     entry.info.accessible()?;
                     Ok(entry.clone())
                 })?;
-                Ok((entry, mode))
+                Ok((entry, mode.0, mode.1))
             })
             .await?;
+        protection.follow(default)?;
         download::Conditions {
             customer: None,
             guest: None,
@@ -2817,11 +2983,22 @@ impl S3 for Engine {
         input.body = Some(
             self.layout
                 .clone()
-                .stream(source, pin, range.start as u64..range.end as u64)
+                .stream(
+                    source,
+                    pin,
+                    range.start as u64..range.end as u64,
+                    source_key.map(|(key, _)| key),
+                )
                 .ready()
                 .await?,
         );
-        let (data, hashes) = ingest::receive(self, &mut input, size, algorithm.as_deref()).await?;
+        let body_key = customer::body_key(protection.wrap())?;
+        let target = customer::Sealed {
+            engine: self,
+            key: body_key.as_ref(),
+        };
+        let (data, hashes) =
+            ingest::receive(&target, &mut input, size, algorithm.as_deref()).await?;
         if data.len() != size {
             return Err(s3_error!(IncompleteBody));
         }
@@ -2835,17 +3012,22 @@ impl S3 for Engine {
                 etag.clone(),
                 checksum_crc32.clone(),
                 checksum_sha256.clone(),
+                body_key.as_ref(),
             )?;
             l.put_part(&i.bucket, &i.upload_id, i.part_number, &part, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
-                c.uploads
+                let u = c
+                    .uploads
                     .get(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
-                Ok(())
+                l.check_upload(&i.upload_id, u, protection.key())
             })?;
             Ok(S3Response::new(UploadPartCopyOutput {
-                server_side_encryption: aes(),
+                server_side_encryption: protection.sse(),
+                ssekms_key_id: protection.kms.clone(),
+                sse_customer_algorithm: protection.algorithm(),
+                sse_customer_key_md5: protection.digest(),
                 copy_source_version_id,
                 copy_part_result: Some(CopyPartResult {
                     e_tag: Some(ETag::Strong(etag)),
@@ -2937,18 +3119,44 @@ impl S3 for Engine {
             .apply_server_side_encryption_by_default
             .as_ref()
             .ok_or_else(|| s3_error!(MalformedXML))?;
-        if default.sse_algorithm.as_str() != "AES256"
-            || default.kms_master_key_id.is_some()
-            || rule.bucket_key_enabled == Some(true)
-            || rule.blocked_encryption_types.as_ref().is_some_and(|blocked| {
-                !matches!(blocked.encryption_type.as_deref(), Some([kind]) if kind.as_str() == EncryptionType::SSE_C)
-            })
-        {
+        let kms = match (default.sse_algorithm.as_str(), &default.kms_master_key_id) {
+            ("AES256", None) => None,
+            ("aws:kms", Some(arn)) if minio_compat() => {
+                sealed_parts::kms::kek(arn).map_err(|_| s3_error!(AccessDenied))?;
+                Some(arn.clone())
+            }
+            ("aws:kms", None) => return Err(s3_error!(InvalidArgument)),
+            _ => return Err(s3_error!(NotImplemented)),
+        };
+        if rule.bucket_key_enabled == Some(true) {
+            return Err(s3_error!(NotImplemented));
+        }
+        // Omitted or SSE-C blocks customer keys, like new AWS buckets; NONE allows them.
+        let customer_keys = match &rule.blocked_encryption_types {
+            None => false,
+            Some(blocked) => match blocked.encryption_type.as_deref() {
+                Some([kind]) if kind.as_str() == EncryptionType::SSE_C => false,
+                Some([kind]) if kind.as_str() == EncryptionType::NONE => true,
+                _ => return Err(s3_error!(NotImplemented)),
+            },
+        };
+        if customer_keys && kms.is_some() {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
             l.update(&r.input.bucket, |c| {
                 c.features.aes = true;
+                c.features.customer_keys = customer_keys;
+                // Uploads and archived objects keep the rule they started with.
+                if kms.is_some()
+                    && (!c.uploads.is_empty()
+                        || c.features.versioned
+                        || c.features.directory.is_some()
+                        || c.features.rule.is_some())
+                {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                c.features.kms = kms.clone();
                 Ok(())
             })
         })
@@ -2964,6 +3172,8 @@ impl S3 for Engine {
         self.task(move |l| {
             l.update(&r.input.bucket, |c| {
                 c.features.aes = false;
+                c.features.customer_keys = false;
+                c.features.kms = None;
                 Ok(())
             })
         })
@@ -2976,8 +3186,16 @@ impl S3 for Engine {
         r: S3Request<GetBucketEncryptionInput>,
     ) -> S3Result<S3Response<GetBucketEncryptionOutput>> {
         let algorithm = aes().ok_or_else(|| s3_error!(NotImplemented))?;
-        let explicit = self
-            .task(move |l| l.bucket(&r.input.bucket, false, |c| Ok(c.features.aes)))
+        let (explicit, customer_keys, kms) = self
+            .task(move |l| {
+                l.bucket(&r.input.bucket, false, |c| {
+                    Ok((
+                        c.features.aes,
+                        c.features.customer_keys,
+                        c.features.kms.clone(),
+                    ))
+                })
+            })
             .await?;
         if minio_compat() && !explicit {
             return Err(controls::config_error(
@@ -2991,12 +3209,19 @@ impl S3 for Engine {
                     bucket_key_enabled: explicit.then_some(false),
                     blocked_encryption_types: Some(BlockedEncryptionTypes {
                         encryption_type: Some(vec![EncryptionType::from_static(
-                            EncryptionType::SSE_C,
+                            if customer_keys {
+                                EncryptionType::NONE
+                            } else {
+                                EncryptionType::SSE_C
+                            },
                         )]),
                     }),
                     apply_server_side_encryption_by_default: Some(ServerSideEncryptionByDefault {
-                        kms_master_key_id: None,
-                        sse_algorithm: algorithm,
+                        sse_algorithm: match &kms {
+                            Some(_) => ServerSideEncryption::from_static("aws:kms"),
+                            None => algorithm,
+                        },
+                        kms_master_key_id: kms,
                     }),
                 }],
             }),

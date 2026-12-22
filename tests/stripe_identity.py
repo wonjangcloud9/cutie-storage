@@ -614,9 +614,13 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         assert hashes() == first_generation
         assert s3.head_object(**obj)["ETag"] == current["ETag"]
         assert s3.get_object(**obj, Range="bytes=42-67")["Body"].read() == clear[42:68]
-        refused("NotImplemented", s3.copy_object, **backup, CopySource=obj)
+        # A copy leaves the key of its source, as in S3, unless it names one.
+        s3.copy_object(**backup, CopySource=obj)
+        assert s3.head_object(**backup)["ServerSideEncryption"] == "AES256"
+        assert s3.get_object(**backup)["Body"].read() == clear
         upload = dict(**backup, UploadId=s3.create_multipart_upload(**backup)["UploadId"])
-        refused("NotImplemented", s3.upload_part_copy, **upload, PartNumber=1, CopySource=obj)
+        part = s3.upload_part_copy(**upload, PartNumber=1, CopySource=obj)
+        assert part["CopyPartResult"]["ETag"] == current["ETag"]
         s3.abort_multipart_upload(**upload)
         refused("InvalidBucketState", s3.update_object_encryption, **blob, **update(arn2))
         empty = dict(**target, Key="empty")

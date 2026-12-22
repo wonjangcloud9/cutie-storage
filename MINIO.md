@@ -23,10 +23,11 @@ s3-tests/.venv/bin/python tools/minio_gap.py verify s3-tests minio-gap
 
 ### stripe-v1 엔진의 차이
 
-위 결과는 기본 SQLite 엔진의 값입니다. 실험용 `stripe-v1` 엔진은 같은 495개 중 366개를 통과합니다. HTTPS 서버 한 대와 로컬 볼륨 3개에서 측정했습니다. [통과 목록](tests/minio_stripe.txt)에서 빠지는 시험이 생기면 CI가 중단합니다.
+위 결과는 기본 SQLite 엔진의 값입니다. 실험용 `stripe-v1` 엔진은 같은 495개 중 427개를 통과합니다. HTTPS 서버 한 대와 로컬 볼륨 3개에서 측정했습니다. [통과 목록](tests/minio_stripe.txt)에서 빠지는 시험이 생기면 CI가 중단합니다.
 
-- 고객 키 암호화(SSE-C)와 버킷 기본 KMS 키를 지원하지 않습니다.
 - 수명 주기는 미완료 업로드 정리만 지원하고 객체 만료를 지원하지 않습니다.
+- SSE-C는 `BlockedEncryptionTypes`를 `NONE`으로 설정한 버킷에서만 받습니다. 서버는 고객 키를 저장하지 않으므로 키를 잃으면 객체를 읽을 수 없습니다. 주기 검사는 키 없이도 손상된 조각을 복구합니다.
+- SSE-KMS와 버킷 기본 KMS 키는 버전 관리가 없는 버킷에서만 지원합니다.
 - 브라우저 POST 양식, 공개 ACL과 허용(Allow) 버킷 정책을 지원하지 않습니다.
 
 ```sh

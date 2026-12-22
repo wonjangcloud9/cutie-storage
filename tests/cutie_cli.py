@@ -44,7 +44,7 @@ def origin(path, secret):
             if proc.poll() is not None:
                 raise RuntimeError("MinIO failed to start")
             try:
-                with urlopen(url + "/minio/health/ready", timeout=1):
+                with urlopen(url + "/minio/health/cluster", timeout=1):
                     break
             except OSError:
                 time.sleep(0.1)

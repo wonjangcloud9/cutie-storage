@@ -109,6 +109,10 @@ impl Engine {
                             (part, e.info.version.clone(), false)
                         };
                     let part = part.ok_or_else(|| s3_error!(InvalidPart))?;
+                    // This operation has no headers for a customer key.
+                    if part.needs_customer() {
+                        return Err(s3_error!(InvalidRequest));
+                    }
                     l.verify_part(&part, &mut BTreeSet::new())
                         .map_err(internal)?;
                     Ok((part, version, staged))
@@ -159,7 +163,7 @@ impl Engine {
         out.output = self
             .layout
             .clone()
-            .stream(entry, pin, span)
+            .stream(entry, pin, span, None)
             .ready()
             .await?
             .into();

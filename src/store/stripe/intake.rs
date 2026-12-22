@@ -14,6 +14,8 @@ pub(in crate::store) struct Intake {
     // Every running page write holds a reference, so an aborted request
     // releases its key only after the last shard has been written.
     key: Arc<consensus::Pin>,
+    // The body key of an SSE-C part.
+    cipher: Option<Arc<LessSafeKey>>,
     window: usize,
     tasks: VecDeque<JoinHandle<io::Result<Page>>>,
     pages: Vec<Page>,
@@ -22,7 +24,11 @@ pub(in crate::store) struct Intake {
     len: usize,
 }
 impl Intake {
-    pub(super) async fn open(layout: &Arc<Layout>, size: usize) -> S3Result<Option<Self>> {
+    pub(super) async fn open(
+        layout: &Arc<Layout>,
+        size: usize,
+        cipher: Option<Arc<LessSafeKey>>,
+    ) -> S3Result<Option<Self>> {
         // Without a collector, the pages of a failed upload would stay forever.
         if size <= PAGE || !layout.raft.as_ref().is_some_and(|r| r.collects()) {
             return Ok(None);
@@ -36,6 +42,7 @@ impl Intake {
         Ok(Some(Self {
             layout: layout.clone(),
             key: Arc::new(key),
+            cipher,
             window,
             tasks: VecDeque::with_capacity(window),
             pages: Vec::with_capacity(size.div_ceil(PAGE)),
@@ -80,8 +87,9 @@ impl Intake {
         let page = std::mem::take(&mut self.pending);
         tokio::task::block_in_place(|| hashes.update(&page));
         let (layout, key) = (self.layout.clone(), self.key.clone());
+        let cipher = self.cipher.clone().unwrap_or_else(|| layout.key.clone());
         self.tasks.push_back(tokio::task::spawn_blocking(move || {
-            layout.write_page(page, Some(&key))
+            layout.write_with(page, &cipher, Some(&key))
         }));
         Ok(())
     }
