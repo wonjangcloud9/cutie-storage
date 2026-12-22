@@ -327,9 +327,12 @@ impl Layout {
             }
             let cat: Catalog = self.load(&format!("bucket-{b}"))?;
             let objects = cat.objects.values().flat_map(|e| &e.parts);
-            let uploads = cat.uploads.values().flat_map(|u| u.parts.values());
+            let mut staged = Vec::new();
+            for (id, upload) in &cat.uploads {
+                staged.extend(self.parts(id, upload)?.into_values());
+            }
             let history = cat.features.entries().flat_map(|e| &e.parts);
-            for part in objects.chain(uploads).chain(history) {
+            for part in objects.chain(&staged).chain(history) {
                 repaired += self.inspect_part(part, &mut live, &running)?;
                 if self.nodes.is_some() {
                     checked += live.len();

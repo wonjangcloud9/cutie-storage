@@ -6,6 +6,7 @@ starts, new replicas during an upload, SIGTERM during a transfer and a lost
 metadata quorum. It does not measure separate hosts."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import hashlib
@@ -21,7 +22,7 @@ import threading
 import time
 from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from botocore.exceptions import ClientError
 from recovery import release, server
@@ -153,6 +154,51 @@ def main():
         got = clients[2].get_object(**obj, Range=f"bytes={edge - 9}-{edge + 8}")["Body"].read()
         assert got == payloads[1][-9:] + payloads[2][:9]
         print(f"{args.parts} concurrent parts through 4-5 gateways, no conflicts, {time.monotonic() - begin:.1f}s", flush=True)
+
+        # Parts do not rewrite the bucket catalog, whatever their number.
+        def etcd(start, end=None):
+            data = {"key": base64.b64encode(start).decode(), "keys_only": True, "limit": "2000"}
+            if end:
+                data["range_end"] = base64.b64encode(end).decode()
+            request = Request(raft.clients[0] + "/v3/kv/range", data=json.dumps(data).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, context=raft.ctx, timeout=10) as r:
+                return json.load(r).get("kvs", [])
+
+        prefix = b"/cutie/stripe-v1/scale/"
+        catalog = prefix + hashlib.sha256(b"bucket-scale").hexdigest().encode()
+        staged = lambda: len(etcd(prefix + b"staged/", prefix + b"staged0"))
+        assert staged() == 0
+        obj = dict(**bucket, Key="many")
+        session = dict(**obj, UploadId=clients[1].create_multipart_upload(**obj)["UploadId"])
+        revision = etcd(catalog)[0]["mod_revision"]
+
+        def small(n):
+            return clients[n % 5].upload_part(**session, PartNumber=n, Body=b"%d" % n)["ETag"]
+
+        begin = time.monotonic()
+        with ThreadPoolExecutor(12) as pool:
+            tags = dict(enumerate(pool.map(small, range(1, 602)), 1))
+        spent = time.monotonic() - begin
+        # A repeated number replaces the part. Two at once leave exactly one.
+        with ThreadPoolExecutor(5) as pool:
+            again = list(pool.map(lambda i: clients[i].upload_part(**session, PartNumber=7, Body=b"r%d" % i)["ETag"], range(5)))
+        listed = [p for page in clients[3].get_paginator("list_parts").paginate(**session, PaginationConfig={"PageSize": 250})
+                  for p in page["Parts"]]
+        assert [p["PartNumber"] for p in listed] == list(range(1, 602))
+        found = {p["PartNumber"]: p["ETag"] for p in listed}
+        assert found.pop(7) in again and tags.pop(7) and found == tags
+        assert etcd(catalog)[0]["mod_revision"] == revision and staged() == 602
+        copy = clients[2].upload_part_copy(**session, PartNumber=602, CopySource=dict(**bucket, Key="contended"))
+        assert copy["CopyPartResult"]["ETag"] and staged() == 603
+        clients[4].abort_multipart_upload(**session)
+        assert staged() == 0
+        try:
+            clients[0].upload_part(**session, PartNumber=1, Body=b"late")
+            raise AssertionError("aborted upload accepted a part")
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "NoSuchUpload", e
+        print(f"601 small parts without a catalog write, {601 / spent:.0f} parts/s", flush=True)
 
         def create(i):
             try:

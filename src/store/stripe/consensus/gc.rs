@@ -276,12 +276,16 @@ impl Cluster {
             let name = format!("bucket-{b}");
             let c: Catalog = l.load(&name)?;
             self.segments(&name, &mut live)?;
+            let mut staged = Vec::new();
+            for (id, upload) in &c.uploads {
+                staged.extend(l.parts(id, upload)?.into_values());
+            }
             for part in c
                 .objects
                 .values()
                 .chain(c.features.entries())
                 .flat_map(|e| &e.parts)
-                .chain(c.uploads.values().flat_map(|u| u.parts.values()))
+                .chain(&staged)
             {
                 let name = format!("part-{}", part.id);
                 if !live.insert(name.clone()) {

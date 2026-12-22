@@ -87,7 +87,8 @@ impl Engine {
                         if let Some(u) = c.uploads.get(&upload).filter(|u| u.key == k) {
                             governance::check(c, &k, "s3:GetIncompleteUpload")?;
                             governance::check_read(c, &k, None)?;
-                            (u.parts.get(&n).cloned(), None, true)
+                            let parts = l.parts(&upload, u).map_err(internal)?;
+                            (parts.get(&n).cloned(), None, true)
                         } else {
                             let e = c
                                 .objects

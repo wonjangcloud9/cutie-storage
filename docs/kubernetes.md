@@ -96,10 +96,11 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 
 ## Limits to check first
 
-- **One catalog record per bucket, 64 MiB at most.** It holds every key, version and part reference and is rewritten on each change. Many small objects or uploads with thousands of parts make writes slower long before the limit. Split such data across buckets.
+- **One catalog record per bucket, 64 MiB at most.** It holds every key and version, and the part references of finished objects, and is rewritten whenever an object is published or deleted. Many small objects make writes slower long before the limit. Split such data across buckets. Parts of an unfinished upload are separate records and do not rewrite it.
 - **Reclamation needs short gaps between transfers.** A sweep holds new requests for about two seconds, longer with large catalogs, and deletes only when no request is in progress. Constant long downloads delay it. Watch shard volume usage.
 - **A killed gateway pauses reclamation for up to a minute.** Its marker in etcd expires after 60 seconds.
 - **Adding shard capacity is offline.** Stop the gateways, start the new shard pods, run `--expand-stripes` as in [stripe-cluster.md](stripe-cluster.md), then raise `cluster.shards.perRole`. Shards cannot be removed.
+- **Upgrades are offline while the engine is experimental.** Scale the gateways and the maintenance pod to zero before changing the image. An older collector can delete records that a newer gateway wrote.
 - **Shard traffic has no TLS.** It is authenticated and bodies are encrypted, but sizes and access patterns are visible. Keep the NetworkPolicy and use a CNI that enforces it.
 
 ## Reproduce the test

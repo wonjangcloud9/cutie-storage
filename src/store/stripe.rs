@@ -22,6 +22,7 @@ mod import;
 pub(crate) mod network;
 pub(crate) mod router;
 mod sessions;
+mod staged;
 
 type Failure = Box<dyn std::error::Error>;
 const PAGE: usize = 4 * 1024 * 1024;
@@ -105,6 +106,9 @@ struct Upload {
     key: String,
     headers: Headers,
     parts: BTreeMap<i32, PartRef>,
+    /// Parts are separate records. `parts` then holds only older ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct PartRef {
@@ -691,6 +695,7 @@ impl Layout {
         self.metrics
             .refresh(b, &catalog.metric_rules)
             .map_err(internal)?;
+        let uploads = catalog.staged();
         catalog.expire();
         let before = catalog.capture(write);
         let result = f(&mut catalog)?;
@@ -700,9 +705,14 @@ impl Layout {
         if write {
             if let Some(raft) = &self.raft {
                 let data = self.encode(&name, &catalog).map_err(internal)?;
-                match raft.commit(&[(&name, version)], &[(&name, Some(&data))]) {
+                let (now, later) = self.markers(raft, &uploads, &catalog.staged());
+                match raft.commit_with(&[(&name, version)], &[(&name, Some(&data))], now) {
                     Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(None),
                     result => result.map_err(consensus::conflict)?,
+                }
+                for batch in later.chunks(100) {
+                    // The uploads are gone. A failure here leaves unused keys only.
+                    let _ = raft.transact(Vec::new(), batch.to_vec());
                 }
             } else {
                 self.record(&name, &catalog).map_err(internal)?

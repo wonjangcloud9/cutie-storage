@@ -1620,6 +1620,7 @@ impl S3 for Engine {
                         headers: headers.clone(),
                         algorithm: algorithm.clone(),
                         parts: Default::default(),
+                        external: l.raft.is_some(),
                     },
                 );
                 Ok(S3Response::new(CreateMultipartUploadOutput {
@@ -1691,11 +1692,11 @@ impl S3 for Engine {
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
             )?;
-            l.update(&i.bucket, |c| {
+            l.put_part(&i.bucket, &upload, number, &part, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads
-                    .get_mut(&upload)
+                    .get(&upload)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
                 if matches!(u.algorithm.as_deref(), Some("CRC32")) && part.crc.is_none()
@@ -1703,15 +1704,15 @@ impl S3 for Engine {
                 {
                     return Err(s3_error!(InvalidRequest));
                 }
-                u.parts.insert(number, part.clone());
-                Ok(S3Response::new(UploadPartOutput {
-                    e_tag: Some(ETag::Strong(etag.clone())),
-                    server_side_encryption: aes(),
-                    checksum_crc32: i.checksum_crc32.clone(),
-                    checksum_sha256: i.checksum_sha256.clone(),
-                    ..Default::default()
-                }))
-            })
+                Ok(())
+            })?;
+            Ok(S3Response::new(UploadPartOutput {
+                e_tag: Some(ETag::Strong(etag)),
+                server_side_encryption: aes(),
+                checksum_crc32: i.checksum_crc32,
+                checksum_sha256: i.checksum_sha256,
+                ..Default::default()
+            }))
         })
         .await
     }
@@ -1755,7 +1756,8 @@ impl S3 for Engine {
                     .get(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
-                let mut entries = u.parts.iter().filter(|(n, _)| **n > after);
+                let staged = l.parts(&i.upload_id, u).map_err(internal)?;
+                let mut entries = staged.iter().filter(|(n, _)| **n > after);
                 let parts: Vec<_> = entries
                     .by_ref()
                     .take(max as usize)
@@ -1810,6 +1812,7 @@ impl S3 for Engine {
                     .remove(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                u.parts = l.parts(&i.upload_id, &u).map_err(internal)?;
                 u.info.upload = Some(i.upload_id.clone());
                 let mut parts = vec![];
                 let mut md5 = Md5::new();
@@ -2756,27 +2759,26 @@ impl S3 for Engine {
                 checksum_crc32.clone(),
                 checksum_sha256.clone(),
             )?;
-            l.update(&i.bucket, |c| {
+            l.put_part(&i.bucket, &i.upload_id, i.part_number, &part, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 c.uploads
-                    .get_mut(&i.upload_id)
+                    .get(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
-                    .ok_or_else(|| s3_error!(NoSuchUpload))?
-                    .parts
-                    .insert(i.part_number, part.clone());
-                Ok(S3Response::new(UploadPartCopyOutput {
-                    server_side_encryption: aes(),
-                    copy_source_version_id: copy_source_version_id.clone(),
-                    copy_part_result: Some(CopyPartResult {
-                        e_tag: Some(ETag::Strong(etag.clone())),
-                        last_modified: Some(time(now() as i64)),
-                        checksum_crc32: checksum_crc32.clone(),
-                        checksum_sha256: checksum_sha256.clone(),
-                        ..Default::default()
-                    }),
+                    .ok_or_else(|| s3_error!(NoSuchUpload))?;
+                Ok(())
+            })?;
+            Ok(S3Response::new(UploadPartCopyOutput {
+                server_side_encryption: aes(),
+                copy_source_version_id,
+                copy_part_result: Some(CopyPartResult {
+                    e_tag: Some(ETag::Strong(etag)),
+                    last_modified: Some(time(now() as i64)),
+                    checksum_crc32,
+                    checksum_sha256,
                     ..Default::default()
-                }))
-            })
+                }),
+                ..Default::default()
+            }))
         })
         .await
     }
