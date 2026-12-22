@@ -5,8 +5,10 @@ import json
 import os
 import signal
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 
@@ -36,6 +38,85 @@ def start_node(stack, directory, key, index, address="127.0.0.1:0"):
     line = proc.stdout.readline().strip()
     assert line.startswith(f"Stripe node {index} listening "), line
     return proc, line.split()[-1]
+
+
+class Relay:
+    """Forward TCP to one shard node. Counts connections and can cut them."""
+
+    def __init__(self, target, delay=0.0):
+        self.target, self.delay, self.accepted, self.pairs = target, delay, 0, []
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=128)
+        self.address = "127.0.0.1:%d" % self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                near, _ = self.listener.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            threading.Thread(target=self.join, args=(near,), daemon=True).start()
+
+    def join(self, near):
+        # A handshake costs one round trip before the first byte can leave.
+        time.sleep(2 * self.delay)
+        host, port = self.target.rsplit(":", 1)
+        far = socket.create_connection((host, int(port)))
+        self.pairs.append((near, far))
+        for s in (near, far):
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        threading.Thread(target=self.pump, args=(near, far), daemon=True).start()
+        self.pump(far, near)
+
+    def pump(self, source, sink):
+        try:
+            while data := source.recv(1 << 20):
+                if self.delay:
+                    time.sleep(self.delay)
+                sink.sendall(data)
+        except OSError:
+            pass
+        for s in (source, sink):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def cut(self):
+        for pair in self.pairs:
+            for s in pair:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self.pairs.clear()
+
+
+def reuse(stack, root, key, profile):
+    """Requests share connections, and a lost connection costs no shard."""
+    disks = [root / f"reuse-{i}" for i in range(3)]
+    relays = [Relay(start_node(stack, d, key, i)[1]) for i, d in enumerate(disks)]
+    catalog = root / "reuse-catalog"
+    catalog.mkdir()
+    env = dict(CUTIE_DATA=str(catalog), CUTIE_STRIPE_NODES=json.dumps([r.address for r in relays]))
+    with patch.dict(os.environ, env):
+        subprocess.run([release, "--init-stripes"], check=True, capture_output=True, timeout=45)
+        with server(catalog, security=profile) as (s3, _):
+            obj = dict(Bucket="reuse", Key="k")
+            s3.create_bucket(Bucket="reuse")
+            for i in range(30):
+                s3.put_object(**obj, Body=b"%d" % i)
+                assert s3.get_object(**obj)["Body"].read() == b"%d" % i
+            assert all(r.accepted <= 4 for r in relays), [r.accepted for r in relays]
+            for i in range(5):
+                for relay in relays:
+                    relay.cut()
+                s3.put_object(**obj, Body=b"after cut %d" % i)
+                for relay in relays:
+                    relay.cut()
+                assert s3.get_object(**obj)["Body"].read() == b"after cut %d" % i
+    assert [len(list(d.glob("*.shard"))) for d in disks] == [35, 35, 35]
 
 
 def denied(call, **params):
@@ -233,6 +314,7 @@ def main():
         if os.getenv("CUTIE_STRIPE_SOAK_SECONDS"):
             run("--scrub-stripes")
             assert b"repaired=0" in run("--scrub-stripes")
+        reuse(stack, root, key, profile)
         print(
             "Three TCP nodes, corruption repair, degraded write, lost quorum, replacement, scale out and wrong key refusal passed"
         )

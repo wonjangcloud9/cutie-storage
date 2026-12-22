@@ -5,6 +5,7 @@
 use super::endpoint::Endpoint;
 use super::*;
 use std::{
+    collections::HashMap,
     env,
     net::{SocketAddr, TcpStream},
     time::Instant,
@@ -20,9 +21,17 @@ const PREFIX: &[u8] = b"cutie/stripe-node/v1";
 const HEDGE: Duration = Duration::from_millis(100);
 const AVOID: Duration = Duration::from_secs(5);
 
+// A node keeps an authenticated connection a while longer than gateways do,
+// so a gateway rarely picks one that is just being closed.
+const KEEP: Duration = Duration::from_secs(20);
+const REUSE: Duration = Duration::from_secs(10);
+const IDLE_NODE: usize = 256;
+const IDLE_GATEWAY: usize = 16;
+
 pub(super) struct Nodes {
     addresses: [Vec<Endpoint>; 3],
     key: hmac::Key,
+    idle: Mutex<HashMap<Endpoint, Vec<(TcpStream, Instant)>>>,
     late: Mutex<[Option<Instant>; 3]>,
 }
 /// A shard and whether it came from another address than the first choice.
@@ -167,6 +176,7 @@ impl Nodes {
         Ok(Some(Self {
             addresses,
             key: key()?,
+            idle: Mutex::default(),
             late: Mutex::default(),
         }))
     }
@@ -275,8 +285,61 @@ impl Nodes {
         }
         Ok(())
     }
+    fn idle(&self, address: &Endpoint) -> Option<TcpStream> {
+        let mut idle = self.idle.lock().ok()?;
+        let spare = idle.get_mut(address)?;
+        // The newest is last. If it is too old, all are.
+        let (socket, since) = spare.pop()?;
+        if since.elapsed() < REUSE {
+            return Some(socket);
+        }
+        spare.clear();
+        None
+    }
+    fn keep(&self, address: &Endpoint, socket: TcpStream) {
+        if let Ok(mut idle) = self.idle.lock() {
+            let spare = idle.entry(address.clone()).or_default();
+            spare.retain(|(_, since)| since.elapsed() < REUSE);
+            if spare.len() < IDLE_GATEWAY {
+                spare.push((socket, Instant::now()));
+            }
+        }
+    }
+    // Pages never change under their identifier, so any request may be sent
+    // again. A node that stopped answering is not asked twice, though.
     fn request(
         &self,
+        address: &Endpoint,
+        i: usize,
+        cluster: &str,
+        id: &str,
+        body: Option<&[u8]>,
+        reclaim: bool,
+    ) -> io::Result<Vec<u8>> {
+        if let Some(socket) = self.idle(address) {
+            match self.request_on(socket, address, i, cluster, id, body, reclaim) {
+                Ok(data) => return Ok(data),
+                Err(e) => {
+                    // The others are probably dead too.
+                    if let Ok(mut idle) = self.idle.lock() {
+                        idle.remove(address);
+                    }
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let socket = address.connect(Duration::from_millis(800))?;
+        self.request_on(socket, address, i, cluster, id, body, reclaim)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn request_on(
+        &self,
+        socket: TcpStream,
         address: &Endpoint,
         i: usize,
         cluster: &str,
@@ -295,7 +358,7 @@ impl Nodes {
         header[65..97].copy_from_slice(&random::<32>()?);
         header[97..101].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
         header[101..].copy_from_slice(&Sha256::digest(bytes));
-        let mut peer = Peer::new(address.connect(Duration::from_millis(800))?)?;
+        let mut peer = Peer::new(socket)?;
         let mut challenge = [0; 32];
         peer.get(&mut challenge)?;
         let tag = hmac::sign(&self.key, &transcript(0, i, &challenge, &header, &[]));
@@ -315,7 +378,9 @@ impl Nodes {
         if body.is_some() && size(&ack[..4])? != 0 {
             return Err(invalid());
         }
-        peer.payload(&ack)
+        let data = peer.payload(&ack)?;
+        self.keep(address, peer.socket);
+        Ok(data)
     }
 }
 struct Node {
@@ -329,10 +394,22 @@ impl Node {
         hmac::verify(&self.key, &transcript(2, self.index, &[], &[], &[]), &bytes)
             .map_err(|_| invalid())
     }
-    fn serve(&self, stream: TcpStream) -> io::Result<()> {
+    // Answer one request. The connection comes back with the challenge for the
+    // next one, which the gateway finds waiting when it needs the connection.
+    fn serve(
+        &self,
+        stream: TcpStream,
+        challenge: Option<[u8; 32]>,
+    ) -> io::Result<(TcpStream, [u8; 32])> {
         let mut peer = Peer::new(stream)?;
-        let challenge = random::<32>()?;
-        peer.send(&challenge)?;
+        let challenge = match challenge {
+            Some(sent) => sent,
+            None => {
+                let fresh = random::<32>()?;
+                peer.send(&fresh)?;
+                fresh
+            }
+        };
         let mut header = [0; HEADER];
         let mut tag = [0; 32];
         peer.get(&mut header)?;
@@ -378,7 +455,46 @@ impl Node {
         );
         peer.send(&ack)?;
         peer.send(tag.as_ref())?;
-        peer.send(&result)
+        peer.send(&result)?;
+        let next = random::<32>()?;
+        peer.send(&next)?;
+        Ok((peer.socket, next))
+    }
+    /// Serve a connection until its gateway leaves it unused. Waiting between
+    /// requests takes neither a slot nor a thread.
+    async fn converse(
+        self: Arc<Self>,
+        socket: tokio::net::TcpStream,
+        mut permit: tokio::sync::OwnedSemaphorePermit,
+        slots: Arc<tokio::sync::Semaphore>,
+        idle: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(), Failure> {
+        let mut socket = socket.into_std()?;
+        let mut challenge = None;
+        loop {
+            socket.set_nonblocking(false)?;
+            let node = self.clone();
+            let served = tokio::task::spawn_blocking(move || {
+                let _slot = permit;
+                node.serve(socket, challenge)
+            });
+            let (used, next) = served.await??;
+            used.set_nonblocking(true)?;
+            let waiting = tokio::net::TcpStream::from_std(used)?;
+            {
+                let Ok(_place) = idle.clone().try_acquire_owned() else {
+                    return Ok(());
+                };
+                let mut first = [0];
+                // Nothing more to read means that the gateway closed it.
+                if tokio::time::timeout(KEEP, waiting.peek(&mut first)).await?? == 0 {
+                    return Ok(());
+                }
+            }
+            permit = slots.clone().acquire_owned().await?;
+            socket = waiting.into_std()?;
+            challenge = Some(next);
+        }
     }
 }
 // An orchestrator numbers replicas from zero. Ordinals 0, 3, 6 and 9 hold role
@@ -421,6 +537,7 @@ pub(crate) async fn serve() -> Result<(), Failure> {
     }
     let node = Arc::new(Node { root, index, key });
     let slots = Arc::new(tokio::sync::Semaphore::new(capacity as usize));
+    let idle = Arc::new(tokio::sync::Semaphore::new(IDLE_NODE));
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Stripe node {index} listening {}", listener.local_addr()?);
     let stop = crate::shutdown();
@@ -435,12 +552,9 @@ pub(crate) async fn serve() -> Result<(), Failure> {
                 Ok::<_, Failure>((permit, listener.accept().await?.0))
             } => next?,
         };
-        let socket = socket.into_std()?;
-        socket.set_nonblocking(false)?;
-        let node = node.clone();
-        tokio::task::spawn_blocking(move || {
-            let _slot = permit;
-            let _ = node.serve(socket);
+        let (node, slots, idle) = (node.clone(), slots.clone(), idle.clone());
+        tokio::spawn(async move {
+            let _ = node.converse(socket, permit, slots, idle).await;
         });
     }
     let _all = slots.acquire_many(capacity).await?;

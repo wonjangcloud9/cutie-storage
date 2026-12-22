@@ -15,7 +15,7 @@ const FRESH: Duration = Duration::from_secs(5);
 type Resolved = HashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
 static CACHE: LazyLock<Mutex<Resolved>> = LazyLock::new(Mutex::default);
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub(super) enum Endpoint {
     Ip(SocketAddr),
