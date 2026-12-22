@@ -7,6 +7,11 @@ All notable changes to Cutie Storage are recorded in this file. The format follo
 - Added a Korean and English file console at `/_cutie/files`. The read-only overview remains at `/_cutie/`. The new console signs S3 requests in the browser and supports multipart uploads, version recovery, expiring links, quotas and runtime keys.
 - Added the Python launcher, SQLite checks, encrypted restore rehearsal, request lookup and MinIO/S3 migration with bidirectional checks, version replay, lock preservation and reviewed bucket policies. See [CLI guide](CLI.md) for scope and requirements.
 - Added capacity projections from two doctor reports. SQLite lifecycle expiration supports exact object tags and combined filters. Public read grants are now reflected in policy status. Empty delimiters and initial V1 markers are normalized.
+- Added `tests/minio_baseline.txt`, the 495 pinned ceph/s3-tests cases that a real MinIO passes, and `tools/minio_gap.py` to measure MinIO and Cutie the same way. Cutie passes 482 of them across its HTTP and encrypted HTTPS compatibility servers, up from 414. CI requires them, and `tests/minio_gap.txt` gives a reason for each of the 13 others.
+- With `CUTIE_MINIO_COMPAT=1`, PutObject, CopyObject and CreateMultipartUpload accept `REDUCED_REDUNDANCY`, and the last two also `STANDARD_IA` and `GLACIER`. A class can be named in versioned buckets. The class is a label and does not change how data is stored. A copy onto itself no longer keeps the previous class. Older binaries cannot read objects labelled `REDUCED_REDUNDANCY`.
+- With `CUTIE_MINIO_COMPAT=1`, a chunked PUT without a length is accepted over HTTP when its SHA-256 is signed, up to 32 MiB.
+- With `CUTIE_COMPAT_PUBLIC=1`, a development identity named in an object ACL can read that object, and can copy it into an unversioned bucket whose ACL lets it write. Such grants were stored without effect before. A bucket policy can open one tagging action on one key to signed identities, and `arn:aws:s3:::*` in a policy means the bucket that stores it.
+- PutObject and UploadPart answer `InvalidDigest` to an empty or malformed `Content-MD5`. An empty value was ignored before.
 
 ## [0.1.0] - 2026-12-20
 

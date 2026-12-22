@@ -196,6 +196,69 @@ pub(super) enum Extra {
     Ip(std::net::IpAddr),
     Account,
     Logging,
+    /// One tagging action on one key, for every signed development identity.
+    Tagging(String, String),
+}
+
+// The single form accepted: an unconditional Allow for everyone of one tagging
+// action on one literal key. Wildcards and mixed documents are not grants.
+fn tagging(b: &str, s: &str) -> Option<Extra> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase", deny_unknown_fields)]
+    struct Grant {
+        effect: String,
+        principal: Principal,
+        action: String,
+        resource: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase", deny_unknown_fields)]
+    struct Single {
+        version: String,
+        statement: [Grant; 1],
+    }
+    let doc: Single = serde_json::from_str(s).ok()?;
+    let [st] = doc.statement;
+    let everyone = match &st.principal {
+        Principal::Text(s) => s,
+        Principal::Map(m) => &m.aws,
+    } == "*";
+    let key = st.resource.strip_prefix(&format!("arn:aws:s3:::{b}/"))?;
+    (doc.version == "2012-10-17"
+        && st.effect == "Allow"
+        && everyone
+        && matches!(
+            st.action.as_str(),
+            "s3:GetObjectTagging" | "s3:PutObjectTagging" | "s3:DeleteObjectTagging"
+        )
+        && !key.is_empty()
+        && !key.contains(['*', '?'])
+        && !key.contains("${"))
+    .then(|| Extra::Tagging(st.action, key.to_owned()))
+}
+
+/// A signed development identity other than the owner needs an exact grant.
+pub(super) fn require_tagging(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    access: Option<&str>,
+    action: &str,
+) -> S3Result<()> {
+    let Some(access) = access else {
+        return Ok(());
+    };
+    if !public_enabled() {
+        return Err(s3_error!(AccessDenied));
+    }
+    users::identity(db, access)?;
+    if blocked(db, b)?.restrict_public_buckets != Some(true)
+        && let Some(s) = controls::get::<String>(db, b, "policy")?
+        && matches!(extra(b, &s), Some(Extra::Tagging(granted, key)) if granted == action && key == k)
+    {
+        return Ok(());
+    }
+    Err(s3_error!(AccessDenied))
 }
 pub(super) fn extra(b: &str, s: &str) -> Option<Extra> {
     if !public_enabled() || s.len() > 20480 {
@@ -204,15 +267,28 @@ pub(super) fn extra(b: &str, s: &str) -> Option<Extra> {
     if access_log::ceph::policy(b, s) {
         return Some(Extra::Logging);
     }
+    if let Some(grant) = tagging(b, s) {
+        return Some(grant);
+    }
     let doc: Document = serde_json::from_str(s).ok()?;
     let [st] = doc.statement.as_slice() else {
         return None;
     };
     let bucket = format!("arn:aws:s3:::{b}");
+    // A policy only ever applies to the bucket that stores it, so a pattern for
+    // every bucket names this one and its keys and reaches no other.
+    let resource: Vec<String> = st
+        .resource
+        .iter()
+        .map(|r| match r.as_str() {
+            "arn:aws:s3:::*" => bucket.clone(),
+            "arn:aws:s3:::*/*" => format!("{bucket}/*"),
+            _ => r.clone(),
+        })
+        .collect();
     if doc.version != "2012-10-17"
-        || !st.resource.contains(&bucket)
-        || st
-            .resource
+        || !resource.contains(&bucket)
+        || resource
             .iter()
             .any(|r| r != &bucket && r != &format!("{bucket}/*"))
     {
@@ -250,7 +326,7 @@ pub(super) fn extra(b: &str, s: &str) -> Option<Extra> {
         return None;
     }
     match (action.as_str(), principal.as_str(), &st.condition) {
-        ("*", "*", None) if st.resource.contains(&format!("{bucket}/*")) => Some(Extra::All),
+        ("*", "*", None) if resource.contains(&format!("{bucket}/*")) => Some(Extra::All),
         ("s3:ListBucket", "*", Some(c)) => {
             let (ip, mask) = c.address.ip.split_once('/')?;
             let ip: std::net::IpAddr = ip.parse().ok()?;
@@ -506,7 +582,9 @@ pub(super) fn delegated(
         if permission == "READ" && g == authenticated() && block.ignore_public_acls != Some(true) {
             return Ok(true);
         }
-        if k.is_none()
+        // As in S3, an object ACL lets a grantee read. Only a bucket ACL can
+        // let one write.
+        if (k.is_none() || permission == "READ")
             && g.grantee.as_ref().and_then(|v| v.id.as_ref()) == Some(&id)
             && g.permission
                 .as_ref()

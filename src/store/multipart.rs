@@ -84,15 +84,13 @@ pub(super) async fn create_multipart_upload(
         || (protection.arn.is_none() && store.unsupported_sse(i.server_side_encryption.as_ref()))
         || i.ssekms_encryption_context.is_some()
         || i.bucket_key_enabled == Some(true)
-        || i.storage_class
-            .as_ref()
-            .is_some_and(|c| c.as_str() != "STANDARD")
         || r.headers
             .keys()
             .any(|k| k.as_str().starts_with("x-amz-grant-"))
     {
         return Err(s3_error!(NotImplemented));
     }
+    let class = tiering::requested(i.storage_class.as_ref())?;
     let reserve = store.reserve.clone();
     store
         .run(move |db| {
@@ -166,6 +164,12 @@ pub(super) async fn create_multipart_upload(
                 )
                 .map_err(write_error)?;
             protection.create(&tx, &id)?;
+            if let Some(class) = class {
+                if controls::get::<bool>(&tx, &i.bucket, "directory")?.is_some() {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                tiering::stage(&tx, &id, class)?;
+            }
             tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
             if !tags.is_empty() {
                 tx.execute(
@@ -610,7 +614,9 @@ pub(super) async fn list_parts(
             parts.truncate(max as usize);
             Ok(ListPartsOutput {
                 owner: Some(controls::private_acl(db)?.0),
-                storage_class: Some(StorageClass::from_static("STANDARD")),
+                storage_class: Some(StorageClass::from_static(
+                    tiering::staged(db, &i.upload_id)?.unwrap_or("STANDARD"),
+                )),
                 bucket: Some(i.bucket),
                 key: Some(i.key),
                 upload_id: Some(i.upload_id),
@@ -683,12 +689,14 @@ pub(super) async fn list_multipart_uploads(
                 }
                 let mode: Option<Mode> = row.get(3).map_err(internal)?;
                 last = name;
-                last_id = Some(row.get::<_, String>(1).map_err(internal)?);
+                let id: String = row.get(1).map_err(internal)?;
+                let class = tiering::staged(&db, &id)?.unwrap_or("STANDARD");
+                last_id = Some(id);
                 items.push(MultipartUpload {
                     key: Some(encode(&last)),
                     upload_id: last_id.clone(),
                     owner: Some(canonical.clone()),
-                    storage_class: Some(StorageClass::from_static("STANDARD")),
+                    storage_class: Some(StorageClass::from_static(class)),
                     initiated: Some(time(row.get(2).map_err(internal)?)),
                     checksum_type: mode.map(Mode::kind),
                     checksum_algorithm: mode.map(|m| ChecksumAlgorithm::from_static(m.algorithm())),
@@ -1124,6 +1132,9 @@ pub(super) async fn complete_multipart_upload(
                     if !controls::customer_keys(&tx,&i.bucket)? {return Err(s3_error!(AccessDenied));}
                     sealed_parts::customer::protect(&tx,&i.bucket,&i.key,key)?;
                 }
+            }
+            if let Some(class) = tiering::staged(&tx, &i.upload_id)? {
+                tiering::assign(&tx, &i.bucket, &i.key, version_id.as_deref(), class)?;
             }
             // Bind only the selected parts, before staged rows are removed.
             // The reference follows the completed version, including a later

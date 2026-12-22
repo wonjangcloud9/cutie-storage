@@ -1,4 +1,5 @@
-//! Bounded HTTPS extension for non-seekable SDK uploads.
+//! Bounded HTTPS extension for non-seekable SDK uploads. In MinIO compatibility
+//! mode a chunked body whose SHA-256 is signed is measured over HTTP as well.
 use hyper::{Request, Response, StatusCode, body::Body as _};
 use s3s::{
     Body,
@@ -59,7 +60,12 @@ impl S3ConfigProvider for Config {
     }
 }
 
-fn candidate(req: &Request<Body>, virtual_bucket: bool) -> Option<bool> {
+fn candidate(
+    req: &Request<Body>,
+    virtual_bucket: bool,
+    secure: bool,
+    compat: bool,
+) -> Option<bool> {
     let h = req.headers();
     let path = req.uri().path().strip_prefix('/')?;
     if req.method() != "PUT"
@@ -90,6 +96,17 @@ fn candidate(req: &Request<Body>, virtual_bucket: bool) -> Option<bool> {
         return None;
     }
     match h.get("x-amz-content-sha256")?.to_str().ok()? {
+        // The signature covers the digest, which the store compares with the
+        // decoded bytes. No later stage trusts the measured length alone.
+        digest
+            if compat
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                && !h.contains_key("x-amz-trailer") =>
+        {
+            Some(false)
+        }
+        _ if !secure => None,
         "UNSIGNED-PAYLOAD" if !h.contains_key("x-amz-trailer") => Some(false),
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
             if h.contains_key("x-amz-trailer")
@@ -180,7 +197,8 @@ pub async fn dispatch(
     {
         return EXPRESS_LIST.scope((), s3.call(req)).await;
     }
-    let Some(trailer) = secure.then(|| candidate(&req, virtual_bucket)).flatten() else {
+    let compat = crate::store::minio_compat();
+    let Some(trailer) = candidate(&req, virtual_bucket, secure, compat) else {
         return s3.call(req).await;
     };
     let Ok(_slot) = SLOTS.try_acquire() else {
@@ -234,6 +252,29 @@ mod tests {
         ] {
             assert_eq!(decoded(bad, b"crc"), None);
         }
+    }
+
+    #[test]
+    fn plain_http_needs_a_signed_digest_and_the_option() {
+        let request = |digest: &str| {
+            Request::put("/bucket/key")
+                .header("transfer-encoding", "chunked")
+                .header("authorization", "AWS4-HMAC-SHA256 Credential=a/b")
+                .header("x-amz-content-sha256", digest)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let signed = request(&"a".repeat(64));
+        assert_eq!(candidate(&signed, false, false, true), Some(false));
+        assert_eq!(candidate(&signed, false, false, false), None);
+        assert_eq!(candidate(&signed, false, true, false), None);
+        for digest in ["UNSIGNED-PAYLOAD", "", "a", &"g".repeat(64)] {
+            assert_eq!(candidate(&request(digest), false, false, true), None);
+        }
+        assert_eq!(
+            candidate(&request("UNSIGNED-PAYLOAD"), false, true, false),
+            Some(false)
+        );
     }
 
     #[tokio::test]

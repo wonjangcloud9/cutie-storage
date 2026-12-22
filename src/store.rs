@@ -1828,16 +1828,24 @@ impl S3 for Store {
         &self,
         r: S3Request<GetObjectTaggingInput>,
     ) -> S3Result<S3Response<GetObjectTaggingOutput>> {
-        self.read_tags(r.input).await.map(S3Response::new)
+        let access = compat::access(&r.extensions);
+        self.read_tags(r.input, access).await.map(S3Response::new)
     }
     async fn put_object_tagging(
         &self,
         r: S3Request<PutObjectTaggingInput>,
     ) -> S3Result<S3Response<PutObjectTaggingOutput>> {
         verify_xml(&r)?;
+        let access = compat::access(&r.extensions);
         let i = r.input;
         let version_id = self
-            .set_tags(i.bucket, i.key, i.version_id, Some(i.tagging.tag_set))
+            .set_tags(
+                i.bucket,
+                i.key,
+                i.version_id,
+                Some(i.tagging.tag_set),
+                access,
+            )
             .await?;
         Ok(S3Response::new(PutObjectTaggingOutput { version_id }))
     }
@@ -1845,8 +1853,11 @@ impl S3 for Store {
         &self,
         r: S3Request<DeleteObjectTaggingInput>,
     ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
+        let access = compat::access(&r.extensions);
         let i = r.input;
-        let version_id = self.set_tags(i.bucket, i.key, i.version_id, None).await?;
+        let version_id = self
+            .set_tags(i.bucket, i.key, i.version_id, None, access)
+            .await?;
         Ok(S3Response::new(DeleteObjectTaggingOutput { version_id }))
     }
     async fn rename_object(
@@ -1902,7 +1913,12 @@ impl S3 for Store {
                 Some(crate::security::Principal::Admin)
             );
         let source_store = self.clone();
-        self.run(move |db| copy::execute(db, r.input, &source_store, kms, admin))
+        let guest = r
+            .extensions
+            .get::<compat::Peer>()
+            .filter(|peer| peer.1.is_some())
+            .cloned();
+        self.run(move |db| copy::execute(db, r.input, &source_store, kms, admin, guest))
             .await
     }
     async fn put_object(
@@ -2124,8 +2140,8 @@ impl S3 for Store {
                 version_id.as_deref(),
                 "ObjectCreated:Put",
             )?;
-            if let Some(class)=i.storage_class.as_ref().map(|v|v.as_str()).filter(|s|matches!(*s,"STANDARD_IA"|"GLACIER")){
-                tiering::assign(&tx,&i.bucket,&i.key,class)?;
+            if let Some(class)=i.storage_class.as_ref().map(|v|v.as_str()).filter(|s|matches!(*s,"STANDARD_IA"|"GLACIER"|"REDUCED_REDUNDANCY")){
+                tiering::assign(&tx,&i.bucket,&i.key,version_id.as_deref(),class)?;
             }
             if let Some(acl @ ("public-read" | "public-read-write" | "authenticated-read")) = i.acl.as_ref().map(|a| a.as_str()) {
                 compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
@@ -2895,6 +2911,15 @@ async fn bounded_body(
         if r.headers.get_all(name).iter().count() > 1 {
             return Err(s3_error!(InvalidRequest));
         }
+    }
+    // A value that cannot be an MD5 is malformed, not a failed comparison. The
+    // DTO drops an empty header, which must not turn the check off.
+    if let Some(value) = r.headers.get("content-md5")
+        && !STANDARD
+            .decode(value.as_bytes())
+            .is_ok_and(|digest| digest.len() == 16)
+    {
+        return Err(s3_error!(InvalidDigest));
     }
     let mut algorithms = [
         (

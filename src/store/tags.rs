@@ -234,8 +234,11 @@ impl Store {
     pub(super) async fn read_tags(
         &self,
         i: GetObjectTaggingInput,
+        access: Option<String>,
     ) -> S3Result<GetObjectTaggingOutput> {
         self.snapshot(move |db| {
+            let action = read_action(i.version_id.as_deref());
+            compat::require_tagging(&db, &i.bucket, &i.key, access.as_deref(), action)?;
             policy::check(&db, &i.bucket, &i.key, read_action(i.version_id.as_deref()))?;
             let v = target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
             let mut tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
@@ -255,12 +258,20 @@ impl Store {
         k: String,
         id: Option<String>,
         replacement: Option<TagSet>,
+        access: Option<String>,
     ) -> S3Result<Option<String>> {
         let replace = replacement.is_some();
         let tags = replacement.unwrap_or_default();
         validate(&tags, 10)?;
         self.run(move |db| {
             let tx = versions::begin(db)?;
+            let action = match (replace, id.is_some()) {
+                (true, false) => "s3:PutObjectTagging",
+                (true, true) => "s3:PutObjectVersionTagging",
+                (false, false) => "s3:DeleteObjectTagging",
+                (false, true) => "s3:DeleteObjectVersionTagging",
+            };
+            compat::require_tagging(&tx, &b, &k, access.as_deref(), action)?;
             if replace {
                 policy::write(
                     &tx,

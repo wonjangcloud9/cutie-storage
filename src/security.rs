@@ -523,10 +523,9 @@ fn check_storage_headers(headers: &hyper::HeaderMap, op: &str) -> S3Result<()> {
         }
         if headers.get("x-amz-storage-class").is_some_and(|v| {
             v != "STANDARD"
-                && !(op == "PutObject"
-                    && (v == "INTELLIGENT_TIERING"
-                        || (crate::store::minio_compat()
-                            && (v == "STANDARD_IA" || v == "GLACIER"))))
+                && !(op == "PutObject" && v == "INTELLIGENT_TIERING"
+                    || crate::store::minio_compat()
+                        && (v == "STANDARD_IA" || v == "GLACIER" || v == "REDUCED_REDUNDANCY"))
         }) {
             return Err(s3_error!(NotImplemented));
         }
@@ -668,6 +667,25 @@ fn anonymous(cx: &mut S3AccessContext<'_>) -> S3Result<()> {
     Ok(())
 }
 
+// Checksums and signing fields carry no permission of their own.
+fn only_signing_headers(headers: &hyper::HeaderMap, extra: &[&str]) -> bool {
+    headers.keys().all(|h| {
+        let k = h.as_str();
+        !k.starts_with("x-amz-")
+            || matches!(
+                k,
+                "x-amz-content-sha256"
+                    | "x-amz-date"
+                    | "x-amz-sdk-checksum-algorithm"
+                    | "x-amz-checksum-crc32"
+                    | "x-amz-checksum-crc32c"
+                    | "x-amz-checksum-sha256"
+                    | "x-amz-checksum-crc64nvme"
+            )
+            || extra.contains(&k)
+    })
+}
+
 pub(crate) struct GuestAccess;
 #[async_trait::async_trait]
 impl S3Access for GuestAccess {
@@ -698,23 +716,35 @@ impl S3Access for GuestAccess {
                 check_storage_headers(cx.headers(), op)
             }
             "GetObject" | "HeadObject" => anonymous(cx),
+            // The store requires a bucket policy that names this exact action
+            // and key. Versions, owners and governance bypass stay refused.
+            "GetObjectTagging" | "PutObjectTagging" | "DeleteObjectTagging" => {
+                let plain = cx.uri().query().is_some_and(|q| {
+                    q.split('&').all(|arg| {
+                        matches!(arg, "tagging" | "tagging=") || arg == format!("x-id={op}")
+                    })
+                });
+                if !plain || !only_signing_headers(cx.headers(), &[]) {
+                    return Err(s3_error!(AccessDenied));
+                }
+                check_storage_headers(cx.headers(), op)
+            }
+            "CopyObject" => {
+                if cx.uri().query().is_some_and(|v| v != "x-id=CopyObject")
+                    || !only_signing_headers(cx.headers(), &["x-amz-copy-source"])
+                    || cx
+                        .headers()
+                        .get("x-amz-copy-source")
+                        .is_none_or(|v| v.as_bytes().contains(&b'?'))
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
+                check_storage_headers(cx.headers(), op)
+            }
             "ListObjects" | "ListObjectsV2" | "PutObject" => {
                 if op == "PutObject"
                     && (cx.uri().query().is_some_and(|v| v != "x-id=PutObject")
-                        || cx.headers().keys().any(|h| {
-                            let k = h.as_str();
-                            k.starts_with("x-amz-")
-                                && !matches!(
-                                    k,
-                                    "x-amz-content-sha256"
-                                        | "x-amz-date"
-                                        | "x-amz-sdk-checksum-algorithm"
-                                        | "x-amz-checksum-crc32"
-                                        | "x-amz-checksum-crc32c"
-                                        | "x-amz-checksum-sha256"
-                                        | "x-amz-checksum-crc64nvme"
-                                )
-                        }))
+                        || !only_signing_headers(cx.headers(), &[]))
                 {
                     return Err(s3_error!(AccessDenied));
                 }

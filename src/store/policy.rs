@@ -433,7 +433,7 @@ pub(super) fn grants_read(bucket: &str, policy: &str) -> S3Result<bool> {
     if let Some(grant) = compat::extra(bucket, policy) {
         return Ok(matches!(
             grant,
-            compat::Extra::All | compat::Extra::List(true)
+            compat::Extra::All | compat::Extra::List(true) | compat::Extra::Tagging(..)
         ));
     }
     Ok(parse(bucket, policy)?

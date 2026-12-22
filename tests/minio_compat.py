@@ -1,5 +1,6 @@
 """Check compatibility opt-ins and revocation on a disposable loopback server."""
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -130,6 +131,82 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     assert guest.get_object(**copied)["Body"].read() == b"shared"
     owner.copy_object(**copied, CopySource=obj)
     refused(guest.get_object, **copied)
+
+    # A named grantee reads through an object ACL and writes through a bucket ACL.
+    # A copy needs both, and carries no tags along.
+    other = dict(Bucket="other-bucket", Key="private")
+    owner.create_bucket(Bucket=other["Bucket"])
+    owner.put_object(**other, Body=b"other")
+
+    def grant(read, write, target):
+        acl = read(**target)
+        named = dict(Grantee=dict(Type="CanonicalUser", ID="guest"), Permission="FULL_CONTROL")
+        write(**target, AccessControlPolicy=dict(Owner=acl["Owner"], Grants=[*acl["Grants"], named]))
+
+    owner.put_object(**obj, Body=b"granted")
+    refused(guest.get_object, **obj)
+    grant(owner.get_object_acl, owner.put_object_acl, obj)
+    assert guest.get_object(**obj)["Body"].read() == b"granted"
+    refused(guest.put_object, **obj, Body=b"never")
+    refused(guest.copy_object, **copied, CopySource=obj)
+    grant(owner.get_bucket_acl, owner.put_bucket_acl, bucket)
+    refused(guest.copy_object, **copied, CopySource=other)
+    refused(guest.copy_object, **other, CopySource=obj)
+    refused(guest.copy_object, **copied, CopySource=obj, ACL="public-read")
+    guest.copy_object(**copied, CopySource=obj)
+    assert owner.get_object(**copied)["Body"].read() == b"granted"
+    refused(guest.get_object, **copied)
+    owner.put_object_tagging(**obj, Tagging={"TagSet": [{"Key": "team", "Value": "a"}]})
+    refused(guest.copy_object, **copied, CopySource=obj)
+    owner.put_object(**obj, Body=b"replaced")
+    refused(guest.get_object, **obj)
+
+    # A policy opens one tagging action on one key, until it is blocked or removed.
+    tags = {"TagSet": [{"Key": "team", "Value": "b"}]}
+    calls = {
+        "s3:GetObjectTagging": (guest.get_object_tagging, {}),
+        "s3:PutObjectTagging": (guest.put_object_tagging, {"Tagging": tags}),
+        "s3:DeleteObjectTagging": (guest.delete_object_tagging, {}),
+    }
+
+    def policy(action, resource):
+        return json.dumps(dict(Version="2012-10-17", Statement=[dict(
+            Effect="Allow", Principal={"AWS": "*"}, Action=action, Resource=resource)]))
+
+    key = "arn:aws:s3:::public-test/file"
+    for action in calls:
+        owner.put_object_tagging(**obj, Tagging=tags)
+        owner.put_bucket_policy(**bucket, Policy=policy(action, key))
+        assert owner.get_bucket_policy_status(**bucket)["PolicyStatus"]["IsPublic"]
+        for other_action, (call, extra) in calls.items():
+            refused(call, **copied, **extra)
+            refused(call, **obj, **extra, VersionId="null")
+            if other_action != action:
+                refused(call, **obj, **extra)
+        check(owner.meta.endpoint_url + "/public-test/file?tagging", (403,))
+        call, extra = calls[action]
+        call(**obj, **extra)
+        block = dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy"), False)
+        owner.put_public_access_block(**bucket, PublicAccessBlockConfiguration={
+            **block, "RestrictPublicBuckets": True})
+        refused(call, **obj, **extra)
+        owner.put_public_access_block(**bucket, PublicAccessBlockConfiguration={
+            **block, "BlockPublicPolicy": True, "RestrictPublicBuckets": False})
+        refused(owner.put_bucket_policy, **bucket, Policy=policy(action, key))
+        owner.delete_public_access_block(**bucket)
+    owner.delete_bucket_policy(**bucket)
+    for call, extra in calls.values():
+        refused(call, **obj, **extra)
+    for resource in ("arn:aws:s3:::public-test/*", "arn:aws:s3:::*", "arn:aws:s3:::other-bucket/file"):
+        refused(owner.put_bucket_policy, **bucket, Policy=policy("s3:GetObjectTagging", resource))
+
+    # A pattern for every bucket still applies only where it is stored.
+    owner.put_bucket_acl(**bucket, ACL="private")
+    refused(guest.list_objects_v2, **bucket)
+    owner.put_bucket_policy(**bucket, Policy=policy("s3:ListBucket", ["arn:aws:s3:::*", "arn:aws:s3:::*/*"]))
+    assert guest.list_objects_v2(**bucket)["KeyCount"] == 2
+    refused(guest.list_objects_v2, Bucket=other["Bucket"])
+    refused(guest.get_object, **obj)
 print("Guest data permissions and IAM discovery isolation passed")
 
 with tempfile.TemporaryDirectory() as root, patch.dict(
@@ -218,3 +295,90 @@ with tempfile.TemporaryDirectory() as root, patch.dict(
     assert owner.get_object(**old)["Body"].read()==b"old"
     assert owner.get_object(**target)["Body"].read()==b"new"
 print("Version-specific archive and restore preserved the current object")
+
+
+def chunked(client, signed, sent, key=secret):
+    import http.client
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    endpoint = client.meta.endpoint_url
+    request = AWSRequest("PUT", endpoint + "/labels/stream", data=signed)
+    request.headers["X-Amz-Content-SHA256"] = hashlib.sha256(signed).hexdigest()
+    SigV4Auth(Credentials("test", key), "s3", "us-east-1").add_auth(request)
+    connection = http.client.HTTPConnection(endpoint.removeprefix("http://"), timeout=10)
+    connection.request("PUT", "/labels/stream", iter([sent[:3], sent[3:]]), dict(request.headers),
+                       encode_chunked=True)
+    status = connection.getresponse().status
+    connection.close()
+    return status
+
+
+# REDUCED_REDUNDANCY is a label for clients that name it. Data is stored as ever.
+with tempfile.TemporaryDirectory() as root:
+    label = dict(StorageClass="REDUCED_REDUNDANCY")
+    obj = dict(Bucket="labels", Key="object")
+    with patch.dict(os.environ, CUTIE_MINIO_COMPAT="1"), start(root, secret=secret) as (owner, _, _):
+        owner.create_bucket(Bucket="labels")
+
+        def class_of(**target):
+            listed = owner.list_objects_v2(Bucket=target["Bucket"], Prefix=target["Key"])["Contents"][0]
+            found = owner.head_object(**target).get("StorageClass", "STANDARD")
+            assert listed["StorageClass"] == found
+            return found
+
+        for versioning in (False, True):
+            if versioning:
+                owner.put_bucket_versioning(Bucket="labels", VersioningConfiguration={"Status": "Enabled"})
+                assert class_of(**obj) == label["StorageClass"]
+            owner.put_object(**obj, Body=b"plain")
+            assert class_of(**obj) == "STANDARD"
+            owner.put_object(**obj, Body=b"labelled", **label)
+            assert class_of(**obj) == label["StorageClass"]
+            assert owner.get_object(**obj)["Body"].read() == b"labelled"
+            copy = dict(Bucket="labels", Key="copy")
+            owner.copy_object(**copy, CopySource=obj)
+            assert class_of(**copy) == "STANDARD"
+            owner.copy_object(**copy, CopySource=copy, **label)
+            assert class_of(**copy) == label["StorageClass"]
+            owner.copy_object(**copy, CopySource=copy, MetadataDirective="REPLACE")
+            assert class_of(**copy) == "STANDARD"
+            assert owner.get_object(**copy)["Body"].read() == b"labelled"
+            staged = dict(Bucket="labels", Key="parts")
+            upload = owner.create_multipart_upload(**staged, **label)["UploadId"]
+            assert owner.list_multipart_uploads(Bucket="labels")["Uploads"][0]["StorageClass"] == label["StorageClass"]
+            part = owner.upload_part(**staged, UploadId=upload, PartNumber=1, Body=b"part")
+            assert owner.list_parts(**staged, UploadId=upload)["StorageClass"] == label["StorageClass"]
+            owner.complete_multipart_upload(**staged, UploadId=upload, MultipartUpload={
+                "Parts": [dict(PartNumber=1, ETag=part["ETag"])]})
+            assert class_of(**staged) == label["StorageClass"]
+            owner.put_object(**obj, Body=b"last", **label)
+        refused(owner.put_bucket_lifecycle_configuration, Bucket="labels", LifecycleConfiguration={"Rules": [
+            dict(ID="label", Prefix="", Status="Enabled", Transitions=[dict(Days=1, **label)])]})
+        for digest in ("", "YWJyYWNhZGFicmE="):
+            def corrupt(params, **_):
+                params["headers"]["Content-MD5"] = digest
+            owner.meta.events.register("before-call.s3.PutObject", corrupt)
+            try:
+                owner.put_object(**obj, Body=b"unchecked")
+            except ClientError as error:
+                assert error.response["Error"]["Code"] == "InvalidDigest", error
+            else:
+                raise AssertionError("accepted a malformed Content-MD5")
+            owner.meta.events.unregister("before-call.s3.PutObject", corrupt)
+        assert owner.get_object(**obj)["Body"].read() == b"last"
+        # A chunked upload without a length is still held to its signed digest.
+        assert chunked(owner, b"stream", b"stream") == 200
+        assert owner.get_object(Bucket="labels", Key="stream")["Body"].read() == b"stream"
+        assert chunked(owner, b"stream", b"forged") == 400
+        assert chunked(owner, b"stream", b"stream", key="invalid") == 403
+        assert owner.get_object(Bucket="labels", Key="stream")["Body"].read() == b"stream"
+    # Stored labels stay readable without the option. New ones are refused.
+    with start(root, secret=secret) as (owner, _, _):
+        assert class_of(**obj) == label["StorageClass"]
+        refused(owner.put_object, **obj, Body=b"never", **label)
+        refused(owner.copy_object, **obj, CopySource=obj, **label)
+        refused(owner.create_multipart_upload, **obj, **label)
+        assert chunked(owner, b"stream", b"stream") == 411
+print("Storage class labels, their opt-in and malformed digests passed")

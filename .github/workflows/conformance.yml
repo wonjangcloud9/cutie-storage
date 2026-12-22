@@ -9,7 +9,7 @@ name: S3 conformance report
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'src/**']
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -226,6 +226,15 @@ jobs:
           status=0
           for pid in "${pids[@]}"; do wait "$pid" || status=1; done
           exit "$status"
+      - name: Require every case that the recorded MinIO baseline passes
+        # Exceptions and their reasons are in tests/minio_gap.txt. An exception
+        # that starts to pass fails this step until it leaves the list.
+        if: always() && hashFiles('s3tests.conf') != ''
+        run: |
+          set -o pipefail
+          mkdir -p minio-gap
+          s3-tests/.venv/bin/python tools/minio_gap.py verify s3-tests minio-gap | tee minio-gap/summary.txt
+          { echo '```'; cat minio-gap/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Stop the server
         if: always()
         run: pkill -f target/release/cutie-storage || true
@@ -237,6 +246,8 @@ jobs:
             s3-tests.xml
             minio-regressions.xml
             ceph-*.xml
+            minio-gap/*.xml
+            minio-gap/summary.txt
             ${{ runner.temp }}/server.log
           if-no-files-found: warn
           retention-days: 30

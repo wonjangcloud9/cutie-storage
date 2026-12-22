@@ -238,7 +238,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
                     .ok_or_else(|| s3_error!(InvalidArgument))?
                     .as_str();
                 if class != "CLOUDTIER" {
-                    tiering::local_class(class)?;
+                    tiering::transition_class(class)?;
                 }
                 last = n;
             }
@@ -261,7 +261,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
                 if n <= last || n > 36500 || step.newer_noncurrent_versions.is_some() {
                     return Err(s3_error!(InvalidArgument));
                 }
-                tiering::local_class(
+                tiering::transition_class(
                     step.storage_class
                         .as_ref()
                         .ok_or_else(|| s3_error!(InvalidArgument))?

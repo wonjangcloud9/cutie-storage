@@ -1,0 +1,14 @@
+# Baseline tests (tests/minio_baseline.txt) that Cutie does not pass, a tab, and the reason.
+test_encryption_sse_c_post_object_authenticated_request	Needs a SigV2 (HMAC-SHA1) form signature on a TLS server. The legacy form is limited to HTTP development servers.
+test_sse_kms_post_object_authenticated_request	Needs a SigV2 (HMAC-SHA1) form signature on a TLS server. The legacy form is limited to HTTP development servers.
+test_sse_s3_default_post_object_authenticated_request	Needs a SigV2 (HMAC-SHA1) form signature on a TLS server. The legacy form is limited to HTTP development servers.
+test_sse_kms_multipart_invalid_chunks_1	Expects a part that names another KMS key than its upload to be accepted. Cutie rejects the conflicting key.
+test_sse_kms_multipart_invalid_chunks_2	Expects a part that names an unknown KMS key to be accepted. Cutie rejects the unregistered key.
+test_headers.py::test_bucket_create_bad_date_after_today_aws2	Signature Version 2 is disabled.
+test_headers.py::test_bucket_create_bad_date_before_today_aws2	Signature Version 2 is disabled.
+test_headers.py::test_object_create_bad_date_after_end_aws2	Signature Version 2 is disabled.
+test_headers.py::test_object_create_bad_date_before_today_aws2	Signature Version 2 is disabled.
+test_headers.py::test_object_create_bad_md5_invalid_garbage_aws2	Signature Version 2 is disabled.
+test_headers.py::test_object_create_bad_ua_empty_aws2	Signature Version 2 is disabled.
+test_headers.py::test_object_create_bad_ua_none_aws2	Signature Version 2 is disabled.
+test_iam.py::test_put_user_policy_invalid_element	MinIO has no IAM Query API and answers 400 to any such request. Cutie authenticates first and answers 403.

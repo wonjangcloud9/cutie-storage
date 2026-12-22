@@ -3,6 +3,8 @@
 use super::*;
 
 pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS upload_tiers(
+ upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,class TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS history_tiers(
  seq INTEGER PRIMARY KEY REFERENCES history(seq) ON DELETE CASCADE,class TEXT NOT NULL,
  step INTEGER NOT NULL, old INTEGER NOT NULL,until INTEGER);
@@ -206,14 +208,76 @@ pub(super) fn local_class(value: &str) -> S3Result<&'static str> {
         "STANDARD" => Ok("STANDARD"),
         "STANDARD_IA" => Ok("STANDARD_IA"),
         "GLACIER" => Ok("GLACIER"),
+        "REDUCED_REDUNDANCY" => Ok("REDUCED_REDUNDANCY"),
         _ => Err(s3_error!(InvalidStorageClass)),
     }
 }
 
-pub(super) fn assign(db: &Connection, b: &str, k: &str, class: &str) -> S3Result<()> {
+// As in S3, a write can name REDUCED_REDUNDANCY but a lifecycle rule cannot.
+pub(super) fn transition_class(value: &str) -> S3Result<&'static str> {
+    local_class(value).and_then(|class| match class {
+        "REDUCED_REDUNDANCY" => Err(s3_error!(InvalidStorageClass)),
+        _ => Ok(class),
+    })
+}
+
+/// The logical class a copy or multipart upload names, or None for STANDARD.
+pub(super) fn requested(value: Option<&StorageClass>) -> S3Result<Option<&'static str>> {
+    match value.map(|v| v.as_str()) {
+        None | Some("STANDARD") => Ok(None),
+        Some(class) if minio_compat() => local_class(class)
+            .map(Some)
+            .map_err(|_| s3_error!(NotImplemented)),
+        Some(_) => Err(s3_error!(NotImplemented)),
+    }
+}
+
+pub(super) fn stage(db: &Connection, id: &str, class: &str) -> S3Result<()> {
+    db.execute("INSERT INTO upload_tiers VALUES(?,?)", params![id, class])
+        .map_err(write_error)?;
+    Ok(())
+}
+
+pub(super) fn staged(db: &Connection, id: &str) -> S3Result<Option<&'static str>> {
+    // A read-only copy of an older store has no such table.
+    if !db.table_exists(None, "upload_tiers").map_err(internal)? {
+        return Ok(None);
+    }
+    db.query_row("SELECT class FROM upload_tiers WHERE upload=?", [id], |r| {
+        r.get::<_, String>(0)
+    })
+    .optional()
+    .map_err(internal)?
+    .map(|class| local_class(&class))
+    .transpose()
+}
+
+/// Label a new object. In a versioned bucket the label belongs to its version.
+pub(super) fn assign(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    version: Option<&str>,
+    class: &str,
+) -> S3Result<()> {
     let class = local_class(class)?;
-    if versions::enabled(db, b)? || controls::get::<bool>(db, b, "directory")?.is_some() {
+    if controls::get::<bool>(db, b, "directory")?.is_some() {
         return Err(s3_error!(InvalidBucketState));
+    }
+    if versions::enabled(db, b)? {
+        let id = version.ok_or_else(|| s3_error!(InternalError))?;
+        let added = db
+            .execute(
+                "INSERT INTO history_tiers(seq,class,step,old)
+                 SELECT seq,?,0,0 FROM history WHERE bucket=? AND key=? AND id=?",
+                params![class, b, k, id],
+            )
+            .map_err(write_error)?;
+        return if added == 1 {
+            Ok(())
+        } else {
+            Err(s3_error!(InternalError))
+        };
     }
     db.execute(
         "INSERT INTO local_tiers(bucket,key,class,step) VALUES(?,?,?,0)",

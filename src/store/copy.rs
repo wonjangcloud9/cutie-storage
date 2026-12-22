@@ -282,6 +282,7 @@ pub(super) fn execute(
     store: &Store,
     kms: Option<String>,
     admin_kms: bool,
+    guest: Option<compat::Peer>,
 ) -> S3Result<S3Response<CopyObjectOutput>> {
     let CopySource::Bucket {
         bucket: source,
@@ -308,10 +309,10 @@ pub(super) fn execute(
         || (kms.is_none() && store.unsupported_sse(i.server_side_encryption.as_ref()))
         || i.request_payer.is_some()
         || i.website_redirect_location.is_some()
-        || i.storage_class.is_some_and(|v| v.as_str() != "STANDARD")
     {
         return Err(s3_error!(NotImplemented));
     }
+    let class = tiering::requested(i.storage_class.as_ref())?;
     let replace = match i.metadata_directive.as_ref().map(|v| v.as_str()) {
         Some("COPY") | None => false,
         Some("REPLACE") => true,
@@ -352,6 +353,26 @@ pub(super) fn execute(
         }
     }
     bucket(&tx, &i.bucket)?;
+    let delegated = guest.is_some();
+    if let Some(peer) = guest {
+        // The same grants as a GET of the source and a PUT of the destination,
+        // read in the transaction that copies.
+        bucket(&tx, &source)?;
+        if !policy::public(&tx, &source, &key, peer.1.as_deref())?
+            || !compat::allows(&tx, &i.bucket, None, true, Some(peer))?
+            || versions::enabled(&tx, &i.bucket)?
+            // Neither grant covers annotations, or tags as checked below.
+            || tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM annotations WHERE bucket=? AND key=?)",
+                    params![source, key],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?
+        {
+            return Err(s3_error!(AccessDenied));
+        }
+    }
     let Source {
         row,
         version,
@@ -391,6 +412,9 @@ pub(super) fn execute(
         Some("REPLACE") => tags::parse(i.tagging.as_deref())?,
         _ => return Err(s3_error!(InvalidArgument)),
     };
+    if delegated && !tags.is_empty() {
+        return Err(s3_error!(AccessDenied));
+    }
     policy::put_object(
         &tx,
         &i.bucket,
@@ -402,7 +426,7 @@ pub(super) fn execute(
     check_write(&tx, &i.bucket, &i.key, i.if_match, i.if_none_match)?;
     tags::check_new(&tx, &i.bucket, &i.key, &tags)?;
     let same = source.as_ref() == i.bucket && key.as_ref() == i.key;
-    if same && !replace && (version_id.is_none() || seq.is_none()) {
+    if same && !replace && class.is_none() && (version_id.is_none() || seq.is_none()) {
         return Err(s3_error!(InvalidRequest));
     }
     if replace {
@@ -524,6 +548,12 @@ pub(super) fn execute(
             params![i.bucket, i.key],
         )
         .map_err(write_error)?;
+        // A copy takes only the class it names, as after any other write.
+        tx.execute(
+            "DELETE FROM local_tiers WHERE bucket=? AND key=?",
+            params![i.bucket, i.key],
+        )
+        .map_err(write_error)?;
     }
     let updated = if in_place {
         tx.query_row(
@@ -563,6 +593,15 @@ pub(super) fn execute(
     )?;
     if let Some((key, _)) = &customer {
         sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
+    }
+    if let Some(class) = class {
+        tiering::assign(
+            &tx,
+            &i.bucket,
+            &i.key,
+            destination_version.as_deref(),
+            class,
+        )?;
     }
     annotations::copy(
         &tx,
