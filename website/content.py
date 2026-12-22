@@ -15,10 +15,10 @@ COPY = {
         "自分のサーバーで動かすオブジェクトストレージ",
     ],
     "intro": [
-        "Run an S3 endpoint, SQLite storage and a read-only console in one Rust binary. The default engine runs on a single node without internet access or external services.",
-        "一个 Rust 可执行文件集成了 S3 接口、SQLite 存储和只读控制台。默认引擎在单节点运行，无需访问互联网或依赖外部服务。",
-        "Rust 실행 파일 하나로 S3 API, SQLite 저장소와 읽기 전용 콘솔을 실행합니다. 기본 엔진은 인터넷 연결이나 외부 서비스 없이 단일 노드에서 동작합니다.",
-        "Rust 製の単一バイナリに S3 API、SQLite ストレージ、読み取り専用コンソールを同梱しています。標準エンジンは外部サービスやインターネット接続なしで、単一ノード上で動作します。",
+        "Run an S3 endpoint, SQLite storage and a file console in one Rust binary. The default engine runs on a single node without internet access or external services.",
+        "一个 Rust 可执行文件集成了 S3 接口、SQLite 存储和文件控制台。默认引擎在单节点运行，无需访问互联网或依赖外部服务。",
+        "Rust 실행 파일 하나로 S3 API, SQLite 저장소와 파일 콘솔을 실행합니다. 기본 엔진은 인터넷 연결이나 외부 서비스 없이 단일 노드에서 동작합니다.",
+        "Rust 製の単一バイナリに S3 API、SQLite ストレージ、ファイル管理コンソールを同梱しています。標準エンジンは外部サービスやインターネット接続なしで、単一ノード上で動作します。",
     ],
     "preview": [
         "Developer preview",
@@ -28,6 +28,12 @@ COPY = {
     ],
     "docs": ["Developer guide", "开发者指南", "개발자 가이드", "開発者ガイド"],
     "start": ["Quickstart", "快速开始", "빠른 시작", "クイックスタート"],
+    "launcher": [
+        "With Python 3.10+ on macOS or Linux, open the file console and drop in a file. Use access key cutie and the secret from the file printed at startup. This preview uses its own local data directory. Building from source also requires Rust 1.96+ and a C compiler.",
+        "在 macOS 或 Linux 上使用 Python 3.10+ 打开文件控制台并拖入文件。访问密钥为 cutie，密钥文本保存在启动时显示的文件中。预览使用独立的数据目录。从源码构建还需要 Rust 1.96+ 和 C 编译器。",
+        "macOS나 Linux에서 Python 3.10 이상으로 파일 콘솔을 열고 버킷을 만든 뒤 파일을 끌어다 놓으세요. 액세스 키는 cutie이며 시크릿 키는 터미널에 표시된 파일 안에 있습니다. 별도 로컬 데이터 디렉터리를 사용합니다. 소스에서 빌드할 때는 Rust 1.96 이상과 C 컴파일러도 필요합니다.",
+        "macOS または Linux で Python 3.10 以降を使い、ファイル管理コンソールを開いてファイルをドロップします。アクセスキーは cutie、シークレットキーは起動時に表示されるファイルにあります。専用のローカルデータディレクトリを使用します。ソースからのビルドには Rust 1.96 以降と C コンパイラも必要です。",
+    ],
     "install": [
         "In a fresh checkout, choose one method. Run ./init.sh once to generate a private .env file with OpenSSL. The first build may require internet access. The native build needs Rust 1.96 or later and a C compiler.",
         "在新克隆的仓库中选择一种方式。首次运行 ./init.sh 会通过 OpenSSL 生成私密的 .env 文件。初次构建可能需要联网。本机构建需要 Rust 1.96 或更高版本和 C 编译器。",
@@ -41,10 +47,10 @@ COPY = {
         "この設定はローカルテスト専用です。HTTP、暗号化されていないデータベース、管理者用の鍵ペアを使用します。.env は公開しないでください。",
     ],
     "check": [
-        "In a second terminal, check that the process responds. Sign in to the console at http://127.0.0.1:9000/_cutie/ with the keys from .env.",
-        "在另一个终端中检查进程是否响应。使用 .env 中的密钥登录 http://127.0.0.1:9000/_cutie/ 控制台。",
-        "다른 터미널에서 프로세스 응답을 확인하세요. http://127.0.0.1:9000/_cutie/ 콘솔에는 .env의 키로 로그인합니다.",
-        "別のターミナルでプロセスの応答を確認します。http://127.0.0.1:9000/_cutie/ のコンソールには .env の鍵でログインします。",
+        "In a second terminal, check that the process responds. Sign in to the console at http://127.0.0.1:9000/_cutie/files with the keys from .env.",
+        "在另一个终端中检查进程是否响应。使用 .env 中的密钥登录 http://127.0.0.1:9000/_cutie/files 控制台。",
+        "다른 터미널에서 프로세스 응답을 확인하세요. http://127.0.0.1:9000/_cutie/files 콘솔에는 .env의 키로 로그인합니다.",
+        "別のターミナルでプロセスの応答を確認します。http://127.0.0.1:9000/_cutie/files のコンソールには .env の鍵でログインします。",
     ],
     "python": [
         "Write and read an object",
@@ -66,10 +72,10 @@ COPY = {
         "SQLite では botocore 1.45.0 の 119 操作を検証しています。Python は全件を直接呼び出し、JavaScript、Java、Go はそれぞれ 115 件を直接、旧 API 4 件をテスト用アダプター経由で呼び出します。対象は検証済みのオプションに限ります。",
     ],
     "scope": [
-        "The default engine supports multipart uploads, conditional writes, versioning and Object Lock. Versioning cannot be suspended once enabled. Full IAM policy syntax, SSE-KMS uploads and real-time S3 replication are outside the preview’s scope.",
-        "默认引擎支持分段上传、条件写入、版本控制和对象锁定。启用版本控制后无法暂停。预览版不支持完整的 IAM 策略语法、SSE-KMS 上传和 S3 实时复制。",
-        "기본 엔진은 멀티파트 업로드, 조건부 쓰기, 버전 관리와 Object Lock을 지원합니다. 버전 관리는 활성화 후 중지할 수 없습니다. 전체 IAM 정책 문법, SSE-KMS 지정 업로드와 S3 실시간 복제는 지원하지 않습니다.",
-        "標準エンジンではマルチパートアップロード、条件付き書き込み、バージョニング、オブジェクトロックを利用できます。バージョニングは有効化後に停止できません。IAM ポリシー構文の完全なサポート、SSE-KMS を指定したアップロード、S3 のリアルタイムレプリケーションは対象外です。",
+        "The default engine supports multipart uploads, conditional writes, versioning and Object Lock. Versioning can be suspended unless Object Lock is enabled. Full IAM policy syntax, SSE-KMS uploads and real-time S3 replication are outside the preview’s scope.",
+        "默认引擎支持分段上传、条件写入、版本控制和对象锁定。未启用对象锁定时可暂停版本控制。预览版不支持完整的 IAM 策略语法、SSE-KMS 上传和 S3 实时复制。",
+        "기본 엔진은 멀티파트 업로드, 조건부 쓰기, 버전 관리와 Object Lock을 지원합니다. Object Lock이 꺼진 버킷에서는 버전 관리를 일시 중지할 수 있습니다. 전체 IAM 정책 문법, SSE-KMS 지정 업로드와 S3 실시간 복제는 지원하지 않습니다.",
+        "標準エンジンではマルチパートアップロード、条件付き書き込み、バージョニング、オブジェクトロックを利用できます。オブジェクトロックが無効な場合はバージョニングを一時停止できます。IAM ポリシー構文の完全なサポート、SSE-KMS を指定したアップロード、S3 のリアルタイムレプリケーションは対象外です。",
     ],
     "limits": ["Upload limits", "上传限制", "업로드 한도", "アップロード上限"],
     "default": ["Default", "默认值", "기본값", "初期値"],

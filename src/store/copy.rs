@@ -20,11 +20,24 @@ pub(super) fn resolve(
     key: &str,
     version_id: Option<&str>,
     conditions: download::Conditions,
+    admin_kms: bool,
 ) -> S3Result<Source> {
     bucket(tx, source)?;
     policy::read(tx, source, key, version_id)?;
-    sealed_parts::kms::reject(tx, source, Some(key))?;
-    sealed_parts::customer::reject(tx, source, Some(key))?;
+    if !admin_kms {
+        sealed_parts::kms::reject(tx, source, Some(key))?;
+    }
+    if conditions.customer.is_some() {
+        sealed_parts::customer::check(
+            tx,
+            source,
+            key,
+            versions::enabled(tx, source)?,
+            conditions.customer.as_ref(),
+        )?;
+    } else {
+        sealed_parts::customer::reject(tx, source, Some(key))?;
+    }
     let version = versions::resolve(tx, source, key, version_id)?;
     let seq = version.as_ref().map(|v| v.seq);
     let sql = if seq.is_some() {
@@ -52,7 +65,11 @@ pub(super) fn resolve(
         .map_err(internal)?
         .ok_or_else(|| s3_error!(NoSuchKey))?;
     conditions.check_copy(&ETag::Strong(tag.clone()), &time(updated))?;
-    if let Some((generation, cold)) = tiering::state(tx, source, key)? {
+    if let Some(seq) = seq {
+        if matches!(tiering::historical(tx, seq)?, Some(("GLACIER", None))) {
+            return Err(s3_error!(InvalidObjectState));
+        }
+    } else if let Some((generation, cold)) = tiering::state(tx, source, key)? {
         if cold {
             return Err(s3_error!(InvalidObjectState));
         }
@@ -263,6 +280,8 @@ pub(super) fn execute(
     db: &mut Connection,
     i: CopyObjectInput,
     store: &Store,
+    kms: Option<String>,
+    admin_kms: bool,
 ) -> S3Result<S3Response<CopyObjectOutput>> {
     let CopySource::Bucket {
         bucket: source,
@@ -272,23 +291,21 @@ pub(super) fn execute(
     else {
         return Err(s3_error!(NotImplemented));
     };
-    if i.acl
-        .as_ref()
-        .is_some_and(|a| a.as_str() != "bucket-owner-full-control")
-        || i.bucket_key_enabled.is_some()
+    if i.acl.as_ref().is_some_and(|a| {
+        a.as_str() != "bucket-owner-full-control"
+            && !(minio_compat() && a.as_str() == "private")
+            && !(compat::public_enabled()
+                && matches!(
+                    a.as_str(),
+                    "public-read" | "public-read-write" | "authenticated-read"
+                ))
+    }) || i.bucket_key_enabled.is_some()
         || i.grant_full_control.is_some()
         || i.grant_read.is_some()
         || i.grant_read_acp.is_some()
         || i.grant_write_acp.is_some()
-        || i.copy_source_sse_customer_algorithm.is_some()
-        || i.copy_source_sse_customer_key.is_some()
-        || i.copy_source_sse_customer_key_md5.is_some()
-        || i.sse_customer_algorithm.is_some()
-        || i.sse_customer_key.is_some()
-        || i.sse_customer_key_md5.is_some()
         || i.ssekms_encryption_context.is_some()
-        || i.ssekms_key_id.is_some()
-        || store.unsupported_sse(i.server_side_encryption.as_ref())
+        || (kms.is_none() && store.unsupported_sse(i.server_side_encryption.as_ref()))
         || i.request_payer.is_some()
         || i.website_redirect_location.is_some()
         || i.storage_class.is_some_and(|v| v.as_str() != "STANDARD")
@@ -305,7 +322,35 @@ pub(super) fn execute(
         Some("EXCLUDE") => false,
         _ => return Err(s3_error!(InvalidArgument)),
     };
+    let source_key = sealed_parts::customer::parse(
+        i.copy_source_sse_customer_algorithm.as_deref(),
+        i.copy_source_sse_customer_key.as_deref(),
+        i.copy_source_sse_customer_key_md5.as_deref(),
+    )?
+    .map(|(k, _)| k);
+    let customer = sealed_parts::customer::parse(
+        i.sse_customer_algorithm.as_deref(),
+        i.sse_customer_key.as_deref(),
+        i.sse_customer_key_md5.as_deref(),
+    )?;
+    if (customer.is_some() || source_key.is_some()) && (!minio_compat() || !store.sealed_bodies) {
+        return Err(s3_error!(NotImplemented));
+    }
+    if customer.is_some() && i.server_side_encryption.is_some() {
+        return Err(s3_error!(InvalidRequest));
+    }
     let tx = versions::begin(db)?;
+    if customer.is_some() {
+        if !controls::customer_keys(&tx, &i.bucket)? {
+            return Err(s3_error!(AccessDenied));
+        }
+        if versions::enabled(&tx, &i.bucket)?
+            || controls::get::<bool>(&tx, &i.bucket, "directory")?.is_some()
+            || tiering::lookup(&tx, &i.bucket, None)?.is_some()
+        {
+            return Err(s3_error!(InvalidBucketState));
+        }
+    }
     bucket(&tx, &i.bucket)?;
     let Source {
         row,
@@ -322,8 +367,9 @@ pub(super) fn execute(
         &key,
         version_id.as_deref(),
         download::Conditions {
+            guest: None,
             anonymous: false,
-            customer: None,
+            customer: source_key.clone(),
             directory: None,
             event_only: false,
             lock_info: false,
@@ -334,6 +380,7 @@ pub(super) fn execute(
             part_number: None,
             version_id: None,
         },
+        admin_kms,
     )?;
     let seq = version.as_ref().map(|v| v.seq);
     let tags = match i.tagging_directive.as_ref().map(|v| v.as_str()) {
@@ -439,15 +486,17 @@ pub(super) fn execute(
         .map_err(write_error)?;
         size_object(&tx, size)?
     };
-    let (full, composite) = transfer(
-        input,
-        table,
-        row,
-        (!in_place).then_some(Output::Object(&tx, dest)),
-        size,
-        sizes.as_deref(),
-        (crc.as_ref().map(Crc::algorithm), sha.is_some()),
-    )?;
+    let (full, composite) = sealed_parts::customer::scope(source_key.as_ref(), || {
+        transfer(
+            input,
+            table,
+            row,
+            (!in_place).then_some(Output::Object(&tx, dest)),
+            size,
+            sizes.as_deref(),
+            (crc.as_ref().map(Crc::algorithm), sha.is_some()),
+        )
+    })?;
     drop(reader);
     let checked = composite.as_ref().unwrap_or(&full);
     if (!in_place && destination_tag != full.etag)
@@ -501,6 +550,20 @@ pub(super) fn execute(
     .map_err(write_error)?;
     let (checksum_crc32, checksum_crc32c, checksum_crc64nvme) = Crc::fields(crc);
     let destination_version = versions::record(&tx, &i.bucket, &i.key, lock)?;
+    let kms = sealed_parts::kms::finish(
+        &tx,
+        &i.bucket,
+        &i.key,
+        kms,
+        admin_kms,
+        customer.is_some()
+            || i.server_side_encryption
+                .as_ref()
+                .is_some_and(|v| v.as_str() != "aws:kms"),
+    )?;
+    if let Some((key, _)) = &customer {
+        sealed_parts::customer::protect(&tx, &i.bucket, &i.key, key)?;
+    }
     annotations::copy(
         &tx,
         (&source, &key, version.as_ref().map(|v| v.id.as_str())),
@@ -521,9 +584,21 @@ pub(super) fn execute(
         destination_version.as_deref(),
         "ObjectCreated:Copy",
     )?;
+    if let Some(acl @ ("public-read" | "public-read-write" | "authenticated-read")) =
+        i.acl.as_ref().map(|a| a.as_str())
+    {
+        compat::canned(&tx, &i.bucket, Some(&i.key), acl)?;
+    }
     tx.commit().map_err(write_error)?;
     Ok(S3Response::new(CopyObjectOutput {
-        server_side_encryption: store.sse(),
+        server_side_encryption: if kms.is_some() {
+            Some(ServerSideEncryption::from_static("aws:kms"))
+        } else {
+            store.sse().filter(|_| customer.is_none())
+        },
+        ssekms_key_id: kms,
+        sse_customer_algorithm: customer.as_ref().map(|_| "AES256".into()),
+        sse_customer_key_md5: customer.map(|(_, md5)| md5),
         copy_source_version_id: version.map(|v| v.id),
         version_id: destination_version,
         copy_object_result: Some(CopyObjectResult {

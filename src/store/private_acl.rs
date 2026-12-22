@@ -13,6 +13,24 @@ pub(super) fn read(db: &Connection, b: &str) -> S3Result<(Owner, Grants)> {
     {
         return Err(s3_error!(InternalError));
     }
+    if compat::public_enabled()
+        && let Ok(alias) = std::env::var("CUTIE_DEV_OWNER")
+    {
+        if alias.is_empty()
+            || alias.len() > 64
+            || !alias
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        {
+            return Err(s3_error!(InvalidArgument));
+        }
+        let (mut owner, mut grants) = controls::owner_acl(alias.clone());
+        owner.display_name = Some(alias.clone());
+        if let Some(g) = grants[0].grantee.as_mut() {
+            g.display_name = Some(alias);
+        }
+        return Ok((owner, grants));
+    }
     Ok(acl)
 }
 
@@ -41,6 +59,7 @@ pub(super) fn verify<T>(r: &S3Request<T>) -> S3Result<()> {
 
 pub(super) fn write(
     db: &mut Connection,
+    access: Option<&str>,
     b: &str,
     obj: Option<(&str, Option<&str>)>,
     acl: Option<&str>,
@@ -48,8 +67,10 @@ pub(super) fn write(
 ) -> S3Result<()> {
     let tx = versions::begin(db)?;
     bucket(&tx, b)?;
-    if !enabled()
-        || controls::get::<String>(&tx, b, "ownership")?.as_deref() != Some("BucketOwnerPreferred")
+    compat::require(&tx, b, access, "WRITE_ACP")?;
+    let ownership = controls::get::<String>(&tx, b, "ownership")?;
+    if !(enabled() && ownership.as_deref() == Some("BucketOwnerPreferred")
+        || minio_compat() && ownership.is_none())
     {
         return Err(s3_error!(AccessControlListNotSupported));
     }
@@ -57,6 +78,90 @@ pub(super) fn write(
         tags::target(&tx, b, key, version)?;
     }
     let (owner, grants) = read(&tx, b)?;
+    if compat::public_enabled() {
+        if let Some((key, None)) = obj {
+            if !versions::enabled(&tx, b)? {
+                if acl.is_none()
+                    && let Some(p) = &policy
+                    && compat::owner_permission(&tx, b, key, &owner, p)?
+                {
+                    return tx.commit().map_err(write_error);
+                }
+                if let Some(p) = &policy
+                    && acl.is_none()
+                    // Accept the authenticated development account name as an
+                    // owner alias, but require the real owner's canonical grant.
+                    && p.owner.as_ref().is_some_and(|o| o.id == owner.id ||
+                        o.id.as_ref().is_some_and(|id| std::env::var("CUTIE_ACCESS_KEY").as_ref() == Ok(id)))
+                    && let Some(list) = &p.grants
+                    && list.len() <= 100
+                    && list.contains(&grants[0])
+                    && list.iter().all(|g| {
+                        g.permission
+                            .as_ref()
+                            .is_some_and(|v| v.as_str() == "FULL_CONTROL")
+                            && g.grantee.as_ref().is_some_and(|v| {
+                                v.type_.as_str() == "CanonicalUser"
+                                    && v.uri.is_none()
+                                    && v.email_address.is_none()
+                                    && v.id
+                                        .as_ref()
+                                        .is_some_and(|id| !id.is_empty() && id.len() <= 128)
+                            })
+                    })
+                {
+                    let extra = list
+                        .iter()
+                        .filter(|g| !grants.contains(g))
+                        .cloned()
+                        .collect();
+                    compat::save(&tx, b, key, &extra)?;
+                    return tx.commit().map_err(write_error);
+                }
+                if let Some(value @ ("public-read" | "public-read-write" | "authenticated-read")) =
+                    acl
+                    && policy.is_none()
+                {
+                    compat::canned(&tx, b, Some(key), value)?;
+                    return tx.commit().map_err(write_error);
+                }
+                tx.execute(
+                    "DELETE FROM compat_acl WHERE bucket=? AND key=?",
+                    params![b, key],
+                )
+                .map_err(write_error)?;
+            }
+        } else if obj.is_none() {
+            controls::save(
+                &tx,
+                b,
+                "compat_grants",
+                &Vec::<(String, String, String)>::new(),
+            )?;
+            if acl.is_none()
+                && let Some(p) = &policy
+            {
+                tx.execute(
+                    "DELETE FROM bucket_settings WHERE bucket=? AND kind='compat_acl'",
+                    [b],
+                )
+                .map_err(write_error)?;
+                compat::bucket_grants(&tx, b, &owner, p)?;
+                return tx.commit().map_err(write_error);
+            }
+            if let Some(value @ ("public-read" | "public-read-write" | "authenticated-read")) = acl
+                && policy.is_none()
+            {
+                compat::canned(&tx, b, None, value)?;
+                return tx.commit().map_err(write_error);
+            }
+            tx.execute(
+                "DELETE FROM bucket_settings WHERE bucket=? AND kind='compat_acl'",
+                [b],
+            )
+            .map_err(write_error)?;
+        }
+    }
     match (acl, policy) {
         (Some("private"), None) => (),
         (None, Some(p))
@@ -67,7 +172,10 @@ pub(super) fn write(
         &tx,
         b,
         "private_acl_owner",
-        &owner.id.ok_or_else(|| s3_error!(InternalError))?,
+        &controls::private_acl(&tx)?
+            .0
+            .id
+            .ok_or_else(|| s3_error!(InternalError))?,
     )?;
     tx.commit().map_err(write_error)
 }

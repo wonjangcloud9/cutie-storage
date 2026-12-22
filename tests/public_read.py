@@ -88,6 +88,8 @@ def exercise(s3, endpoint, context=None):
     # Removing the policy closes the bucket again.
     s3.delete_bucket_policy(Bucket="site")
     assert get("/site/public/page.html")[0] == 403
+    assert not s3.get_bucket_policy_status(Bucket="site")["PolicyStatus"]["IsPublic"]
+    assert code(lambda: s3.get_bucket_policy_status(Bucket="absent-bucket")) == "NoSuchBucket"
     print("Deleting the policy closed anonymous access")
 
     # Block Public Access: BlockPublicPolicy refuses the grant, RestrictPublicBuckets ignores it.
@@ -98,8 +100,10 @@ def exercise(s3, endpoint, context=None):
     block(True, False)
     assert code(lambda: s3.put_bucket_policy(Bucket="site", Policy=policy(ALLOW))) == "AccessDenied"
     s3.put_bucket_policy(Bucket="site", Policy=policy(DENY))
+    assert not s3.get_bucket_policy_status(Bucket="site")["PolicyStatus"]["IsPublic"]
     block(False, True)
     s3.put_bucket_policy(Bucket="site", Policy=policy(ALLOW))
+    assert s3.get_bucket_policy_status(Bucket="site")["PolicyStatus"]["IsPublic"]
     assert get("/site/public/page.html")[0] == 403
     s3.delete_public_access_block(Bucket="site")
     assert get("/site/public/page.html")[0] == 200

@@ -1,10 +1,15 @@
 name: S3 conformance report
-# Report-only: runs the public ceph/s3-tests suite against a fresh local
+# Full suite is report-only. A separate 67-case compatibility run is required.
+# Full suite: runs the public ceph/s3-tests suite against a fresh local
 # server and publishes the pass rate. Failures do not fail the workflow, because
 # many tests cover features the server does not implement yet (second user
 # ACLs, IAM, lifecycle transitions). Track the number, not a green check.
+# The workflow does fail when every test errors before it runs, because then
+# the number measures the configuration, not the server.
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 
@@ -40,12 +45,46 @@ jobs:
           git -C s3-tests checkout -q FETCH_HEAD
           python -m venv s3-tests/.venv
           s3-tests/.venv/bin/pip install -q -r s3-tests/requirements.txt pytest-timeout
+      - name: Let cleanup skip users the server does not have
+        # The suite's per-test setup and teardown list buckets as the alt and
+        # tenant users to delete leftovers. The server has one account in
+        # development mode, so those calls fail and every test errored before
+        # it ran. Only that cleanup is excused; tests that use alt or tenant
+        # still fail. The patch refuses to apply if the suite text changes.
+        run: |
+          python - <<'PY'
+          path = "s3-tests/s3tests/functional/__init__.py"
+          text = open(path).read()
+          # Isolate each case. A teardown failure still counts against its
+          # test, without poisoning setup for all subsequent tests.
+          hook = "def setup_teardown(configfile):\n    setup()"
+          if text.count(hook) != 1:
+              raise SystemExit("unexpected fixture layout")
+          text = text.replace(hook, 'def setup_teardown(configfile):\n    global prefix\n    prefix = choose_bucket_prefix(template="cutie-{random}-")\n    setup()')
+          for user in ("alt", "tenant"):
+              line = f"    nuke_prefixed_buckets(prefix=prefix, client={user}_client)\n"
+              if text.count(line) != 2:
+                  raise SystemExit(f"suite changed: expected two cleanup calls for {user}")
+              text = text.replace(line, f"    _optional_cleanup({user}_client)\n")
+          text += '''
+
+          def _optional_cleanup(client):
+              try:
+                  nuke_prefixed_buckets(prefix=prefix, client=client)
+              except ClientError as e:
+                  if e.response["Error"]["Code"] not in ("InvalidAccessKeyId", "AccessDenied"):
+                      raise
+          '''
+          open(path, "w").write(text)
+          PY
       - name: Start the server
         run: |
           secret=$(openssl rand -hex 32)
           echo "::add-mask::$secret"
           echo "CUTIE_TEST_SECRET=$secret" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/data"
+          # Match the suite’s accelerated lifecycle clock only on this disposable server.
+          CUTIE_LIFECYCLE_DAY_SECONDS=2 CUTIE_SWEEP_SECONDS=1 \
           CUTIE_ACCESS_KEY=conformance CUTIE_SECRET_KEY="$secret" CUTIE_DATA="$RUNNER_TEMP/data" \
             CUTIE_BIND=127.0.0.1:9000 ./target/release/cutie-storage > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 50); do curl -fsS http://127.0.0.1:9000/_health && exit 0; sleep 0.2; done
@@ -54,6 +93,8 @@ jobs:
         run: |
           # The server has one administrator key in development mode. The alt and
           # tenant users get keys the server rejects, so their tests fail visibly.
+          # A security profile would not help: its users are scoped to named
+          # buckets and cannot list or create the suite's random buckets.
           cat > s3tests.conf <<CONF
           [DEFAULT]
           host = 127.0.0.1
@@ -68,6 +109,7 @@ jobs:
           display_name = conformance
           user_id = conformance
           email = conformance@example.invalid
+          lc_debug_interval = 2
           api_name = default
           access_key = conformance
           secret_key = $CUTIE_TEST_SECRET
@@ -120,15 +162,70 @@ jobs:
               print("No report was produced. See the Run step log."); raise SystemExit
           suite = ET.parse(path).getroot()
           suite = suite.find("testsuite") if suite.tag == "testsuites" else suite
-          n = {k: int(suite.get(k, 0)) for k in ("tests", "failures", "errors", "skipped")}
-          ran = n["tests"] - n["skipped"]
+          # pytest can emit separate testcase elements for the same
+          # node's assertion failure and cleanup error. Count that node once.
+          outcomes = {}
+          for case in suite.findall("testcase"):
+              node = (case.get("classname"), case.get("name"))
+              outcomes.setdefault(node, set()).update(child.tag for child in case)
+          n = dict(errors=0, failures=0, skipped=0)
+          for tags in outcomes.values():
+              if "error" in tags:
+                  n["errors"] += 1
+              elif "failure" in tags:
+                  n["failures"] += 1
+              elif "skipped" in tags:
+                  n["skipped"] += 1
+          ran = len(outcomes) - n["skipped"]
           passed = ran - n["failures"] - n["errors"]
           print(f"## ceph/s3-tests `{os.environ['S3_TESTS_REF'][:12]}`\n")
           print("| Ran | Passed | Failed | Errors | Skipped | Pass rate |")
           print("|---|---|---|---|---|---|")
           rate = f"{passed / ran:.1%}" if ran else "n/a"
           print(f"| {ran} | {passed} | {n['failures']} | {n['errors']} | {n['skipped']} | {rate} |")
+          print("\nCleanup errors for the alt and tenant users are excused; see the workflow.")
+          if not ran or n["errors"] == ran:
+              print("\n**No usable test outcomes. Check the setup and teardown logs.**")
+              raise SystemExit(1)
           PY
+      - name: Require all MinIO comparison regressions on an isolated server
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/minio-rehearsal"
+          CUTIE_MINIO_COMPAT=1 CUTIE_COMPAT_PUBLIC=1 CUTIE_LEGACY_POST=1 \
+          CUTIE_LIFECYCLE_DAY_SECONDS=2 CUTIE_SWEEP_SECONDS=1 \
+          CUTIE_ACCESS_KEY=conformance CUTIE_SECRET_KEY="$CUTIE_TEST_SECRET" \
+          CUTIE_DATA="$RUNNER_TEMP/minio-rehearsal" CUTIE_BIND=127.0.0.1:9001 \
+          ./target/release/cutie-storage > "$RUNNER_TEMP/rehearsal.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:9001/_health && break; sleep 0.2; done
+          kill -0 "$server"
+          sed 's/^port = 9000$/port = 9001/' s3tests.conf > "$RUNNER_TEMP/rehearsal.conf"
+          export S3TEST_CONF="$RUNNER_TEMP/rehearsal.conf"
+          mapfile -t cases < tests/minio_regressions.txt
+          test "$(sort -u tests/minio_regressions.txt | wc -l)" -eq 67
+          cd s3-tests
+          .venv/bin/python -m pytest -q -p no:cacheprovider --timeout=120 -o junit_family=xunit2 \
+            --junitxml="$GITHUB_WORKSPACE/minio-regressions.xml" "${cases[@]/#/s3tests/functional/test_s3.py::}"
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("../minio-regressions.xml").find("testsuite")
+          assert int(suite.get("tests")) == 67
+          assert all(int(suite.get(k)) == 0 for k in ("skipped", "failures", "errors"))
+          PY
+      - name: Exercise prior failures and skipped Ceph extensions
+        if: always() && hashFiles('s3tests.conf') != ''
+        run: |
+          set -euo pipefail
+          pids=()
+          for mode in compat sealed extended transitions; do
+            s3-tests/.venv/bin/python tools/ceph_extended.py s3-tests s3tests.conf "ceph-$mode.xml" "$mode" &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          exit "$status"
       - name: Stop the server
         if: always()
         run: pkill -f target/release/cutie-storage || true
@@ -138,6 +235,8 @@ jobs:
           name: s3-tests-report
           path: |
             s3-tests.xml
+            minio-regressions.xml
+            ceph-*.xml
             ${{ runner.temp }}/server.log
           if-no-files-found: warn
           retention-days: 30

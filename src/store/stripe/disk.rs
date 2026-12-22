@@ -8,6 +8,9 @@ impl Layout {
     }
     fn write_with(&self, bytes: Vec<u8>, key: &LessSafeKey) -> io::Result<Page> {
         let id = id()?;
+        if let Some(raft) = &self.raft {
+            raft.track_page(&id)?;
+        }
         let len = bytes.len();
         let mut data = seal(key, &format!("{}/page/{id}", self.id), bytes)?;
         if !data.len().is_multiple_of(2) {
@@ -150,7 +153,7 @@ impl Layout {
             sha,
         })
     }
-    fn pages(&self, part: &PartRef) -> io::Result<Vec<Page>> {
+    pub(super) fn pages(&self, part: &PartRef) -> io::Result<Vec<Page>> {
         let pages: Vec<Page> = self.load(&format!("part-{}", part.id))?;
         if pages.iter().map(|p| p.len as u64).sum::<u64>() != part.size {
             return Err(invalid());
@@ -160,6 +163,7 @@ impl Layout {
     pub(super) fn stream(
         self: Arc<Self>,
         entry: Entry,
+        pin: Option<consensus::Pin>,
         range: std::ops::Range<u64>,
     ) -> download::PendingBody {
         if range.is_empty() {
@@ -167,6 +171,7 @@ impl Layout {
         }
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tokio::task::spawn_blocking(move || {
+            let _pin = pin;
             let send = || -> io::Result<()> {
                 let mut pos = 0;
                 for part in entry.parts {
@@ -240,6 +245,7 @@ impl Layout {
         self.scan(gc, || true)
     }
     pub(super) fn scan(&self, gc: bool, running: impl Fn() -> bool) -> io::Result<()> {
+        let _pin = self.pin_gc()?;
         if self.nodes.is_some() && gc {
             return Err(io::Error::other(
                 "network stripe GC requires distributed fencing",

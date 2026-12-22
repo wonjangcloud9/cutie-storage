@@ -4,6 +4,10 @@ use super::*;
 use hyper::{HeaderMap, Method, Uri};
 
 pub(super) fn requested(i: &CreateBucketInput) -> S3Result<bool> {
+    // Validate on creation only so existing path-style buckets remain accessible.
+    if i.bucket.contains(".-") || i.bucket.contains("-.") {
+        return Err(s3_error!(InvalidBucketName));
+    }
     let Some(c) = &i.create_bucket_configuration else {
         return Ok(false);
     };

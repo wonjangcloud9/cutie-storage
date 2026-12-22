@@ -20,6 +20,7 @@ impl Engine {
             .ok_or("destination security profile required")?;
         let engine = Self::open(dir, &key, 0, 0)?;
         let l = &engine.layout;
+        let _pin = l.pin_gc()?;
         l.check_volumes()?;
         let (rev, mut index): (i64, BTreeSet<String>) = l.revision("buckets")?;
         if !index.insert(bucket.clone()) {

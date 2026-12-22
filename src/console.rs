@@ -19,6 +19,24 @@ pub async fn render(
         .header("content-security-policy", POLICY)
         .header("content-type", "text/html; charset=utf-8");
     use sha2::{Digest, Sha256};
+    // Public static shell. Object requests use SigV4, never cached Basic auth.
+    if req.uri().path() == "/_cutie/files" {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        const JS: &str = include_str!("files.js");
+        let hash = STANDARD.encode(Sha256::digest(JS.as_bytes()));
+        let html = include_str!("files.html")
+            .replace("@READ_ONLY@", if read_only { "yes" } else { "no" })
+            .replace("@SCRIPT@", JS);
+        return Response::builder()
+            .header("cache-control", "no-store")
+            .header("content-type", "text/html; charset=utf-8")
+            .header("x-content-type-options", "nosniff")
+            .header("referrer-policy", "no-referrer")
+            .header("content-security-policy", format!(
+                "{POLICY}; script-src 'sha256-{hash}'; connect-src 'self'; img-src blob:; media-src blob:; frame-src blob:; form-action 'none'; object-src 'none'"
+            ))
+            .body(Body::from(html)).unwrap();
+    }
     let metrics = req.uri().path() == "/_cutie/metrics";
     let mut headers = req.headers().get_all("authorization").iter();
     let credential = headers

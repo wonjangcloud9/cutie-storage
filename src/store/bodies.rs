@@ -395,7 +395,7 @@ pub(crate) fn encryption(
         missing += i64::from(!multipart::explicit_upload(&row.get::<_, String>(0)?));
     }
     let result = serde_json::json!({
-        "algorithm":"AES256",
+        "algorithm":if controls::default_kms(&db,name)?.is_some() { "aws:kms" } else { "AES256" },
         "authenticated_readback":controls::explicit_aes(&db, name)?,
         "live_bodies":state.live.bodies,
         "historical_bodies":state.history.bodies,
@@ -504,12 +504,20 @@ pub(crate) fn validate_copy(
         }
         if sealed_parts::bodies::enabled(&db)? {
             let explicit: i64 = db.query_row(
-                "SELECT count(*) FROM bucket_settings WHERE kind='encryption'",
+                r#"SELECT count(*) FROM bucket_settings WHERE kind='encryption' AND value='"AES256"'"#,
                 [],
                 |row| row.get(0),
             )?;
             if explicit > 0 {
                 summary["explicit_aes256_buckets"] = explicit.into();
+            }
+            let kms: i64 = db.query_row(
+                r#"SELECT count(*) FROM bucket_settings WHERE kind='encryption' AND value LIKE '"arn:aws:kms:%'"#,
+                [],
+                |row| row.get(0),
+            )?;
+            if kms > 0 {
+                summary["default_kms_buckets"] = kms.into();
             }
             summary["sealed_live_v1"] = db
                 .query_row("SELECT count(*) FROM sealed_live_v1", [], |r| {

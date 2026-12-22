@@ -268,6 +268,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "md-5 0.10.6",
+ "memchr",
  "percent-encoding",
  "quick-xml",
  "rusqlite",

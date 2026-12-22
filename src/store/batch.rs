@@ -20,9 +20,10 @@ pub(super) async fn execute(
         if item.key.is_empty() || item.key.len() > 1024 || item.version_id.as_deref() == Some("") {
             return Err(s3_error!(InvalidArgument));
         }
-        if item.size.is_some()
-            || item.last_modified_time.is_some()
-            || (item.version_id.is_some() && item.e_tag.is_some())
+        if !minio_compat()
+            && (item.size.is_some()
+                || item.last_modified_time.is_some()
+                || (item.version_id.is_some() && item.e_tag.is_some()))
         {
             return Err(s3_error!(NotImplemented));
         }
@@ -43,6 +44,8 @@ fn apply(db: &mut Connection, i: DeleteObjectsInput) -> S3Result<DeleteObjectsOu
             bucket: i.bucket.clone(),
             key: item.key.clone(),
             version_id: item.version_id.clone(),
+            if_match_size: item.size,
+            if_match_last_modified_time: item.last_modified_time,
             if_match: item.e_tag.map(|tag| match tag {
                 ETag::Strong(value) if value == "*" => ETagCondition::Any,
                 other => ETagCondition::ETag(other),

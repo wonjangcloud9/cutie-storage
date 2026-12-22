@@ -16,9 +16,11 @@ use std::{
 mod api;
 mod consensus;
 mod disk;
+mod iam;
 mod import;
 pub(crate) mod network;
 pub(crate) mod router;
+mod sessions;
 
 type Failure = Box<dyn std::error::Error>;
 const PAGE: usize = 4 * 1024 * 1024;
@@ -31,7 +33,7 @@ pub(crate) struct Engine {
     part_limit: usize,
 }
 struct Layout {
-    raft: Option<consensus::Cluster>,
+    raft: Option<Arc<consensus::Cluster>>,
     nodes: Option<network::Nodes>,
     root: PathBuf,
     volumes: [PathBuf; 3],
@@ -424,7 +426,7 @@ impl Engine {
             .map(crate::lock_directory)
             .collect::<Result<Vec<_>, _>>()?;
         let layout = Layout {
-            raft,
+            raft: raft.map(Arc::new),
             nodes,
             #[cfg(unix)]
             _locks: locks,
@@ -456,9 +458,12 @@ impl Engine {
         f: impl FnOnce(&Layout) -> S3Result<T> + Send + 'static,
     ) -> S3Result<T> {
         let layout = self.layout.clone();
-        tokio::task::spawn_blocking(move || f(&layout))
-            .await
-            .map_err(internal)?
+        tokio::task::spawn_blocking(move || {
+            let _pin = layout.pin_gc().map_err(|_| s3_error!(ServiceUnavailable))?;
+            f(&layout)
+        })
+        .await
+        .map_err(internal)?
     }
 }
 impl Layout {

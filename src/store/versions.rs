@@ -251,6 +251,9 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
     if controls::get::<bool>(db, b, "directory")? == Some(true) {
         return Err(s3_error!(InvalidBucketState));
     }
+    if controls::default_kms(db, b)?.is_some() {
+        return Err(s3_error!(InvalidBucketState));
+    }
     sealed_parts::kms::reject(db, b, None)?;
     sealed_parts::customer::reject(db, b, None)?;
     if db.table_exists(None, "object_tiers").map_err(internal)?
@@ -318,6 +321,11 @@ pub fn enable(db: &Connection, b: &str, locked: bool, reserve: &capacity::Reserv
             let key: String = item.get(1).map_err(internal)?;
             let size: u32 = item.get(2).map_err(internal)?;
             store_large_version(db, b, &key, row, size as usize, None, false)?;
+        }
+        if db.table_exists(None, "local_tiers").map_err(internal)? {
+            db.execute("INSERT INTO history_tiers SELECT h.seq,l.class,l.step,0,l.until FROM history h JOIN local_tiers l USING(bucket,key) WHERE h.bucket=? AND h.id='null'",[b]).map_err(write_error)?;
+            db.execute("DELETE FROM local_tiers WHERE bucket=?", [b])
+                .map_err(write_error)?;
         }
         db.execute(
             "INSERT INTO history_parts
@@ -486,6 +494,9 @@ pub fn record(
             )
             .map_err(internal)?;
         sealed_parts::bodies::seal(db, "objects", row).map_err(write_error)?;
+        if let Some(arn) = controls::default_kms(db, b)? {
+            sealed_parts::kms::protect(db, b, k, &arn)?;
+        }
         let verify = controls::explicit_aes(db, b)?;
         if verify {
             sealed_parts::readback(db, "objects", row)?;
@@ -620,7 +631,7 @@ pub fn resolve(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<
             if id.is_some() {
                 s3_error!(NoSuchVersion)
             } else {
-                s3_error!(NoSuchKey)
+                absent()
             }
         })?;
     if marker {
@@ -654,6 +665,8 @@ pub fn delete(
     i: DeleteObjectInput,
     event_only: bool,
     replica: bool,
+    retire: bool,
+    receipt: Option<String>,
 ) -> S3Result<DeleteObjectOutput> {
     let tx = begin(db)?;
     if event_only {
@@ -667,6 +680,42 @@ pub fn delete(
             None => check_write(&tx, &i.bucket, &i.key, None, Some(ETagCondition::Any))?,
             Some(ETagCondition::ETag(s3s::dto::ETag::Strong(_))) => (),
             _ => return Err(s3_error!(AccessDenied)),
+        }
+    }
+    if retire {
+        // A marker keeps an older version from becoming visible. Both
+        // deletes roll back together on retention, policy or disk errors.
+        let (b, k) = (&i.bucket, &i.key);
+        if !enabled(&tx, b)? || suspended(&tx, b)? || replica || event_only {
+            return Err(s3_error!(InvalidBucketState));
+        }
+        let v =
+            resolve(&tx, b, k, i.version_id.as_deref())?.ok_or_else(|| s3_error!(NoSuchVersion))?;
+        if !tags::load(&tx, b, k, Some(v.seq))?.is_empty() {
+            return Err(s3_error!(InvalidObjectState));
+        }
+        let latest: bool = tx
+            .query_row(
+                "SELECT max(seq)=? FROM history WHERE bucket=? AND key=?",
+                params![v.seq, b, k],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if !latest && receipt.is_some() {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        if latest {
+            delete_one(
+                &tx,
+                DeleteObjectInput {
+                    bucket: b.clone(),
+                    key: k.clone(),
+                    ..Default::default()
+                },
+            )?;
+        }
+        if let Some(digest) = receipt {
+            external_tier::retired(&tx, b, k, &v.id, v.seq, &digest)?;
         }
     }
     let out = delete_one(&tx, i)?;
@@ -686,6 +735,46 @@ pub(super) fn delete_one(
     }
     if i.bypass_governance_retention == Some(true) {
         policy::check(tx, b, k, "s3:BypassGovernanceRetention")?;
+    }
+    if minio_compat()
+        && (i.if_match.is_some()
+            || i.if_match_size.is_some()
+            || i.if_match_last_modified_time.is_some())
+    {
+        let id = i.version_id.as_deref();
+        if matches!(i.if_match, Some(ETagCondition::ETag(_)))
+            || i.if_match_size.is_some()
+            || i.if_match_last_modified_time.is_some()
+        {
+            policy::read(tx, b, k, id)?;
+        }
+        let sql = if enabled(tx, b)? {
+            "SELECT etag,updated,coalesce(length(data),0) FROM history WHERE bucket=? AND key=? AND (?3 IS NULL OR id=?3) ORDER BY seq DESC LIMIT 1"
+        } else {
+            "SELECT etag,updated,length(data) FROM objects WHERE bucket=? AND key=? AND (?3 IS NULL OR ?3='null')"
+        };
+        let row = tx
+            .query_row(sql, params![b, k, id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+            .map_err(internal)?;
+        let Some((etag, updated, size)) = row else {
+            return Ok(DeleteObjectOutput::default());
+        };
+        if i.if_match_size.is_some_and(|v| v != size)
+            || i.if_match_last_modified_time
+                .as_ref()
+                .is_some_and(|t| time::OffsetDateTime::from(t.clone()).unix_timestamp() != updated)
+            || matches!(&i.if_match,Some(ETagCondition::ETag(expected)) if !etag.is_some_and(|v|ETag::Strong(v).strong_cmp(expected)))
+        {
+            return Err(s3_error!(PreconditionFailed));
+        }
+        return remove(tx, i);
     }
     // A specific ETag condition needs read access as well as delete access.
     // Check policy before comparing, including for each batch entry.
@@ -832,7 +921,7 @@ pub fn list(
     bucket(db, &i.bucket)?;
     let b = &i.bucket;
     let encode = list_encoder(i.encoding_type.as_ref())?;
-    let owner = controls::private_acl(db)?.0;
+    let owner = private_acl::read(db, b)?.0;
     let max = i.max_keys.unwrap_or(1000).min(1000);
     if max < 0 || (i.key_marker.is_none() && i.version_id_marker.is_some()) {
         return Err(s3_error!(InvalidArgument));
@@ -922,9 +1011,20 @@ pub fn list(
                 is_latest,
                 e_tag: Some(ETag::Strong(tag)),
                 size: row.get(4).map_err(internal)?,
-                storage_class: Some(ObjectVersionStorageClass::from_static(tiering::class(
-                    db, b, &last,
-                )?)),
+                storage_class: Some(ObjectVersionStorageClass::from_static(if versioned {
+                    let seq = db
+                        .query_row(
+                            "SELECT seq FROM history WHERE bucket=? AND key=? AND id=?",
+                            params![b, last, last_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(internal)?;
+                    tiering::historical(db, seq)?
+                        .map(|v| v.0)
+                        .unwrap_or("STANDARD")
+                } else {
+                    tiering::class(db, b, &last)?
+                })),
                 ..Default::default()
             });
         } else {
@@ -974,7 +1074,11 @@ pub fn put_versioning(
     reserve: &capacity::Reserve,
 ) -> S3Result<PutBucketVersioningOutput> {
     let v = i.versioning_configuration;
-    if i.mfa.is_some() || v.mfa_delete.is_some() {
+    if i.mfa.is_some()
+        || v.mfa_delete
+            .as_ref()
+            .is_some_and(|m| !minio_compat() || m.as_str() != "Disabled")
+    {
         return Err(s3_error!(NotImplemented));
     }
     let suspend = match v.status.as_ref().map(|s| s.as_str()) {
@@ -1015,6 +1119,13 @@ pub fn configure(
     let c = i
         .object_lock_configuration
         .ok_or_else(|| s3_error!(InvalidRequest))?;
+    if minio_compat()
+        && c.object_lock_enabled
+            .as_ref()
+            .is_some_and(|v| v.as_str() != "Enabled")
+    {
+        return Err(s3_error!(MalformedXML));
+    }
     if i.token.is_some() || c.object_lock_enabled.as_ref().map(|v| v.as_str()) != Some("Enabled") {
         return Err(s3_error!(InvalidRequest));
     }
@@ -1022,6 +1133,22 @@ pub fn configure(
         let r = rule
             .default_retention
             .ok_or_else(|| s3_error!(InvalidRequest))?;
+        if minio_compat() {
+            if r.days.is_some() == r.years.is_some()
+                || !matches!(
+                    r.mode.as_ref().map(|v| v.as_str()),
+                    Some("GOVERNANCE" | "COMPLIANCE")
+                )
+            {
+                return Err(s3_error!(MalformedXML));
+            }
+            if r.days.or(r.years).is_some_and(|v| v <= 0) {
+                return Err(controls::config_error(
+                    "InvalidRetentionPeriod",
+                    hyper::StatusCode::BAD_REQUEST,
+                ));
+            }
+        }
         match (r.days, r.years) {
             (Some(1..=36500), None) | (None, Some(1..=100)) => {}
             _ => return Err(s3_error!(InvalidArgument)),
@@ -1085,7 +1212,13 @@ pub fn config(db: &Connection, b: &str) -> S3Result<GetObjectLockConfigurationOu
     })
 }
 pub fn locked(db: &Connection, b: &str, k: &str, id: Option<&str>) -> S3Result<(i64, Lock)> {
-    require_lock(db, b)?;
+    require_lock(db, b).map_err(|error| {
+        if minio_compat() && error.code().as_str() == "ObjectLockConfigurationNotFoundError" {
+            s3_error!(InvalidRequest)
+        } else {
+            error
+        }
+    })?;
     let v = resolve(db, b, k, id)?.ok_or_else(|| s3_error!(InvalidRequest))?;
     Ok((v.seq, v.lock.ok_or_else(|| s3_error!(InvalidRequest))?))
 }
@@ -1101,7 +1234,13 @@ pub fn retain(
     }
     let (seq, old) = locked(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
     let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
-    let m = r.mode.map(|v| mode(v.as_str())).transpose()?;
+    let m = r.mode.map(|v| mode(v.as_str())).transpose().map_err(|e| {
+        if minio_compat() {
+            s3_error!(MalformedXML)
+        } else {
+            e
+        }
+    })?;
     let t = r.retain_until_date.map(deadline).transpose()?;
     if m.is_some() != t.is_some() {
         return Err(s3_error!(InvalidRequest));
@@ -1141,7 +1280,14 @@ pub fn hold(
             .and_then(|l| l.status)
             .ok_or_else(|| s3_error!(InvalidRequest))?
             .as_str(),
-    )?;
+    )
+    .map_err(|e| {
+        if minio_compat() {
+            s3_error!(MalformedXML)
+        } else {
+            e
+        }
+    })?;
     if hold != old.hold {
         write_lock(&tx, store, seq, Lock { hold, ..old })?;
     }
@@ -1213,4 +1359,17 @@ fn replace_lock(
         return Err(s3_error!(InternalError));
     }
     copy_body(tx, (&reader, "history", seq), ("history", seq), size, false)
+}
+
+pub(super) fn absent() -> S3Error {
+    let mut err = s3_error!(NoSuchKey);
+    if minio_compat() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "x-amz-delete-marker",
+            hyper::header::HeaderValue::from_static("false"),
+        );
+        err.set_headers(headers);
+    }
+    err
 }

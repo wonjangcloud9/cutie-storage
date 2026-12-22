@@ -1,6 +1,7 @@
 """Run a real three-member etcd cluster, independent shard servers and S3 gateways."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import hashlib
@@ -192,6 +193,110 @@ class Raft:
         return leaders[0]
 
 
+def verify_gc(root, clients, raft, nodes, addrs, stack, key):
+    a, b = clients[:2]
+    def control(operation, suffix, **fields):
+        key = base64.b64encode(("/cutie/stripe-v1/test/gc/" + suffix).encode()).decode()
+        payload = fields if operation == "txn" else dict(key=key, **fields)
+        req = Request(raft.clients[0] + "/v3/kv/" + operation,
+                      data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, context=raft.ctx, timeout=5) as response:
+            return json.load(response)
+
+    control("put", "pin/test", value="MQ==")
+    bucket = "gc-test"
+    a.create_bucket(Bucket=bucket)
+    obj = dict(Bucket=bucket, Key="object")
+    a.put_object(**obj, Body=b"first")
+    b.copy_object(Bucket=bucket, Key="alias", CopySource=obj)
+    a.put_object(**obj, Body=b"second")
+    b.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status":"Enabled"})
+    version = a.put_object(**obj, Body=b"historical")["VersionId"]
+    b.put_object(**obj, Body=b"current")
+    staged = dict(Bucket=bucket, Key="staged")
+    upload = dict(**staged, UploadId=a.create_multipart_upload(**staged)["UploadId"])
+    a.upload_part(**upload, PartNumber=1, Body=b"discard")
+    etag = b.upload_part(**upload, PartNumber=1, Body=b"staged")["ETag"]
+
+    def count(expected):
+        for i in range(3):
+            assert len(list((root / f"node-{i}").glob("*.shard"))) == expected
+
+        assert not control("range", "sweep").get("kvs")
+        if expected == 0:
+            end = base64.b64encode(b"/cutie/stripe-v1/test/gc/index0").decode()
+            assert not control("range", "index/", range_end=end).get("kvs")
+
+    time.sleep(2.5)
+    count(6)
+    before = control("range", "epoch").get("kvs", [{"mod_revision": "0"}])[0]
+    stop(nodes[2])
+    control("deleterange", "pin/test")
+
+    def partial():
+        assert [len(list((root / f"node-{i}").glob("*.shard"))) for i in range(3)] == [5, 5, 6]
+        assert not control("range", "sweep").get("kvs")
+
+    eventually(partial)
+    start_node(stack, root / "node-2", key, 2, addrs[2])
+    eventually(lambda: count(5))
+    # A delayed publication from before the sweep must lose its compare.
+    epoch = control("range", "epoch")["kvs"][0]
+    stale = dict(key=epoch["key"], target="MOD", result="EQUAL", mod_revision=before["mod_revision"])
+    assert not control("txn", "", compare=[stale], success=[{"request_range": {"key": epoch["key"]}}]).get("succeeded")
+    assert a.get_object(Bucket=bucket, Key="alias")["Body"].read() == b"first"
+    assert b.get_object(**obj, VersionId=version)["Body"].read() == b"historical"
+    assert a.get_object(**obj)["Body"].read() == b"current"
+    a.complete_multipart_upload(**upload, MultipartUpload={"Parts":[dict(PartNumber=1, ETag=etag)]})
+    assert b.get_object(**staged)["Body"].read() == b"staged"
+    for row in b.list_object_versions(Bucket=bucket)["Versions"]:
+        a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
+    eventually(lambda: count(0))
+    b.delete_bucket(Bucket=bucket)
+    print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
+
+
+def verify_iam(clients, profile, raft):
+    def connect(index, kind, issued=None):
+        return boto3.client(kind, endpoint_url=clients[index].meta.endpoint_url,
+                            verify=str(profile / "cert"), region_name="us-east-1",
+                            aws_access_key_id=issued["AccessKeyId"] if issued else "test",
+                            aws_secret_access_key=issued["SecretAccessKey"] if issued else secret,
+                            config=Config(retries={"total_max_attempts": 1}))
+    def denied(fn, **kw):
+        try:
+            fn(**kw)
+        except ClientError as exc:
+            assert exc.response["ResponseMetadata"]["HTTPStatusCode"] in (400, 403), exc
+            return
+        raise AssertionError("unexpected authorization")
+
+    iam = [connect(i, "iam") for i in range(3)]
+    clients[0].create_bucket(Bucket="iam-source")
+    obj = dict(Bucket="iam-source", Key="data")
+    clients[0].put_object(**obj, Body=b"shared")
+    user = dict(UserName="observer")
+    uid = iam[0].create_user(**user)["User"]["UserId"]
+    assert iam[1].get_user(**user)["User"]["UserId"] == uid
+    key = iam[1].create_access_key(**user)["AccessKey"]
+    reader = connect(2, "s3", key)
+    assert reader.get_object(**obj)["Body"].read() == b"shared"
+    denied(reader.put_object, **obj, Body=b"denied")
+    denied(connect(1, "iam", key).list_users)
+    denied(reader.list_objects_v2, Bucket="other-bucket")
+    leader = eventually(raft.leader)
+    kill(raft.procs[leader])
+    eventually(raft.leader)
+    assert reader.get_object(**obj)["Body"].read() == b"shared"
+    iam[0].delete_access_key(**user, AccessKeyId=key["AccessKeyId"])
+    denied(reader.get_object, **obj)
+    assert not iam[2].list_access_keys(**user)["AccessKeyMetadata"]
+    iam[1].delete_user(**user)
+    assert not iam[0].list_users()["Users"]
+    print("Distributed IAM issued, authorized and revoked across three TLS gateways after leader loss")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=0)
@@ -199,6 +304,8 @@ def main():
     parser.add_argument(
         "--matrix", type=Path, help="Verify SDK operations on the disposable Raft cluster and write JSON"
     )
+    parser.add_argument("--iam", action="store_true")
+    parser.add_argument("--gc", action="store_true")
     args = parser.parse_args()
     if not __debug__ or not 0 <= args.seconds <= 86400:
         parser.error("Enable assertions and set --seconds between 0 and 86400")
@@ -221,6 +328,8 @@ def main():
             )
         )
         shutil.copyfile(root / "ca.pem", profile / "cert")
+        if args.gc:
+            os.environ["CUTIE_STRIPE_GC_SECONDS"] = "0"
         nodes, addrs = zip(*(start_node(stack, root / f"node-{i}", key, i) for i in range(3)))
         os.environ.pop("CUTIE_VOLUMES", None)
         os.environ.update(
@@ -237,6 +346,12 @@ def main():
                 env=dict(os.environ, CUTIE_TEST_RAFT="1", CUTIE_TEST_DISK=str(root / "node-0")),
                 check=True,
             )
+        if args.iam:
+            wrap = root / "iam.key"
+            wrap.write_bytes(os.urandom(32))
+            wrap.chmod(0o600)
+            os.environ.update(CUTIE_IAM_KEY_FILE=str(wrap), CUTIE_IAM_ACCOUNT_ID="123456789012",
+                              CUTIE_IAM_BINDINGS=json.dumps({"observer": {"role": "reader", "buckets": ["iam-source"]}}))
         roots = [root / f"gateway{i}" for i in range(3)]
         clients, gateways = [], []
         log = stack.enter_context(open(root / "audit", "w"))
@@ -246,11 +361,19 @@ def main():
             subprocess.run(
                 [release, "--join-stripes" if i else "--init-stripes"], env=env, check=True, timeout=20
             )
+            if args.gc:
+                os.environ["CUTIE_STRIPE_GC_SECONDS"] = "2" if i == 2 else "0"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )
             clients.append(s3)
             gateways.append(proc)
+        if args.iam:
+            verify_iam(clients, profile, raft)
+            return
+        if args.gc:
+            verify_gc(root, clients, raft, nodes, addrs, stack, key)
+            return
         router = subprocess.Popen(
             [release, "--stripe-router"],
             stdout=subprocess.PIPE,

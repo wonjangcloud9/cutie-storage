@@ -164,12 +164,22 @@ impl Nodes {
         let mut error = invalid();
         for offset in 0..if primary_only { 1 } else { pool.len() } {
             let addr = pool[(start + offset) % pool.len()];
-            match self.request(addr, i, cluster, id, body) {
+            match self.request(addr, i, cluster, id, body, false) {
                 Ok(bytes) => return Ok((bytes, offset > 0)),
                 Err(e) => error = e,
             }
         }
         Err(error)
+    }
+    pub(super) fn reclaim(&self, cluster: &str, id: &str) -> io::Result<()> {
+        for (i, pool) in self.addresses.iter().enumerate() {
+            for addr in pool {
+                if !self.request(*addr, i, cluster, id, None, true)?.is_empty() {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
     }
     fn request(
         &self,
@@ -178,13 +188,14 @@ impl Nodes {
         cluster: &str,
         id: &str,
         body: Option<&[u8]>,
+        reclaim: bool,
     ) -> io::Result<Vec<u8>> {
         let bytes = body.unwrap_or_default();
         if cluster.len() != 32 || id.len() != 32 || bytes.len() > MAX {
             return Err(invalid());
         }
         let mut header = [0; HEADER];
-        header[0] = u8::from(body.is_some());
+        header[0] = if reclaim { 2 } else { u8::from(body.is_some()) };
         header[1..33].copy_from_slice(cluster.as_bytes());
         header[33..65].copy_from_slice(id.as_bytes());
         header[65..97].copy_from_slice(&random::<32>()?);
@@ -250,6 +261,16 @@ impl Node {
         self.check_marker()?;
         let result = match header[0] {
             0 if data.is_empty() => read(&path, MAX)?,
+            2 if data.is_empty() && env::var_os("CUTIE_STRIPE_GC_SECONDS").is_some() => {
+                match fs::remove_file(path) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+                sync(&self.root)?;
+                self.check_marker()?;
+                Vec::new()
+            }
             1 if !data.is_empty() => {
                 atomic(&path, &data)?;
                 self.check_marker()?;

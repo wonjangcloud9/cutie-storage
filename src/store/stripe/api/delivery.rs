@@ -209,6 +209,7 @@ impl Engine {
 }
 
 fn run(l: &Layout, target: &str, sink: &Sink) -> S3Result<()> {
+    let _pin = l.pin_gc().map_err(internal)?;
     let buckets: BTreeSet<String> = l.load("buckets").map_err(internal)?;
     if !buckets.contains(target) {
         return Ok(());

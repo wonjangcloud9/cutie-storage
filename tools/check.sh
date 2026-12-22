@@ -2,7 +2,9 @@
 # Run in the same way locally and on the Linux runner.
 set -eu
 cd "$(dirname "$0")/.."
-unset CUTIE_TEST_RAFT CUTIE_TEST_DISK CUTIE_OBSERVE_STRIPE CUTIE_PRE_STRIPE_BIN
+unset CUTIE_TIER_WORKER CUTIE_TIER_PYTHON CUTIE_TIER_RECEIPTS CUTIE_TIER_BUCKET CUTIE_TIER_RETENTION_DAYS CUTIE_HOT_CA CUTIE_COLD_URL CUTIE_COLD_ACCESS_KEY CUTIE_COLD_SECRET_KEY CUTIE_COLD_CA
+unset CUTIE_DEV_GUEST_EMAIL CUTIE_TIER_EXPORT CUTIE_IAM_ACCOUNT_ID CUTIE_IAM_KEY_FILE CUTIE_IAM_BINDINGS CUTIE_DEV_IAM_USERS CUTIE_DEV_GUEST_KEY CUTIE_DEV_GUEST_SECRET CUTIE_CEPH_LOGS CUTIE_NEW_BUCKET_SSE_C CUTIE_DEV_OWNER CUTIE_DEV_ACCOUNT_ID CUTIE_STRIPE_GC_SECONDS CUTIE_MINIO_COMPAT CUTIE_COMPAT_PUBLIC CUTIE_LEGACY_POST
+unset CUTIE_STRIPE_STS CUTIE_TEST_RAFT CUTIE_TEST_DISK CUTIE_OBSERVE_STRIPE CUTIE_PRE_STRIPE_BIN
 unset CUTIE_ENGINE CUTIE_VOLUMES CUTIE_STRIPE_LARGE CUTIE_STRIPE_NODES CUTIE_NODE_KEY_FILE
 unset CUTIE_STRIPE_REPAIR_SECONDS CUTIE_STRIPE_SOAK_SECONDS CUTIE_ETCD_ENDPOINTS CUTIE_ETCD_NAMESPACE
 unset CUTIE_OBJECT_KMS_CONFIG CUTIE_PRIVATE_ACLS
@@ -18,7 +20,12 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
+.venv/bin/python tests/cutie_cli.py
 .venv/bin/python tests/security.py
+.venv/bin/python tests/minio_compat.py
+.venv/bin/python tests/compat_copy.py
+.venv/bin/python tests/iam_tls.py
+.venv/bin/python tests/tier_transfer.py
 .venv/bin/python tests/stripe_acceptance.py
 if [ -n "${ETCD_BIN:-}" ]; then
   .venv/bin/python tests/stripe_cluster.py

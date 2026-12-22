@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Local developer launcher, recovery checks and S3 migration."""
+
+import argparse
+import json
+import os
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home() / ".cutie-storage" / "local"
+
+
+def binary():
+    if os.environ.get("CUTIE_BIN"):
+        return Path(os.environ["CUTIE_BIN"]).resolve()
+    if (ROOT / "cutie-storage").is_file() and not (ROOT / "Cargo.toml").exists():
+        return ROOT / "cutie-storage"
+    subprocess.run(["cargo", "build", "--locked"], cwd=ROOT, check=True)
+    return ROOT / "target/debug/cutie-storage"
+
+
+def start(args):
+    exe = binary()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    home = Path(tempfile.mkdtemp(prefix="cutie-")) if args.temp else HOME
+    try:
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if (
+            home.is_symlink()
+            or home.stat().st_uid != os.getuid()
+            or home.stat().st_mode & 0o077
+        ):
+            sys.exit(f"Expected a private directory: {home}")
+        key = home / "admin.secret"
+        data = home / "data"
+        if not key.exists():
+            if data.exists():
+                sys.exit("Missing admin.secret for existing local data")
+            with key.open("x") as f:
+                f.write(secrets.token_hex(32))
+        if not stat.S_ISREG(key.lstat().st_mode) or key.stat().st_mode & 0o077:
+            sys.exit("Expected a private regular admin.secret file")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CUTIE_")}
+        env.update(
+            CUTIE_DATA=str(data),
+            CUTIE_BIND=f"127.0.0.1:{args.port}",
+            CUTIE_ACCESS_KEY="cutie",
+            CUTIE_SECRET_KEY=key.read_text().strip(),
+            CUTIE_SCRUB_MIB_PER_MINUTE="64",
+        )
+        print(
+            "Local preview · HTTP · unencrypted"
+            + (" · temporary data removed on exit" if args.temp else "")
+        )
+        print(f"Access key  cutie\nSecret key  {key}", flush=True)
+        with subprocess.Popen(
+            [exe], env=env, stdout=subprocess.PIPE, text=True
+        ) as proc:
+            try:
+                line = proc.stdout.readline()
+                if "HTTP " not in line:
+                    sys.exit("Server did not start")
+                url = "http://" + line.split("HTTP ")[1].split()[0] + "/_cutie/files"
+                print(url, flush=True)
+                if not args.no_open:
+                    import webbrowser
+
+                    webbrowser.open(url)
+                for line in proc.stdout:
+                    print(line, end="")
+                sys.exit(proc.wait())
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+    finally:
+        if args.temp:
+            shutil.rmtree(home)
+
+
+def forecast(report, args):
+    """Linear estimate from the same volume. No invented rate on the first sample."""
+    now = report["sampled_at"]
+    remaining = max(0, report["free_bytes"] - args.reserve_mib * 1024**2)
+    trend = {
+        "usable_bytes": remaining,
+        "days_to_reserve": None,
+        "status": "need baseline",
+    }
+    if args.baseline:
+        previous = json.loads(args.baseline.read_text())
+        if not isinstance(previous, dict) or any(
+            previous.get(k) != report[k] for k in ("data", "volume", "total_bytes")
+        ):
+            raise ValueError("Baseline is from a different directory or volume")
+        if (
+            not all(
+                type(previous.get(k)) is int and previous[k] >= 0
+                for k in ("free_bytes", "sampled_at")
+            )
+            or previous["free_bytes"] > report["total_bytes"]
+        ):
+            raise ValueError("Invalid baseline sample")
+        seconds = now - previous["sampled_at"]
+        if seconds < 3600:
+            raise ValueError("Baseline must be at least one hour old")
+        used = previous["free_bytes"] - report["free_bytes"]
+        trend.update(
+            interval_seconds=seconds, net_bytes_per_day=round(used * 86400 / seconds)
+        )
+        if used > 0:
+            days = remaining * seconds / (used * 86400)
+            trend.update(
+                days_to_reserve=round(days, 2),
+                status="low" if days <= args.warn_days else "projected",
+            )
+        else:
+            trend["status"] = "no net growth"
+    if remaining == 0:
+        trend.update(days_to_reserve=0, status="low")
+    return trend
+
+
+def doctor(args):
+    exe = binary()
+    folder = Path(args.data).resolve()
+    if not (folder / "cutie.db").is_file():
+        sys.exit("No cutie.db in " + str(folder))
+    if args.reserve_mib < 0 or args.warn_days < 0:
+        sys.exit("Expected non-negative reserve and warning threshold")
+    usage = shutil.disk_usage(folder)
+    report = {
+        "data": str(folder),
+        "volume": folder.stat().st_dev,
+        "sampled_at": int(time.time()),
+        "total_bytes": usage.total,
+        "free_bytes": usage.free,
+        "restore": "not tested",
+    }
+
+    def check(path, profile=None):
+        settings = dict(os.environ, CUTIE_DATA=str(path))
+        if profile:
+            settings["CUTIE_SECURITY_FILE"] = profile
+        result = json.loads(subprocess.check_output([exe, "--check-all"], env=settings))
+        if result.get("verified") is not True:
+            sys.exit("Body verification failed")
+        return result
+
+    report["capacity"] = forecast(report, args)
+    report["bodies"] = check(folder)
+    if args.restore:
+        snapshot, digest = args.restore
+        start = time.monotonic()
+        with tempfile.TemporaryDirectory(
+            prefix="cutie-restore-", dir=args.scratch
+        ) as tmp:
+            dest = Path(tmp) / "restored"
+            recovery = dict(os.environ, CUTIE_DATA=str(dest))
+            if args.restore_profile:
+                recovery["CUTIE_SECURITY_FILE"] = args.restore_profile
+            subprocess.run(
+                [exe, "--restore-snapshot", snapshot, digest],
+                env=recovery,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            report["restore"] = check(dest, args.restore_profile)
+            report["restore_seconds"] = round(time.monotonic() - start, 3)
+    print(json.dumps(report, indent=2))
+    if report["capacity"]["status"] == "low":
+        sys.exit(2)
+
+
+def lookup(args):
+    """Filter local JSON stderr events without echoing raw request data."""
+    found = False
+    with args.log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("id") != args.id or event.get("event") not in (
+                "s3",
+                "console",
+            ):
+                continue
+            fields = {
+                k: event.get(k) for k in ("id", "time", "event", "status", "trace_id")
+            }
+            request = event.get("request")
+            if isinstance(request, dict):
+                fields.update({k: request.get(k) for k in ("operation", "bucket")})
+            if fields["status"] == 403:
+                fields["hint"] = (
+                    "Check signing clock, key scope, bucket policy and explicit denies"
+                )
+            print(json.dumps(fields))
+            found = True
+    if not found:
+        sys.exit("Request ID not found in this server log")
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    local = commands.add_parser("start", help="start a loopback-only SQLite preview")
+    local.add_argument("--port", type=int, default=9000)
+    local.add_argument(
+        "--temp", action="store_true", help="discard isolated store on exit"
+    )
+    local.add_argument("--no-open", action="store_true")
+    local.set_defaults(func=start)
+    check = commands.add_parser(
+        "doctor",
+        help="check SQLite bodies and optionally rehearse an encrypted restore",
+    )
+    check.add_argument("--data", default=os.environ.get("CUTIE_DATA", HOME / "data"))
+    check.add_argument("--restore", nargs=2, metavar=("SNAPSHOT_DB", "SHA256"))
+    check.add_argument(
+        "--restore-profile",
+        help="use a separate security profile for snapshot recovery",
+    )
+    check.add_argument("--scratch", help="parent directory for temporary restore")
+    check.add_argument(
+        "--baseline",
+        type=Path,
+        help="previous doctor JSON for the same volume, at least an hour old",
+    )
+    check.add_argument(
+        "--reserve-mib", type=int, default=0, help="free space to leave unused"
+    )
+    check.add_argument(
+        "--warn-days",
+        type=int,
+        default=7,
+        help="exit 2 if projected reserve breach is this close",
+    )
+    check.set_defaults(func=doctor)
+    inspect = commands.add_parser(
+        "request", help="look up an x-amz-request-id in a security-profile server log"
+    )
+    inspect.add_argument("id")
+    inspect.add_argument("--log", type=Path, required=True)
+    inspect.set_defaults(func=lookup)
+    move = commands.add_parser(
+        "migrate", help="plan or copy current objects from MinIO/S3"
+    )
+    move.add_argument("source", choices=["minio", "s3"])
+    move.add_argument("--from-url", required=True)
+    move.add_argument("--to-url", required=True)
+    selection = move.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--bucket")
+    selection.add_argument(
+        "--all-buckets",
+        action="store_true",
+        help="current objects of every visible source bucket, same names on target",
+    )
+    move.add_argument("--target-bucket")
+    move.add_argument("--prefix", default="")
+    mode = move.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--versions",
+        action="store_true",
+        help="replay versions and delete markers into a dedicated versioned bucket",
+    )
+    mode.add_argument(
+        "--policy",
+        action="store_true",
+        help="inspect or apply a supported bucket policy",
+    )
+    move.add_argument(
+        "--policy-sha256", help="approval digest of the exact mapped policy plan"
+    )
+    move.add_argument(
+        "--allow-public-read",
+        action="store_true",
+        help="permit explicit anonymous GetObject grants",
+    )
+    move.add_argument(
+        "--exclusive-target",
+        action="store_true",
+        help="confirm all other destination writers and lifecycle jobs are paused",
+    )
+    move.add_argument(
+        "--preserve-lock",
+        action="store_true",
+        help="replay legal holds and retention between locked buckets",
+    )
+    action = move.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true")
+    action.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="read back both sides without writes and exit 2 on differences",
+    )
+    move.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    if args.command == "migrate":
+        try:
+            from tools.migrate_s3 import migrate
+        except ModuleNotFoundError as error:
+            sys.exit(f"{error}. Install boto3 to use migrate.")
+
+        if not args.policy and (args.policy_sha256 or args.allow_public_read):
+            parser.error("Policy flags require --policy")
+        if args.all_buckets and (args.policy or args.versions or args.target_bucket):
+            parser.error(
+                "--all-buckets supports current objects and identical bucket names only"
+            )
+        if args.preserve_lock and not args.versions:
+            parser.error("--preserve-lock requires --versions")
+        args.binary = binary
+        return migrate(args)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        sys.exit(str(exc))

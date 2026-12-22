@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS history_tags(
 CREATE TABLE IF NOT EXISTS upload_tags(
  upload TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,tags TEXT NOT NULL);";
 
-pub(super) fn validate(tags: &TagSet, limit: usize) -> S3Result<()> {
+pub(super) fn validate(tags: &[Tag], limit: usize) -> S3Result<()> {
     if tags.len() > limit {
         return Err(s3_error!(InvalidTag));
     }
@@ -45,7 +45,7 @@ pub(super) fn parse(header: Option<&str>) -> S3Result<TagSet> {
     let mut tags = vec![];
     if let Some(header) = header.filter(|h| !h.is_empty()) {
         for item in header.split('&') {
-            let (k, v) = item.split_once('=').ok_or_else(|| s3_error!(InvalidTag))?;
+            let (k, v) = item.split_once('=').unwrap_or((item, ""));
             tags.push(Tag {
                 key: Some(decode(k)?),
                 value: Some(decode(v)?),
@@ -238,7 +238,10 @@ impl Store {
         self.snapshot(move |db| {
             policy::check(&db, &i.bucket, &i.key, read_action(i.version_id.as_deref()))?;
             let v = target(&db, &i.bucket, &i.key, i.version_id.as_deref())?;
-            let tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
+            let mut tag_set = load(&db, &i.bucket, &i.key, v.as_ref().map(|v| v.seq))?;
+            if minio_compat() {
+                tag_set.sort_by(|a, b| a.key.cmp(&b.key));
+            }
             Ok(GetObjectTaggingOutput {
                 tag_set,
                 version_id: v.map(|v| v.id).or(i.version_id),

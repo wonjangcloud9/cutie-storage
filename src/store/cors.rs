@@ -11,7 +11,18 @@ CREATE TABLE IF NOT EXISTS bucket_cors(
     bucket TEXT PRIMARY KEY REFERENCES buckets(name) ON DELETE CASCADE,
     rules TEXT NOT NULL);";
 
+fn legacy_host(value: &str) -> bool {
+    compat::public_enabled()
+        && !value.is_empty()
+        && value.len() <= 253
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+}
 fn origin(value: &str) -> bool {
+    if legacy_host(value) {
+        return true;
+    }
     let Some((scheme, host)) = value.split_once("://") else {
         return false;
     };
@@ -25,6 +36,7 @@ fn origin(value: &str) -> bool {
 fn allowed_pattern(value: &str) -> bool {
     value == "*"
         || origin(value)
+        || (value.matches('*').count() == 1 && legacy_host(&value.replace('*', "probe")))
         || (value
             .split_once("://")
             .is_some_and(|(_, h)| h.starts_with("*."))
@@ -203,11 +215,13 @@ impl BrowserRequest {
             }) {
                 continue;
             }
-            if preflight {
+            if preflight || compat::public_enabled() {
                 headers.insert(
                     "access-control-allow-methods",
                     rule.allowed_methods.join(", ").parse().ok()?,
                 );
+            }
+            if preflight {
                 if !self.requested.is_empty() {
                     headers.insert(
                         "access-control-allow-headers",
@@ -246,12 +260,17 @@ pub(crate) async fn preflight(db: &dyn Rules, browser: Option<BrowserRequest>) -
             "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
         ),
     );
+    let malformed = browser.is_none() && compat::public_enabled();
     if let Some(request) = browser
         && request
             .grant(db, response.headers_mut(), true)
             .await
             .is_some()
     {
+        return response;
+    }
+    if malformed {
+        *response.status_mut() = StatusCode::BAD_REQUEST;
         return response;
     }
     *response.status_mut() = StatusCode::FORBIDDEN;

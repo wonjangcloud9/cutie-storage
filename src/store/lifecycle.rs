@@ -1,7 +1,6 @@
 //! Lifecycle rules run in the background sweep. The default engine executes
 //! AbortIncompleteMultipartUpload, Expiration (Days, Date, ExpiredObjectDeleteMarker)
-//! and NoncurrentVersionExpiration. Transitions and tag filters are refused, never
-//! stored inert. As in S3, bucket policies do not apply to lifecycle actions;
+//! and NoncurrentVersionExpiration. Tag filters match exact versions. Local class transitions run separately. As in S3, bucket policies do not apply to lifecycle actions;
 //! Object Lock does: a retained or held version is never removed.
 use super::*;
 use crate::audit::{Context, Sink};
@@ -31,7 +30,7 @@ pub(super) fn setting(
     }
 }
 
-fn day() -> i64 {
+pub(super) fn day() -> i64 {
     static DAY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *DAY.get_or_init(|| {
         setting("CUTIE_LIFECYCLE_DAY_SECONDS", 86400, 1..=86400).unwrap_or(86400) as i64
@@ -56,6 +55,128 @@ pub(super) fn validate_expiring(rules: &LifecycleRules) -> S3Result<()> {
     check(rules, true)
 }
 
+fn rule_tags(rule: &LifecycleRule) -> &[Tag] {
+    let Some(f) = &rule.filter else { return &[] };
+    if let Some(tag) = &f.tag {
+        return std::slice::from_ref(tag);
+    }
+    f.and
+        .as_ref()
+        .and_then(|a| a.tags.as_deref())
+        .unwrap_or_default()
+}
+
+// A skipped XML element must never broaden a destructive filter. Validate the
+// original tree as well as the SDK DTO and require every tag to survive decoding.
+pub(super) fn check_xml(
+    req: &S3Request<PutBucketLifecycleConfigurationInput>,
+    rules: &LifecycleRules,
+) -> S3Result<()> {
+    use quick_xml::events::Event;
+    let body = &req
+        .extensions
+        .get::<XmlBody>()
+        .ok_or_else(|| s3_error!(InvalidRequest))?
+        .0;
+    let mut reader = quick_xml::Reader::from_reader(body.as_ref());
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack: Vec<(String, std::collections::HashSet<String>)> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    loop {
+        match reader.read_event().map_err(|_| s3_error!(MalformedXML))? {
+            Event::Start(node) => {
+                let tag = node.name();
+                let name = tag.as_ref();
+                let parent = stack.last().map(|p| p.0.as_str()).unwrap_or("");
+                let valid = matches!(
+                    (parent, name),
+                    ("", "LifecycleConfiguration")
+                        | ("LifecycleConfiguration", "Rule")
+                        | (
+                            "Rule",
+                            "ID" | "Status"
+                                | "Prefix"
+                                | "Filter"
+                                | "Expiration"
+                                | "NoncurrentVersionExpiration"
+                                | "AbortIncompleteMultipartUpload"
+                        )
+                        | ("Rule", "Transition" | "NoncurrentVersionTransition")
+                        | (
+                            "NoncurrentVersionTransition",
+                            "NoncurrentDays" | "StorageClass"
+                        )
+                        | ("Transition", "Days" | "StorageClass")
+                        | ("Filter", "And")
+                        | (
+                            "Filter" | "And",
+                            "Prefix" | "ObjectSizeGreaterThan" | "ObjectSizeLessThan" | "Tag"
+                        )
+                        | ("Tag", "Key" | "Value")
+                        | ("Expiration", "Date" | "Days" | "ExpiredObjectDeleteMarker")
+                        | (
+                            "NoncurrentVersionExpiration",
+                            "NoncurrentDays" | "NewerNoncurrentVersions"
+                        )
+                        | ("AbortIncompleteMultipartUpload", "DaysAfterInitiation")
+                );
+                let repeat = matches!(name, "Transition" | "NoncurrentVersionTransition")
+                    || name == "Rule"
+                    || (parent == "And" && name == "Tag");
+                if !valid
+                    || (!repeat
+                        && stack
+                            .last_mut()
+                            .is_some_and(|p| !p.1.insert(name.to_owned())))
+                {
+                    return Err(s3_error!(MalformedXML));
+                }
+                if name == "Rule" {
+                    counts.push(0)
+                }
+                if name == "Tag" {
+                    *counts.last_mut().ok_or_else(|| s3_error!(MalformedXML))? += 1
+                }
+                stack.push((name.to_owned(), Default::default()));
+            }
+            Event::End(_) => {
+                stack.pop().ok_or_else(|| s3_error!(MalformedXML))?;
+            }
+            Event::Text(t) if t.as_ref().trim().is_empty() => (),
+            Event::Text(_) | Event::GeneralRef(_)
+                if stack.last().is_some_and(|p| {
+                    matches!(
+                        p.0.as_str(),
+                        "ID" | "Status"
+                            | "Prefix"
+                            | "ObjectSizeGreaterThan"
+                            | "ObjectSizeLessThan"
+                            | "Key"
+                            | "Value"
+                            | "Date"
+                            | "StorageClass"
+                            | "Days"
+                            | "ExpiredObjectDeleteMarker"
+                            | "NoncurrentDays"
+                            | "NewerNoncurrentVersions"
+                            | "DaysAfterInitiation"
+                    )
+                }) => {}
+            Event::Decl(_) | Event::Comment(_) => (),
+            Event::Eof
+                if stack.is_empty()
+                    && counts
+                        .iter()
+                        .copied()
+                        .eq(rules.iter().map(|r| rule_tags(r).len())) =>
+            {
+                return Ok(());
+            }
+            _ => return Err(s3_error!(MalformedXML)),
+        }
+    }
+}
+
 fn sizes(r: &LifecycleRule) -> (Option<i64>, Option<i64>) {
     let Some(f) = &r.filter else {
         return (None, None);
@@ -66,7 +187,7 @@ fn sizes(r: &LifecycleRule) -> (Option<i64>, Option<i64>) {
     }
 }
 
-fn prefix(r: &LifecycleRule) -> &str {
+pub(super) fn prefix(r: &LifecycleRule) -> &str {
     r.prefix
         .as_deref()
         .or_else(|| {
@@ -95,18 +216,100 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
             .is_some_and(|f| f.tag.is_some() || f.and.as_ref().is_some_and(|a| a.tags.is_some()));
         let (above, below) = sizes(r);
         let expires = r.expiration.is_some() || r.noncurrent_version_expiration.is_some();
-        if r.transitions.is_some()
-            || r.noncurrent_version_transitions.is_some()
-            || tags
-            || (!expiring
-                && (expires
-                    || above.is_some()
-                    || below.is_some()
-                    || r.filter.as_ref().is_some_and(|f| f.and.is_some())))
+        if let Some(steps) = &r.transitions {
+            if !expiring
+                || (!minio_compat() && !external_tier::cloud(r))
+                || tags
+                || above.is_some()
+                || below.is_some()
+                || steps.is_empty()
+            {
+                return Err(s3_error!(NotImplemented));
+            }
+            let mut last = 0;
+            for step in steps {
+                let n = step.days.ok_or_else(|| s3_error!(InvalidArgument))?;
+                if n <= last || n > 36500 || step.date.is_some() {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                let class = step
+                    .storage_class
+                    .as_ref()
+                    .ok_or_else(|| s3_error!(InvalidArgument))?
+                    .as_str();
+                if class != "CLOUDTIER" {
+                    tiering::local_class(class)?;
+                }
+                last = n;
+            }
+        }
+        if let Some(steps) = &r.noncurrent_version_transitions {
+            if !expiring
+                || !minio_compat()
+                || tags
+                || above.is_some()
+                || below.is_some()
+                || steps.is_empty()
+            {
+                return Err(s3_error!(NotImplemented));
+            }
+            let mut last = 0;
+            for step in steps {
+                let n = step
+                    .noncurrent_days
+                    .ok_or_else(|| s3_error!(InvalidArgument))?;
+                if n <= last || n > 36500 || step.newer_noncurrent_versions.is_some() {
+                    return Err(s3_error!(InvalidArgument));
+                }
+                tiering::local_class(
+                    step.storage_class
+                        .as_ref()
+                        .ok_or_else(|| s3_error!(InvalidArgument))?
+                        .as_str(),
+                )?;
+                last = n;
+            }
+        }
+        if !expiring
+            && (tags
+                || expires
+                || above.is_some()
+                || below.is_some()
+                || r.filter.as_ref().is_some_and(|f| f.and.is_some()))
         {
             return Err(s3_error!(NotImplemented));
         }
         let abort = r.abort_incomplete_multipart_upload.as_ref();
+        if let Some(f) = &r.filter {
+            if (f.and.is_some() || f.tag.is_some())
+                && ((f.prefix.is_some() && !(minio_compat() && f.tag.is_some() && f.and.is_none()))
+                    || f.object_size_greater_than.is_some()
+                    || f.object_size_less_than.is_some()
+                    || (f.and.is_some() && f.tag.is_some()))
+            {
+                return Err(s3_error!(InvalidArgument));
+            }
+            if let Some(a) = &f.and {
+                let count = usize::from(a.prefix.is_some())
+                    + usize::from(above.is_some())
+                    + usize::from(below.is_some())
+                    + rule_tags(r).len();
+                if count < 2 {
+                    return Err(s3_error!(InvalidArgument));
+                }
+            }
+        }
+        if tags {
+            if rule_tags(r).is_empty()
+                || abort.is_some()
+                || r.expiration
+                    .as_ref()
+                    .is_some_and(|e| e.expired_object_delete_marker.is_some())
+            {
+                return Err(s3_error!(InvalidArgument));
+            }
+            tags::validate(rule_tags(r), 10)?;
+        }
         let expiration_valid = r.expiration.as_ref().is_none_or(|e| {
             let given = [
                 e.days.is_some(),
@@ -128,7 +331,10 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
             || !matches!(r.status.as_str(), "Enabled" | "Disabled")
             || r.filter.is_some() == r.prefix.is_some()
             || abort.is_some_and(|a| !matches!(a.days_after_initiation, Some(1..=36500)))
-            || (abort.is_none() && !expires)
+            || (abort.is_none()
+                && !expires
+                && r.transitions.is_none()
+                && r.noncurrent_version_transitions.is_none())
             || !expiration_valid
             || !noncurrent_valid
             || above.is_some_and(|n| n < 0)
@@ -240,19 +446,29 @@ fn select(
             )
         }
         Kind::Marker => {
-            if r.expiration
-                .as_ref()
-                .is_none_or(|e| e.expired_object_delete_marker != Some(true))
-            {
+            let Some(e) = &r.expiration else {
                 return Ok(());
-            }
+            };
+            let cutoff = match (e.expired_object_delete_marker, e.days) {
+                (Some(true), _) => now,
+                (_, Some(days))
+                    if minio_compat()
+                        && rule_tags(r).is_empty()
+                        && above.is_none()
+                        && below.is_none() =>
+                {
+                    now - i64::from(days) * day()
+                }
+                _ => return Ok(()),
+            };
             (
                 "SELECT key,id FROM history h WHERE bucket=?1 AND substr(key,1,length(?2))=?2
-                 AND ?3 IS ?3 AND ?4 IS ?4 AND ?5 IS ?5 AND ?6 IS ?6 AND etag IS NULL
+                 AND ?3 IS ?3 AND ?4 IS ?4 AND updated<=?5 AND ?6 IS ?6 AND etag IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM tier_archives WHERE marker=h.seq)
                  AND NOT EXISTS(SELECT 1 FROM history s WHERE s.bucket=h.bucket AND s.key=h.key
                       AND s.seq<>h.seq)"
                     .into(),
-                0,
+                cutoff,
                 0,
             )
         }
@@ -262,8 +478,13 @@ fn select(
     } else {
         "id"
     };
+    let required = rule_tags(r);
     let sql = match one {
         Some(_) => format!("{sql} AND key=?7 AND {id_column}=?8"),
+        // The batch limit applies to matches, not the first N non-matching keys.
+        None if !required.is_empty() => {
+            format!("{sql} AND {id_column} IS NOT NULL AND ?7 IS NULL AND ?8 IS NULL ORDER BY key")
+        }
         None => format!("{sql} AND ?7 IS NULL AND ?8 IS NULL ORDER BY key LIMIT {limit}"),
     };
     let (key, id) = one.unzip();
@@ -275,7 +496,34 @@ fn select(
         )
         .map_err(internal)?;
     for row in rows {
-        out.push(row.map_err(internal)?);
+        let (key, id): (String, String) = row.map_err(internal)?;
+        if !required.is_empty() {
+            let version = match kind {
+                Kind::Current => None,
+                Kind::Noncurrent => Some(id.as_str()),
+                _ => continue,
+            };
+            if version.is_some()
+                && !db
+                    .query_row(
+                        "SELECT etag IS NOT NULL FROM history WHERE bucket=? AND key=? AND id=?",
+                        params![b, key, id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(internal)?
+            {
+                continue;
+            }
+            let seq = versions::resolve(db, b, &key, version)?.map(|v| v.seq);
+            let actual = tags::load(db, b, &key, seq)?;
+            if !required.iter().all(|tag| actual.contains(tag)) {
+                continue;
+            }
+        }
+        out.push((key, id));
+        if out.len() >= limit {
+            break;
+        }
     }
     Ok(())
 }
@@ -372,6 +620,9 @@ fn apply(db: &mut Connection, c: Candidate) -> S3Result<bool> {
 impl Store {
     pub(crate) async fn sweep(&self, sink: &Sink) -> S3Result<()> {
         self.run(metadata::expire).await?;
+        if minio_compat() {
+            self.run(transition).await?;
+        }
         for c in self.snapshot(candidates).await? {
             let event = Context::new(sink.clone(), None, None);
             let (operation, field) = match c.kind {
@@ -399,6 +650,145 @@ impl Store {
         }
         Ok(())
     }
+}
+
+// Advertise the earliest matching current-object rule. Test clocks accelerate
+// the sweeper only. The S3 wire format uses UTC calendar days.
+pub(super) fn expiration(
+    db: &Connection,
+    b: &str,
+    k: &str,
+    seq: Option<i64>,
+) -> S3Result<Option<String>> {
+    if !minio_compat() {
+        return Ok(None);
+    }
+    let Some(rules) = controls::get::<LifecycleRules>(db, b, "lifecycle")? else {
+        return Ok(None);
+    };
+    let Some((updated, size)) = db
+        .query_row(
+            "SELECT updated,length(data) FROM objects WHERE bucket=? AND key=?",
+            params![b, k],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(internal)?
+    else {
+        return Ok(None);
+    };
+    let tags = tags::load(db, b, k, seq)?;
+    let Some((expiry, id)) = rules
+        .iter()
+        .filter_map(|r| {
+            let (above, below) = sizes(r);
+            if r.status.as_str() != "Enabled"
+                || !k.starts_with(prefix(r))
+                || above.is_some_and(|a| size <= a)
+                || below.is_some_and(|a| size >= a)
+                || !rule_tags(r).iter().all(|t| tags.contains(t))
+            {
+                return None;
+            }
+            let e = r.expiration.as_ref()?;
+            let date = match e.days {
+                Some(days) => (updated / 86400 + 1 + i64::from(days)) * 86400,
+                None => midnight(e.date.as_ref()?)?,
+            };
+            Some((date, r.id.as_ref()?))
+        })
+        .min()
+    else {
+        return Ok(None);
+    };
+    let mut date = Vec::new();
+    time(expiry)
+        .format(TimestampFormat::HttpDate, &mut date)
+        .map_err(internal)?;
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    let id = percent_encoding::utf8_percent_encode(id, ESCAPE);
+    Ok(Some(format!(
+        "expiry-date=\"{}\", rule-id=\"{id}\"",
+        String::from_utf8(date).map_err(internal)?
+    )))
+}
+// Apply only the latest due step. Never overwrite or rearchive a restored
+// generation on the next sweep. Replacement cascades the old tier row.
+fn transition(db: &mut Connection) -> S3Result<()> {
+    let tx = versions::begin(db)?;
+    let policies=tx.prepare("SELECT bucket,value FROM bucket_settings WHERE kind='lifecycle' AND instr(value,'transitions')>0").map_err(internal)?
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(internal)?.collect::<rusqlite::Result<Vec<_>>>().map_err(internal)?;
+    let mut remaining = BATCH;
+    for (b, raw) in policies {
+        let rules: LifecycleRules = serde_json::from_str(&raw).map_err(internal)?;
+        validate_expiring(&rules)?;
+        for rule in rules.iter().filter(|r| r.status.as_str() == "Enabled") {
+            if external_tier::cloud(rule) {
+                continue;
+            }
+            if versions::enabled(&tx, &b)? {
+                for old in [false, true] {
+                    let steps: Vec<_> = if old {
+                        rule.noncurrent_version_transitions
+                            .iter()
+                            .flatten()
+                            .map(|step| (step.noncurrent_days, step.storage_class.as_ref()))
+                            .collect()
+                    } else {
+                        rule.transitions
+                            .iter()
+                            .flatten()
+                            .map(|step| (step.days, step.storage_class.as_ref()))
+                            .collect()
+                    };
+                    for (days, class) in steps.into_iter().rev() {
+                        let days = i64::from(days.ok_or_else(|| s3_error!(InvalidArgument))?);
+                        let class = class.ok_or_else(|| s3_error!(InvalidArgument))?.as_str();
+                        // Age a noncurrent version from the write that superseded it.
+                        remaining-=tx.execute("INSERT INTO history_tiers(seq,class,step,old)
+                            SELECT h.seq,?1,?2,?3 FROM history h
+                            LEFT JOIN history_tiers t ON t.seq=h.seq
+                            LEFT JOIN history n ON n.seq=(SELECT min(seq) FROM history
+                                WHERE bucket=h.bucket AND key=h.key AND seq>h.seq)
+                            WHERE h.bucket=?4 AND h.etag IS NOT NULL AND substr(h.key,1,length(?5))=?5
+                            AND (n.seq IS NOT NULL)=?3 AND coalesce(n.updated,h.updated)<=unixepoch()-?6
+                            AND (t.old IS NULL OR t.old!=?3 OR t.step<?2)
+                            LIMIT ?7 ON CONFLICT(seq) DO UPDATE SET class=excluded.class,step=excluded.step,old=excluded.old,until=NULL",
+                            params![class,days,old,b,prefix(rule),days*day(),remaining as i64]).map_err(write_error)?;
+                        if remaining == 0 {
+                            return tx.commit().map_err(write_error);
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(steps) = &rule.transitions else {
+                continue;
+            };
+            for step in steps.iter().rev() {
+                let class = step
+                    .storage_class
+                    .as_ref()
+                    .ok_or_else(|| s3_error!(InvalidArgument))?
+                    .as_str();
+                let days = i64::from(step.days.ok_or_else(|| s3_error!(InvalidArgument))?);
+                remaining-=tx.execute("INSERT INTO local_tiers(bucket,key,class,step)
+                    SELECT o.bucket,o.key,?1,?2 FROM objects o LEFT JOIN local_tiers l USING(bucket,key)
+                    WHERE o.bucket=?3 AND substr(o.key,1,length(?4))=?4 AND o.updated<=unixepoch()-?5
+                    AND coalesce(l.step,0)<?2 AND NOT EXISTS(SELECT 1 FROM object_tiers t WHERE t.bucket=o.bucket AND t.key=o.key)
+                    LIMIT ?6 ON CONFLICT(bucket,key) DO UPDATE SET class=excluded.class, step=excluded.step, until=NULL",
+                    params![class,days,b,prefix(rule),days*day(),remaining as i64]).map_err(write_error)?;
+                if remaining == 0 {
+                    return tx.commit().map_err(write_error);
+                }
+            }
+        }
+    }
+    tx.commit().map_err(write_error)
 }
 
 #[cfg(test)]
@@ -472,7 +862,7 @@ mod tests {
         });
         assert_eq!(
             validate_expiring(&tagged).unwrap_err().code().as_str(),
-            "NotImplemented"
+            "InvalidTag"
         );
         let sized = |above, below| {
             rule(move |r| {

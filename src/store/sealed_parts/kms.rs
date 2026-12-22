@@ -122,7 +122,7 @@ pub(in crate::store) fn decode(
     table: &str,
 ) -> Result<Zeroizing<Vec<u8>>> {
     if customer::is(material) {
-        if table != "objects" {
+        if !matches!(table, "objects" | "upload_parts") {
             return Err(Error::InvalidQuery);
         }
         return customer::decode(material, aad);
@@ -133,7 +133,7 @@ pub(in crate::store) fn decode(
             .map(Zeroizing::new)
             .map_err(|_| Error::InvalidQuery);
     }
-    if table != "objects" {
+    if !matches!(table, "objects" | "upload_parts") {
         return Err(Error::InvalidQuery);
     }
     let (arn, encoded) = fields(material)?;
@@ -223,6 +223,86 @@ pub(crate) fn identifier(db: &Connection, b: &str, k: &str, row: i64) -> S3Resul
     Ok(Some(fields(&material).map_err(internal)?.0.to_owned()))
 }
 
+pub(in crate::store) fn requested<T>(
+    store: &Store,
+    req: &S3Request<T>,
+    algo: Option<&ServerSideEncryption>,
+    arn: Option<&str>,
+) -> S3Result<Option<String>> {
+    if algo.is_none_or(|v| v.as_str() != "aws:kms") {
+        return if arn.is_some() {
+            Err(s3_error!(InvalidArgument))
+        } else {
+            Ok(None)
+        };
+    }
+    if !store.sealed_bodies
+        || !minio_compat()
+        || !req.headers.contains_key("authorization")
+        || !matches!(req.extensions.get::<Principal>(), Some(Principal::Admin))
+    {
+        return Err(s3_error!(AccessDenied));
+    }
+    let arn = arn.ok_or_else(|| s3_error!(InvalidArgument))?;
+    kek(arn).map_err(|_| s3_error!(AccessDenied))?;
+    Ok(Some(arn.to_owned()))
+}
+
+// record() already applied the bucket rule to every publication, including
+// internal writes. Reject incompatible overrides before the transaction commits.
+pub(in crate::store) fn finish(
+    tx: &Connection,
+    b: &str,
+    k: &str,
+    requested: Option<String>,
+    admin: bool,
+    other: bool,
+) -> S3Result<Option<String>> {
+    if let Some(default) = controls::default_kms(tx, b)? {
+        if !admin || other || requested.as_ref().is_some_and(|id| *id != default) {
+            return Err(s3_error!(AccessDenied));
+        }
+        return Ok(Some(default));
+    }
+    if let Some(arn) = &requested {
+        protect(tx, b, k, arn)?;
+    }
+    Ok(requested)
+}
+
+pub(in crate::store) fn protect(tx: &Connection, b: &str, k: &str, arn: &str) -> S3Result<()> {
+    if versions::enabled(tx, b)?
+        || controls::get::<bool>(tx, b, "directory")?.is_some()
+        || tiering::state(tx, b, k)?.is_some()
+    {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    let sql = "SELECT o.rowid,s.material FROM objects o JOIN sealed_live_v1 s USING(bucket,key)
+             WHERE o.bucket=? AND o.key=?";
+    let (row, material) = tx
+        .query_row(sql, params![b, k], |r| {
+            Ok((r.get::<_, i64>(0)?, Zeroizing::new(r.get::<_, String>(1)?)))
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| s3_error!(NoSuchKey))?;
+    let aad = bodies::binding(tx, "objects", row).map_err(internal)?;
+    let mut raw = decode(&material, &aad, "objects").map_err(|_| s3_error!(AccessDenied))?;
+    let envelope = wrap(arn, &aad, &mut raw).map_err(internal)?;
+    let sql = "UPDATE sealed_live_v1 SET material=? WHERE bucket=? AND key=?";
+    if tx
+        .execute(sql, params![envelope, b, k])
+        .map_err(write_error)?
+        != 1
+    {
+        return Err(s3_error!(InternalError));
+    }
+    // Verify the complete original body with the new envelope before
+    // committing. A wrong key or corrupted frame rolls back the update.
+    readback(tx, "objects", row)?;
+    Ok(())
+}
+
 pub(crate) async fn update(
     store: &Store,
     r: S3Request<UpdateObjectEncryptionInput>,
@@ -259,31 +339,7 @@ pub(crate) async fn update(
             policy::read(&tx, b, k, None)?;
             policy::check(&tx, b, k, "s3:PutObject")?;
             policy::check(&tx, b, k, "s3:UpdateObjectEncryption")?;
-            let sql =
-                "SELECT o.rowid,s.material FROM objects o JOIN sealed_live_v1 s USING(bucket,key)
-             WHERE o.bucket=? AND o.key=?";
-            let (row, material) = tx
-                .query_row(sql, params![b, k], |r| {
-                    Ok((r.get::<_, i64>(0)?, Zeroizing::new(r.get::<_, String>(1)?)))
-                })
-                .optional()
-                .map_err(internal)?
-                .ok_or_else(|| s3_error!(NoSuchKey))?;
-            let aad = bodies::binding(&tx, "objects", row).map_err(internal)?;
-            let mut raw =
-                decode(&material, &aad, "objects").map_err(|_| s3_error!(AccessDenied))?;
-            let envelope = wrap(&arn, &aad, &mut raw).map_err(internal)?;
-            let sql = "UPDATE sealed_live_v1 SET material=? WHERE bucket=? AND key=?";
-            if tx
-                .execute(sql, params![envelope, b, k])
-                .map_err(write_error)?
-                != 1
-            {
-                return Err(s3_error!(InternalError));
-            }
-            // Verify the complete original body with the new envelope before
-            // committing. A wrong key or corrupted frame rolls back the update.
-            readback(&tx, "objects", row)?;
+            protect(&tx, b, k, &arn)?;
             tx.commit().map_err(write_error)
         })
         .await

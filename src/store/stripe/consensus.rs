@@ -17,7 +17,10 @@ use tokio_rustls::rustls::{
 const LIMIT: usize = 2 * 1024 * 1024;
 const VALUE_LIMIT: usize = 768 * 1024;
 
+mod gc;
+pub(super) use gc::Pin;
 pub(super) struct Cluster {
+    pub(super) gc: bool,
     endpoints: Vec<SocketAddr>,
     tls: Option<Arc<ClientConfig>>,
     next: AtomicUsize,
@@ -142,6 +145,7 @@ impl Cluster {
             return Err("invalid etcd namespace".into());
         }
         Ok(Some(Self {
+            gc: env::var_os("CUTIE_STRIPE_GC_SECONDS").is_some(),
             endpoints,
             tls,
             fence: None,
@@ -217,6 +221,15 @@ impl Cluster {
         } else {
             self.request("range", range)?
         };
+        // An absent STS catalog is valid before the first issuance. Never
+        // treat a malformed response or a missing segment as an empty store.
+        if matches!(name, super::sessions::NAME | super::iam::NAME)
+            && v["header"]["revision"].is_string()
+            && v["kvs"].is_null()
+            && v["count"].as_str().unwrap_or("0") == "0"
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let kv = &v["kvs"][0];
         let revision = kv["mod_revision"]
             .as_str()
@@ -242,9 +255,18 @@ impl Cluster {
         if let Some(rev) = self.fence {
             compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
         }
+        if self.gc && self.fence.is_some() {
+            self.guard_commit(&mut compare)?;
+        }
         let mut success = vec![];
         let mut total = 0;
         for (name, bytes) in writes {
+            if self.gc
+                && bytes.is_some()
+                && (name.starts_with("part-") || name.starts_with("segment/"))
+            {
+                success.push(json!({"request_put":{"key":self.gc_key(&format!("index/{name}")),"value":"MQ=="}}));
+            }
             let key = self.key(name);
             success.push(match bytes {
                 Some(data) => {
@@ -293,13 +315,10 @@ impl Cluster {
         Ok(())
     }
     pub(super) fn expand(&self, l: &Layout) -> Result<(), Failure> {
+        let _pin = l.pin_gc()?;
         let old = l.nodes.as_ref().ok_or("missing network volumes")?;
         let new = old.expansion()?;
-        let marker = seal(
-            &l.key,
-            &format!("{}{}", self.prefix, new.binding()),
-            l.id.as_bytes().to_vec(),
-        )?;
+        let marker = seal(&l.key, &self.binding(&new), l.id.as_bytes().to_vec())?;
         self.commit(&[], &[("id", Some(&marker))])?;
         atomic(&l.root.join("stripe-v1"), &marker)?;
         Ok(())
@@ -308,7 +327,15 @@ impl Cluster {
         let nodes = network::Nodes::configured()
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
-        Ok(format!("{}{}", self.prefix, nodes.binding()))
+        Ok(self.binding(&nodes))
+    }
+    fn binding(&self, nodes: &network::Nodes) -> String {
+        format!(
+            "{}{}{}",
+            self.prefix,
+            nodes.binding(),
+            if self.gc { "/guarded-gc-v1" } else { "" }
+        )
     }
 }
 pub(super) fn conflict(e: io::Error) -> S3Error {

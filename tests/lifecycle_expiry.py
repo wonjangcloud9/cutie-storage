@@ -51,11 +51,36 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, settings):
         client.create_bucket(Bucket="plain")
         transition = dict(Filter={"Prefix": ""}, Transitions=[{"Days": 30, "StorageClass": "GLACIER"}])
         assert code(lambda: lifecycle(client, "plain", transition)) == "NotImplemented"
-        tagged = dict(Filter={"Tag": {"Key": "a", "Value": "b"}}, Expiration={"Days": 1})
-        assert code(lambda: lifecycle(client, "plain", tagged)) == "NotImplemented"
+        client.create_bucket(Bucket="filtered")
+        tagged = dict(Filter={"Tag": {"Key": "expire", "Value": "yes"}}, Expiration={"Days": 1})
+        for i in range(40):
+            client.put_object(Bucket="filtered", Key=f"keep-{i}", Body=b"k", Tagging="expire=no")
+        client.put_object(Bucket="filtered", Key="z-match", Body=b"x", Tagging="expire=yes")
+        lifecycle(client, "filtered", tagged)
+        until(lambda: len(keys(client, "filtered"))==40)
+        assert "z-match" not in keys(client, "filtered")
+        invalid = dict(Filter=tagged["Filter"], AbortIncompleteMultipartUpload={"DaysAfterInitiation": 1})
+        assert code(lambda: lifecycle(client, "filtered", invalid)) == "InvalidArgument"
+        invalid = dict(Filter=tagged["Filter"], Expiration={"ExpiredObjectDeleteMarker":True})
+        assert code(lambda: lifecycle(client, "filtered", invalid)) == "InvalidArgument"
+        client.create_bucket(Bucket="labels")
+        client.put_bucket_versioning(Bucket="labels",VersioningConfiguration={"Status":"Enabled"})
+        def labeled(key,tags):
+            return client.put_object(Bucket="labels",Key=key,Body=b"data",Tagging=tags)["VersionId"]
+        old=labeled("folder/test","expire=yes&team=red")
+        keep=labeled("folder/test","expire=yes&team=blue")
+        current=labeled("folder/test","expire=no&team=red")
+        labeled("elsewhere","expire=yes&team=red")
+        labeled("folder/live","expire=yes&team=red")
+        selector={"And":{"Prefix":"folder/","Tags":[{"Key":"expire","Value":"yes"},{"Key":"team","Value":"red"}],"ObjectSizeGreaterThan":1}}
+        lifecycle(client,"labels",dict(Filter=selector,Expiration={"Days":1},NoncurrentVersionExpiration={"NoncurrentDays":1}))
+        until(lambda: (old,False) not in versions(client,"labels","folder/test") and "folder/live" not in keys(client,"labels"))
+        assert sorted(versions(client,"labels","folder/test"))==sorted([(keep,False),(current,False)])
+        assert keys(client,"labels")==["elsewhere","folder/test"]
+        print("Exact current and historical tags, AND prefix and size, and incompatible rule checks passed")
         both = dict(Filter={"Prefix": ""}, Expiration={"Days": 1, "ExpiredObjectDeleteMarker": True})
         assert code(lambda: lifecycle(client, "plain", both)) in ("InvalidArgument", "MalformedXML")
-        print("Transitions and tag filters refused with NotImplemented")
+        print("Transitions and invalid expiration combinations refused")
 
         # 1. Unversioned bucket: age, prefix, size and date. A Deny bucket policy
         # does not stop lifecycle, as in S3.

@@ -5,7 +5,7 @@
 
 **내 서버에서 시작하는 객체 저장소**
 
-Rust 실행 파일 하나로 S3 API, SQLite 저장소와 읽기 전용 콘솔을 실행합니다. 기본 엔진은 인터넷 연결이나 외부 서비스 없이 단일 노드에서 동작합니다.
+Rust 실행 파일 하나로 S3 API, SQLite 저장소와 파일 콘솔을 실행합니다. 기본 엔진은 인터넷 연결이나 외부 서비스 없이 단일 노드에서 동작합니다.
 
 **0.1.0 · 개발자 프리뷰** · [개발자 가이드](https://wonjangcloud9.github.io/cutie-storage/ko.html) · [CI](https://github.com/wonjangcloud9/cutie-storage/actions/workflows/sdk.yml) · [Apache-2.0](LICENSE)
 
@@ -13,6 +13,16 @@ Rust 실행 파일 하나로 S3 API, SQLite 저장소와 읽기 전용 콘솔을
 
 > [!WARNING]
 > 로컬 테스트 전용 설정입니다. HTTP와 평문 DB, 관리자 키 한 쌍을 사용합니다. `.env` 파일은 외부에 공유하지 마세요.
+
+macOS나 Linux에서 Python 3.10 이상으로 파일 콘솔을 열고 버킷을 만든 뒤 파일을 끌어다 놓으세요. 액세스 키는 cutie이며 시크릿 키는 터미널에 표시된 파일 안에 있습니다. 별도 로컬 데이터 디렉터리를 사용합니다. 소스에서 빌드할 때는 Rust 1.96 이상과 C 컴파일러도 필요합니다.
+
+```sh
+./cutie start
+```
+
+[CLI · start / doctor / migrate / request](CLI.md)
+
+### Docker Compose / Rust
 
 새로 복제한 저장소에서 한 가지 방법을 선택하세요. `./init.sh`를 한 번 실행하면 OpenSSL로 키를 생성해 비공개 `.env` 파일에 저장합니다. 첫 빌드에는 인터넷 연결이 필요할 수 있습니다. 직접 빌드하려면 Rust 1.96 이상과 C 컴파일러가 필요합니다.
 
@@ -34,7 +44,7 @@ set +a
 ./target/release/cutie-storage
 ```
 
-다른 터미널에서 프로세스 응답을 확인하세요. http://127.0.0.1:9000/_cutie/ 콘솔에는 `.env`의 키로 로그인합니다.
+다른 터미널에서 프로세스 응답을 확인하세요. http://127.0.0.1:9000/_cutie/files 콘솔에는 `.env`의 키로 로그인합니다.
 
 ```sh
 curl -fsS http://127.0.0.1:9000/_health
@@ -75,7 +85,7 @@ PYTHON
 
 ## S3 호환성
 
-기본 엔진은 멀티파트 업로드, 조건부 쓰기, 버전 관리와 Object Lock을 지원합니다. 버전 관리는 활성화 후 중지할 수 없습니다. 전체 IAM 정책 문법, SSE-KMS 지정 업로드와 S3 실시간 복제는 지원하지 않습니다.
+기본 엔진은 멀티파트 업로드, 조건부 쓰기, 버전 관리와 Object Lock을 지원합니다. Object Lock이 꺼진 버킷에서는 버전 관리를 일시 중지할 수 있습니다. 전체 IAM 정책 문법, SSE-KMS 지정 업로드와 S3 실시간 복제는 지원하지 않습니다.
 
 SQLite에서 `botocore 1.45.0`의 작업 119개를 검증했습니다. Python은 모두 직접 호출하고 JavaScript·Java·Go는 각각 115개를 직접 호출합니다. 나머지 구형 작업 4개는 테스트 어댑터를 사용합니다. 검증 범위는 시험한 옵션에 한정됩니다.
 

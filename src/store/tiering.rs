@@ -3,6 +3,12 @@
 use super::*;
 
 pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS history_tiers(
+ seq INTEGER PRIMARY KEY REFERENCES history(seq) ON DELETE CASCADE,class TEXT NOT NULL,
+ step INTEGER NOT NULL, old INTEGER NOT NULL,until INTEGER);
+CREATE TABLE IF NOT EXISTS local_tiers(
+ bucket TEXT NOT NULL,key TEXT NOT NULL,class TEXT NOT NULL,step INTEGER NOT NULL,until INTEGER,
+ PRIMARY KEY(bucket,key),FOREIGN KEY(bucket,key) REFERENCES objects(bucket,key) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS object_tiers(
  bucket TEXT NOT NULL, key TEXT NOT NULL, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
  accessed INTEGER NOT NULL, due INTEGER,
@@ -106,6 +112,12 @@ pub(super) fn enroll(db: &Connection, b: &str, k: &str) -> S3Result<()> {
 }
 
 pub(super) fn state(db: &Connection, b: &str, k: &str) -> S3Result<Option<(String, bool)>> {
+    if let Some((class, expiry)) = local(db, b, k)? {
+        return Ok(Some((
+            String::new(),
+            class == "GLACIER" && expiry.is_none(),
+        )));
+    }
     if !db.table_exists(None, "object_tiers").map_err(internal)? {
         return Ok(None);
     }
@@ -118,6 +130,9 @@ pub(super) fn state(db: &Connection, b: &str, k: &str) -> S3Result<Option<(Strin
     .map_err(internal)
 }
 pub(super) fn class(db: &Connection, b: &str, k: &str) -> S3Result<&'static str> {
+    if let Some((name, _)) = local(db, b, k)? {
+        return Ok(name);
+    }
     Ok(if state(db, b, k)?.is_some() {
         CLASS
     } else {
@@ -126,6 +141,9 @@ pub(super) fn class(db: &Connection, b: &str, k: &str) -> S3Result<&'static str>
 }
 
 pub(super) fn touch(db: &Connection, b: &str, k: &str, generation: &str) -> S3Result<()> {
+    if generation.is_empty() {
+        return Ok(());
+    }
     if db.is_readonly("main").map_err(internal)? {
         return Ok(());
     }
@@ -137,14 +155,118 @@ pub(super) fn touch(db: &Connection, b: &str, k: &str, generation: &str) -> S3Re
     Ok(())
 }
 
-pub(super) fn restore(db: &mut Connection, i: RestoreObjectInput) -> S3Result<()> {
+pub(super) fn restore(db: &mut Connection, i: RestoreObjectInput, admin: bool) -> S3Result<()> {
     let tx = versions::begin(db)?;
     bucket(&tx, &i.bucket)?;
     policy::read(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    if admin && external_tier::enabled() && external_tier::request(&tx, &i)? {
+        return tx.commit().map_err(write_error);
+    }
     tags::target(&tx, &i.bucket, &i.key, i.version_id.as_deref())?;
+    let days = i.restore_request.as_ref().and_then(|r| r.days);
+    if let Some(v) = versions::resolve(&tx, &i.bucket, &i.key, i.version_id.as_deref())? {
+        if !matches!(historical(&tx, v.seq)?, Some(("GLACIER", _))) {
+            return Err(s3_error!(InvalidObjectState));
+        }
+        let n = days
+            .filter(|n| (1..=36500).contains(n))
+            .ok_or_else(|| s3_error!(InvalidArgument))?;
+        tx.execute(
+            "UPDATE history_tiers SET until=unixepoch()+? WHERE seq=?",
+            params![i64::from(n) * lifecycle::day(), v.seq],
+        )
+        .map_err(write_error)?;
+        return tx.commit().map_err(write_error);
+    }
+    if let Some(("GLACIER", _)) = local(&tx, &i.bucket, &i.key)? {
+        let n = days
+            .filter(|n| (1..=36500).contains(n))
+            .ok_or_else(|| s3_error!(InvalidArgument))?;
+        tx.execute(
+            "UPDATE local_tiers SET until=unixepoch()+? WHERE bucket=? AND key=?",
+            params![i64::from(n) * lifecycle::day(), i.bucket, i.key],
+        )
+        .map_err(write_error)?;
+        return tx.commit().map_err(write_error);
+    }
+    if days.is_some() {
+        return Err(s3_error!(InvalidArgument));
+    }
     let Some((generation, true)) = state(&tx, &i.bucket, &i.key)? else {
         return Err(s3_error!(InvalidObjectState));
     };
     touch(&tx, &i.bucket, &i.key, &generation)?;
     tx.commit().map_err(write_error)
+}
+
+// SQLite class transitions change availability while keeping the original
+// ciphertext, version metadata, checksum and retention in the same transaction.
+pub(super) fn local_class(value: &str) -> S3Result<&'static str> {
+    match value {
+        "STANDARD" => Ok("STANDARD"),
+        "STANDARD_IA" => Ok("STANDARD_IA"),
+        "GLACIER" => Ok("GLACIER"),
+        _ => Err(s3_error!(InvalidStorageClass)),
+    }
+}
+
+pub(super) fn assign(db: &Connection, b: &str, k: &str, class: &str) -> S3Result<()> {
+    let class = local_class(class)?;
+    if versions::enabled(db, b)? || controls::get::<bool>(db, b, "directory")?.is_some() {
+        return Err(s3_error!(InvalidBucketState));
+    }
+    db.execute(
+        "INSERT INTO local_tiers(bucket,key,class,step) VALUES(?,?,?,0)",
+        params![b, k, class],
+    )
+    .map_err(write_error)?;
+    Ok(())
+}
+
+pub(super) fn local(
+    db: &Connection,
+    b: &str,
+    k: &str,
+) -> S3Result<Option<(&'static str, Option<i64>)>> {
+    if !db.table_exists(None, "local_tiers").map_err(internal)? {
+        return Ok(None);
+    }
+    if versions::enabled(db, b)?
+        && let Some(seq) = db
+            .query_row(
+                "SELECT max(seq) FROM history WHERE bucket=? AND key=?",
+                params![b, k],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .map_err(internal)?
+    {
+        return historical(db, seq);
+    }
+    let row=db.query_row("SELECT class,CASE WHEN until>unixepoch() THEN until END FROM local_tiers WHERE bucket=? AND key=?",params![b,k],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).optional().map_err(internal)?;
+    row.map(|(name, expiry)| Ok((local_class(&name)?, expiry)))
+        .transpose()
+}
+
+pub(super) fn restored(expiry: Option<i64>) -> S3Result<Option<String>> {
+    let Some(until) = expiry else { return Ok(None) };
+    let mut buf = Vec::new();
+    time(until)
+        .format(TimestampFormat::HttpDate, &mut buf)
+        .map_err(internal)?;
+    Ok(Some(format!(
+        "ongoing-request=\"false\", expiry-date=\"{}\"",
+        String::from_utf8(buf).map_err(internal)?
+    )))
+}
+
+pub(super) fn historical(
+    db: &Connection,
+    seq: i64,
+) -> S3Result<Option<(&'static str, Option<i64>)>> {
+    if !db.table_exists(None, "history_tiers").map_err(internal)? {
+        return Ok(None);
+    }
+    let row=db.query_row("SELECT class,CASE WHEN until>unixepoch() THEN until END FROM history_tiers WHERE seq=?",[seq],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).optional().map_err(internal)?;
+    row.map(|(name, expiry)| Ok((local_class(&name)?, expiry)))
+        .transpose()
 }

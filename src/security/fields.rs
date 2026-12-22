@@ -32,6 +32,7 @@ impl Fields {
             match name.as_str() {
                 // An SSE-C key must never travel in a URL, where proxies and logs keep it.
                 k if k.starts_with("x-amz-server-side-encryption-customer-")
+                    || k.starts_with("x-amz-copy-source-server-side-encryption-customer-")
                     || super::blocked_customer_key(op, k) =>
                 {
                     return Err(s3_error!(AccessDenied));

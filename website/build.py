@@ -76,6 +76,16 @@ def readme(t, page, guides):
 > [!WARNING]
 > {t["warning"]}
 
+{t["launcher"]}
+
+```sh
+./cutie start
+```
+
+[CLI · start / doctor / migrate / request](CLI.md)
+
+### Docker Compose / Rust
+
 {t["install"]}
 
 ### Docker Compose

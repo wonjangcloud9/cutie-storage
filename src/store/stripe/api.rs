@@ -89,18 +89,23 @@ fn check_write(
     yes: Option<ETagCondition>,
     no: Option<ETagCondition>,
 ) -> S3Result<()> {
-    if yes.is_some() && no.is_some() || matches!(no, Some(ETagCondition::ETag(_))) {
+    if yes.is_some() && no.is_some()
+        || (!minio_compat() && matches!(no, Some(ETagCondition::ETag(_))))
+    {
         return Err(s3_error!(InvalidRequest));
     }
     let old = c.objects.get(key);
-    if no.is_some() && old.is_some()
-        || yes.is_some_and(|cond| {
-            old.is_none_or(|e| match cond {
-                ETagCondition::Any => false,
-                ETagCondition::ETag(tag) => !tag.strong_cmp(&ETag::Strong(e.etag.clone())),
-            })
+    if no.is_some_and(|cond| {
+        old.is_some_and(|e| match cond {
+            ETagCondition::Any => true,
+            ETagCondition::ETag(tag) => tag.weak_cmp(&ETag::Strong(e.etag.clone())),
         })
-    {
+    }) || yes.is_some_and(|cond| {
+        old.is_none_or(|e| match cond {
+            ETagCondition::Any => false,
+            ETagCondition::ETag(tag) => !tag.strong_cmp(&ETag::Strong(e.etag.clone())),
+        })
+    }) {
         return Err(s3_error!(PreconditionFailed));
     }
     Ok(())
@@ -223,6 +228,7 @@ macro_rules! fetch {
                 i.key,
                 download::Conditions {
                     customer: None,
+                    guest: None,
                     anonymous: false,
                     directory: $r
                         .extensions
@@ -1033,10 +1039,8 @@ impl S3 for Engine {
         r: S3Request<GetBucketPolicyStatusInput>,
     ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, false, |c| {
-                if c.features.governance.policy.is_none() {
-                    return Err(s3_error!(NoSuchBucketPolicy));
-                }
+            // This engine only accepts explicit deny policies.
+            l.bucket(&r.input.bucket, false, |_| {
                 Ok(S3Response::new(GetBucketPolicyStatusOutput {
                     policy_status: Some(PolicyStatus {
                         is_public: Some(false),
@@ -1462,9 +1466,10 @@ impl S3 for Engine {
         if let Some(result) = part::response::receive_for(None, Some(self), &r).await? {
             return Ok(result);
         }
+        let pin = self.stream_pin().await?;
         let (mut output, e, span) = fetch!(self, r, GetObjectOutput);
         self.refresh(b, k, &e).await?;
-        output.body = Some(self.layout.clone().stream(e, span).ready().await?);
+        output.body = Some(self.layout.clone().stream(e, pin, span).ready().await?);
         Ok(S3Response::new(output))
     }
     async fn head_object(
@@ -1569,7 +1574,7 @@ impl S3 for Engine {
                     max_keys: Some(max),
                     key_count: Some((contents.len() + groups.len()) as i32),
                     common_prefixes: Some(groups),
-                    delimiter: i.delimiter.as_deref().map(encode),
+                    delimiter: i.delimiter.as_deref().filter(|d| !d.is_empty()).map(encode),
                     start_after: i.start_after.as_deref().map(encode),
                     is_truncated: Some(next.is_some()),
                     continuation_token: i.continuation_token,
@@ -1915,7 +1920,9 @@ impl S3 for Engine {
                 }
                 let v = i.versioning_configuration;
                 if i.mfa.is_some()
-                    || v.mfa_delete.is_some()
+                    || v.mfa_delete
+                        .as_ref()
+                        .is_some_and(|m| m.as_str() != "Disabled")
                     || v.status.as_ref().map(|s| s.as_str()) != Some("Enabled")
                 {
                     return Err(s3_error!(NotImplemented));
@@ -2360,7 +2367,7 @@ impl S3 for Engine {
         Ok(S3Response::new(ListObjectsOutput {
             name: page.name,
             prefix: page.prefix,
-            marker: page.start_after,
+            marker: Some(page.start_after.unwrap_or_default()),
             next_marker: next_marker.as_deref().map(encode),
             delimiter: page.delimiter,
             max_keys: page.max_keys,
@@ -2427,6 +2434,7 @@ impl S3 for Engine {
             })?;
             download::Conditions {
                 customer: None,
+                guest: None,
                 anonymous: false,
                 directory: None,
                 event_only: false,
@@ -2544,7 +2552,7 @@ impl S3 for Engine {
                 }
                 Ok(S3Response::new(ListMultipartUploadsOutput {
                     bucket: Some(i.bucket.clone()),
-                    delimiter: i.delimiter.as_deref().map(encode),
+                    delimiter: i.delimiter.as_deref().filter(|d| !d.is_empty()).map(encode),
                     prefix: Some(encode(prefix)),
                     key_marker: i.key_marker.as_deref().map(encode),
                     upload_id_marker: i.upload_id_marker,
@@ -2646,6 +2654,7 @@ impl S3 for Engine {
         &self,
         r: S3Request<UploadPartCopyInput>,
     ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        let pin = self.stream_pin().await?;
         let owner = governance::principal(&r)?;
         let i = r.input;
         if !(1..=10000).contains(&i.part_number)
@@ -2697,6 +2706,7 @@ impl S3 for Engine {
             .await?;
         download::Conditions {
             customer: None,
+            guest: None,
             anonymous: false,
             directory: None,
             event_only: false,
@@ -2727,7 +2737,7 @@ impl S3 for Engine {
         input.body = Some(
             self.layout
                 .clone()
-                .stream(source, range.start as u64..range.end as u64)
+                .stream(source, pin, range.start as u64..range.end as u64)
                 .ready()
                 .await?,
         );
@@ -2912,12 +2922,19 @@ impl S3 for Engine {
         r: S3Request<PutBucketLifecycleConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
         verify_xml(&r)?;
+        let rules = &r
+            .input
+            .lifecycle_configuration
+            .as_ref()
+            .ok_or_else(|| s3_error!(MalformedXML))?
+            .rules;
+        lifecycle::validate(rules)?;
+        lifecycle::check_xml(&r, rules)?;
         let i = r.input;
         let rules = i
             .lifecycle_configuration
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
-        lifecycle::validate(&rules)?;
         self.task(move |l| {
             l.bucket(&i.bucket, true, |c| {
                 c.features.lifecycle = Some(rules);

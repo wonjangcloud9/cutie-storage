@@ -41,10 +41,28 @@ pub(super) fn customer_keys(db: &Connection, b: &str) -> S3Result<bool> {
     Ok(get::<String>(db, b, "customer_keys")?.as_deref() == Some("allowed"))
 }
 
+// Persist the ARN in the existing encryption slot. Older writers fail
+// closed on a rule they do not understand instead of silently using AES256.
+pub(super) fn default_kms(db: &Connection, b: &str) -> S3Result<Option<String>> {
+    match get::<String>(db, b, "encryption")? {
+        None => Ok(None),
+        Some(rule) if rule == "AES256" => Ok(None),
+        Some(rule)
+            if rule.starts_with("arn:aws:kms:")
+                && sealed_parts::bodies::enabled(db).map_err(internal)? =>
+        {
+            sealed_parts::kms::kek(&rule).map_err(|_| s3_error!(AccessDenied))?;
+            Ok(Some(rule))
+        }
+        _ => Err(s3_error!(InternalError)),
+    }
+}
 pub(super) fn explicit_aes(db: &Connection, b: &str) -> S3Result<bool> {
     match get::<String>(db, b, "encryption")?.as_deref() {
         None => Ok(false),
-        Some("AES256") if sealed_parts::bodies::enabled(db).map_err(internal)? => Ok(true),
+        Some(_) if sealed_parts::bodies::enabled(db).map_err(internal)? => {
+            Ok(default_kms(db, b)?.is_none())
+        }
         _ => Err(s3_error!(InternalError)),
     }
 }
@@ -130,6 +148,9 @@ impl Store {
     ) -> S3Result<T> {
         self.snapshot(move |db| {
             bucket(&db, &b)?;
+            if kind == "policy" {
+                policy::management(&db, &b)?;
+            }
             get(&db, &b, kind)?.ok_or_else(|| match kind {
                 "tags" => s3_error!(NoSuchTagSet),
                 "website" => s3_error!(NoSuchWebsiteConfiguration),
@@ -158,6 +179,9 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            if kind == "policy" {
+                policy::management(&tx, &b)?;
+            }
             allow_legacy_tagging(&tx, &b, kind)?;
             save(&tx, &b, kind, &value)?;
             tx.commit().map_err(write_error)
@@ -165,12 +189,37 @@ impl Store {
         .await
     }
 
-    /// Sets the AES256 rule and whether SSE-C writes are allowed, in one transaction.
-    pub(super) async fn set_encryption(&self, b: String, customer_keys: bool) -> S3Result<()> {
+    /// Update the default and the customer key policy atomically.
+    pub(super) async fn set_encryption(
+        &self,
+        b: String,
+        customer_keys: bool,
+        rule: Option<String>,
+    ) -> S3Result<()> {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
-            save(&tx, &b, "encryption", &"AES256")?;
+            if let Some(rule) = rule {
+                if rule != "AES256"
+                    && (versions::enabled(&tx, &b)?
+                        || get::<bool>(&tx, &b, "directory")?.is_some()
+                        || tiering::lookup(&tx, &b, None)?.is_some()
+                        || tx
+                            .prepare("SELECT 1 FROM uploads WHERE bucket=?")
+                            .map_err(internal)?
+                            .exists([&b])
+                            .map_err(internal)?)
+                {
+                    return Err(s3_error!(InvalidBucketState));
+                }
+                save(&tx, &b, "encryption", &rule)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM bucket_settings WHERE bucket=? AND kind='encryption'",
+                    [&b],
+                )
+                .map_err(write_error)?;
+            }
             if customer_keys {
                 save(&tx, &b, "customer_keys", &"allowed")?;
             } else {
@@ -189,6 +238,9 @@ impl Store {
         self.run(move |db| {
             let tx = versions::begin(db)?;
             bucket(&tx, &b)?;
+            if kind == "policy" {
+                policy::management(&tx, &b)?;
+            }
             allow_legacy_tagging(&tx, &b, kind)?;
             tx.execute(
                 "DELETE FROM bucket_settings WHERE bucket=? AND kind=?",
@@ -251,7 +303,7 @@ pub(super) fn valid_config_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
         && !matches!(id, "." | "..")
 }
-fn config_error(name: &'static str, status: hyper::StatusCode) -> S3Error {
+pub(super) fn config_error(name: &'static str, status: hyper::StatusCode) -> S3Error {
     let mut err = S3Error::new(s3s::S3ErrorCode::Custom(name.into()));
     err.set_status_code(status);
     err
