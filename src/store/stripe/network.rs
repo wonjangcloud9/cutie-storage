@@ -577,8 +577,10 @@ impl Engine {
         }
         let weak = Arc::downgrade(&self.layout);
         tokio::spawn(async move {
+            let mut wait = seconds;
+            let mut retry = 60;
             loop {
-                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
                 let Some(layout) = weak.upgrade() else { break };
                 // When the runtime cancels this task, the marker is dropped.
                 // The blocking scan exits between pages, including on large objects.
@@ -589,9 +591,20 @@ impl Engine {
                 })
                 .await;
                 drop(marker);
-                if !matches!(result, Ok(Ok(()))) {
-                    eprintln!("network stripe scan incomplete, will retry");
-                }
+                // A node may be back soon. Damage that stays is not worth a
+                // full scan every minute.
+                (wait, retry) = match result {
+                    Ok(Ok(())) => (seconds, 60),
+                    failed => {
+                        let reason = match failed {
+                            Ok(Err(e)) => e.to_string(),
+                            _ => "stopped".into(),
+                        };
+                        let wait = seconds.min(retry);
+                        eprintln!("network stripe scan incomplete, retry in {wait}s: {reason}");
+                        (wait, retry.saturating_mul(2))
+                    }
+                };
             }
         });
         Ok(())

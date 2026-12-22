@@ -24,6 +24,7 @@ mod iam;
 mod import;
 pub(crate) mod network;
 pub(crate) mod router;
+mod scan;
 mod sessions;
 mod staged;
 mod table;

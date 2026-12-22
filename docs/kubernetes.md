@@ -92,7 +92,7 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 
 - Set the client part size from the object size. S3 allows 10,000 parts: 64 MiB parts reach 625 GiB, and 512 MiB parts reach 4.8 TiB.
 - With `cluster.garbageCollection` on, the default, bodies above 4 MiB go to the shard nodes while they arrive and need no temporary space. Bodies of unknown length are limited to 32 MiB. With reclamation off, bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Then allow for parallel uploads per pod times the part size.
-- A read uses two data shards. If one is damaged, unreachable or 100 ms late, the gateway asks for parity and avoids a slow or unreachable node for five seconds. Keep the maintenance pod running, because only its scan checks parity.
+- A read uses two data shards. If one is damaged, unreachable or 100 ms late, the gateway asks for parity and avoids a slow or unreachable node for five seconds. Keep the maintenance pod running, because only its scan checks parity. It scans `CUTIE_STRIPE_PIPELINE` parts at a time, does not hold up reclamation, and exits a round with an error if data is beyond repair.
 - `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves in each gateway. Decoded leaves take a few times that size in memory.
 - `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
 

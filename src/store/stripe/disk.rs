@@ -15,7 +15,7 @@ static WINDOW: LazyLock<Result<usize, String>> =
 pub(super) fn window() -> Result<usize, String> {
     WINDOW.clone()
 }
-fn joined<T>(task: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Result<T> {
+pub(super) fn joined<T>(task: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Result<T> {
     task.join().unwrap_or_else(|_| Err(invalid()))
 }
 
@@ -78,7 +78,7 @@ impl Layout {
         }
         Ok(Page { id, hashes, len })
     }
-    fn read_page(
+    pub(super) fn read_page(
         &self,
         page: &Page,
         strict: bool,
@@ -341,14 +341,15 @@ impl Layout {
         self.scan(gc, || true)
     }
     pub(super) fn scan(&self, gc: bool, running: impl Fn() -> bool) -> io::Result<()> {
-        let _pin = self.pin_gc()?;
-        if self.nodes.is_some() && gc {
-            return Err(io::Error::other(
-                "network stripe GC requires distributed fencing",
-            ));
+        if self.nodes.is_some() {
+            if gc {
+                return Err(io::Error::other(
+                    "network stripe GC requires distributed fencing",
+                ));
+            }
+            return self.scan_nodes(running);
         }
         let mut live = BTreeSet::new();
-        let mut checked = 0;
         let mut repaired = 0;
         let buckets: BTreeSet<String> = self.load("buckets")?;
         for b in buckets {
@@ -366,15 +367,7 @@ impl Layout {
             let history = history.flat_map(|e| &e.parts);
             for part in objects.chain(&staged).chain(history) {
                 repaired += self.inspect_part(part, &mut live, &running)?;
-                if self.nodes.is_some() {
-                    checked += live.len();
-                    live.clear();
-                }
             }
-        }
-        if self.nodes.is_some() {
-            println!("verified_files={checked} repaired={repaired} gc=false");
-            return Ok(());
         }
         // No deletion until the entire reachable graph has authenticated.
         let mut orphaned = 0;
@@ -438,7 +431,7 @@ impl Layout {
     fn binding(&self, id: &str) -> Vec<u8> {
         format!("cutie/stripe-v1/{}/part/{id}", self.id).into_bytes()
     }
-    fn part_cipher(&self, part: &PartRef) -> io::Result<Option<LessSafeKey>> {
+    pub(super) fn part_cipher(&self, part: &PartRef) -> io::Result<Option<LessSafeKey>> {
         let Some(value) = part.material.as_deref() else {
             return Ok(None);
         };

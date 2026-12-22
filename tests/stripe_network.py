@@ -119,6 +119,52 @@ def reuse(stack, root, key, profile):
     assert [len(list(d.glob("*.shard"))) for d in disks] == [35, 35, 35]
 
 
+def rebuild(stack, root, key, profile):
+    """A lost disk comes back complete, whatever else is beyond repair."""
+    disks = [root / f"rebuild-{i}" for i in range(3)]
+    nodes, addresses = zip(*(start_node(stack, d, key, i) for i, d in enumerate(disks)))
+    catalog = root / "rebuild-catalog"
+    catalog.mkdir()
+    listing = lambda d: {f.name: f.read_bytes() for f in d.glob("*.shard")}
+
+    def scrub():
+        return subprocess.run([release, "--scrub-stripes"], capture_output=True, text=True, timeout=60)
+
+    with patch.dict(os.environ, CUTIE_DATA=str(catalog), CUTIE_STRIPE_NODES=json.dumps(addresses)):
+        subprocess.run([release, "--init-stripes"], check=True, capture_output=True, timeout=45)
+        with server(catalog, security=profile) as (s3, _):
+            bucket = dict(Bucket="rebuild")
+            s3.create_bucket(**bucket)
+            s3.put_object(**bucket, Key="0-first", Body=b"beyond repair")
+            doomed = set(listing(disks[0]))
+            large = os.urandom(21 * 1024**2 + 7)
+            s3.put_object(**bucket, Key="1-large", Body=large)
+            for i in range(80):
+                s3.put_object(**bucket, Key=f"2-small-{i:02}", Body=b"%d" % i)
+            s3.copy_object(**bucket, Key="3-alias", CopySource=dict(**bucket, Key="1-large"))
+        before = listing(disks[1])
+        assert len(before) == 87 and len(doomed) == 1
+        stop(nodes[1])
+        for f in disks[1].iterdir():
+            f.unlink()
+        start_node(stack, disks[1], key, 1, addresses[1])
+        done = scrub()
+        assert done.returncode == 0 and "repaired=87" in done.stdout, done
+        assert listing(disks[1]) == before
+        # Two bad shards of the first object. Everything after it must heal.
+        name = doomed.pop()
+        (disks[0] / name).unlink()
+        for f in disks[1].glob("*.shard"):
+            f.unlink()
+        done = scrub()
+        assert done.returncode != 0 and "repaired=86" in done.stdout and "1 parts" in done.stderr, done
+        del before[name]
+        assert listing(disks[1]) == before
+        with server(catalog, security=profile) as (s3, _):
+            assert s3.get_object(**bucket, Key="3-alias")["Body"].read() == large
+            denied(s3.get_object, **bucket, Key="0-first")
+
+
 def denied(call, **params):
     try:
         call(**params)
@@ -315,6 +361,7 @@ def main():
             run("--scrub-stripes")
             assert b"repaired=0" in run("--scrub-stripes")
         reuse(stack, root, key, profile)
+        rebuild(stack, root, key, profile)
         print(
             "Three TCP nodes, corruption repair, degraded write, lost quorum, replacement, scale out and wrong key refusal passed"
         )

@@ -591,6 +591,11 @@ def main():
             )
             if args.gc:
                 os.environ["CUTIE_STRIPE_GC_SECONDS"] = "2" if i == 2 else "0"
+                # Scan without a break as well. A repair that races a sweep
+                # would leave shards behind, and every count is exact.
+                os.environ.pop("CUTIE_STRIPE_REPAIR_SECONDS", None)
+                if i == 2:
+                    os.environ["CUTIE_STRIPE_REPAIR_SECONDS"] = "1"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )
