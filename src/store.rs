@@ -2846,6 +2846,13 @@ fn size_object(tx: &rusqlite::Transaction<'_>, size: usize) -> S3Result<i64> {
 trait IngestTarget: Sync {
     fn scratch_dir(&self) -> S3Result<&std::path::Path>;
     fn encrypted(&self) -> bool;
+    /// A target that can store a body of this size while it arrives.
+    fn intake(
+        &self,
+        _size: usize,
+    ) -> impl Future<Output = S3Result<Option<stripe::Intake>>> + Send {
+        async { Ok(None) }
+    }
 }
 impl IngestTarget for Store {
     fn scratch_dir(&self) -> S3Result<&std::path::Path> {

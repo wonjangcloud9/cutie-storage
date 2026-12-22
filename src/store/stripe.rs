@@ -15,7 +15,9 @@ use std::{
 };
 mod api;
 mod consensus;
+mod intake;
 pub(super) use consensus::LOST_PIN;
+pub(super) use intake::Intake;
 mod disk;
 mod endpoint;
 mod iam;
@@ -38,7 +40,7 @@ pub(crate) struct Engine {
 }
 struct Layout {
     raft: Option<Arc<consensus::Cluster>>,
-    nodes: Option<network::Nodes>,
+    nodes: Option<Arc<network::Nodes>>,
     root: PathBuf,
     volumes: [PathBuf; 3],
     id: String,
@@ -55,6 +57,9 @@ impl IngestTarget for Engine {
     }
     fn encrypted(&self) -> bool {
         true
+    }
+    async fn intake(&self, size: usize) -> S3Result<Option<Intake>> {
+        Intake::open(&self.layout, size).await
     }
 }
 #[derive(Serialize, Deserialize, Default)]
@@ -430,7 +435,7 @@ impl Engine {
     ) -> Result<Self, Failure> {
         let root = Path::new(dir).canonicalize()?;
         disk::window()?;
-        let nodes = network::Nodes::configured()?;
+        let nodes = network::Nodes::configured()?.map(Arc::new);
         let key = cipher(key)?;
         let mut raft = consensus::Cluster::configured()?;
         let local = read(&root.join("stripe-v1"), 128)?;

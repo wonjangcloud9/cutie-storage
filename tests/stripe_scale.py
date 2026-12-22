@@ -90,6 +90,9 @@ def main():
         shutil.copyfile(root / "ca.pem", profile / "cert")
         named = lambda address: address.replace("127.0.0.1", "localhost")
         os.environ.pop("CUTIE_VOLUMES", None)
+        # As in the Helm chart: gateways do not sweep, but allow a collector.
+        # Large bodies then go to the shards without a temporary file.
+        os.environ["CUTIE_STRIPE_GC_SECONDS"] = "0"
         nodes = [named(start_node(stack, root / f"node-{i}", key, i)[1]) for i in range(3)]
         os.environ.update(
             CUTIE_ENGINE="stripe-v1", CUTIE_ETCD_NAMESPACE="scale", CUTIE_NODE_KEY_FILE=str(key),

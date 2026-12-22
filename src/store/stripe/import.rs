@@ -62,7 +62,7 @@ impl Engine {
                 let mut data = vec![0; PAGE.min(reader.len() - start)];
                 reader.read_at_exact(&mut data, start)?;
                 hash.update(&data);
-                pages.push(l.write_page(data)?);
+                pages.push(l.write_page(data, None)?);
             }
             let id = id()?;
             l.record(&format!("part-{id}"), &pages)?;

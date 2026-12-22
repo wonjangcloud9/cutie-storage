@@ -90,6 +90,7 @@ cluster:
     partMiB: 5120
     # CUTIE_STRIPE_PIPELINE: 4 MiB pages in flight per transfer, 1 to 16.
     pipeline: 4
+    # Only used while garbageCollection is false.
     # Encrypted temporary space for bodies above 32 MiB in progress. Plan for
     # the parallel uploads per pod times their part size.
     scratchSize: 50Gi

@@ -15,9 +15,32 @@ const ACK: usize = 4 + 32;
 const TIME: Duration = Duration::from_secs(6);
 const PREFIX: &[u8] = b"cutie/stripe-node/v1";
 
+// A read asks for parity once a data shard is this late, and then leaves the
+// late role alone for a while. Two good shards always end the wait.
+const HEDGE: Duration = Duration::from_millis(100);
+const AVOID: Duration = Duration::from_secs(5);
+
 pub(super) struct Nodes {
     addresses: [Vec<Endpoint>; 3],
     key: hmac::Key,
+    late: Mutex<[Option<Instant>; 3]>,
+}
+/// A shard and whether it came from another address than the first choice.
+pub(super) type Shard = io::Result<(Vec<u8>, bool)>;
+
+// Writing a copy to a peer that does not answer would only cost more time.
+fn unreachable(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionRefused
+            | ConnectionReset
+            | TimedOut
+            | WouldBlock
+            | HostUnreachable
+            | NetworkUnreachable
+            | NotFound
+    )
 }
 fn key() -> Result<hmac::Key, Failure> {
     let p =
@@ -144,6 +167,7 @@ impl Nodes {
         Ok(Some(Self {
             addresses,
             key: key()?,
+            late: Mutex::default(),
         }))
     }
     // The page identifier is random. Rotate a role's pool by the first
@@ -168,6 +192,78 @@ impl Nodes {
             }
         }
         Err(error)
+    }
+    fn avoided(&self) -> Option<usize> {
+        let late = self.late.lock().ok()?;
+        let recent = |i: &usize| late[*i].is_some_and(|at| at.elapsed() < AVOID);
+        // With several slow roles there is nothing better to ask.
+        let mut roles = (0..3).filter(recent);
+        roles.next().filter(|_| roles.next().is_none())
+    }
+    fn avoid(&self, i: usize) {
+        if let Ok(mut late) = self.late.lock() {
+            late[i] = Some(Instant::now());
+        }
+    }
+    /// Two good shards of a page, as fast as the two quickest roles answer.
+    /// None means not asked, too late or not reachable. An error is a copy
+    /// that its node could not deliver intact.
+    pub(super) fn fetch(
+        self: &Arc<Self>,
+        cluster: &str,
+        page: &Page,
+        len: usize,
+    ) -> [Option<Shard>; 3] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ask = |i: usize| {
+            let (nodes, tx) = (self.clone(), tx.clone());
+            let (cluster, id, hash) = (cluster.to_owned(), page.id.clone(), page.hashes[i].clone());
+            // Not scoped: the read returns while a slow peer still answers.
+            std::thread::spawn(move || {
+                let result = nodes.exchange(i, &cluster, &id, None, false);
+                let result = result.and_then(|(bytes, moved)| {
+                    if bytes.len() == len && digest(&bytes) == hash {
+                        Ok((bytes, moved))
+                    } else {
+                        Err(invalid())
+                    }
+                });
+                let _ = tx.send((i, result));
+            });
+        };
+        let mut order = [0, 1, 2];
+        if let Some(i) = self.avoided().filter(|i| *i < 2) {
+            order.swap(i, 2);
+        }
+        let mut found = [None, None, None];
+        let mut waiting = vec![order[0], order[1]];
+        waiting.iter().for_each(|i| ask(*i));
+        let mut spare = Some(order[2]);
+        let mut good = 0;
+        while good < 2 && !waiting.is_empty() {
+            let wait = if spare.is_some() { HEDGE } else { 4 * TIME };
+            match rx.recv_timeout(wait) {
+                Ok((i, result)) => {
+                    waiting.retain(|w| *w != i);
+                    match result {
+                        Ok(shard) => {
+                            good += 1;
+                            found[i] = Some(Ok(shard));
+                            continue;
+                        }
+                        Err(e) if unreachable(&e) => self.avoid(i),
+                        Err(e) => found[i] = Some(Err(e)),
+                    }
+                }
+                Err(_) if spare.is_some() => waiting.iter().for_each(|i| self.avoid(*i)),
+                Err(_) => break,
+            }
+            if let Some(i) = spare.take() {
+                waiting.push(i);
+                ask(i);
+            }
+        }
+        found
     }
     pub(super) fn reclaim(&self, cluster: &str, id: &str) -> io::Result<()> {
         for (i, pool) in self.addresses.iter().enumerate() {

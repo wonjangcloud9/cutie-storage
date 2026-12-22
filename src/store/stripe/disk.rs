@@ -23,13 +23,22 @@ fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b).map(|(a, b)| a ^ b).collect()
 }
 impl Layout {
-    pub(super) fn write_page(&self, bytes: Vec<u8>) -> io::Result<Page> {
-        self.write_with(bytes, &self.key)
+    pub(super) fn write_page(
+        &self,
+        bytes: Vec<u8>,
+        upload: Option<&consensus::Pin>,
+    ) -> io::Result<Page> {
+        self.write_with(bytes, &self.key, upload)
     }
-    fn write_with(&self, bytes: Vec<u8>, key: &LessSafeKey) -> io::Result<Page> {
+    fn write_with(
+        &self,
+        bytes: Vec<u8>,
+        key: &LessSafeKey,
+        upload: Option<&consensus::Pin>,
+    ) -> io::Result<Page> {
         let id = id()?;
         if let Some(raft) = &self.raft {
-            raft.track_page(&id)?;
+            raft.track_page(&id, upload)?;
         }
         let len = bytes.len();
         let mut data = seal(key, &format!("{}/page/{id}", self.id), bytes)?;
@@ -80,54 +89,69 @@ impl Layout {
         }
         let n = (page.len + 28).div_ceil(2);
         let name = format!("{}.shard", page.id);
-        let mut shards: [Vec<u8>; 3] = Default::default();
-        let mut missing = None;
-        let mut relocate = [false; 3];
-        let results = if let Some(nodes) = &self.nodes {
+        let mut shards: [Option<Vec<u8>>; 3] = Default::default();
+        let mut rewrite = [false; 3];
+        let results = if let Some(nodes) = self.nodes.as_ref().filter(|_| !strict) {
+            // Parity and shards that only came late are left out here. The
+            // periodic scan checks all three.
+            nodes.fetch(&self.id, page, n)
+        } else if let Some(nodes) = &self.nodes {
             std::thread::scope(|scope| {
                 [0, 1, 2]
                     .map(|i| {
                         scope.spawn(move || nodes.exchange(i, &self.id, &page.id, None, false))
                     })
-                    .map(|task| task.join().unwrap_or_else(|_| Err(invalid())))
+                    .map(|task| Some(task.join().unwrap_or_else(|_| Err(invalid()))))
             })
         } else {
             self.volumes
                 .each_ref()
-                .map(|v| read(&v.join(&name), n).map(|bytes| (bytes, false)))
+                .map(|v| Some(read(&v.join(&name), n).map(|bytes| (bytes, false))))
         };
         for (i, result) in results.into_iter().enumerate() {
             match result {
-                Ok((bytes, fallback)) if bytes.len() == n && digest(&bytes) == page.hashes[i] => {
-                    relocate[i] = fallback;
-                    shards[i] = bytes
+                Some(Ok((bytes, fallback)))
+                    if bytes.len() == n && digest(&bytes) == page.hashes[i] =>
+                {
+                    rewrite[i] = fallback;
+                    shards[i] = Some(bytes)
                 }
-                _ if missing.is_some() => return Err(invalid()),
-                _ => missing = Some(i),
+                Some(_) => rewrite[i] = true,
+                None => {}
             }
         }
-        if let Some(i) = missing {
-            let recovered = xor(&shards[(i + 1) % 3], &shards[(i + 2) % 3]);
+        // Rebuild a missing data shard, and parity only to replace a bad copy.
+        for i in 0..3 {
+            if shards[i].is_some() || (i == 2 && !rewrite[2]) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (&shards[(i + 1) % 3], &shards[(i + 2) % 3]) else {
+                return Err(invalid());
+            };
+            let recovered = xor(a, b);
             if digest(&recovered) != page.hashes[i] {
                 return Err(invalid());
             }
-            shards[i] = recovered;
+            shards[i] = Some(recovered);
         }
-        let mut data = [shards[0].as_slice(), shards[1].as_slice()].concat();
+        let [Some(a), Some(b), _] = &shards else {
+            return Err(invalid());
+        };
+        let mut data = [a.as_slice(), b.as_slice()].concat();
         data.truncate(page.len + 28);
         let plain = unseal(key, &format!("{}/page/{}", self.id, page.id), data)?;
         let mut repaired = false;
-        for (i, moved) in relocate.into_iter().enumerate() {
-            if !moved && missing != Some(i) {
+        for (i, shard) in shards.iter().enumerate() {
+            let Some(shard) = shard.as_ref().filter(|_| rewrite[i]) else {
                 continue;
-            }
+            };
             let result = match &self.nodes {
                 Some(nodes) => nodes
-                    .exchange(i, &self.id, &page.id, Some(&shards[i]), true)
+                    .exchange(i, &self.id, &page.id, Some(shard), true)
                     .map(drop),
                 None => self
                     .check_volumes()
-                    .and_then(|_| atomic(&self.volumes[i].join(&name), &shards[i])),
+                    .and_then(|_| atomic(&self.volumes[i].join(&name), shard)),
             };
             match result {
                 Ok(()) => repaired = true,
@@ -139,7 +163,7 @@ impl Layout {
     }
     pub(super) fn stage(
         &self,
-        body: ingest::Body,
+        mut body: ingest::Body,
         etag: String,
         crc: Option<String>,
         sha: Option<String>,
@@ -149,13 +173,19 @@ impl Layout {
         let window = window().map_err(internal)?;
         let mut pages = Vec::with_capacity(body.len().div_ceil(PAGE));
         let mut pending = Vec::with_capacity(PAGE.min(body.len()));
-        if body.len() <= PAGE {
+        // Its key must outlive the part record that names the pages.
+        let mut _key = None;
+        if let Some(intake) = body.take_intake() {
+            let (stored, key) = intake.into_pages().map_err(internal)?;
+            pages = stored;
+            _key = Some(key);
+        } else if body.len() <= PAGE {
             body.replay(|_, bytes| {
                 pending.extend_from_slice(bytes);
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_page(pending).map_err(internal)?)
+                pages.push(self.write_page(pending, None).map_err(internal)?)
             }
         } else {
             // Leaving the scope waits for every started page, also on error.
@@ -170,7 +200,7 @@ impl Layout {
                             pages.push(joined(task).map_err(internal)?);
                         }
                         let page = std::mem::replace(&mut pending, Vec::with_capacity(PAGE));
-                        tasks.push_back(scope.spawn(move || self.write_page(page)));
+                        tasks.push_back(scope.spawn(move || self.write_page(page, None)));
                     }
                     Ok(())
                 })?;
@@ -180,7 +210,7 @@ impl Layout {
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_page(pending).map_err(internal)?)
+                pages.push(self.write_page(pending, None).map_err(internal)?)
             }
         }
         let id = id().map_err(internal)?;
@@ -462,7 +492,7 @@ impl Layout {
                 let mut pages = vec![];
                 for p in self.pages(part)? {
                     let (bytes, _) = self.read_page(&p, true, &self.key)?;
-                    pages.push(self.write_with(bytes, &dek)?);
+                    pages.push(self.write_with(bytes, &dek, None)?);
                 }
                 part.id = id()?;
                 part.material = Some(

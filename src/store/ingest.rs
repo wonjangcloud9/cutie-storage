@@ -146,7 +146,7 @@ pub(super) struct Hashes {
     pub crc: Option<crc::Stream>,
 }
 impl Hashes {
-    fn update(&mut self, data: &[u8]) {
+    pub(super) fn update(&mut self, data: &[u8]) {
         self.md5.update(data);
         self.sha.update(data);
         if let Some(crc) = self.crc.as_mut() {
@@ -158,6 +158,8 @@ impl Hashes {
 pub(super) struct Body {
     memory: Vec<u8>,
     scratch: Option<Box<Scratch>>,
+    // Already on its way to the shard volumes.
+    intake: Option<Box<stripe::Intake>>,
 }
 
 impl Body {
@@ -165,15 +167,22 @@ impl Body {
         Self {
             memory,
             scratch: None,
+            intake: None,
         }
     }
+    pub(super) fn take_intake(&mut self) -> Option<Box<stripe::Intake>> {
+        self.intake.take()
+    }
     pub fn len(&self) -> usize {
+        if let Some(intake) = &self.intake {
+            return intake.len();
+        }
         self.scratch
             .as_ref()
             .map_or(self.memory.len(), |s| s.written + s.pending.len())
     }
     pub fn into_memory(self) -> S3Result<Vec<u8>> {
-        if self.scratch.is_some() {
+        if self.scratch.is_some() || self.intake.is_some() {
             return Err(s3_error!(InternalError));
         }
         Ok(self.memory)
@@ -204,6 +213,9 @@ impl Body {
         self,
         mut write: impl FnMut(usize, &[u8]) -> S3Result<()>,
     ) -> S3Result<()> {
+        if self.intake.is_some() {
+            return Err(s3_error!(InternalError));
+        }
         if let Some(scratch) = self.scratch {
             scratch.replay(write)?;
         } else {
@@ -221,7 +233,12 @@ pub(super) async fn receive(
     limit: usize,
     algorithm: Option<&str>,
 ) -> S3Result<(Body, Hashes)> {
-    let scratch = if limit > LIMIT {
+    let size = i.content_length.and_then(|n| usize::try_from(n).ok());
+    let intake = match size.filter(|n| *n <= limit) {
+        Some(size) => store.intake(size).await?.map(Box::new),
+        None => None,
+    };
+    let scratch = if intake.is_none() && limit > LIMIT {
         let dir = store.scratch_dir()?;
         Some(Box::new(tokio::task::block_in_place(|| {
             Scratch::new(dir, limit)
@@ -232,6 +249,7 @@ pub(super) async fn receive(
     let mut body = Body {
         memory: Vec::new(),
         scratch,
+        intake,
     };
     let mut hashes = Hashes {
         md5: Md5::new(),
@@ -247,7 +265,9 @@ pub(super) async fn receive(
             if part.len() > limit - body.len() {
                 return Err(s3_error!(EntityTooLarge));
             }
-            if let Some(scratch) = body.scratch.as_mut() {
+            if let Some(intake) = body.intake.as_mut() {
+                intake.push(&part, &mut hashes).await?;
+            } else if let Some(scratch) = body.scratch.as_mut() {
                 let mut rest = &part[..];
                 while !rest.is_empty() {
                     let take = rest.len().min(CHUNK - scratch.pending.len());
@@ -276,7 +296,9 @@ pub(super) async fn receive(
     if i.content_length.is_some_and(|n| n != body.len() as i64) {
         return Err(s3_error!(IncompleteBody));
     }
-    if let Some(scratch) = body.scratch.as_mut() {
+    if let Some(intake) = body.intake.as_mut() {
+        intake.finish(&mut hashes).await?;
+    } else if let Some(scratch) = body.scratch.as_mut() {
         if !scratch.pending.is_empty() {
             tokio::task::block_in_place(|| scratch.seal(&mut hashes))?;
         }

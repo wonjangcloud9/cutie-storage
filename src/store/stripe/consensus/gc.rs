@@ -5,7 +5,7 @@
 //! expiry safe: pins and the sweep lock belong to leases, and a killed process
 //! stops neither the service nor reclamation.
 use super::*;
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 // A sweep must finish reading the live graph well inside its lease. Garbage
 // proven under a valid lock can never become reachable again, because no pin
@@ -62,6 +62,27 @@ struct Seen {
     leaves: BTreeMap<String, (Vec<String>, Vec<String>)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Sweep,
+    Request,
+    Upload,
+}
+impl Pin {
+    /// Whether this key has existed without a gap. Keys are never made again,
+    /// so one look is enough.
+    pub(in crate::store::stripe) fn prove(&self) -> io::Result<()> {
+        let found = self.raft.request("range", json!({"key":self.key}))?;
+        if !found["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        if found["kvs"][0]["value"] != self.owner.as_str() {
+            return Err(io::Error::other(LOST_PIN));
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Pin {
     fn drop(&mut self) {
         let raft = self.raft.clone();
@@ -90,6 +111,9 @@ impl Cluster {
     fn grant(&self, seconds: u64) -> io::Result<String> {
         let lease = self.request("lease/grant", json!({"TTL":seconds.to_string()}))?;
         Ok(lease["ID"].as_str().ok_or_else(invalid)?.to_owned())
+    }
+    pub(in crate::store::stripe) fn collects(&self) -> bool {
+        self.gc && self.fence.is_some()
     }
     // All pins of this process share one lease, renewed until it exits.
     fn pin_lease(self: &Arc<Self>) -> io::Result<String> {
@@ -142,12 +166,13 @@ impl Cluster {
         Ok(lost)
     }
 
-    fn acquire(self: &Arc<Self>, exclusive: bool) -> io::Result<Pin> {
+    fn acquire(self: &Arc<Self>, role: Role) -> io::Result<Pin> {
         let token = id()?;
-        let key = if exclusive {
-            self.gc_key("sweep")
-        } else {
-            self.gc_key(&format!("pin/{token}"))
+        let exclusive = role == Role::Sweep;
+        let key = match role {
+            Role::Sweep => self.gc_key("sweep"),
+            Role::Request => self.gc_key(&format!("pin/{token}")),
+            Role::Upload => self.gc_key(&format!("upload/{token}")),
         };
         let pin = Pin {
             raft: self.clone(),
@@ -223,28 +248,35 @@ impl Cluster {
             || result["count"].as_str().is_some_and(|n| n != "0"))
     }
 
-    pub(in crate::store::stripe) fn track_page(&self, id: &str) -> io::Result<()> {
+    pub(in crate::store::stripe) fn track_page(
+        &self,
+        id: &str,
+        upload: Option<&Pin>,
+    ) -> io::Result<()> {
         if !self.gc {
             return Ok(());
         }
         self.request(
             "put",
-            json!({"key":self.gc_key(&format!("index/page/{id}")),"value":"MQ=="}),
+            json!({"key":self.gc_key(&format!("index/page/{id}")),
+                "value":upload.map_or("MQ==", |pin| &pin.owner)}),
         )?;
         Ok(())
     }
 
     // Only enumerate records created by guarded writes. An unrelated etcd
     // key, a topology marker or a session catalog is never a deletion target.
-    fn candidates(&self) -> io::Result<Vec<String>> {
+    // Pages of an upload in progress come with the token of its key.
+    fn candidates(&self) -> io::Result<(Vec<String>, HashMap<String, String>)> {
         let prefix = format!("{}gc/index/", self.prefix);
         let mut start = STANDARD.encode(&prefix);
         let mut out = Vec::new();
+        let mut uploads = HashMap::new();
         loop {
             let page = self.request(
                 "range",
                 json!({"key":start,"range_end":self.gc_key("index0"),
-                "limit":"512","keys_only":true,"sort_order":"ASCEND","sort_target":"KEY"}),
+                "limit":"512","sort_order":"ASCEND","sort_target":"KEY"}),
             )?;
             if let Some(rows) = page["kvs"].as_array() {
                 for row in rows {
@@ -269,6 +301,12 @@ impl Cluster {
                     if !valid || out.last().is_some_and(|last: &String| last.as_str() >= key) {
                         return Err(invalid());
                     }
+                    let value = row["value"].as_str().ok_or_else(invalid)?;
+                    if key.starts_with("page/") && value != "MQ==" {
+                        let token = STANDARD.decode(value).map_err(|_| invalid())?;
+                        let token = String::from_utf8(token).map_err(|_| invalid())?;
+                        uploads.insert(key.to_owned(), token);
+                    }
                     out.push(key.to_owned());
                 }
             }
@@ -277,7 +315,29 @@ impl Cluster {
             }
             start = self.gc_key(&format!("index/{}\0", out.last().ok_or_else(invalid)?));
         }
-        Ok(out)
+        Ok((out, uploads))
+    }
+    // Uploads that may still turn their pages into a part.
+    fn uploads(&self) -> io::Result<BTreeSet<String>> {
+        let prefix = format!("{}gc/upload/", self.prefix);
+        let page = self.request(
+            "range",
+            json!({"key":STANDARD.encode(&prefix),"range_end":self.gc_key("upload0"),
+                "limit":"8192","keys_only":true}),
+        )?;
+        // Never judge by an incomplete list.
+        if !page["header"]["revision"].is_string() || page["more"] == true {
+            return Err(invalid());
+        }
+        let rows = page["kvs"].as_array().into_iter().flatten();
+        rows.map(|row| {
+            let raw = STANDARD
+                .decode(row["key"].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            let key = std::str::from_utf8(&raw).map_err(|_| invalid())?;
+            Ok(key.strip_prefix(&prefix).ok_or_else(invalid)?.to_owned())
+        })
+        .collect()
     }
 
     fn segments(&self, name: &str, live: &mut BTreeSet<String>) -> io::Result<()> {
@@ -412,13 +472,17 @@ impl Cluster {
     fn collect(self: &Arc<Self>, l: &Layout) -> io::Result<()> {
         // Scan while the service runs. Only confirmed garbage takes the lock.
         let mut seen = Seen::default();
-        let mut garbage = self.candidates()?;
+        let (mut garbage, owners) = self.candidates()?;
+        let idle = |active: &BTreeSet<String>, name: &String| {
+            owners.get(name).is_none_or(|t| !active.contains(t))
+        };
+        let active = self.uploads()?;
         let live = self.mark(l, &mut seen)?;
-        garbage.retain(|name| !live.contains(name));
+        garbage.retain(|name| !live.contains(name) && idle(&active, name));
         if garbage.is_empty() {
             return Ok(());
         }
-        let guard = self.acquire(true)?;
+        let guard = self.acquire(Role::Sweep)?;
         let begin = Instant::now();
         // New requests now wait. Give the ones in progress a moment to end.
         while self.busy()? {
@@ -427,11 +491,14 @@ impl Cluster {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Uploads before the live graph. One that ended in between has
+        // published its part, or can never publish it.
+        let active = self.uploads()?;
         let live = self.mark(l, &mut seen)?;
         if begin.elapsed() > SWEEP_LIMIT {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        garbage.retain(|name| !live.contains(name));
+        garbage.retain(|name| !live.contains(name) && idle(&active, name));
         // The proof outlives the lock: no pin existed, new requests only find
         // what is live, and identifiers are never used twice. The service goes
         // on while the garbage is removed.
@@ -470,7 +537,7 @@ impl Layout {
         *shared = None;
         // Count from before the request, never from after a slow reply.
         let opened = Instant::now();
-        let pin = Arc::new(self.open_pin(raft)?);
+        let pin = Arc::new(raft.open_pin(Role::Request)?);
         *shared = Some((pin.clone(), opened));
         drop(shared);
         // Let go even when no request follows. The last user removes the key.
@@ -485,13 +552,22 @@ impl Layout {
         });
         Ok(Some(pin))
     }
-    fn open_pin(&self, raft: &Arc<Cluster>) -> io::Result<Pin> {
+    pub(in crate::store::stripe) fn pin_upload(&self) -> io::Result<Pin> {
+        self.raft
+            .as_ref()
+            .ok_or_else(invalid)?
+            .open_pin(Role::Upload)
+    }
+}
+impl Cluster {
+    fn open_pin(self: &Arc<Self>, role: Role) -> io::Result<Pin> {
+        let raft = self;
         // A sweep is short. Wait for it instead of refusing the request.
         let begin = Instant::now();
         let mut renewed = false;
         loop {
             let used = raft.lease.lock().map_err(|_| invalid())?.clone();
-            let error = match raft.acquire(false) {
+            let error = match raft.acquire(role) {
                 Ok(pin) => return Ok(pin),
                 Err(e) => e,
             };

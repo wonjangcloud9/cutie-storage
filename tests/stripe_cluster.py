@@ -15,6 +15,7 @@ import ssl
 import sys
 import subprocess
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -249,6 +250,88 @@ def verify_leaves(a, b, control, count):
     print("A split catalog matched its model through two gateways and was reclaimed completely")
 
 
+class Paused:
+    """A body that stops after a while until it is told to go on, or to fail."""
+
+    def __init__(self, data, stop_at):
+        self.data, self.stop_at, self.pos = data, stop_at, 0
+        self.reached, self.resume, self.broken = threading.Event(), threading.Event(), False
+
+    def seek(self, offset, whence=0):
+        self.pos = offset + (0, self.pos, len(self.data))[whence]
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def read(self, n=-1):
+        if self.pos >= self.stop_at:
+            self.reached.set()
+            assert self.resume.wait(90), "the test never resumed this body"
+            if self.broken:
+                raise OSError("client went away")
+        n = len(self.data) if n is None or n < 0 else n
+        chunk = self.data[self.pos : self.pos + min(n, 256 * 1024)]
+        self.pos += len(chunk)
+        return chunk
+
+
+def verify_uploads(a, b, control, count, lease):
+    """Large bodies go to the shards as they arrive, without holding up sweeps."""
+    bucket = dict(Bucket="gc-uploads")
+    a.create_bucket(**bucket)
+    data = os.urandom(13 * 1024**2 + 5)
+    obj = dict(**bucket, Key="slow")
+    end = base64.b64encode(b"/cutie/stripe-v1/test/gc/upload0").decode()
+    active = lambda: control("range", "upload/", range_end=end).get("kvs", [])
+    with ThreadPoolExecutor(1) as pool:
+        def begin():
+            body = Paused(data, 9 * 1024**2)
+            job = pool.submit(a.put_object, **obj, Body=body)
+            assert body.reached.wait(30)
+            # Two pages of 4 MiB are complete and stored before the rest arrives.
+            eventually(lambda: count(2))
+            assert len(active()) == 1
+            return body, job
+
+        body, job = begin()
+        for i in range(2):
+            b.put_object(**bucket, Key="junk", Body=b"%d" % i)
+            b.delete_object(**bucket, Key="junk")
+            eventually(lambda: count(2))
+        assert not job.done()
+        body.resume.set()
+        job.result()
+        assert b.get_object(**obj)["Body"].read() == data
+        part = b.get_object(**obj, Range=f"bytes={8 * 1024**2 - 3}-{8 * 1024**2 + 3}")["Body"].read()
+        assert part == data[8 * 1024**2 - 3 : 8 * 1024**2 + 4]
+        eventually(lambda: check(not active()))
+        a.delete_object(**obj)
+        eventually(lambda: count(0))
+
+        body, job = begin()
+        body.broken = True
+        body.resume.set()
+        assert job.exception() is not None
+        eventually(lambda: count(0))
+
+        # The gateway loses its lease, so a sweep takes the pages. The upload
+        # must fail as a whole and ask for a retry.
+        body, job = begin()
+        lease("revoke", ID=active()[0]["lease"])
+        eventually(lambda: count(0))
+        body.resume.set()
+        try:
+            job.result()
+            raise AssertionError("published an upload whose pages were collected")
+        except ClientError as exc:
+            assert exc.response["Error"]["Code"] == "ServiceUnavailable", exc
+        eventually(lambda: count(0))
+    assert "Contents" not in a.list_objects_v2(**bucket)
+    a.delete_bucket(**bucket)
+    print("Sweeps ran during a slow upload, and broken uploads left nothing behind")
+
+
 def check(condition):
     assert condition
 
@@ -339,6 +422,7 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
         a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
     eventually(lambda: count(0))
     verify_leaves(a, b, control, count)
+    verify_uploads(a, b, control, count, lease)
     # Without versioning, every overwrite leaves garbage for a sweep.
     # No request may be refused meanwhile.
     b.delete_bucket(Bucket=bucket)

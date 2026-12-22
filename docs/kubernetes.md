@@ -91,7 +91,8 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 ## Large objects
 
 - Set the client part size from the object size. S3 allows 10,000 parts: 64 MiB parts reach 625 GiB, and 512 MiB parts reach 4.8 TiB.
-- Bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Allow for parallel uploads per pod times the part size.
+- With `cluster.garbageCollection` on, the default, bodies above 4 MiB go to the shard nodes while they arrive and need no temporary space. Bodies of unknown length are limited to 32 MiB. With reclamation off, bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Then allow for parallel uploads per pod times the part size.
+- A read uses two data shards. If one is damaged, unreachable or 100 ms late, the gateway asks for parity and avoids a slow or unreachable node for five seconds. Keep the maintenance pod running, because only its scan checks parity.
 - `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves in each gateway. Decoded leaves take a few times that size in memory.
 - `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
 
@@ -99,7 +100,7 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 
 - **Every publication replaces one catalog root per bucket.** Keys and versions live in leaves of up to 64 KiB, so the cost of a change hardly grows with the bucket. Writers to one bucket still take turns at its root. Spread write-heavy data across buckets.
 - **The catalog lives in etcd.** A small plain object took about 1 KB across three records in our measurement. Metadata, versions and many parts add to that. Plan for it, and stay within the etcd quota (2 GiB by default). Enable etcd auto-compaction and defragment on a schedule, because each change leaves an old revision behind.
-- **Reclamation needs short gaps between transfers.** A sweep holds new requests until those in progress end, for two seconds at most, and then checks what is still in use. It gives up if a transfer runs longer, so constant long downloads delay it. Watch shard volume usage.
+- **Reclamation needs short gaps between transfers.** A sweep holds new requests until those in progress end, for two seconds at most, and then checks what is still in use. It gives up if a transfer runs longer, so constant long downloads delay it. Uploads in progress do not. Watch shard volume usage.
 - **A killed gateway pauses reclamation for up to a minute.** Its marker in etcd expires after 60 seconds.
 - **Adding shard capacity is offline.** Stop the gateways, start the new shard pods, run `--expand-stripes` as in [stripe-cluster.md](stripe-cluster.md), then raise `cluster.shards.perRole`. Shards cannot be removed.
 - **Upgrades are offline while the engine is experimental.** Scale the gateways and the maintenance pod to zero before changing the image. An older collector can delete records that a newer gateway wrote.

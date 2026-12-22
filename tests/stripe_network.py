@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -151,11 +152,27 @@ def main():
                 files = list(d.glob("*.shard"))
                 assert len(files) == 2
                 assert all(data[:128] not in f.read_bytes() for f in files)
-            largest = max(disks[2].glob("*.shard"), key=lambda f: f.stat().st_size)
+            # A GET reads and repairs data shards. Parity waits for the scan.
+            largest = max(disks[0].glob("*.shard"), key=lambda f: f.stat().st_size)
             original = largest.read_bytes()
             largest.write_bytes(b"damaged")
             assert s3.get_object(**obj)["Body"].read() == data
             assert largest.read_bytes() == original
+            parity = max(disks[2].glob("*.shard"), key=lambda f: f.stat().st_size)
+            intact = parity.read_bytes()
+            parity.write_bytes(b"damaged")
+            assert s3.get_object(**obj)["Body"].read() == data
+        assert b"repaired=1" in run("--scrub-stripes")
+        assert parity.read_bytes() == intact
+        with server(catalog, security=profile) as (s3, _):
+            # A node that hangs must not hold up reads for its timeouts.
+            nodes[0].send_signal(signal.SIGSTOP)
+            begin = time.monotonic()
+            for _ in range(5):
+                assert s3.get_object(**obj)["Body"].read() == data
+            spent = time.monotonic() - begin
+            nodes[0].send_signal(signal.SIGCONT)
+            assert spent < 3, spent
             # Lose a process, including all its files, then write at quorum.
             stop(nodes[0])
             run(
