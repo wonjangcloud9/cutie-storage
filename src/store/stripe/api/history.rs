@@ -114,8 +114,8 @@ pub(super) fn publish(
     }
     if c.features.versioned {
         e.info.version = Some(id().map_err(internal)?);
-        if let Some(old) = c.objects.remove(&key) {
-            c.features.history.entry(key.clone()).or_default().push(old);
+        if let Some(old) = c.objects.remove(&key)? {
+            c.features.history.or_default(&key)?.push(old);
         }
     }
     let version = e.info.version.clone();
@@ -124,7 +124,7 @@ pub(super) fn publish(
             .delivery
             .queue(&key, name, version.as_deref(), Some(&e))?;
     }
-    c.objects.insert(key, e);
+    c.objects.insert(key, e)?;
     Ok(version)
 }
 fn matches_id(e: &Entry, id: &str) -> bool {
@@ -135,20 +135,16 @@ pub(super) fn lookup<'a>(
     k: &str,
     version: Option<&str>,
 ) -> S3Result<&'a mut Entry> {
-    let current = c.objects.get_mut(k);
     let e = if let Some(id) = version {
-        current
-            .filter(|e| matches_id(e, id))
-            .or_else(|| {
-                c.features
-                    .history
-                    .get_mut(k)?
-                    .iter_mut()
-                    .find(|e| matches_id(e, id))
-            })
-            .ok_or_else(|| s3_error!(NoSuchVersion))?
+        if c.objects.get(k)?.is_some_and(|e| matches_id(e, id)) {
+            c.objects.get_mut(k)?
+        } else {
+            let list = c.features.history.get_mut(k)?;
+            list.and_then(|list| list.iter_mut().find(|e| matches_id(e, id)))
+        }
+        .ok_or_else(|| s3_error!(NoSuchVersion))?
     } else {
-        current.ok_or_else(|| s3_error!(NoSuchKey))?
+        c.objects.get_mut(k)?.ok_or_else(|| s3_error!(NoSuchKey))?
     };
     if e.info.marker {
         return Err(s3_error!(MethodNotAllowed));
@@ -179,8 +175,8 @@ pub(super) fn remove(
             Some(&marker),
             None,
         )?;
-        let history = c.features.history.entry(key.to_owned()).or_default();
-        if let Some(e) = c.objects.remove(key) {
+        let history = c.features.history.or_default(key)?;
+        if let Some(e) = c.objects.remove(key)? {
             history.push(e)
         }
         history.push(Entry {
@@ -203,16 +199,16 @@ pub(super) fn remove(
     let mut marker = None;
     if let Some(e) = c
         .objects
-        .get(key)
+        .get(key)?
         .filter(|e| version.as_deref().is_none_or(|v| matches_id(e, v)))
     {
         e.info.can_delete()?;
         c.features
             .delivery
             .queue(key, "ObjectRemoved:Delete", version.as_deref(), None)?;
-        c.objects.remove(key);
+        c.objects.remove(key)?;
     } else if let Some(v) = version.as_deref()
-        && let Some(stack) = c.features.history.get_mut(key)
+        && let Some(stack) = c.features.history.get_mut(key)?
         && let Some(idx) = stack.iter().position(|e| matches_id(e, v))
     {
         stack[idx].info.can_delete()?;
@@ -221,12 +217,12 @@ pub(super) fn remove(
             .queue(key, "ObjectRemoved:Delete", version.as_deref(), None)?;
         marker = stack.remove(idx).info.marker.then_some(true);
     }
-    if let Some(stack) = c.features.history.get_mut(key) {
-        if !c.objects.contains_key(key) && stack.last().is_some_and(|e| !e.info.marker) {
-            c.objects.insert(key.to_owned(), stack.pop().unwrap());
+    if let Some(stack) = c.features.history.get_mut(key)? {
+        if !c.objects.contains_key(key)? && stack.last().is_some_and(|e| !e.info.marker) {
+            c.objects.insert(key.to_owned(), stack.pop().unwrap())?;
         }
         if stack.is_empty() {
-            c.features.history.remove(key);
+            c.features.history.remove(key)?;
         }
     }
     Ok(DeleteObjectOutput {
@@ -248,7 +244,6 @@ pub(super) fn versions_page(
     list_attributes(i.optional_object_attributes.as_ref())?;
     let prefix = i.prefix.as_deref().unwrap_or("");
     let marker = i.key_marker.as_deref().unwrap_or("");
-    let keys: BTreeSet<_> = c.objects.keys().chain(c.features.history.keys()).collect();
     let mut versions = Vec::new();
     let mut markers = Vec::new();
     let mut groups = Vec::new();
@@ -257,25 +252,41 @@ pub(super) fn versions_page(
     let mut more = false;
     // A client that deletes each page before asking for the next sends a marker
     // that no longer exists. Resume from the newest remaining version of that key.
-    let resume = i.version_id_marker.as_deref().filter(|v| {
-        c.objects
-            .get(marker)
-            .into_iter()
-            .chain(c.features.history.get(marker).into_iter().flatten())
-            .any(|e| matches_id(e, v))
-    });
-    'outer: for k in keys {
-        if !k.starts_with(prefix)
-            || k.as_str() < marker
-            || k == marker && i.version_id_marker.is_none()
-            || max == 0
-        {
-            continue;
+    let known: Vec<_> = c
+        .objects
+        .get(marker)?
+        .into_iter()
+        .chain(c.features.history.get(marker)?.into_iter().flatten())
+        .collect();
+    let resume = i
+        .version_id_marker
+        .as_deref()
+        .filter(|v| known.iter().any(|e| matches_id(e, v)));
+    let mut at = if marker < prefix {
+        table::Cursor::at(prefix)
+    } else if i.version_id_marker.is_some() || i.key_marker.is_none() {
+        table::Cursor::at(marker)
+    } else {
+        table::Cursor::after(marker)
+    };
+    'outer: loop {
+        if max == 0 {
+            break;
         }
+        let current = c.objects.next(&at)?.map(|(k, _)| k);
+        let past = c.features.history.next(&at)?.map(|(k, _)| k);
+        let Some(k) = current.into_iter().chain(past).min() else {
+            break;
+        };
+        if !k.starts_with(prefix) {
+            break;
+        }
+        at = table::Cursor::after(k);
         if let Some(d) = i.delimiter.as_ref().filter(|v| !v.is_empty())
             && let Some(idx) = k[prefix.len()..].find(d)
         {
             let group = &k[..prefix.len() + idx + d.len()];
+            at = table::Cursor::beyond(group);
             if group <= marker || group == last {
                 continue;
             }
@@ -293,9 +304,9 @@ pub(super) fn versions_page(
         let mut skip = if k == marker { resume } else { None };
         for (idx, e) in c
             .objects
-            .get(k)
+            .get(k)?
             .into_iter()
-            .chain(c.features.history.get(k).into_iter().flatten().rev())
+            .chain(c.features.history.get(k)?.into_iter().flatten().rev())
             .enumerate()
         {
             if let Some(v) = skip {

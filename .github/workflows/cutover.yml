@@ -13,6 +13,19 @@ on:
       - 'tests/stripe_cluster.py'
       - 'tests/stripe_scale.py'
       - '.github/workflows/cutover.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'cutie'
+      - 'src/**'
+      - 'tools/migrate_s3.py'
+      - 'tools/tier.py'
+      - 'tests/tier_transfer.py'
+      - 'tests/cutie_cli.py'
+      - 'tests/browser_files.py'
+      - 'tests/stripe_cluster.py'
+      - 'tests/stripe_scale.py'
+      - '.github/workflows/cutover.yml'
 permissions:
   contents: read
 

@@ -15,6 +15,7 @@ use std::{
 };
 mod api;
 mod consensus;
+pub(super) use consensus::LOST_PIN;
 mod disk;
 mod endpoint;
 mod iam;
@@ -23,6 +24,7 @@ pub(crate) mod network;
 pub(crate) mod router;
 mod sessions;
 mod staged;
+mod table;
 
 type Failure = Box<dyn std::error::Error>;
 const PAGE: usize = 4 * 1024 * 1024;
@@ -40,7 +42,8 @@ struct Layout {
     root: PathBuf,
     volumes: [PathBuf; 3],
     id: String,
-    key: LessSafeKey,
+    key: Arc<LessSafeKey>,
+    leaves: Option<Arc<table::Leaves>>,
     metrics: metrics::Index,
     gate: Mutex<()>,
     #[cfg(unix)]
@@ -65,7 +68,7 @@ struct Catalog {
     #[serde(default)]
     features: api::Features,
     generation: String,
-    objects: BTreeMap<String, Entry>,
+    objects: table::Table<Entry>,
     uploads: BTreeMap<String, Upload>,
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -239,7 +242,7 @@ impl Engine {
         bucket: &str,
     ) -> Result<(), Failure> {
         let engine = Self::open(dir, key, 0, 0)?;
-        let report = engine.layout.bucket(bucket, false, |c| Ok(c.report()))?;
+        let report = engine.layout.bucket(bucket, false, |c| c.report())?;
         println!("{}", serde_json::to_string(&report)?);
         Ok(())
     }
@@ -272,7 +275,8 @@ impl Engine {
                     .map(crate::lock_directory)
                     .collect::<Result<Vec<_>, _>>()?;
                 let l = Layout {
-                    key,
+                    key: Arc::new(key),
+                    leaves: None,
                     id,
                     volumes,
                     root: root.clone(),
@@ -452,8 +456,16 @@ impl Engine {
             .filter(|_| nodes.is_none())
             .map(crate::lock_directory)
             .collect::<Result<Vec<_>, _>>()?;
+        table::cache_limit()?;
+        let key = Arc::new(key);
+        let raft = raft.map(Arc::new);
+        let leaves = raft
+            .as_ref()
+            .map(|raft| table::Leaves::new(raft.clone(), key.clone(), id.clone()))
+            .transpose()?;
         let layout = Layout {
-            raft: raft.map(Arc::new),
+            raft,
+            leaves,
             nodes,
             #[cfg(unix)]
             _locks: locks,
@@ -470,7 +482,7 @@ impl Engine {
         let buckets: BTreeSet<String> = layout.load("buckets")?;
         layout.check_object_keys()?;
         for b in buckets {
-            let c: Catalog = layout.load(&bucket_file(&b)?)?;
+            let (_, c) = layout.catalog(&bucket_file(&b)?)?;
             layout.metrics.refresh(&b, &c.metric_rules)?;
         }
         Ok(Self {
@@ -607,16 +619,18 @@ impl Layout {
     fn publish(
         &self,
         name: &str,
-        catalog: &Catalog,
+        catalog: &mut Catalog,
         index: &BTreeSet<String>,
         rev: i64,
     ) -> io::Result<()> {
         if let Some(raft) = &self.raft {
-            let body = self.encode(name, catalog)?;
             let buckets = self.encode("buckets", index)?;
-            return raft.commit(
+            return self.commit_catalogs(
+                raft,
                 &[("buckets", rev), (name, 0)],
-                &[(name, Some(&body)), ("buckets", Some(&buckets))],
+                &mut [(name, catalog)],
+                vec![("buckets".into(), buckets)],
+                Vec::new(),
             );
         }
         self.record(name, catalog)?;
@@ -631,10 +645,10 @@ impl Layout {
         if !index.remove(b) {
             return Err(s3_error!(NoSuchBucket));
         }
-        let (version, c): (i64, Catalog) = self.revision(&name).map_err(internal)?;
+        let (version, c) = self.catalog(&name).map_err(internal)?;
         if !c.objects.is_empty()
             || !c.uploads.is_empty()
-            || c.features.entries().next().is_some()
+            || c.features.entries()?.next().is_some()
             || c.features.has_pending_events()
         {
             return Err(s3_error!(BucketNotEmpty));
@@ -691,22 +705,27 @@ impl Layout {
         if !buckets.contains(b) {
             return Err(s3_error!(NoSuchBucket));
         }
-        let (version, mut catalog): (i64, Catalog) = self.revision(&name).map_err(internal)?;
+        let (version, mut catalog) = self.catalog(&name).map_err(internal)?;
         self.metrics
             .refresh(b, &catalog.metric_rules)
             .map_err(internal)?;
         let uploads = catalog.staged();
         catalog.expire();
-        let before = catalog.capture(write);
+        let before = catalog.capture(write)?;
         let result = f(&mut catalog)?;
         if let Some(before) = before {
-            catalog.track(before)
+            catalog.track(before)?
         }
         if write {
             if let Some(raft) = &self.raft {
-                let data = self.encode(&name, &catalog).map_err(internal)?;
                 let (now, later) = self.markers(raft, &uploads, &catalog.staged());
-                match raft.commit_with(&[(&name, version)], &[(&name, Some(&data))], now) {
+                match self.commit_catalogs(
+                    raft,
+                    &[(&name, version)],
+                    &mut [(&name, &mut catalog)],
+                    Vec::new(),
+                    now,
+                ) {
                     Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(None),
                     result => result.map_err(consensus::conflict)?,
                 }

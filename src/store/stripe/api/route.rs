@@ -92,9 +92,9 @@ impl Engine {
                         } else {
                             let e = c
                                 .objects
-                                .get(&k)
+                                .get(&k)?
                                 .into_iter()
-                                .chain(c.features.history.get(&k).into_iter().flatten())
+                                .chain(c.features.history.get(&k)?.into_iter().flatten())
                                 .find(|e| e.info.upload.as_deref() == Some(upload.as_str()))
                                 .ok_or_else(|| s3_error!(NoSuchUpload))?;
                             e.info.accessible()?;
@@ -175,7 +175,7 @@ fn condition(v: Option<String>) -> S3Result<Option<ETagCondition>> {
 }
 
 fn check(c: &Catalog, k: &str, conds: download::Conditions, required: bool) -> S3Result<()> {
-    if let Some(e) = c.objects.get(k) {
+    if let Some(e) = c.objects.get(k)? {
         if e.info.class() != "STANDARD" {
             return Err(s3_error!(InvalidObjectState));
         }
@@ -220,7 +220,7 @@ pub(super) async fn rename(
     let i = r.input;
     engine
         .task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if c.features.directory.is_none() {
                     return Err(s3_error!(NotImplemented));
                 }
@@ -243,7 +243,7 @@ pub(super) async fn rename(
                 {
                     return Err(s3_error!(InvalidArgument));
                 }
-                if let Some(token) = i.client_token {
+                if let Some(token) = i.client_token.clone() {
                     if token.is_empty()
                         || token.len() > 64
                         || !token.bytes().all(|x| x.is_ascii_graphic())
@@ -262,7 +262,9 @@ pub(super) async fn rename(
                             hyper::StatusCode::BAD_REQUEST,
                         ));
                     }
-                    c.features.renames.insert(id, (request, current + 86400));
+                    c.features
+                        .renames
+                        .insert(id, (request.clone(), current + 86400));
                 }
                 check(
                     c,
@@ -276,10 +278,10 @@ pub(super) async fn rename(
                         lock_info: false,
                         part_number: None,
                         version_id: None,
-                        if_match: condition(i.source_if_match)?,
-                        if_none_match: condition(i.source_if_none_match)?,
-                        if_modified_since: i.source_if_modified_since,
-                        if_unmodified_since: i.source_if_unmodified_since,
+                        if_match: condition(i.source_if_match.clone())?,
+                        if_none_match: condition(i.source_if_none_match.clone())?,
+                        if_modified_since: i.source_if_modified_since.clone(),
+                        if_unmodified_since: i.source_if_unmodified_since.clone(),
                     },
                     true,
                 )?;
@@ -295,15 +297,15 @@ pub(super) async fn rename(
                         lock_info: false,
                         part_number: None,
                         version_id: None,
-                        if_match: i.destination_if_match,
-                        if_none_match: i.destination_if_none_match,
-                        if_modified_since: i.destination_if_modified_since,
-                        if_unmodified_since: i.destination_if_unmodified_since,
+                        if_match: i.destination_if_match.clone(),
+                        if_none_match: i.destination_if_none_match.clone(),
+                        if_modified_since: i.destination_if_modified_since.clone(),
+                        if_unmodified_since: i.destination_if_unmodified_since.clone(),
                     },
                     false,
                 )?;
-                let e = c.objects.remove(k).ok_or_else(|| s3_error!(NoSuchKey))?;
-                c.objects.insert(i.key, e);
+                let e = c.objects.remove(k)?.ok_or_else(|| s3_error!(NoSuchKey))?;
+                c.objects.insert(i.key.clone(), e)?;
                 Ok(S3Response::new(Default::default()))
             })
         })

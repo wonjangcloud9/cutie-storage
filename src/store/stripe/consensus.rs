@@ -18,6 +18,8 @@ use tokio_rustls::rustls::{
 
 const LIMIT: usize = 2 * 1024 * 1024;
 const VALUE_LIMIT: usize = 768 * 1024;
+// What callers may gather for one transaction, with room for descriptors.
+pub(super) const BATCH: usize = VALUE_LIMIT - 64 * 1024;
 
 mod gc;
 pub(super) use gc::Pin;
@@ -30,6 +32,7 @@ pub(super) struct Cluster {
     fence: Option<i64>,
     lease: Mutex<Option<String>>,
     idle: Vec<Mutex<Vec<Idle>>>,
+    shared: Mutex<Option<(Arc<Pin>, Instant)>>,
 }
 trait Wire: Read + Write + Send {
     fn socket(&self) -> &TcpStream;
@@ -197,6 +200,7 @@ impl Cluster {
             tls,
             fence: None,
             lease: Mutex::new(None),
+            shared: Mutex::new(None),
             next: AtomicUsize::new(0),
             prefix: format!("/cutie/stripe-v1/{ns}/"),
         }))
@@ -251,6 +255,14 @@ impl Cluster {
             idle.push(Idle { wire, opened, used });
         }
         Ok(value)
+    }
+    /// Leaves are only worth their garbage when a collector removes it.
+    pub(super) fn inline_limit(&self) -> usize {
+        if self.gc {
+            table::INLINE
+        } else {
+            VALUE_LIMIT / 2 - 64 * 1024
+        }
     }
     pub(super) fn prefix(&self) -> &str {
         &self.prefix
@@ -413,9 +425,22 @@ impl Cluster {
         if self.gc && self.fence.is_some() {
             self.guard_commit(&mut compare)?;
         }
-        let (v, certain) =
-            self.request_once("txn", json!({"compare":compare,"success":success}))?;
+        let pin = self.fence.filter(|_| self.gc).and_then(|_| Self::held());
+        let look: Vec<_> = pin
+            .iter()
+            .map(|key| json!({"request_range":{"key":key,"keys_only":true}}))
+            .collect();
+        let (v, certain) = self.request_once(
+            "txn",
+            json!({"compare":compare,"success":success,"failure":look}),
+        )?;
         if v["succeeded"] != true {
+            if let Some(key) = pin
+                && v["responses"][0]["response_range"]["kvs"][0].is_null()
+            {
+                self.forget(&key);
+                return Err(io::Error::other(LOST_PIN));
+            }
             // Only a definite loss may be retried by the caller. After a lost
             // reply this conflict can be our own, already published write.
             return Err(io::Error::new(
@@ -461,6 +486,9 @@ impl Cluster {
         )
     }
 }
+/// The marker of this request expired, so what it stored may be gone. Nothing
+/// is published by this attempt and the client can send the request again.
+pub(in crate::store) const LOST_PIN: &str = "stripe request marker expired";
 pub(super) fn conflict(e: io::Error) -> S3Error {
     if matches!(
         e.kind(),

@@ -10,6 +10,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/conformance.yml', 'tests/minio_regressions.txt', 'tests/minio_baseline.txt', 'tests/minio_gap.txt', 'tests/ceph_*.txt', 'tools/ceph_extended.py', 'tools/minio_gap.py', 'src/**']
   schedule:
     - cron: '17 3 * * 1'
 

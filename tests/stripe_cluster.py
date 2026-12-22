@@ -193,6 +193,66 @@ class Raft:
         return leaders[0]
 
 
+def verify_leaves(a, b, control, count):
+    """A catalog of many leaves behaves like a small one, through two gateways."""
+    bucket = dict(Bucket="gc-leaves")
+    a.create_bucket(**bucket)
+    pad = {"pad": "x" * 1900}
+
+    def segments():
+        start = base64.b64encode(b"/cutie/stripe-v1/test/gc/index/segment/").decode()
+        end = base64.b64encode(b"/cutie/stripe-v1/test/gc/index/segment0").decode()
+        return int(control("txn", "", success=[{"request_range": {
+            "key": start, "range_end": end, "count_only": True}}])
+            ["responses"][0]["response_range"].get("count", "0"))
+
+    def put(i):
+        client = (a, b)[i % 2]
+        client.put_object(**bucket, Key=f"d{i % 7}/{i:04}", Body=b"%d" % i, Metadata=pad)
+
+    # SDK retries are off. Gateways that split one catalog at once must not fail.
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(put, range(260)))
+    model = sorted(f"d{i % 7}/{i:04}" for i in range(260))
+    names = lambda client, **k: [row["Key"] for page in client.get_paginator("list_objects_v2").paginate(**bucket, **k)
+                                 for row in page.get("Contents", [])]
+    eventually(lambda: check(5 < segments() < 40))
+    for client in (a, b):
+        assert names(client, PaginationConfig={"PageSize": 37}) == model
+        assert names(client, Prefix="d3/") == [k for k in model if k.startswith("d3/")]
+        assert names(client, StartAfter="d5/0100") == [k for k in model if k > "d5/0100"]
+        pages = client.get_paginator("list_objects_v2").paginate(**bucket, Delimiter="/", PaginationConfig={"PageSize": 2})
+        assert [g["Prefix"] for page in pages for g in page.get("CommonPrefixes", [])] == [f"d{i}/" for i in range(7)]
+    assert a.get_object(**bucket, Key="d3/0010")["Body"].read() == b"10"
+    try:
+        b.put_object(**bucket, Key="d3/0010", Body=b"never", IfNoneMatch="*")
+        raise AssertionError("condition ignored inside a leaf")
+    except ClientError as e:
+        assert e.response["Error"]["Code"] == "PreconditionFailed", e
+    # Old versions live in a second map that splits by itself.
+    a.put_bucket_versioning(**bucket, VersioningConfiguration={"Status": "Enabled"})
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(put, range(120)))
+        list(pool.map(lambda k: b.delete_object(**bucket, Key=k), model[:20]))
+    pages = list(b.get_paginator("list_object_versions").paginate(**bucket, PaginationConfig={"PageSize": 53}))
+    rows = [(v["Key"], v["VersionId"]) for page in pages for v in page.get("Versions", [])]
+    markers = [(v["Key"], v["VersionId"]) for page in pages for v in page.get("DeleteMarkers", [])]
+    assert len(set(rows)) == 380 and sorted(k for k, _ in markers) == model[:20]
+    assert names(a) == model[20:]
+    # Remove everything through both gateways. No leaf, part or page may stay.
+    everything = [dict(Key=k, VersionId=v) for k, v in rows + markers]
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda j: (a, b)[j].delete_objects(**bucket, Delete={"Objects": everything[j::2]}), range(2)))
+    assert "Versions" not in a.list_object_versions(**bucket) and names(b) == []
+    b.delete_bucket(**bucket)
+    eventually(lambda: count(0), 90)
+    print("A split catalog matched its model through two gateways and was reclaimed completely")
+
+
+def check(condition):
+    assert condition
+
+
 def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     a, b = clients[:2]
     def control(operation, suffix, **fields):
@@ -210,11 +270,17 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
         with urlopen(req, context=raft.ctx, timeout=5) as response:
             return json.load(response)
 
-    a.list_buckets()
-    b.list_buckets()
+    def request_leases():
+        """The leases behind the request markers of both gateways. Sweeps use others."""
+        end = base64.b64encode(b"/cutie/stripe-v1/test/gc/pin0").decode()
+        found = set()
+        for client in (a, b):
+            client.list_buckets()
+            found |= {row["lease"] for row in control("range", "pin/", range_end=end).get("kvs", []) if "lease" in row}
+        return found
+
     started = time.monotonic()
-    pins = [row["ID"] for row in lease("leases").get("leases", [])]
-    assert len(pins) >= 2, "each gateway needs a lease for its request markers"
+    assert len(request_leases()) >= 2, "each gateway needs a lease for its request markers"
 
     # Not leased: stands for a request in progress on another gateway.
     control("put", "pin/test", value="MQ==")
@@ -272,6 +338,7 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     for row in b.list_object_versions(Bucket=bucket)["Versions"]:
         a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
     eventually(lambda: count(0))
+    verify_leaves(a, b, control, count)
     # Without versioning, every overwrite leaves garbage for a sweep.
     # No request may be refused meanwhile.
     b.delete_bucket(Bucket=bucket)
@@ -294,24 +361,37 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     assert control("range", "epoch")["kvs"][0]["mod_revision"] != epoch, "no sweep ran under load"
     # Only the last body of each key remains.
     eventually(lambda: count(3))
-    # A gateway suspended past its lease must recover on the next request.
-    for i in pins:
-        lease("revoke", ID=i)
-    for client in (a, b):
-        client.put_object(Bucket=bucket, Key="new-lease", Body=b"available")
+    # A gateway can lose its lease, for example when its machine is suspended.
+    # A request that relied on it must publish nothing and ask for a retry.
+    # The one after it must work. request_leases() leaves fresh shared markers.
+    refused = 0
+    for turn in range(5):
+        for i in request_leases():
+            lease("revoke", ID=i)
+        for client in (a, b):
+            obj = dict(Bucket=bucket, Key=f"new-lease-{turn}")
+            try:
+                client.put_object(**obj, Body=b"available")
+            except ClientError as exc:
+                assert exc.response["Error"]["Code"] == "ServiceUnavailable", exc
+                refused += 1
+                client.put_object(**obj, Body=b"available")
+            assert client.get_object(**obj)["Body"].read() == b"available"
+    assert refused, "no request met a lost marker"
     started = time.monotonic()
-    pins = [row["ID"] for row in lease("leases")["leases"]]
+    pins = request_leases()
+    assert len(pins) >= 2
     # A collector killed while it holds the lock leaves a lease, not an outage.
-    control("put", "sweep", value="MQ==", lease=lease("grant", TTL="4")["ID"])
+    time.sleep(1)
     begin = time.monotonic()
+    control("put", "sweep", value="MQ==", lease=lease("grant", TTL="4")["ID"])
     a.put_object(Bucket=bucket, Key="after-crash", Body=b"available")
-    assert time.monotonic() - begin > 1
+    assert time.monotonic() - begin > 3
     for row in b.list_object_versions(Bucket=bucket)["Versions"]:
         a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
     # Without renewal these leases would have less than 40 seconds left.
     time.sleep(max(0, 22 - (time.monotonic() - started)))
-    # Finished sweeps leave leases that are meant to run out.
-    assert sum(int(lease("timetolive", ID=i)["TTL"]) > 40 for i in pins) >= 2
+    assert all(int(lease("timetolive", ID=i).get("TTL", 0)) > 40 for i in pins)
     print(f"{writes} write/read pairs crossed running sweeps without an error")
     b.delete_bucket(Bucket=bucket)
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
@@ -432,7 +512,13 @@ def main():
             verify_iam(clients, profile, raft)
             return
         if args.gc:
-            verify_gc(root, clients, raft, nodes, addrs, stack, key)
+            try:
+                verify_gc(root, clients, raft, nodes, addrs, stack, key)
+            except BaseException:
+                log.flush()
+                notes = [row for row in (root / "audit").read_text().splitlines() if not row.startswith("{")]
+                print("Gateway log:", *notes[-40:], sep="\n", file=sys.stderr)
+                raise
             return
         router = subprocess.Popen(
             [release, "--stripe-router"],

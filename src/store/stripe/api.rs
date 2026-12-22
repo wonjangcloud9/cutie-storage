@@ -35,7 +35,7 @@ pub(super) struct Features {
     versioned: bool,
     locked: bool,
     defaults: Option<(String, Option<i32>, Option<i32>)>,
-    history: BTreeMap<String, Vec<Entry>>,
+    pub(super) history: table::Table<Vec<Entry>>,
     tags: BTreeMap<String, String>,
 }
 impl Catalog {
@@ -50,8 +50,8 @@ impl Catalog {
     }
 }
 impl Features {
-    pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.history.values().flatten()
+    pub(super) fn entries(&self) -> S3Result<impl Iterator<Item = &Entry>> {
+        Ok(self.history.all()?.flat_map(|(_, list)| list))
     }
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -94,7 +94,7 @@ fn check_write(
     {
         return Err(s3_error!(InvalidRequest));
     }
-    let old = c.objects.get(key);
+    let old = c.objects.get(key)?;
     if no.is_some_and(|cond| {
         old.is_some_and(|e| match cond {
             ETagCondition::Any => true,
@@ -343,7 +343,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteBucketInventoryConfigurationOutput>> {
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 c.features
                     .inventory
                     .remove(&i.id)
@@ -386,12 +386,12 @@ impl S3 for Engine {
             return Err(s3_error!(InvalidArgument));
         }
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let rules = &mut c.metric_rules;
                 if rules.len() >= 1000 && !rules.contains_key(&i.id) {
                     return Err(controls::too_many_configs());
                 }
-                rules.insert(i.id, filter);
+                rules.insert(i.id.clone(), filter.clone());
                 Ok(S3Response::new(Default::default()))
             })
         })
@@ -422,7 +422,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteBucketMetricsConfigurationOutput>> {
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 c.metric_rules
                     .remove(&i.id)
                     .ok_or_else(controls::missing_config)?;
@@ -548,7 +548,7 @@ impl S3 for Engine {
         let arn = input.kms_key_arn;
         sealed_parts::kms::kek(&arn).map_err(|_| s3_error!(AccessDenied))?;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if c.features.versioned || c.features.directory.is_some() {
                     return Err(s3_error!(InvalidBucketState));
                 }
@@ -589,12 +589,12 @@ impl S3 for Engine {
         };
         plan.validate(None)?;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let rules = &mut c.reports.analytics;
                 if rules.len() >= 1000 && !rules.contains_key(&i.id) {
                     return Err(controls::too_many_configs());
                 }
-                rules.insert(i.id, plan.filter);
+                rules.insert(i.id.clone(), plan.filter.clone());
                 Ok(S3Response::new(Default::default()))
             })
         })
@@ -632,7 +632,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteBucketAnalyticsConfigurationOutput>> {
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 c.reports
                     .analytics
                     .remove(&i.id)
@@ -726,7 +726,7 @@ impl S3 for Engine {
             _ => return Err(s3_error!(InvalidArgument)),
         };
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 if enabled {
                     controls::unique_keys(&wire_tags(&c.features.tags))?
                 } else if let Some((b, policy)) = &c.features.governance.policy
@@ -747,8 +747,12 @@ impl S3 for Engine {
         config_xml::verify(&r, "IntelligentTieringConfiguration")?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
-                tiering::configure(c, i.id, Some(i.intelligent_tiering_configuration))
+            l.update(&i.bucket, |c| {
+                tiering::configure(
+                    c,
+                    i.id.clone(),
+                    Some(i.intelligent_tiering_configuration.clone()),
+                )
             })
         })
         .await?;
@@ -805,7 +809,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketIntelligentTieringConfigurationInput>,
     ) -> S3Result<S3Response<DeleteBucketIntelligentTieringConfigurationOutput>> {
         let i = r.input;
-        self.task(move |l| l.bucket(&i.bucket, true, |c| tiering::configure(c, i.id, None)))
+        self.task(move |l| l.update(&i.bucket, |c| tiering::configure(c, i.id.clone(), None)))
             .await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -815,7 +819,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<RestoreObjectOutput>> {
         config_xml::verify(&r, "RestoreRequest")?;
         let b = r.input.bucket.clone();
-        self.task(move |l| l.bucket(&b, true, |c| tiering::restore(c, r.input)))
+        self.task(move |l| l.update(&b, |c| tiering::restore(c, r.input.clone())))
             .await?;
         Ok(S3Response::new(Default::default()))
     }
@@ -826,8 +830,10 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<CreateBucketMetadataConfigurationOutput>> {
         config_xml::verify(&r, "MetadataConfiguration")?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
-                c.change_metadata(metadata::Change::Create(r.input.metadata_configuration))
+            l.update(&r.input.bucket, |c| {
+                c.change_metadata(metadata::Change::Create(
+                    r.input.metadata_configuration.clone(),
+                ))
             })
         })
         .await?;
@@ -839,9 +845,9 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<CreateBucketMetadataTableConfigurationOutput>> {
         config_xml::verify(&r, "MetadataTableConfiguration")?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Legacy(
-                    r.input.metadata_table_configuration,
+                    r.input.metadata_table_configuration.clone(),
                 ))
             })
         })
@@ -877,7 +883,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketMetadataConfigurationInput>,
     ) -> S3Result<S3Response<DeleteBucketMetadataConfigurationOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Delete { legacy: false })
             })
         })
@@ -889,7 +895,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketMetadataTableConfigurationInput>,
     ) -> S3Result<S3Response<DeleteBucketMetadataTableConfigurationOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Delete { legacy: true })
             })
         })
@@ -902,9 +908,9 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<UpdateBucketMetadataInventoryTableConfigurationOutput>> {
         config_xml::verify(&r, "InventoryTableConfiguration")?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Inventory(
-                    r.input.inventory_table_configuration,
+                    r.input.inventory_table_configuration.clone(),
                 ))
             })
         })
@@ -917,9 +923,9 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<UpdateBucketMetadataAnnotationTableConfigurationOutput>> {
         config_xml::verify(&r, "AnnotationTableConfiguration")?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Annotation(
-                    r.input.annotation_table_configuration,
+                    r.input.annotation_table_configuration.clone(),
                 ))
             })
         })
@@ -932,9 +938,9 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<UpdateBucketMetadataJournalTableConfigurationOutput>> {
         config_xml::verify(&r, "JournalTableConfiguration")?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.change_metadata(metadata::Change::Journal(
-                    r.input.journal_table_configuration,
+                    r.input.journal_table_configuration.clone(),
                 ))
             })
         })
@@ -953,11 +959,11 @@ impl S3 for Engine {
         }
         replication::validate(&i.replication_configuration)?;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if !c.features.versioned {
                     return Err(s3_error!(InvalidRequest));
                 }
-                c.features.governance.replication = Some(i.replication_configuration);
+                c.features.governance.replication = Some(i.replication_configuration.clone());
                 Ok(S3Response::new(Default::default()))
             })
         })
@@ -997,14 +1003,14 @@ impl S3 for Engine {
         verify_xml(&r)?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let tags = c
                     .features
                     .governance
                     .abac
                     .then(|| wire_tags(&c.features.tags));
                 policy::stripe_policy(&i.bucket, &i.policy, None, tags.as_deref())?;
-                c.features.governance.policy = Some((i.bucket.clone(), i.policy));
+                c.features.governance.policy = Some((i.bucket.clone(), i.policy.clone()));
                 Ok(S3Response::new(Default::default()))
             })
         })
@@ -1084,7 +1090,7 @@ impl S3 for Engine {
             return Err(s3_error!(InvalidArgument));
         }
         let owner = controls::ownership(rules.remove(0).object_ownership)?;
-        self.change_settings(r.input.bucket, move |p| p.ownership = Some(owner))
+        self.change_settings(r.input.bucket, move |p| p.ownership = Some(owner.clone()))
             .await
     }
     async fn delete_bucket_ownership_controls(
@@ -1131,7 +1137,7 @@ impl S3 for Engine {
         {
             return Err(s3_error!(InvalidArgument));
         }
-        self.change_settings(r.input.bucket, move |p| p.public = Some(v))
+        self.change_settings(r.input.bucket, move |p| p.public = Some(v.clone()))
             .await
     }
     async fn delete_public_access_block(
@@ -1276,8 +1282,8 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<PutBucketCorsOutput>> {
         let (bucket, rules) = crate::store::cors::validated(r)?;
         self.task(move |l| {
-            l.bucket(&bucket, true, |c| {
-                c.cors_rules = Some(rules);
+            l.update(&bucket, |c| {
+                c.cors_rules = Some(rules.clone());
                 Ok(S3Response::new(Default::default()))
             })
         })
@@ -1288,7 +1294,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketCorsInput>,
     ) -> S3Result<S3Response<DeleteBucketCorsOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.cors_rules = None;
                 Ok(S3Response::new(Default::default()))
             })
@@ -1329,7 +1335,7 @@ impl S3 for Engine {
                 catalog.features.locked = true;
                 catalog.features.versioned = true;
             }
-            l.publish(&name, &catalog, &index, rev)
+            l.publish(&name, &mut catalog, &index, rev)
                 .map_err(consensus::conflict)?;
             Ok(S3Response::new(CreateBucketOutput::default()))
         })
@@ -1530,10 +1536,16 @@ impl S3 for Engine {
                 let prefix = i.prefix.as_deref().unwrap_or("");
                 let mut last = String::new();
                 let mut next = None;
-                for (k, e) in &c.objects {
-                    if max == 0 || k <= &after || !k.starts_with(prefix) {
-                        continue;
-                    }
+                let mut at = if after.as_str() < prefix {
+                    table::Cursor::at(prefix)
+                } else {
+                    table::Cursor::after(&after)
+                };
+                while max > 0
+                    && let Some((k, e)) = c.objects.next(&at)?
+                    && k.starts_with(prefix)
+                {
+                    at = table::Cursor::after(k);
                     let group = i
                         .delimiter
                         .as_deref()
@@ -1543,6 +1555,9 @@ impl S3 for Engine {
                                 .find(d)
                                 .map(|n| &k[..prefix.len() + n + d.len()])
                         });
+                    if let Some(g) = group {
+                        at = table::Cursor::beyond(g);
+                    }
                     if group.is_some_and(|g| g == last || g <= after.as_str()) {
                         continue;
                     }
@@ -1917,11 +1932,11 @@ impl S3 for Engine {
         config_xml::verify(&r, "VersioningConfiguration")?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if c.features.directory.is_some() {
                     return Err(s3_error!(InvalidBucketState));
                 }
-                let v = i.versioning_configuration;
+                let v = i.versioning_configuration.clone();
                 if i.mfa.is_some()
                     || v.mfa_delete
                         .as_ref()
@@ -1930,15 +1945,17 @@ impl S3 for Engine {
                 {
                     return Err(s3_error!(NotImplemented));
                 }
-                if c.objects
-                    .values()
-                    .any(|e| e.info.clock.is_some() || e.parts.iter().any(|p| p.material.is_some()))
-                {
+                if c.objects.all()?.any(|(_, e)| {
+                    e.info.clock.is_some() || e.parts.iter().any(|p| p.material.is_some())
+                }) {
                     return Err(s3_error!(InvalidBucketState));
                 }
                 if !c.features.versioned {
-                    for e in c.objects.values_mut() {
-                        e.info.version = Some("null".into());
+                    let keys: Vec<_> = c.objects.all()?.map(|(k, _)| k.clone()).collect();
+                    for k in keys {
+                        if let Some(e) = c.objects.get_mut(&k)? {
+                            e.info.version = Some("null".into());
+                        }
                     }
                     c.features.versioned = true;
                 }
@@ -1993,13 +2010,14 @@ impl S3 for Engine {
         config_xml::verify(&r, "ObjectLockConfiguration")?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if !c.features.versioned {
                     return Err(s3_error!(InvalidBucketState));
                 }
-                let cfg = i
-                    .object_lock_configuration
-                    .ok_or_else(|| s3_error!(InvalidRequest))?;
+                let cfg = <std::option::Option<s3s::dto::ObjectLockConfiguration> as Clone>::clone(
+                    &i.object_lock_configuration,
+                )
+                .ok_or_else(|| s3_error!(InvalidRequest))?;
                 if i.token.is_some()
                     || cfg.object_lock_enabled.as_ref().map(|v| v.as_str()) != Some("Enabled")
                 {
@@ -2060,15 +2078,17 @@ impl S3 for Engine {
         config_xml::verify(&r, "LegalHold")?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 require_lock(c)?;
                 governance::check(c, &i.key, "s3:PutObjectLegalHold")?;
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
                 info.hold = Some(hold(
-                    i.legal_hold
-                        .and_then(|h| h.status)
-                        .ok_or_else(|| s3_error!(InvalidRequest))?
-                        .as_str(),
+                    <std::option::Option<s3s::dto::ObjectLockLegalHold> as Clone>::clone(
+                        &i.legal_hold,
+                    )
+                    .and_then(|h| h.status)
+                    .ok_or_else(|| s3_error!(InvalidRequest))?
+                    .as_str(),
                 )?);
                 Ok(Default::default())
             })
@@ -2104,14 +2124,17 @@ impl S3 for Engine {
         config_xml::verify(&r, "Retention")?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 require_lock(c)?;
                 governance::check(c, &i.key, "s3:PutObjectRetention")?;
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
                 if i.bypass_governance_retention == Some(true) {
                     return Err(s3_error!(NotImplemented));
                 }
-                let r = i.retention.ok_or_else(|| s3_error!(InvalidRequest))?;
+                let r = <std::option::Option<s3s::dto::ObjectLockRetention> as Clone>::clone(
+                    &i.retention,
+                )
+                .ok_or_else(|| s3_error!(InvalidRequest))?;
                 let next = match (r.mode, r.retain_until_date) {
                     (None, None) => None,
                     (Some(mode), Some(date)) => {
@@ -2160,13 +2183,13 @@ impl S3 for Engine {
         verify_xml(&r)?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check(c, &i.key, "s3:PutObjectTagging")?;
                 if i.version_id.is_some() {
                     governance::check(c, &i.key, "s3:PutObjectVersionTagging")?;
                 }
                 let info = &mut lookup(c, &i.key, i.version_id.as_deref())?.info;
-                info.tags = parse_tags(i.tagging.tag_set, 10)?;
+                info.tags = parse_tags(i.tagging.tag_set.clone(), 10)?;
                 Ok(PutObjectTaggingOutput {
                     version_id: info.version.clone(),
                 })
@@ -2181,7 +2204,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteObjectTaggingOutput>> {
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check(c, &i.key, "s3:DeleteObjectTagging")?;
                 if i.version_id.is_some() {
                     governance::check(c, &i.key, "s3:DeleteObjectVersionTagging")?;
@@ -2203,14 +2226,14 @@ impl S3 for Engine {
         verify_xml(&r)?;
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if i.tagging.tag_set.is_empty() {
                     return Err(s3_error!(InvalidTag));
                 }
                 if c.features.governance.abac {
                     return Err(s3_error!(InvalidRequest));
                 }
-                c.features.tags = parse_tags(i.tagging.tag_set, 50)?;
+                c.features.tags = parse_tags(i.tagging.tag_set.clone(), 50)?;
                 Ok(Default::default())
             })
         })
@@ -2241,7 +2264,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteBucketTaggingOutput>> {
         let i = r.input;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if c.features.governance.abac {
                     return Err(s3_error!(InvalidRequest));
                 }
@@ -2286,10 +2309,10 @@ impl S3 for Engine {
         }
         let result = self
             .task(move |l| {
-                l.bucket(&i.bucket, true, |c| {
+                l.update(&i.bucket, |c| {
                     let mut deleted = vec![];
                     let mut errors = vec![];
-                    for item in i.delete.objects {
+                    for item in i.delete.objects.clone() {
                         let input = DeleteObjectInput {
                             bucket: i.bucket.clone(),
                             key: item.key.clone(),
@@ -2470,14 +2493,14 @@ impl S3 for Engine {
                 last_modified: Some(e.modified()),
                 ..Default::default()
             };
-            l.bucket(&i.bucket, true, |c| {
-                check_write(c, &i.key, i.if_match, i.if_none_match)?;
-                let version_id = publish(c, i.key, e, Some("ObjectCreated:Copy"))?;
+            l.update(&i.bucket, |c| {
+                check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
+                let version_id = publish(c, i.key.clone(), e.clone(), Some("ObjectCreated:Copy"))?;
                 Ok(S3Response::new(CopyObjectOutput {
                     version_id,
-                    copy_source_version_id,
+                    copy_source_version_id: copy_source_version_id.clone(),
                     server_side_encryption: aes(),
-                    copy_object_result: Some(result),
+                    copy_object_result: Some(result.clone()),
                     ..Default::default()
                 }))
             })
@@ -2802,8 +2825,8 @@ impl S3 for Engine {
             return Err(s3_error!(InvalidArgument));
         }
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
-                c.features.website = Some(suffix);
+            l.update(&r.input.bucket, |c| {
+                c.features.website = Some(suffix.clone());
                 Ok(())
             })
         })
@@ -2834,7 +2857,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketWebsiteInput>,
     ) -> S3Result<S3Response<DeleteBucketWebsiteOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.features.website = None;
                 Ok(())
             })
@@ -2870,7 +2893,7 @@ impl S3 for Engine {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.features.aes = true;
                 Ok(())
             })
@@ -2885,7 +2908,7 @@ impl S3 for Engine {
     ) -> S3Result<S3Response<DeleteBucketEncryptionOutput>> {
         aes().ok_or_else(|| s3_error!(NotImplemented))?;
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.features.aes = false;
                 Ok(())
             })
@@ -2938,8 +2961,8 @@ impl S3 for Engine {
             .ok_or_else(|| s3_error!(MalformedXML))?
             .rules;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
-                c.features.lifecycle = Some(rules);
+            l.update(&i.bucket, |c| {
+                c.features.lifecycle = Some(rules.clone());
                 c.expire();
                 Ok(())
             })
@@ -2971,7 +2994,7 @@ impl S3 for Engine {
         r: S3Request<DeleteBucketLifecycleInput>,
     ) -> S3Result<S3Response<DeleteBucketLifecycleOutput>> {
         self.task(move |l| {
-            l.bucket(&r.input.bucket, true, |c| {
+            l.update(&r.input.bucket, |c| {
                 c.features.lifecycle = None;
                 Ok(())
             })

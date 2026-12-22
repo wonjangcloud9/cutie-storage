@@ -147,8 +147,8 @@ impl Layout {
         } else {
             None
         };
-        self.bucket(&i.bucket, true, |c| {
-            c.features.delivery.log = log;
+        self.update(&i.bucket, |c| {
+            c.features.delivery.log = log.clone();
             Ok(())
         })
     }
@@ -188,11 +188,11 @@ impl Layout {
         } else {
             None
         };
-        self.bucket(&i.bucket, true, |c| {
+        self.update(&i.bucket, |c| {
             if c.generation != generation {
                 return Err(s3_error!(NoSuchBucket));
             }
-            c.features.delivery.route = route;
+            c.features.delivery.route = route.clone();
             Ok(())
         })
     }
@@ -207,7 +207,7 @@ impl Layout {
                 return Err(s3_error!(AccessDenied));
             }
             governance::check(c, &key, "s3:PutObject")?;
-            if let Some(e) = c.objects.get(&key) {
+            if let Some(e) = c.objects.get(&key)? {
                 if e.etag != etag || e.parts.len() != 1 || e.parts[0].sha.as_ref() != Some(&sha) {
                     return Err(s3_error!(PreconditionFailed));
                 }
@@ -224,7 +224,7 @@ impl Layout {
             None,
             Some(sha.clone()),
         )?;
-        self.bucket(&target.bucket, true, |c| {
+        self.update(&target.bucket, |c| {
             if permitted(c)? {
                 let entry = Entry {
                     info: Info::default(),
@@ -234,7 +234,7 @@ impl Layout {
                     },
                     etag: etag.clone(),
                     updated: now(),
-                    parts: vec![part],
+                    parts: vec![part.clone()],
                 };
                 publish(c, key.clone(), entry, None)?;
             }
@@ -303,9 +303,9 @@ impl Layout {
         if delivered.is_empty() {
             return Err(s3_error!(ServiceUnavailable));
         }
-        self.bucket(source, true, |c| {
+        self.update(source, |c| {
             if generation == c.generation {
-                for k in delivered {
+                for k in delivered.clone() {
                     c.features.delivery.pending.remove(&k);
                 }
             }

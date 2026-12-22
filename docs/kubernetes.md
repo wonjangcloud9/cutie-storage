@@ -8,7 +8,7 @@ The Helm chart in [`deploy/helm/cutie-storage`](../deploy/helm/cutie-storage) ha
 | Scaling | One pod. Never scale it. | HPA adds and removes gateways |
 | Data copies | One volume | 2 data + 1 parity shard on three nodes |
 | Largest PUT or part | 768 MiB | 5 GiB |
-| Largest multipart object | 768 MiB | 10,000 parts, subject to the catalog limit below |
+| Largest multipart object | 768 MiB | 10,000 parts, subject to the catalog notes below |
 | External services | None | etcd, 3 to 7 members |
 
 Use the default mode unless you need more than one gateway, tolerance for a lost node, or objects above 768 MiB. The engines do not share data. [Importing a bucket](stripe.md) is an offline step.
@@ -92,12 +92,14 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 
 - Set the client part size from the object size. S3 allows 10,000 parts: 64 MiB parts reach 625 GiB, and 512 MiB parts reach 4.8 TiB.
 - Bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Allow for parallel uploads per pod times the part size.
+- `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves in each gateway. Decoded leaves take a few times that size in memory.
 - `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
 
 ## Limits to check first
 
-- **One catalog record per bucket, 64 MiB at most.** It holds every key and version, and the part references of finished objects, and is rewritten whenever an object is published or deleted. Many small objects make writes slower long before the limit. Split such data across buckets. Parts of an unfinished upload are separate records and do not rewrite it.
-- **Reclamation needs short gaps between transfers.** A sweep holds new requests for about two seconds, longer with large catalogs, and deletes only when no request is in progress. Constant long downloads delay it. Watch shard volume usage.
+- **Every publication replaces one catalog root per bucket.** Keys and versions live in leaves of up to 64 KiB, so the cost of a change hardly grows with the bucket. Writers to one bucket still take turns at its root. Spread write-heavy data across buckets.
+- **The catalog lives in etcd.** A small plain object took about 1 KB across three records in our measurement. Metadata, versions and many parts add to that. Plan for it, and stay within the etcd quota (2 GiB by default). Enable etcd auto-compaction and defragment on a schedule, because each change leaves an old revision behind.
+- **Reclamation needs short gaps between transfers.** A sweep holds new requests until those in progress end, for two seconds at most, and then checks what is still in use. It gives up if a transfer runs longer, so constant long downloads delay it. Watch shard volume usage.
 - **A killed gateway pauses reclamation for up to a minute.** Its marker in etcd expires after 60 seconds.
 - **Adding shard capacity is offline.** Stop the gateways, start the new shard pods, run `--expand-stripes` as in [stripe-cluster.md](stripe-cluster.md), then raise `cluster.shards.perRole`. Shards cannot be removed.
 - **Upgrades are offline while the engine is experimental.** Scale the gateways and the maintenance pod to zero before changing the image. An older collector can delete records that a newer gateway wrote.

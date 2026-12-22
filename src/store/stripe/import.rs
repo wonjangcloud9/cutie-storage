@@ -41,6 +41,7 @@ impl Engine {
             db.prepare("SELECT rowid,key,updated,etag,mime,metadata FROM objects WHERE bucket=?")?;
         let mut rows = stmt.query([bucket])?;
         let mut bytes = 0u64;
+        let mut count = 0;
         while let Some(row) = rows.next()? {
             let stored = representation::decode(&row.get::<_, String>(5)?)?;
             if stored.3.expires.is_some() {
@@ -84,13 +85,11 @@ impl Engine {
                     updated: row.get::<_, i64>(2)?.try_into()?,
                     parts: vec![part],
                 },
-            );
+            )?;
+            count += 1;
         }
-        l.publish(&name, &catalog, &index, rev)?;
-        println!(
-            "Imported {} objects and {bytes} bytes",
-            catalog.objects.len()
-        );
+        l.publish(&name, &mut catalog, &index, rev)?;
+        println!("Imported {count} objects and {bytes} bytes");
         Ok(())
     }
 }

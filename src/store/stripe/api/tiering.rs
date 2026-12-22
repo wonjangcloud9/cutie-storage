@@ -112,9 +112,15 @@ pub(super) fn configure(
         None
     };
     let interval = rule.as_ref().and_then(Rule::interval);
-    for entry in c.objects.values_mut() {
-        if entry.len() >= 131072
-            && !entry.info.archived()
+    let timed = |e: &Entry| e.len() >= 131072 && !e.info.archived() && e.info.clock.is_some();
+    let keys: Vec<_> = c
+        .objects
+        .all()?
+        .filter(|(_, e)| timed(e))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in keys {
+        if let Some(entry) = c.objects.get_mut(&key)?
             && let Some(clock) = entry.info.clock.as_mut()
         {
             clock.due = interval.map(|t| clock.accessed + t)
@@ -150,11 +156,11 @@ impl Engine {
             .id
             .clone();
         self.task(move |l| {
-            l.bucket(&b, true, |c| {
+            l.update(&b, |c| {
                 governance::check_read(c, &k, None)?;
                 let interval = c.features.rule.as_ref().and_then(Rule::interval);
                 // PUT uses a fresh immutable part ID even for identical bytes.
-                if let Some(e) = c.objects.get_mut(&k)
+                if let Some(e) = c.objects.get_mut(&k)?
                     && e.parts.first().is_some_and(|p| p.id == id)
                 {
                     e.info.accessible()?;
@@ -200,6 +206,7 @@ fn age_fixture() {
                 .objects
                 .get_mut("large")
                 .unwrap()
+                .unwrap()
                 .info
                 .clock
                 .as_mut()
@@ -210,6 +217,7 @@ fn age_fixture() {
             assert!(
                 c.objects
                     .get("small")
+                    .unwrap()
                     .unwrap()
                     .info
                     .clock

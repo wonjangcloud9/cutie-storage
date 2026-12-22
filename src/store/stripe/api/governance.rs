@@ -36,10 +36,10 @@ impl Engine {
     pub(super) async fn change_settings<T: Default + Send + 'static>(
         &self,
         bucket: String,
-        f: impl FnOnce(&mut Settings) + Send + 'static,
+        f: impl Fn(&mut Settings) + Send + 'static,
     ) -> S3Result<S3Response<T>> {
         self.task(move |l| {
-            l.bucket(&bucket, true, |c| {
+            l.update(&bucket, |c| {
                 f(&mut c.features.governance);
                 Ok(S3Response::new(T::default()))
             })
@@ -69,17 +69,17 @@ impl Engine {
         policy: Option<AccessControlPolicy>,
     ) -> S3Result<S3Response<T>> {
         self.task(move |l| {
-            l.bucket(&bucket, true, |c| {
+            l.update(&bucket, |c| {
                 if !private_acl::enabled()
                     || c.features.governance.ownership.as_deref() != Some("BucketOwnerPreferred")
                 {
                     return Err(s3_error!(AccessControlListNotSupported));
                 }
-                if let Some((k, v)) = target {
+                if let Some((k, v)) = target.clone() {
                     lookup(c, &k, v.as_deref())?;
                 }
                 let (owner, grants) = l.verify_owner(c)?;
-                match (acl.as_deref(), policy) {
+                match (acl.as_deref(), policy.clone()) {
                     (Some("private"), None) => (),
                     (None, Some(p))
                         if p.owner.as_ref() == Some(&owner)

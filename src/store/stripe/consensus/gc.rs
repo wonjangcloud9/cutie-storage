@@ -1,5 +1,5 @@
 //! Only initialized, guarded clusters can opt into collection. Every request
-//! that touches pages holds a pin, and a sweep deletes nothing while one exists.
+//! that touches pages holds a pin, and a sweep judges nothing while one exists.
 //! A commit proves that its own pin still exists, so a paused writer whose pin
 //! expired can never publish pages that a sweep may have removed. That makes
 //! expiry safe: pins and the sweep lock belong to leases, and a killed process
@@ -14,14 +14,19 @@ const SWEEP_LEASE: u64 = 60;
 const PIN_LEASE: u64 = 60;
 const RENEW: Duration = Duration::from_secs(15);
 const SWEEP_LIMIT: Duration = Duration::from_secs(30);
-const RECLAIM: Duration = Duration::from_secs(1);
-const DRAIN: Duration = Duration::from_secs(1);
+// Records removed together, below etcd's limit of 128 operations.
+const REMOVE: usize = 48;
+// Requests of one gateway share a pin that starts new ones for this long, so
+// that reads do not each cost two etcd writes. A sweep outwaits it.
+const SHARE: Duration = Duration::from_millis(500);
+const DRAIN: Duration = Duration::from_secs(2);
 const PIN_WAIT: Duration = Duration::from_secs(10);
 
 pub(in crate::store::stripe) struct Pin {
     raft: Arc<Cluster>,
     key: String,
     owner: String,
+    exclusive: bool,
 }
 
 thread_local! {
@@ -29,13 +34,13 @@ thread_local! {
 }
 /// A pin whose key guards every commit made by the current thread.
 pub(in crate::store::stripe) struct Held {
-    _pin: Pin,
+    _pin: Arc<Pin>,
     outer: Option<(String, String)>,
     // The guard belongs to one thread.
     _local: std::marker::PhantomData<*const ()>,
 }
 impl Held {
-    fn new(pin: Pin) -> Self {
+    fn new(pin: Arc<Pin>) -> Self {
         let mine = (pin.key.clone(), pin.owner.clone());
         Self {
             outer: HELD.with(|h| h.replace(Some(mine))),
@@ -50,17 +55,29 @@ impl Drop for Held {
     }
 }
 
+/// What immutable records refer to, kept between the passes of one sweep.
+#[derive(Default)]
+struct Seen {
+    parts: BTreeMap<String, Vec<String>>,
+    leaves: BTreeMap<String, (Vec<String>, Vec<String>)>,
+}
+
 impl Drop for Pin {
     fn drop(&mut self) {
-        let result = self.raft.request(
-            "txn",
-            json!({
-                "compare":[{"key":self.key,"target":"VALUE","result":"EQUAL","value":self.owner}],
-                "success":[{"request_delete_range":{"key":self.key}}]
-            }),
-        );
-        if result.is_err() {
-            eprintln!("stripe GC pin release uncertain, it expires with this gateway's lease");
+        let raft = self.raft.clone();
+        let compare = json!({"key":self.key,"target":"VALUE","result":"EQUAL","value":self.owner});
+        let remove = json!({"request_delete_range":{"key":self.key}});
+        let release = move || {
+            let body = json!({"compare":[compare],"success":[remove]});
+            if raft.request("txn", body).is_err() {
+                eprintln!("stripe GC pin release uncertain, it expires with this gateway's lease");
+            }
+        };
+        if self.exclusive {
+            release();
+        } else {
+            // The last request that used a shared pin need not wait for this.
+            std::thread::spawn(release);
         }
     }
 }
@@ -136,6 +153,7 @@ impl Cluster {
             raft: self.clone(),
             key,
             owner: STANDARD.encode(token),
+            exclusive,
         };
         let lease = if exclusive {
             self.grant(SWEEP_LEASE)?
@@ -182,6 +200,19 @@ impl Cluster {
             json!({"key":self.gc_key("sweep"),"target":"MOD","result":"EQUAL","mod_revision":"0"}),
         );
         Ok(())
+    }
+    pub(super) fn held() -> Option<String> {
+        HELD.with(|h| h.borrow().as_ref().map(|held| held.0.clone()))
+    }
+    // The key behind a shared pin went away with its lease. No other request
+    // may join it.
+    pub(super) fn forget(&self, key: &str) {
+        let old = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut shared| shared.take_if(|(pin, _)| pin.key == key));
+        drop(old);
     }
     fn busy(&self) -> io::Result<bool> {
         let result=self.request("range",json!({"key":self.gc_key("pin/"),"range_end":self.gc_key("pin0"),"limit":"1","keys_only":true}))?;
@@ -262,53 +293,127 @@ impl Cluster {
         }
         Ok(())
     }
-    // Everything reachable from the catalogs. Part records are immutable, so a
-    // second pass only loads parts that were published after the first one.
-    fn mark(
-        &self,
-        l: &Layout,
-        parts: &mut BTreeMap<String, Vec<String>>,
-    ) -> io::Result<BTreeSet<String>> {
+    // Everything reachable from the catalogs. Part records and catalog leaves
+    // are immutable, so a second pass only loads those published after the first.
+    fn mark(&self, l: &Layout, seen: &mut Seen) -> io::Result<BTreeSet<String>> {
         let mut live = BTreeSet::new();
         let buckets: BTreeSet<String> = l.load("buckets")?;
         self.segments("buckets", &mut live)?;
         for b in buckets {
             let name = format!("bucket-{b}");
-            let c: Catalog = l.load(&name)?;
+            let (_, c) = l.catalog(&name)?;
             self.segments(&name, &mut live)?;
-            let mut staged = Vec::new();
             for (id, upload) in &c.uploads {
-                staged.extend(l.parts(id, upload)?.into_values());
-            }
-            for part in c
-                .objects
-                .values()
-                .chain(c.features.entries())
-                .flat_map(|e| &e.parts)
-                .chain(&staged)
-            {
-                let name = format!("part-{}", part.id);
-                if !live.insert(name.clone()) {
-                    continue;
+                for part in l.parts(id, upload)?.values() {
+                    self.mark_part(l, part, seen, &mut live)?;
                 }
-                if !parts.contains_key(&name) {
-                    let mut found = BTreeSet::new();
-                    for page in l.pages(part)? {
-                        found.insert(format!("page/{}", page.id));
-                    }
-                    self.segments(&name, &mut found)?;
-                    parts.insert(name.clone(), found.into_iter().collect());
-                }
-                live.extend(parts[&name].iter().cloned());
             }
+            self.mark_table(l, &c.objects, std::slice::from_ref, seen, &mut live)?;
+            self.mark_table(l, &c.features.history, Vec::as_slice, seen, &mut live)?;
         }
         Ok(live)
     }
+    fn mark_table<V: table::Value>(
+        &self,
+        l: &Layout,
+        table: &table::Table<V>,
+        entries: impl Fn(&V) -> &[Entry],
+        seen: &mut Seen,
+        live: &mut BTreeSet<String>,
+    ) -> io::Result<()> {
+        for leaf in table.leaves() {
+            let name = leaf.saved().map(table::Saved::name);
+            if let Some((segments, parts)) = name.as_ref().and_then(|n| seen.leaves.get(n)) {
+                live.extend(segments.iter().cloned());
+                for part in parts {
+                    live.insert(part.clone());
+                    live.extend(seen.parts.get(part).ok_or_else(invalid)?.iter().cloned());
+                }
+                continue;
+            }
+            let mut parts = Vec::new();
+            for part in table
+                .load(leaf)?
+                .values()
+                .flat_map(&entries)
+                .flat_map(|e| &e.parts)
+            {
+                self.mark_part(l, part, seen, live)?;
+                parts.push(format!("part-{}", part.id));
+            }
+            if let Some(name) = name {
+                let mut segments = BTreeSet::from([name.clone()]);
+                self.segments(&name, &mut segments)?;
+                live.extend(segments.iter().cloned());
+                let segments = segments.into_iter().collect();
+                seen.leaves.insert(name, (segments, parts));
+            }
+        }
+        Ok(())
+    }
+    fn mark_part(
+        &self,
+        l: &Layout,
+        part: &PartRef,
+        seen: &mut Seen,
+        live: &mut BTreeSet<String>,
+    ) -> io::Result<()> {
+        let name = format!("part-{}", part.id);
+        if !live.insert(name.clone()) {
+            return Ok(());
+        }
+        if !seen.parts.contains_key(&name) {
+            let mut found = BTreeSet::new();
+            for page in l.pages(part)? {
+                found.insert(format!("page/{}", page.id));
+            }
+            self.segments(&name, &mut found)?;
+            seen.parts.insert(name.clone(), found.into_iter().collect());
+        }
+        live.extend(seen.parts[&name].iter().cloned());
+        Ok(())
+    }
+    fn remove(&self, l: &Layout, names: &[String]) -> io::Result<()> {
+        let nodes = l.nodes.as_ref().ok_or_else(invalid)?;
+        let pages: Vec<_> = names
+            .iter()
+            .filter_map(|n| n.strip_prefix("page/"))
+            .collect();
+        // Shards go first. Their index entry stays until all three are gone.
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = pages
+                .chunks(REMOVE.div_ceil(8))
+                .map(|ids| scope.spawn(|| ids.iter().try_for_each(|id| nodes.reclaim(&l.id, id))))
+                .collect();
+            let mut result = Ok(());
+            for task in tasks {
+                result = result.and(task.join().unwrap_or_else(|_| Err(invalid())));
+            }
+            result
+        })?;
+        let mut ops = Vec::new();
+        for name in names {
+            let index = self.gc_key(&format!("index/{name}"));
+            ops.push(json!({"request_delete_range":{"key":index}}));
+            if !name.starts_with("page/") {
+                ops.push(json!({"request_delete_range":{"key":self.key(name)}}));
+            }
+        }
+        let fence = self.fence.ok_or_else(invalid)?.to_string();
+        let result = self.request("txn", json!({
+            "compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":fence}],
+            "success":ops
+        }))?;
+        if result["succeeded"] != true {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     fn collect(self: &Arc<Self>, l: &Layout) -> io::Result<()> {
         // Scan while the service runs. Only confirmed garbage takes the lock.
-        let mut parts = BTreeMap::new();
+        let mut seen = Seen::default();
         let mut garbage = self.candidates()?;
-        let live = self.mark(l, &mut parts)?;
+        let live = self.mark(l, &mut seen)?;
         garbage.retain(|name| !live.contains(name));
         if garbage.is_empty() {
             return Ok(());
@@ -322,35 +427,19 @@ impl Cluster {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let live = self.mark(l, &mut parts)?;
+        let live = self.mark(l, &mut seen)?;
         if begin.elapsed() > SWEEP_LIMIT {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let sweep = Instant::now();
+        garbage.retain(|name| !live.contains(name));
+        // The proof outlives the lock: no pin existed, new requests only find
+        // what is live, and identifiers are never used twice. The service goes
+        // on while the garbage is removed.
+        drop(guard);
         let mut count = 0;
-        for name in garbage {
-            if live.contains(&name) {
-                continue;
-            }
-            let mut ops =
-                vec![json!({"request_delete_range":{"key":self.gc_key(&format!("index/{name}"))}})];
-            if let Some(id) = name.strip_prefix("page/") {
-                l.nodes.as_ref().ok_or_else(invalid)?.reclaim(&l.id, id)?;
-            } else {
-                ops.push(json!({"request_delete_range":{"key":self.key(&name)}}));
-            }
-            let result=self.request("txn",json!({
-                "compare":[{"key":guard.key,"target":"VALUE","result":"EQUAL","value":guard.owner},
-                    {"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":self.fence.ok_or_else(invalid)?.to_string()}],
-                "success":ops
-            }))?;
-            if result["succeeded"] != true {
-                return Err(invalid());
-            }
-            count += 1;
-            if count >= 128 || sweep.elapsed() > RECLAIM {
-                break;
-            }
+        for batch in garbage.chunks(REMOVE) {
+            self.remove(l, batch)?;
+            count += batch.len();
         }
         if count > 0 {
             eprintln!("stripe GC reclaimed {count} records");
@@ -363,17 +452,47 @@ impl Layout {
     pub(in crate::store::stripe) fn pin_gc(&self) -> io::Result<Option<Held>> {
         Ok(self.pin_stream()?.map(Held::new))
     }
-    fn pin_stream(&self) -> io::Result<Option<Pin>> {
+    fn pin_stream(&self) -> io::Result<Option<Arc<Pin>>> {
         let Some(raft) = self.raft.as_ref().filter(|r| r.gc) else {
             return Ok(None);
         };
+        // One request opens the pin and the others wait for it here.
+        let arrived = Instant::now();
+        let mut shared = raft.shared.lock().map_err(|_| invalid())?;
+        if let Some((pin, opened)) = shared.as_ref()
+            && opened.elapsed() < SHARE
+        {
+            return Ok(Some(pin.clone()));
+        }
+        if arrived.elapsed() > PIN_WAIT {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        *shared = None;
+        // Count from before the request, never from after a slow reply.
+        let opened = Instant::now();
+        let pin = Arc::new(self.open_pin(raft)?);
+        *shared = Some((pin.clone(), opened));
+        drop(shared);
+        // Let go even when no request follows. The last user removes the key.
+        let (weak, mine) = (Arc::downgrade(raft), Arc::downgrade(&pin));
+        std::thread::spawn(move || {
+            std::thread::sleep(SHARE);
+            let Some(raft) = weak.upgrade() else { return };
+            let old = raft.shared.lock().ok().and_then(|mut shared| {
+                shared.take_if(|(pin, _)| std::ptr::eq(Arc::as_ptr(pin), mine.as_ptr()))
+            });
+            drop(old);
+        });
+        Ok(Some(pin))
+    }
+    fn open_pin(&self, raft: &Arc<Cluster>) -> io::Result<Pin> {
         // A sweep is short. Wait for it instead of refusing the request.
         let begin = Instant::now();
         let mut renewed = false;
         loop {
             let used = raft.lease.lock().map_err(|_| invalid())?.clone();
             let error = match raft.acquire(false) {
-                Ok(pin) => return Ok(Some(pin)),
+                Ok(pin) => return Ok(pin),
                 Err(e) => e,
             };
             if error.kind() == io::ErrorKind::WouldBlock && begin.elapsed() < PIN_WAIT {
@@ -392,7 +511,7 @@ impl Layout {
     }
 }
 impl Engine {
-    pub(in crate::store::stripe) async fn stream_pin(&self) -> S3Result<Option<Pin>> {
+    pub(in crate::store::stripe) async fn stream_pin(&self) -> S3Result<Option<Arc<Pin>>> {
         if !self.layout.raft.as_ref().is_some_and(|r| r.gc) {
             return Ok(None);
         }

@@ -205,7 +205,7 @@ impl Layout {
     pub(super) fn stream(
         self: Arc<Self>,
         entry: Entry,
-        pin: Option<consensus::Pin>,
+        pin: Option<Arc<consensus::Pin>>,
         range: std::ops::Range<u64>,
     ) -> download::PendingBody {
         if range.is_empty() {
@@ -325,13 +325,15 @@ impl Layout {
             if !running() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let cat: Catalog = self.load(&format!("bucket-{b}"))?;
-            let objects = cat.objects.values().flat_map(|e| &e.parts);
+            let (_, cat) = self.catalog(&format!("bucket-{b}"))?;
+            let objects = cat.objects.all().map_err(io::Error::other)?;
+            let objects = objects.flat_map(|(_, e)| &e.parts);
             let mut staged = Vec::new();
             for (id, upload) in &cat.uploads {
                 staged.extend(self.parts(id, upload)?.into_values());
             }
-            let history = cat.features.entries().flat_map(|e| &e.parts);
+            let history = cat.features.entries().map_err(io::Error::other)?;
+            let history = history.flat_map(|e| &e.parts);
             for part in objects.chain(&staged).chain(history) {
                 repaired += self.inspect_part(part, &mut live, &running)?;
                 if self.nodes.is_some() {
@@ -428,8 +430,10 @@ impl Layout {
     pub(super) fn check_object_keys(&self) -> io::Result<()> {
         let buckets: BTreeSet<String> = self.load("buckets")?;
         for bucket in buckets {
-            let c: Catalog = self.load(&format!("bucket-{bucket}"))?;
-            for entry in c.objects.values().chain(c.features.entries()) {
+            let (_, c) = self.catalog(&format!("bucket-{bucket}"))?;
+            let objects = c.objects.all().map_err(io::Error::other)?;
+            let history = c.features.entries().map_err(io::Error::other)?;
+            for entry in objects.map(|(_, e)| e).chain(history) {
                 self.check_entry_key(entry)?;
             }
         }

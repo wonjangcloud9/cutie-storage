@@ -52,7 +52,7 @@ pub(super) async fn put(
     store
         .task(move |l| {
             let generation = l.bucket(&target, false, |c| Ok(c.generation.clone()))?;
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let jobs = &mut c.features.inventory;
                 if let Some(old) = jobs.get(&i.id) {
                     if old.plan == plan && old.generation == generation && old.target == target {
@@ -62,11 +62,11 @@ pub(super) async fn put(
                     return Err(controls::too_many_configs());
                 }
                 jobs.insert(
-                    i.id,
+                    i.id.clone(),
                     Job {
-                        plan,
-                        target,
-                        generation,
+                        plan: plan.clone(),
+                        target: target.clone(),
+                        generation: generation.clone(),
                         ticket: id().map_err(internal)?,
                         due: now(),
                     },
@@ -142,7 +142,7 @@ fn csv(c: &Catalog, source: &str, plan: &Plan) -> S3Result<(Vec<u8>, String)> {
 
     let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
     let (mut size, mut count) = (0, 0);
-    for (key, e, latest) in c.entries_for_report().filter(|(key, e, latest)| {
+    for (key, e, latest) in c.entries_for_report()?.filter(|(key, e, latest)| {
         key.starts_with(plan.filter.as_deref().unwrap_or("")) && (all || *latest && !e.info.marker)
     }) {
         let marker = e.info.marker;
@@ -263,7 +263,7 @@ fn deliver(l: &Layout, source: &str, rule: &str, target: &str, expected: &Job) -
     }
     let a = bucket_file(source)?;
     let b = bucket_file(target)?;
-    let (sv, mut src): (i64, Catalog) = l.revision(&a).map_err(internal)?;
+    let (sv, mut src) = l.catalog(&a).map_err(internal)?;
     let Some(j) = src.features.inventory.get(rule).cloned() else {
         return Ok(false);
     };
@@ -275,7 +275,7 @@ fn deliver(l: &Layout, source: &str, rule: &str, target: &str, expected: &Job) -
     {
         return Ok(false);
     }
-    let (tv, mut dst): (i64, Catalog) = l.revision(&b).map_err(internal)?;
+    let (tv, mut dst) = l.catalog(&b).map_err(internal)?;
     if dst.generation != j.generation || dst.features.directory.is_some() {
         return Err(s3_error!(AccessDenied));
     }
@@ -296,9 +296,9 @@ fn deliver(l: &Layout, source: &str, rule: &str, target: &str, expected: &Job) -
         .ok_or_else(controls::missing_config)?
         .due = now() + report.interval as u64;
     if dst.features.inventory_receipt.as_deref() != Some(&ticket) {
-        let before = dst.capture(true);
+        let before = dst.capture(true)?;
         for file in report.files {
-            if dst.objects.contains_key(&file.key) {
+            if dst.objects.contains_key(&file.key)? {
                 return Err(s3_error!(PreconditionFailed));
             }
             let etag = format!("{:x}", Md5::digest(&file.data));
@@ -324,15 +324,16 @@ fn deliver(l: &Layout, source: &str, rule: &str, target: &str, expected: &Job) -
         }
         dst.features.inventory_receipt = Some(ticket);
         if let Some(snapshot) = before {
-            dst.track(snapshot)
+            dst.track(snapshot)?
         }
     }
     if let Some(raft) = &l.raft {
-        let left = l.encode(&a, &src).map_err(internal)?;
-        let right = l.encode(&b, &dst).map_err(internal)?;
-        raft.commit(
+        l.commit_catalogs(
+            raft,
             &[(&a, sv), (&b, tv)],
-            &[(&a, Some(&left)), (&b, Some(&right))],
+            &mut [(&a, &mut src), (&b, &mut dst)],
+            Vec::new(),
+            Vec::new(),
         )
         .map_err(consensus::conflict)
     } else {

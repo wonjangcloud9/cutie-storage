@@ -89,7 +89,7 @@ pub(super) async fn put(
     let checksum = digest(algorithm, bytes)?;
     store
         .task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let p = target(c, &i.key, version.as_deref(), true, condition.as_deref())?;
                 if p.notes.len() >= 1000 && !p.notes.contains_key(&name) {
                     return Err(error(
@@ -100,7 +100,7 @@ pub(super) async fn put(
                 p.notes.insert(
                     name.clone(),
                     Note {
-                        payload,
+                        payload: payload.clone(),
                         tag: tag.clone(),
                         modified: now() as i64,
                         algorithm: algorithm.into(),
@@ -109,13 +109,13 @@ pub(super) async fn put(
                 );
                 Ok(PutObjectAnnotationOutput {
                     key: Some(i.key.clone()),
-                    annotation_name: Some(name),
+                    annotation_name: Some(name.clone()),
                     object_version_id: p.version.clone(),
-                    e_tag: Some(ETag::Strong(tag)),
+                    e_tag: Some(ETag::Strong(tag.clone())),
                     checksum_crc32: (algorithm == "CRC32").then(|| checksum.clone()),
                     checksum_crc32c: (algorithm == "CRC32C").then(|| checksum.clone()),
                     checksum_crc64nvme: (algorithm == "CRC64NVME").then(|| checksum.clone()),
-                    checksum_sha256: (algorithm == "SHA256").then_some(checksum),
+                    checksum_sha256: (algorithm == "SHA256").then_some(checksum.clone()),
                     checksum_type: Some(ChecksumType::from_static("FULL_OBJECT")),
                     ..Default::default()
                 })
@@ -189,7 +189,7 @@ pub(super) async fn delete(
     validate(&i.annotation_name, false)?;
     store
         .task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 let p = target(
                     c,
                     &i.key,

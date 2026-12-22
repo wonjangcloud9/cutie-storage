@@ -53,22 +53,26 @@ impl Catalog {
         self.reports.config = Some(cfg);
         Ok(())
     }
-    pub(super) fn entries_for_report(&self) -> impl Iterator<Item = (&String, &Entry, bool)> {
-        self.objects
-            .iter()
-            .map(|(k, v)| (k, v, true))
-            .chain(self.features.history.iter().flat_map(move |(k, list)| {
-                list.iter()
-                    .enumerate()
-                    .map(move |(i, e)| (k, e, !self.objects.contains_key(k) && i + 1 == list.len()))
-            }))
-    }
-    pub(in crate::store::stripe) fn capture(&self, write: bool) -> Option<Snapshot> {
-        if !write || self.reports.config.is_none() {
-            return None;
+    pub(super) fn entries_for_report(
+        &self,
+    ) -> S3Result<impl Iterator<Item = (&String, &Entry, bool)>> {
+        let mut past = Vec::new();
+        for (k, list) in self.features.history.all()? {
+            past.push((k, list, !self.objects.contains_key(k)?));
         }
-        Some(
-            self.entries_for_report()
+        let current = self.objects.all()?.map(|(k, v)| (k, v, true));
+        Ok(current.chain(past.into_iter().flat_map(|(k, list, top)| {
+            list.iter()
+                .enumerate()
+                .map(move |(i, e)| (k, e, top && i + 1 == list.len()))
+        })))
+    }
+    pub(in crate::store::stripe) fn capture(&self, write: bool) -> S3Result<Option<Snapshot>> {
+        if !write || self.reports.config.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.entries_for_report()?
                 .map(|(k, e, _)| {
                     (
                         (
@@ -84,7 +88,7 @@ impl Catalog {
                     )
                 })
                 .collect(),
-        )
+        ))
     }
     fn since(&self) -> u64 {
         self.reports
@@ -93,9 +97,9 @@ impl Catalog {
             .and_then(|cfg| cfg.days)
             .map_or(0, |days| now().saturating_sub(days as u64 * 86400))
     }
-    pub(in crate::store::stripe) fn track(&mut self, mut before: Snapshot) {
-        let Some(after) = self.capture(true) else {
-            return;
+    pub(in crate::store::stripe) fn track(&mut self, mut before: Snapshot) -> S3Result<()> {
+        let Some(after) = self.capture(true)? else {
+            return Ok(());
         };
         let since = self.since();
         self.reports.journal.retain(|row| row.recorded >= since);
@@ -127,12 +131,13 @@ impl Catalog {
                 etag: None,
             });
         }
+        Ok(())
     }
-    pub(in crate::store::stripe) fn report(&self) -> Value {
+    pub(in crate::store::stripe) fn report(&self) -> S3Result<Value> {
         let mut inventory = vec![];
         let mut annotations = vec![];
         if let Some(cfg) = &self.reports.config {
-            for (key, e, latest) in self.entries_for_report() {
+            for (key, e, latest) in self.entries_for_report()? {
                 let version = e.info.version.as_deref().unwrap_or("null");
                 if cfg.inventory {
                     inventory.push(json!({"key":key,"version":version,"latest":latest,"delete_marker":e.info.marker,"size":e.len(),"etag":e.etag,"modified":e.updated}));
@@ -158,16 +163,18 @@ impl Catalog {
             .map(|(id, prefix)| {
                 let (count, bytes) = self
                     .objects
-                    .iter()
+                    .all()?
                     .filter(|(k, e)| {
                         !e.info.marker && k.starts_with(prefix.as_deref().unwrap_or(""))
                     })
                     .fold((0u64, 0u64), |(count, bytes), (_, e)| {
                         (count + 1, bytes + e.len())
                     });
-                (id, json!({"objects":count,"bytes":bytes}))
+                Ok((id, json!({"objects":count,"bytes":bytes})))
             })
-            .collect();
-        json!({"journal":journal,"inventory":inventory,"annotations":annotations,"analytics":analytics})
+            .collect::<S3Result<_>>()?;
+        Ok(
+            json!({"journal":journal,"inventory":inventory,"annotations":annotations,"analytics":analytics}),
+        )
     }
 }
