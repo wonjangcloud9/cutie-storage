@@ -49,6 +49,8 @@ struct Layout {
     key: Arc<LessSafeKey>,
     leaves: Option<Arc<table::Leaves>>,
     metrics: metrics::Index,
+    // When this process last did each periodic job, without etcd.
+    turns: Mutex<BTreeMap<String, std::time::Instant>>,
     gate: Mutex<()>,
     #[cfg(unix)]
     _locks: Vec<File>,
@@ -305,6 +307,7 @@ impl Engine {
                     volumes,
                     root: root.clone(),
                     metrics: Default::default(),
+                    turns: Default::default(),
                     gate: Mutex::new(()),
                     nodes: None,
                     raft: None,
@@ -498,6 +501,7 @@ impl Engine {
             id,
             key,
             metrics: Default::default(),
+            turns: Default::default(),
             gate: Mutex::new(()),
         };
         if let Some(i) = layout.missing_volume()? {

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from botocore.exceptions import ClientError
 from recovery import release, server
 from sealed_parts import setup
 import governance
+import public_read
 import versioning_suspend
 
 
@@ -56,6 +58,8 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
     until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
     with server(catalog, security=profile) as (s3, _):
         governance.exercise(s3)
+        context = ssl.create_default_context(cafile=str(profile / "cert"))
+        public_read.exercise(s3, s3.meta.endpoint_url, context)
         versions = versioning_suspend.exercise(s3)
         # Removing the current null version brings the previous one back.
         s3.delete_object(Bucket="suspend", Key="k", VersionId=versions[1])

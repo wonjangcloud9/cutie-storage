@@ -494,9 +494,13 @@ pub(super) fn public(db: &Connection, b: &str, k: &str, access: Option<&str>) ->
     if compat::extra(b, &s).is_some() {
         return Ok(false);
     }
-    let doc = parse(b, &s)?;
+    Ok(allows_read(b, k, &s)? && !denied(db, b, k, "s3:GetObject")?)
+}
+
+/// Whether a statement opens a key to everyone. A Deny is judged separately.
+pub(super) fn allows_read(b: &str, k: &str, policy: &str) -> S3Result<bool> {
     let arn = format!("arn:aws:s3:::{b}/{k}");
-    let allowed = doc.statement.items().iter().any(|st| {
+    Ok(parse(b, policy)?.statement.items().iter().any(|st| {
         st.effect == "Allow"
             && st.action.items().iter().any(|a| a == "s3:GetObject")
             && st
@@ -507,8 +511,7 @@ pub(super) fn public(db: &Connection, b: &str, k: &str, access: Option<&str>) ->
                     Some(prefix) => arn.starts_with(prefix),
                     None => r == &arn,
                 })
-    });
-    Ok(allowed && !denied(db, b, k, "s3:GetObject")?)
+    }))
 }
 
 pub(super) fn check(db: &Connection, b: &str, k: &str, action: &str) -> S3Result<()> {
@@ -689,9 +692,11 @@ pub(super) fn stripe_policy(
 ) -> S3Result<()> {
     let doc = parse(b, s)?;
     for st in doc.statement.items() {
-        // The stripe engine has no anonymous access, so it accepts no grant.
-        if st.effect != "Deny"
-            || st.condition.0.iter().any(|p| p.source != Source::Bucket)
+        // Signed requests need no grant. Unsigned ones ask for it by name.
+        if st.effect == "Allow" {
+            continue;
+        }
+        if st.condition.0.iter().any(|p| p.source != Source::Bucket)
             || st.action.items().iter().any(|a| {
                 !matches!(
                     a.as_str(),
@@ -788,13 +793,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_engine_accepts_a_public_read_grant() {
+    fn both_engines_accept_only_a_public_read_grant() {
         assert!(parse("b", ALLOW).is_ok());
-        let code = |r: S3Result<()>| r.unwrap_err().code().as_str().to_owned();
-        assert_eq!(
-            code(stripe_policy("b", ALLOW, None, None)),
-            "MalformedPolicy"
-        );
+        assert!(stripe_policy("b", ALLOW, None, None).is_ok());
+        assert!(allows_read("b", "public/x", ALLOW).unwrap());
+        assert!(!allows_read("b", "private/x", ALLOW).unwrap());
+        // The grant says nothing about signed requests, and a Deny still counts.
+        let deny = ALLOW.replace("Allow", "Deny");
+        let get = Some(("public/x", "s3:GetObject"));
+        assert!(stripe_policy("b", ALLOW, get, None).is_ok());
+        assert!(stripe_policy("b", &deny, get, None).is_err());
+        assert!(!allows_read("b", "public/x", &deny).unwrap());
         let write = ALLOW.replace("s3:GetObject", "s3:PutObject");
         assert!(parse("b", &write).is_err());
         let named = ALLOW.replace(

@@ -55,6 +55,18 @@ impl Drop for Held {
     }
 }
 
+/// The right to do a job until its lease ends. Losing it is harmless: the jobs
+/// check their work when they commit it.
+pub(in crate::store::stripe) struct Turn(Option<(Arc<Cluster>, String)>);
+impl Turn {
+    pub(in crate::store::stripe) fn extend(&self) -> io::Result<()> {
+        if let Some((raft, lease)) = &self.0 {
+            raft.request("lease/keepalive", json!({"ID":lease}))?;
+        }
+        Ok(())
+    }
+}
+
 /// What immutable records refer to, kept between the passes of one sweep.
 #[derive(Default)]
 struct Seen {
@@ -516,6 +528,40 @@ impl Cluster {
 }
 
 impl Layout {
+    /// Take the turn at a job that one gateway does for all. None while another
+    /// has it, or had it less than `seconds` ago.
+    pub(in crate::store::stripe) fn turn(
+        &self,
+        name: &str,
+        seconds: u64,
+    ) -> io::Result<Option<Turn>> {
+        let Some(raft) = &self.raft else {
+            let mut turns = self.turns.lock().map_err(|_| invalid())?;
+            let wait = Duration::from_secs(seconds);
+            if turns.get(name).is_some_and(|last| last.elapsed() < wait) {
+                return Ok(None);
+            }
+            turns.insert(name.to_owned(), Instant::now());
+            return Ok(Some(Turn(None)));
+        };
+        let key = raft.gc_key(&format!("turn/{name}"));
+        let taken = raft.request("range", json!({"key":key,"keys_only":true}))?;
+        if !taken["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        if taken["kvs"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Ok(None);
+        }
+        let lease = raft.grant(seconds)?;
+        let response = raft.request(
+            "txn",
+            json!({
+                "compare":[{"key":key,"target":"MOD","result":"EQUAL","mod_revision":"0"}],
+                "success":[{"request_put":{"key":key,"value":STANDARD.encode(id()?),"lease":lease}}]
+            }),
+        )?;
+        Ok((response["succeeded"] == true).then(|| Turn(Some((raft.clone(), lease)))))
+    }
     pub(in crate::store::stripe) fn pin_gc(&self) -> io::Result<Option<Held>> {
         Ok(self.pin_stream()?.map(Held::new))
     }

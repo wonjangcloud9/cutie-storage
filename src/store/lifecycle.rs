@@ -42,17 +42,87 @@ pub fn sweep_period() -> Result<std::time::Duration, String> {
     setting("CUTIE_LIFECYCLE_DAY_SECONDS", 86400, 1..=86400)?;
     setting("CUTIE_SWEEP_SECONDS", 60, 1..=3600).map(std::time::Duration::from_secs)
 }
+/// Check the rules of a request and complete them with IDs, which MinIO assigns.
+/// `tiers` tells whether the engine has storage classes to move objects to.
+pub(super) fn accept(
+    r: &S3Request<PutBucketLifecycleConfigurationInput>,
+    tiers: bool,
+) -> S3Result<LifecycleRules> {
+    verify_xml(r)?;
+    let rules = &r
+        .input
+        .lifecycle_configuration
+        .as_ref()
+        .ok_or_else(|| s3_error!(MalformedXML))?
+        .rules;
+    if rules
+        .iter()
+        .flat_map(|r| r.transitions.iter().flatten())
+        .filter_map(|t| t.date.as_ref())
+        .any(|d| time::OffsetDateTime::from(d.clone()).time() != time::Time::MIDNIGHT)
+    {
+        return Err(s3_error!(InvalidArgument));
+    }
+    let mut rules = rules.clone();
+    if minio_compat() {
+        for rule in &mut rules {
+            if !matches!(rule.status.as_str(), "Enabled" | "Disabled") {
+                return Err(s3_error!(MalformedXML));
+            }
+            // Some clients send Filter.Tag and Filter.And together.
+            // Intersect both prefixes and keep every tag, or reject.
+            if let Some(f) = rule.filter.as_mut()
+                && let Some(a) = f.and.as_mut()
+            {
+                if let Some(prefix) = f.prefix.take() {
+                    match &a.prefix {
+                        Some(p) if p.starts_with(&prefix) => {}
+                        Some(p) if !prefix.starts_with(p) => {
+                            return Err(s3_error!(InvalidArgument));
+                        }
+                        _ => a.prefix = Some(prefix),
+                    }
+                }
+                if let Some(tag) = f.tag.take() {
+                    a.tags.get_or_insert_default().push(tag);
+                }
+            }
+        }
+    }
+    if !tiers
+        && rules
+            .iter()
+            .any(|r| r.transitions.is_some() || r.noncurrent_version_transitions.is_some())
+    {
+        return Err(s3_error!(NotImplemented));
+    }
+    external_tier::validate(&rules)?;
+    validate_expiring(&rules)?;
+    check_xml(r, &rules)?;
+    if minio_compat() {
+        for rule in &mut rules {
+            if rule.id.is_none() {
+                rule.id = Some(format!(
+                    "cutie-{}",
+                    aws_lc_rs::rand::generate::<[u8; 16]>(&aws_lc_rs::rand::SystemRandom::new())
+                        .map_err(internal)?
+                        .expose()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                ));
+            }
+        }
+    }
+    Ok(rules)
+}
+
 // Actions per sweep. The sweep runs every minute, one transaction per action.
 const BATCH: usize = 500;
 
-/// Rules the stripe engine can execute: AbortIncompleteMultipartUpload only.
-pub(super) fn validate(rules: &LifecycleRules) -> S3Result<()> {
-    check(rules, false)
-}
-
-/// Rules the default engine can execute.
+/// Rules that both engines can execute, and transitions.
 pub(super) fn validate_expiring(rules: &LifecycleRules) -> S3Result<()> {
-    check(rules, true)
+    check(rules)
 }
 
 fn rule_tags(rule: &LifecycleRule) -> &[Tag] {
@@ -204,7 +274,7 @@ fn midnight(date: &Timestamp) -> Option<i64> {
     (t.time() == time::Time::MIDNIGHT).then(|| t.unix_timestamp())
 }
 
-fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
+fn check(rules: &LifecycleRules) -> S3Result<()> {
     let mut ids = std::collections::HashSet::new();
     if !(1..=1000).contains(&rules.len()) {
         return Err(s3_error!(InvalidArgument));
@@ -217,8 +287,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
         let (above, below) = sizes(r);
         let expires = r.expiration.is_some() || r.noncurrent_version_expiration.is_some();
         if let Some(steps) = &r.transitions {
-            if !expiring
-                || (!minio_compat() && !external_tier::cloud(r))
+            if (!minio_compat() && !external_tier::cloud(r))
                 || tags
                 || above.is_some()
                 || below.is_some()
@@ -244,13 +313,7 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
             }
         }
         if let Some(steps) = &r.noncurrent_version_transitions {
-            if !expiring
-                || !minio_compat()
-                || tags
-                || above.is_some()
-                || below.is_some()
-                || steps.is_empty()
-            {
+            if !minio_compat() || tags || above.is_some() || below.is_some() || steps.is_empty() {
                 return Err(s3_error!(NotImplemented));
             }
             let mut last = 0;
@@ -269,15 +332,6 @@ fn check(rules: &LifecycleRules, expiring: bool) -> S3Result<()> {
                 )?;
                 last = n;
             }
-        }
-        if !expiring
-            && (tags
-                || expires
-                || above.is_some()
-                || below.is_some()
-                || r.filter.as_ref().is_some_and(|f| f.and.is_some()))
-        {
-            return Err(s3_error!(NotImplemented));
         }
         let abort = r.abort_incomplete_multipart_upload.as_ref();
         if let Some(f) = &r.filter {
@@ -356,6 +410,73 @@ pub(super) fn due(rules: &LifecycleRules, key: &str, age: i64) -> bool {
                 .and_then(|a| a.days_after_initiation)
                 .is_some_and(|days| age >= i64::from(days) * day())
     })
+}
+
+/// One version of a key, for an engine that keeps its catalog in memory.
+pub(super) struct Subject<'a> {
+    pub(super) key: &'a str,
+    // None for a delete marker, which no size or tag filter matches.
+    pub(super) size: Option<i64>,
+    pub(super) tags: &'a [Tag],
+    pub(super) written: i64,
+}
+fn matching<'a>(
+    rules: &'a LifecycleRules,
+    s: &'a Subject,
+) -> impl Iterator<Item = &'a LifecycleRule> {
+    rules.iter().filter(move |r| {
+        let (above, below) = sizes(r);
+        r.status.as_str() == "Enabled"
+            && s.key.starts_with(prefix(r))
+            && above.is_none_or(|n| s.size.is_some_and(|size| size > n))
+            && below.is_none_or(|n| s.size.is_some_and(|size| size < n))
+            && rule_tags(r).iter().all(|tag| s.tags.contains(tag))
+    })
+}
+fn aged(days: i32, since: i64, now: i64) -> bool {
+    now - since >= i64::from(days) * day()
+}
+/// Whether any rule removes objects or versions.
+pub(super) fn expires(rules: &LifecycleRules) -> bool {
+    rules.iter().any(|r| {
+        r.status.as_str() == "Enabled"
+            && (r.expiration.is_some() || r.noncurrent_version_expiration.is_some())
+    })
+}
+/// Whether a current object expires.
+pub(super) fn expired(rules: &LifecycleRules, s: &Subject, now: i64) -> bool {
+    matching(rules, s)
+        .filter_map(|r| r.expiration.as_ref())
+        .any(|e| match (e.days, &e.date) {
+            (Some(days), _) => aged(days, s.written, now),
+            (_, Some(date)) => midnight(date).is_some_and(|d| d <= now),
+            _ => false,
+        })
+}
+/// Whether a noncurrent version expires. `newer` counts the current one too.
+pub(super) fn superseded(
+    rules: &LifecycleRules,
+    s: &Subject,
+    since: i64,
+    newer: usize,
+    now: i64,
+) -> bool {
+    matching(rules, s)
+        .filter_map(|r| r.noncurrent_version_expiration.as_ref())
+        .any(|n| {
+            n.noncurrent_days.is_some_and(|days| aged(days, since, now))
+                && newer as i64 > i64::from(n.newer_noncurrent_versions.unwrap_or(0))
+        })
+}
+/// Whether a delete marker without any other version expires.
+pub(super) fn lone_marker(rules: &LifecycleRules, s: &Subject, now: i64) -> bool {
+    matching(rules, s)
+        .filter_map(|r| r.expiration.as_ref())
+        .any(|e| match (e.expired_object_delete_marker, e.days) {
+            (Some(true), _) => true,
+            (_, Some(days)) => minio_compat() && aged(days, s.written, now),
+            _ => false,
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -678,21 +799,22 @@ pub(super) fn expiration(
         return Ok(None);
     };
     let tags = tags::load(db, b, k, seq)?;
-    let Some((expiry, id)) = rules
-        .iter()
+    advertised(
+        &rules,
+        &Subject {
+            key: k,
+            size: Some(size),
+            tags: &tags,
+            written: updated,
+        },
+    )
+}
+pub(super) fn advertised(rules: &LifecycleRules, s: &Subject) -> S3Result<Option<String>> {
+    let Some((expiry, id)) = matching(rules, s)
         .filter_map(|r| {
-            let (above, below) = sizes(r);
-            if r.status.as_str() != "Enabled"
-                || !k.starts_with(prefix(r))
-                || above.is_some_and(|a| size <= a)
-                || below.is_some_and(|a| size >= a)
-                || !rule_tags(r).iter().all(|t| tags.contains(t))
-            {
-                return None;
-            }
             let e = r.expiration.as_ref()?;
             let date = match e.days {
-                Some(days) => (updated / 86400 + 1 + i64::from(days)) * 86400,
+                Some(days) => (s.written / 86400 + 1 + i64::from(days)) * 86400,
                 None => midnight(e.date.as_ref()?)?,
             };
             Some((date, r.id.as_ref()?))
@@ -812,6 +934,42 @@ mod tests {
     }
 
     #[test]
+    fn rules_judge_one_version() {
+        let rules = rule(|r| {
+            r.filter = Some(LifecycleRuleFilter {
+                object_size_greater_than: Some(5),
+                ..Default::default()
+            });
+            r.expiration = Some(LifecycleExpiration {
+                days: Some(2),
+                ..Default::default()
+            });
+            r.noncurrent_version_expiration = Some(NoncurrentVersionExpiration {
+                noncurrent_days: Some(1),
+                newer_noncurrent_versions: Some(1),
+            });
+        });
+        let s = |size| Subject {
+            key: "k",
+            size,
+            tags: &[],
+            written: 1000,
+        };
+        let at = |days: i64| 1000 + days * day();
+        assert!(expires(&rules));
+        assert!(!expired(&rules, &s(Some(6)), at(2) - 1));
+        assert!(expired(&rules, &s(Some(6)), at(2)));
+        // The size filter spares small objects and delete markers.
+        assert!(!expired(&rules, &s(Some(5)), at(2)));
+        assert!(!superseded(&rules, &s(None), 1000, 2, at(1)));
+        // One noncurrent version is kept beside the current one.
+        assert!(!superseded(&rules, &s(Some(6)), 1000, 1, at(1)));
+        assert!(superseded(&rules, &s(Some(6)), 1000, 2, at(1)));
+        assert!(!superseded(&rules, &s(Some(6)), 1001, 2, at(1)));
+        assert!(!lone_marker(&rules, &s(None), at(9)));
+    }
+
+    #[test]
     fn expiration_rules_are_checked() {
         let days = |d| {
             rule(move |r| {
@@ -823,11 +981,6 @@ mod tests {
         };
         assert!(validate_expiring(&days(30)).is_ok());
         assert!(validate_expiring(&days(0)).is_err());
-        // The stripe engine cannot execute expiration and refuses to store it.
-        assert_eq!(
-            validate(&days(30)).unwrap_err().code().as_str(),
-            "NotImplemented"
-        );
         // Days together with ExpiredObjectDeleteMarker is invalid.
         let both = rule(|r| {
             r.expiration = Some(LifecycleExpiration {

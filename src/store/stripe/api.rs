@@ -3,6 +3,7 @@ use super::*;
 use crate::security::fields::Fields;
 use base64::Engine as _;
 mod events;
+mod expiry;
 mod governance;
 mod history;
 mod notes;
@@ -233,12 +234,13 @@ impl Engine {
         k: String,
         conditions: download::Conditions,
         range: Option<Range>,
-    ) -> S3Result<(Entry, std::ops::Range<u64>, Option<String>)> {
+    ) -> S3Result<(Entry, std::ops::Range<u64>, Option<String>, Option<String>)> {
         let version = conditions.version_id.clone();
         let session = conditions.directory.clone();
+        let anonymous = conditions.anonymous;
         let part = conditions.part_number;
         let key = conditions.customer.clone();
-        let entry = self
+        let (entry, expiration) = self
             .task(move |l| {
                 l.bucket(&b, false, |c| {
                     if session.as_ref().is_some_and(|s| {
@@ -248,12 +250,20 @@ impl Engine {
                     }) {
                         return Err(s3_error!(AccessDenied));
                     }
+                    if anonymous {
+                        governance::check_anonymous(c, &k, version.as_deref())?;
+                    }
                     governance::check_read(c, &k, version.as_deref())?;
                     let entry = lookup(c, &k, version.as_deref())?;
                     l.check_entry_key(entry)
                         .map_err(|_| s3_error!(AccessDenied))?;
                     l.check_customer(entry, key.as_ref())?;
-                    Ok(entry.clone())
+                    let entry = entry.clone();
+                    let expiration = match version {
+                        None if !anonymous => entry.expiration(c, &k)?,
+                        _ => None,
+                    };
+                    Ok((entry, expiration))
                 })
             })
             .await?;
@@ -279,7 +289,7 @@ impl Engine {
         };
         let value = ((range.is_some() || part.is_some()) && !span.is_empty())
             .then(|| format!("bytes {}-{}/{n}", span.start, span.end - 1));
-        Ok((entry, span, value))
+        Ok((entry, span, value, expiration))
     }
 }
 macro_rules! fetch {
@@ -290,14 +300,14 @@ macro_rules! fetch {
             customer: customer!(i),
             ..Default::default()
         };
-        let (e, span, content_range) = $s
+        let (e, span, content_range, expiration) = $s
             .lookup(
                 i.bucket,
                 i.key,
                 download::Conditions {
                     customer: protection.key().cloned(),
                     guest: None,
-                    anonymous: false,
+                    anonymous: $r.extensions.get::<crate::security::Anonymous>().is_some(),
                     directory: $r
                         .extensions
                         .get::<crate::security::sts::Directory>()
@@ -343,6 +353,7 @@ macro_rules! fetch {
             e_tag: Some(ETag::Strong(e.etag.clone())),
             content_length: Some((span.end - span.start) as i64),
             content_range,
+            expiration,
             accept_ranges: Some("bytes".into()),
             content_type: e.headers.mime.clone(),
             metadata: e.headers.meta.clone(),
@@ -1079,6 +1090,13 @@ impl S3 for Engine {
                     .abac
                     .then(|| wire_tags(&c.features.tags));
                 policy::stripe_policy(&i.bucket, &i.policy, None, tags.as_deref())?;
+                // As in S3, BlockPublicPolicy refuses a policy that opens the bucket.
+                let block = c.features.governance.public.as_ref();
+                if block.is_some_and(|b| b.block_public_policy == Some(true))
+                    && policy::grants_read(&i.bucket, &i.policy)?
+                {
+                    return Err(s3_error!(AccessDenied));
+                }
                 c.features.governance.policy = Some((i.bucket.clone(), i.policy.clone()));
                 Ok(S3Response::new(Default::default()))
             })
@@ -1114,11 +1132,14 @@ impl S3 for Engine {
         r: S3Request<GetBucketPolicyStatusInput>,
     ) -> S3Result<S3Response<GetBucketPolicyStatusOutput>> {
         self.task(move |l| {
-            // This engine only accepts explicit deny policies.
-            l.bucket(&r.input.bucket, false, |_| {
+            l.bucket(&r.input.bucket, false, |c| {
+                let public = match &c.features.governance.policy {
+                    Some((bucket, doc)) => policy::grants_read(bucket, doc)?,
+                    None => false,
+                };
                 Ok(S3Response::new(GetBucketPolicyStatusOutput {
                     policy_status: Some(PolicyStatus {
-                        is_public: Some(false),
+                        is_public: Some(public),
                     }),
                 }))
             })
@@ -1549,8 +1570,10 @@ impl S3 for Engine {
                 if auto_archive {
                     entry.enroll(c)?
                 }
+                let expiration = entry.expiration(c, &i.key)?;
                 let version_id = publish(c, i.key.clone(), entry, Some("ObjectCreated:Put"))?;
                 Ok(S3Response::new(PutObjectOutput {
+                    expiration,
                     version_id: write_version(version_id),
                     e_tag: Some(ETag::Strong(etag.clone())),
                     server_side_encryption: protection.sse(),
@@ -1571,10 +1594,6 @@ impl S3 for Engine {
         &self,
         r: S3Request<GetObjectInput>,
     ) -> S3Result<S3Response<GetObjectOutput>> {
-        // Anonymous reads are a default-engine feature. Never serve one here.
-        if r.extensions.get::<crate::security::Anonymous>().is_some() {
-            return Err(s3_error!(AccessDenied));
-        }
         let (b, k) = (r.input.bucket.clone(), r.input.key.clone());
         if let Some(result) = part::response::receive_for(None, Some(self), &r).await? {
             return Ok(result);
@@ -1591,9 +1610,6 @@ impl S3 for Engine {
         &self,
         r: S3Request<HeadObjectInput>,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        if r.extensions.get::<crate::security::Anonymous>().is_some() {
-            return Err(s3_error!(AccessDenied));
-        }
         let (mut output, e, _, _) = fetch!(self, r, HeadObjectOutput);
         output.archive_status = e
             .info
@@ -3231,20 +3247,8 @@ impl S3 for Engine {
         &self,
         r: S3Request<PutBucketLifecycleConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
-        verify_xml(&r)?;
-        let rules = &r
-            .input
-            .lifecycle_configuration
-            .as_ref()
-            .ok_or_else(|| s3_error!(MalformedXML))?
-            .rules;
-        lifecycle::validate(rules)?;
-        lifecycle::check_xml(&r, rules)?;
+        let rules = lifecycle::accept(&r, false)?;
         let i = r.input;
-        let rules = i
-            .lifecycle_configuration
-            .ok_or_else(|| s3_error!(MalformedXML))?
-            .rules;
         self.task(move |l| {
             l.update(&i.bucket, |c| {
                 c.features.lifecycle = Some(rules.clone());

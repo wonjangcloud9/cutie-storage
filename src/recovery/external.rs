@@ -252,6 +252,6 @@ fn run() -> Result<(), Error> {
 fn experiment() {
     if let Err(e) = run() {
         eprintln!("external body: {e}");
-        std::process::exit(87)
+        super::stop(87)
     }
 }

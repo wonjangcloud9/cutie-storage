@@ -111,21 +111,22 @@ def exercise(s3, endpoint, context=None):
     print("BlockPublicPolicy refused the grant and RestrictPublicBuckets disabled it")
 
 
-with tempfile.TemporaryDirectory() as folder:
-    root = Path(folder)
-    with start(root / "plain") as (s3, _, _):
-        exercise(s3, s3.meta.endpoint_url)
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        with start(root / "plain") as (s3, _, _):
+            exercise(s3, s3.meta.endpoint_url)
 
-    # The same rules with TLS, SQLCipher and the audit log: the event names the anonymous actor.
-    test_certificate(root / "cert", root / "private")
-    (root / "key").write_bytes(os.urandom(32))
-    (root / "profile.json").write_text(json.dumps(dict(
-        certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"), users=[], protected_buckets=[],
-        hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1")))
-    context = ssl.create_default_context(cafile=str(root / "cert"))
-    with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
-        exercise(s3, s3.meta.endpoint_url, context)
-    events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
-    actors = {e.get("request", {}).get("actor") for e in events if e.get("event") == "s3"}
-    assert "anonymous" in actors, actors
-    print("Security profile: same results, audit events record the anonymous actor")
+        # The same rules with TLS, SQLCipher and the audit log: the event names the anonymous actor.
+        test_certificate(root / "cert", root / "private")
+        (root / "key").write_bytes(os.urandom(32))
+        (root / "profile.json").write_text(json.dumps(dict(
+            certificate=str(root / "cert"), private_key=str(root / "private"), db_key_file=str(root / "key"), users=[], protected_buckets=[],
+            hybrid_only=os.getenv("CUTIE_REQUIRE_HYBRID_PYTHON") == "1")))
+        context = ssl.create_default_context(cafile=str(root / "cert"))
+        with (root / "audit").open("wb") as log, server(root / "db", security=root, error_log=log) as (s3, _):
+            exercise(s3, s3.meta.endpoint_url, context)
+        events = [json.loads(line) for line in (root / "audit").read_text().splitlines() if line.startswith("{")]
+        actors = {e.get("request", {}).get("actor") for e in events if e.get("event") == "s3"}
+        assert "anonymous" in actors, actors
+        print("Security profile: same results, audit events record the anonymous actor")

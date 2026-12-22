@@ -105,6 +105,25 @@ pub(super) fn check(c: &Catalog, key: &str, action: &str) -> S3Result<()> {
     }
     Ok(())
 }
+/// Whether the bucket policy opens a key to unsigned requests.
+fn public(c: &Catalog, key: &str) -> S3Result<bool> {
+    let settings = &c.features.governance;
+    let Some((bucket, doc)) = &settings.policy else {
+        return Ok(false);
+    };
+    let restricted = settings
+        .public
+        .as_ref()
+        .is_some_and(|p| p.restrict_public_buckets == Some(true));
+    Ok(!restricted && c.features.directory.is_none() && policy::allows_read(bucket, key, doc)?)
+}
+/// An unsigned read never learns whether a private key exists.
+pub(super) fn check_anonymous(c: &Catalog, key: &str, version: Option<&str>) -> S3Result<()> {
+    if version.is_some() || !public(c, key)? {
+        return Err(s3_error!(AccessDenied));
+    }
+    Ok(())
+}
 pub(super) fn check_read(c: &Catalog, key: &str, version: Option<&str>) -> S3Result<()> {
     check(c, key, "s3:GetObject")?;
     if version.is_some() {

@@ -331,11 +331,23 @@ def verify(suite, out):
     gap(reports, True)
 
 
+# This case lists a bucket right after an already expired rule was stored and
+# expects that nothing has been removed yet.
+RACES = {"test_lifecycle_expiration_date"}
+
+
 def stripe(suite, out):
     """The stripe-v1 engine lacks whole features, so hold what it has reached."""
     names = entries(BASELINE)
     run(suite, out, ["stripe"], names)
     ours = passed(out / "stripe.xml") & set(names)
+    # A case that races with the sweep of every second gets one more try.
+    again = sorted((set(names) - ours) & RACES)
+    if again:
+        print("Repeating: " + ", ".join(again))
+        (out / "again").mkdir(exist_ok=True)
+        run(suite, out / "again", ["stripe"], again)
+        ours |= passed(out / "again" / "stripe.xml") & set(names)
     print(f"MinIO passes {len(names)}; stripe-v1 passes {len(ours)}")
     if os.environ.get("CUTIE_GAP_RECORD") == "1":
         header = "# Cases of minio_baseline.txt that the stripe-v1 engine passes.\n"

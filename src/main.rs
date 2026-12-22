@@ -593,6 +593,9 @@ async fn run(
         )?;
         engine.inventory_target = target.clone().map(Into::into);
         engine.start_inventory(audit.clone())?;
+        if !read_only {
+            engine.start_lifecycle(audit.clone())?;
+        }
         engine.start_gc()?;
         engine.start_repair()?;
         let mut builder = S3ServiceBuilder::new(engine.clone());

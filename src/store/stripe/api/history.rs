@@ -251,6 +251,16 @@ pub(super) fn remove(
         "NoSuchKey" => s3_error!(PreconditionFailed),
         _ => e,
     })?;
+    erase(c, key, version, bypass)
+}
+/// Remove a version, or cover the current one with a delete marker, without
+/// asking bucket policies.
+pub(super) fn erase(
+    c: &mut Catalog,
+    key: &str,
+    version: Option<String>,
+    bypass: bool,
+) -> S3Result<DeleteObjectOutput> {
     if version.is_none() && c.features.versioned {
         let marker = succeed(c, key)?;
         c.features.delivery.queue(

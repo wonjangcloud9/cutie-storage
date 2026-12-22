@@ -22,7 +22,7 @@ const VALUE_LIMIT: usize = 768 * 1024;
 pub(super) const BATCH: usize = VALUE_LIMIT - 64 * 1024;
 
 mod gc;
-pub(super) use gc::Pin;
+pub(super) use gc::{Pin, Turn};
 pub(super) struct Cluster {
     pub(super) gc: bool,
     endpoints: Vec<Endpoint>,

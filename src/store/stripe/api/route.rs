@@ -25,7 +25,7 @@ impl Engine {
             None,
         )
         .await
-        .and_then(|(e, _, _)| e.info.accessible())
+        .and_then(|(e, ..)| e.info.accessible())
     }
     pub(in crate::store) async fn directories(&self, page: directory::Page) -> S3Result<String> {
         use ::time::format_description::well_known::Rfc3339;

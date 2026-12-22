@@ -76,7 +76,7 @@ impl Layout {
         Ok(())
     }
     // None if the bucket is gone.
-    fn current(&self, bucket: &str) -> io::Result<Option<Catalog>> {
+    pub(super) fn current(&self, bucket: &str) -> io::Result<Option<Catalog>> {
         let buckets: BTreeSet<String> = self.load("buckets")?;
         if !buckets.contains(bucket) {
             return Ok(None);

@@ -19,6 +19,7 @@ SUITES = (
     "stripe_network",
     "stripe_tiering",
     "stripe_customer",
+    "stripe_lifecycle",
 )
 # These start their own volumes or nodes.
 LOCAL = ("stripe", "stripe_network", "stripe_customer")

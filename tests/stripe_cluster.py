@@ -526,6 +526,18 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     b.delete_object(Bucket=bucket, Key="large")
     eventually(lambda: count(0))
     b.delete_bucket(Bucket=bucket)
+    # One gateway at a time expires objects, and a sweep frees their shards.
+    bucket = "gc-expired"
+    a.create_bucket(Bucket=bucket)
+    for n in range(120):
+        a.put_object(Bucket=bucket, Key=f"{n:03}", Body=os.urandom(1024))
+    rule = dict(Status="Enabled", Filter=dict(Prefix=""), Expiration=dict(Days=1))
+    b.put_bucket_lifecycle_configuration(
+        Bucket=bucket, LifecycleConfiguration=dict(Rules=[rule])
+    )
+    eventually(lambda: count(0))
+    assert "Contents" not in b.list_objects_v2(Bucket=bucket)
+    a.delete_bucket(Bucket=bucket)
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
 
 
@@ -642,6 +654,8 @@ def main():
                     os.environ["CUTIE_STRIPE_REPAIR_SECONDS"] = "1"
                 os.environ["CUTIE_MINIO_COMPAT"] = "1" if i == 1 else "0"
                 os.environ["CUTIE_NEW_BUCKET_SSE_C"] = "1"
+                os.environ["CUTIE_LIFECYCLE_DAY_SECONDS"] = "2"
+                os.environ["CUTIE_SWEEP_SECONDS"] = "1"
             s3, proc = stack.enter_context(
                 server(path, security=profile, error_log=log, read_timeout=35)
             )

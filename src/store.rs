@@ -1045,66 +1045,8 @@ impl S3 for Store {
         &self,
         r: S3Request<PutBucketLifecycleConfigurationInput>,
     ) -> S3Result<S3Response<PutBucketLifecycleConfigurationOutput>> {
-        verify_xml(&r)?;
-        let rules = &r
-            .input
-            .lifecycle_configuration
-            .as_ref()
-            .ok_or_else(|| s3_error!(MalformedXML))?
-            .rules;
-        if rules
-            .iter()
-            .flat_map(|r| r.transitions.iter().flatten())
-            .filter_map(|t| t.date.as_ref())
-            .any(|d| time::OffsetDateTime::from(d.clone()).time() != time::Time::MIDNIGHT)
-        {
-            return Err(s3_error!(InvalidArgument));
-        }
-        let mut rules = rules.clone();
-        if minio_compat() {
-            for rule in &mut rules {
-                if !matches!(rule.status.as_str(), "Enabled" | "Disabled") {
-                    return Err(s3_error!(MalformedXML));
-                }
-                // Some clients send Filter.Tag and Filter.And together.
-                // Intersect both prefixes and keep every tag, or reject.
-                if let Some(f) = rule.filter.as_mut()
-                    && let Some(a) = f.and.as_mut()
-                {
-                    if let Some(prefix) = f.prefix.take() {
-                        match &a.prefix {
-                            Some(p) if p.starts_with(&prefix) => {}
-                            Some(p) if !prefix.starts_with(p) => {
-                                return Err(s3_error!(InvalidArgument));
-                            }
-                            _ => a.prefix = Some(prefix),
-                        }
-                    }
-                    if let Some(tag) = f.tag.take() {
-                        a.tags.get_or_insert_default().push(tag);
-                    }
-                }
-            }
-        }
-        external_tier::validate(&rules)?;
-        lifecycle::validate_expiring(&rules)?;
-        lifecycle::check_xml(&r, &rules)?;
+        let rules = lifecycle::accept(&r, true)?;
         let i = r.input;
-        if minio_compat() {
-            for rule in &mut rules {
-                if rule.id.is_none() {
-                    rule.id = Some(format!(
-                        "cutie-{}",
-                        aws_lc_rs::rand::generate::<[u8; 16]>(&aws_lc_rs::rand::SystemRandom::new())
-                            .map_err(internal)?
-                            .expose()
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    ));
-                }
-            }
-        }
         self.set_setting(i.bucket, "lifecycle", rules).await?;
         Ok(S3Response::new(Default::default()))
     }

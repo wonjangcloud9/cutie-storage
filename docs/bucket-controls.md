@@ -35,7 +35,7 @@ s3.put_bucket_policy(Bucket="finance", Policy=json.dumps(policy))
 
 ### 익명 공개 읽기
 
-아래 정책은 서명 없는 GET과 HEAD로 site 버킷의 public/ 아래 객체를 누구나 읽게 한다. 같은 키에 Deny가 있으면 거부가 우선한다. 기본 엔진에서만 동작하며 stripe-v1은 Allow 정책을 거부한다.
+아래 정책은 서명 없는 GET과 HEAD로 site 버킷의 public/ 아래 객체를 누구나 읽게 한다. 같은 키에 Deny가 있으면 거부가 우선한다. 기본 엔진과 stripe-v1이 같은 규칙을 쓴다.
 
 ```python
 policy = {
@@ -252,7 +252,7 @@ s3.put_bucket_lifecycle_configuration(
 - Expiration에는 Days(1~36,500), 자정 UTC의 Date, ExpiredObjectDeleteMarker 중 하나만 지정한다. 현재 객체의 나이는 마지막 쓰기 시각부터 센다. ExpiredObjectDeleteMarker는 다른 버전이 남지 않은 삭제 마커만 제거한다.
 - NoncurrentVersionExpiration의 일수는 다음 버전이 쓰인 시각부터 센다. NewerNoncurrentVersions(1~100)를 지정하면 그 수만큼 최신 이전 버전을 남긴다.
 - Filter의 And에는 Prefix, ObjectSizeGreaterThan, ObjectSizeLessThan을 함께 쓸 수 있다. 태그 필터와 전환은 501로 거부한다.
-- 보존 기간이나 법적 보존이 걸린 버전은 삭제하지 않는다. 버킷 정책의 거부 규칙은 수명주기 작업에 적용되지 않는다. 작업마다 감사 기록이 남는다. stripe-v1 엔진은 미완료 업로드 정리만 지원한다.
+- 보존 기간이나 법적 보존이 걸린 버전은 삭제하지 않는다. 버킷 정책의 거부 규칙은 수명주기 작업에 적용되지 않는다. 작업마다 감사 기록이 남는다. stripe-v1 엔진도 같은 만료 규칙을 지원하며 보관 등급 전환은 거부한다. 게이트웨이가 여러 대면 한 대씩 돌아가며 한 시간마다 실행한다.
 
 ## 버킷 쿼터
 

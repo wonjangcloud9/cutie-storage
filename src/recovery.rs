@@ -19,9 +19,20 @@ fn server() {
 
 pub(super) fn interrupt(point: &str) {
     if env::var("CUTIE_TEST_FAULT").as_deref() == Ok(point) {
-        // No Rust destructors or explicit rollback. The parent checks this code.
-        std::process::exit(86);
+        stop(86);
     }
+}
+
+// End like a power cut: no destructors, no rollback and no exit handlers. OpenSSL
+// frees its state in one, under other threads that still read the database.
+pub(super) fn stop(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: _exit only ends this process.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 pub(super) fn limit_pages(db: &Connection) -> rusqlite::Result<()> {
