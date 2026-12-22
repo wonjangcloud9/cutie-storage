@@ -1,17 +1,19 @@
 //! etcd v3 JSON gateway. Linearizable reads and revision-checked transactions.
 //! The cluster owns election and persistent Raft state. No local fallback.
+use super::endpoint::Endpoint;
 use super::*;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader},
-    net::{SocketAddr, TcpStream},
+    net::TcpStream,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
 };
 use tokio_rustls::rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -21,28 +23,66 @@ mod gc;
 pub(super) use gc::Pin;
 pub(super) struct Cluster {
     pub(super) gc: bool,
-    endpoints: Vec<SocketAddr>,
+    endpoints: Vec<Endpoint>,
     tls: Option<Arc<ClientConfig>>,
     next: AtomicUsize,
     prefix: String,
     fence: Option<i64>,
+    lease: Mutex<Option<String>>,
+    idle: Vec<Mutex<Vec<Idle>>>,
 }
-trait Wire: Read + Write {}
-impl<T: Read + Write> Wire for T {}
+trait Wire: Read + Write + Send {
+    fn socket(&self) -> &TcpStream;
+}
+impl Wire for TcpStream {
+    fn socket(&self) -> &TcpStream {
+        self
+    }
+}
+impl Wire for StreamOwned<ClientConnection, TcpStream> {
+    fn socket(&self) -> &TcpStream {
+        &self.sock
+    }
+}
+/// A connection between requests. TLS setup would otherwise dominate every
+/// small metadata call. The age limits follow address and certificate changes.
+struct Idle {
+    wire: Box<dyn Wire>,
+    opened: Instant,
+    used: Instant,
+}
+const IDLE: Duration = Duration::from_secs(10);
+const AGE: Duration = Duration::from_secs(300);
+const SPARE: usize = 16;
+impl Idle {
+    // Silence is the only valid state here. Pending bytes or a closed peer
+    // mean that this connection cannot carry another request.
+    fn alive(&self) -> bool {
+        if self.used.elapsed() > IDLE || self.opened.elapsed() > AGE {
+            return false;
+        }
+        let socket = self.wire.socket();
+        let silent = socket.set_nonblocking(true).is_ok()
+            && matches!(socket.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        socket.set_nonblocking(false).is_ok() && silent
+    }
+}
 
-// Each connection carries exactly one request. Bound headers, chunks and total
-// decoded bytes, and never follow redirects or inherit proxy settings.
+// Requests on one connection never overlap. Bound headers, chunks and total
+// decoded bytes, and never follow redirects or inherit proxy settings. The
+// flag tells whether the response ended exactly where the next can start.
 fn line(reader: &mut impl BufRead) -> io::Result<String> {
     let mut line = String::new();
     reader.take(8192).read_line(&mut line)?;
     Ok(line.strip_suffix("\r\n").ok_or_else(invalid)?.to_owned())
 }
-fn response(wire: impl Read) -> io::Result<Value> {
+fn response(wire: impl Read) -> io::Result<(Value, bool)> {
     let mut r = BufReader::new(wire.take((LIMIT + 65536) as u64));
     let status = line(&mut r)?;
     if !status.starts_with("HTTP/1.1 200 ") {
         return Err(io::Error::other("etcd request refused"));
     }
+    let mut reuse = true;
     let mut chunked = false;
     let mut length = None;
     loop {
@@ -57,12 +97,17 @@ fn response(wire: impl Read) -> io::Result<Value> {
         if name.eq_ignore_ascii_case("transfer-encoding") {
             chunked = value.trim().eq_ignore_ascii_case("chunked")
         }
+        if name.eq_ignore_ascii_case("connection") {
+            reuse &= value.trim().eq_ignore_ascii_case("keep-alive")
+        }
     }
     let mut body = Vec::new();
     if chunked {
         loop {
             let n = usize::from_str_radix(&line(&mut r)?, 16).map_err(|_| invalid())?;
             if n == 0 {
+                // A trailer would follow. None is expected, so do not reuse.
+                reuse = reuse && line(&mut r)?.is_empty();
                 break;
             }
             if n > LIMIT - body.len() {
@@ -80,11 +125,15 @@ fn response(wire: impl Read) -> io::Result<Value> {
         body.resize(n, 0);
         r.read_exact(&mut body)?;
     }
-    let v: Value = serde_json::from_slice(&body)?;
+    let mut v: Value = serde_json::from_slice(&body)?;
+    // Lease renewal is a streaming call, whose messages are wrapped.
+    if v["result"].is_object() {
+        v = v["result"].take();
+    }
     if !v["header"]["cluster_id"].is_string() {
         return Err(invalid());
     }
-    Ok(v)
+    Ok((v, reuse && r.buffer().is_empty()))
 }
 impl Cluster {
     pub(super) fn configured() -> Result<Option<Self>, Failure> {
@@ -103,15 +152,12 @@ impl Cluster {
         let scheme = if secure { "https://" } else { "http://" };
         let mut endpoints = Vec::new();
         for item in raw {
-            let addr: SocketAddr = item
+            let addr: Endpoint = item
                 .strip_prefix(scheme)
                 .ok_or("inconsistent etcd scheme")?
-                .parse()?;
-            if addr.port() == 0
-                || addr.ip().is_unspecified()
-                || !secure && !addr.ip().is_loopback()
-                || endpoints.contains(&addr)
-            {
+                .to_owned()
+                .try_into()?;
+            if !secure && !addr.is_loopback() || endpoints.contains(&addr) {
                 return Err("invalid etcd endpoint, non-loopback requires mTLS".into());
             }
             endpoints.push(addr);
@@ -146,41 +192,99 @@ impl Cluster {
         }
         Ok(Some(Self {
             gc: env::var_os("CUTIE_STRIPE_GC_SECONDS").is_some(),
+            idle: endpoints.iter().map(|_| Mutex::default()).collect(),
             endpoints,
             tls,
             fence: None,
+            lease: Mutex::new(None),
             next: AtomicUsize::new(0),
             prefix: format!("/cutie/stripe-v1/{ns}/"),
         }))
     }
-    fn post(&self, addr: SocketAddr, op: &str, data: &[u8]) -> io::Result<Value> {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))?;
+    fn open(&self, addr: &Endpoint) -> io::Result<Box<dyn Wire>> {
+        let stream = addr.connect(Duration::from_millis(600))?;
+        stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let mut wire: Box<dyn Wire> = if let Some(tls) = &self.tls {
-            let conn = ClientConnection::new(tls.clone(), ServerName::IpAddress(addr.ip().into()))
+        Ok(if let Some(tls) = &self.tls {
+            let conn = ClientConnection::new(tls.clone(), addr.server_name()?)
                 .map_err(io::Error::other)?;
             Box::new(StreamOwned::new(conn, stream))
         } else {
             Box::new(stream)
-        };
-        write!(
-            wire,
-            "POST /v3/kv/{op} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            data.len()
-        )?;
-        wire.write_all(data)?;
-        wire.flush()?;
-        response(wire)
+        })
     }
-    fn request(&self, op: &str, v: Value) -> io::Result<Value> {
+    fn spare(&self, idx: usize) -> Option<Idle> {
+        let mut idle = self.idle[idx].lock().ok()?;
+        while let Some(found) = idle.pop() {
+            if found.alive() {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn post(&self, idx: usize, op: &str, data: &[u8], spare: Option<Idle>) -> io::Result<Value> {
+        let addr = &self.endpoints[idx];
+        // Lease renewal is a stream. It keeps a connection of its own.
+        let keep = !op.starts_with("lease/");
+        let (mut wire, opened) = match spare {
+            Some(idle) => (idle.wire, idle.opened),
+            None => (self.open(addr)?, Instant::now()),
+        };
+        let mode = if keep { "keep-alive" } else { "close" };
+        // One write, so that no small packet waits for an acknowledgement.
+        let mut request = format!(
+            "POST /v3/{op} HTTP/1.1\r\nHost: {addr}\r\nConnection: {mode}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            data.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(data);
+        wire.write_all(&request)?;
+        wire.flush()?;
+        let (value, reuse) = response(&mut wire)?;
+        if keep
+            && reuse
+            && let Ok(mut idle) = self.idle[idx].lock()
+            && idle.len() < SPARE
+        {
+            let used = Instant::now();
+            idle.push(Idle { wire, opened, used });
+        }
+        Ok(value)
+    }
+    pub(super) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    pub(super) fn request(&self, op: &str, v: Value) -> io::Result<Value> {
+        Ok(self.request_once(op, v)?.0)
+    }
+    // The flag is true when the first attempt was answered. Otherwise an earlier
+    // one may have been applied before its reply was lost.
+    fn request_once(&self, op: &str, v: Value) -> io::Result<(Value, bool)> {
+        let path = if op.contains('/') {
+            op.to_owned()
+        } else {
+            format!("kv/{op}")
+        };
         let data = serde_json::to_vec(&v)?;
         let start = self.next.load(Ordering::Relaxed);
         for i in 0..self.endpoints.len() {
             let idx = (start + i) % self.endpoints.len();
-            if let Ok(v) = self.post(self.endpoints[idx], op, &data) {
+            let spare = (!path.starts_with("lease/"))
+                .then(|| self.spare(idx))
+                .flatten();
+            let reused = spare.is_some();
+            let mut first = i == 0;
+            let mut reply = self.post(idx, &path, &data, spare);
+            if reply.is_err() && reused {
+                // The peer may have closed it meanwhile. Ask the same member
+                // again, but treat the first request as possibly applied.
+                first = false;
+                reply = self.post(idx, &path, &data, None);
+            }
+            if let Ok(v) = reply {
                 self.next.store(idx, Ordering::Relaxed);
-                return Ok(v);
+                return Ok((v, first));
             }
         }
         Err(io::Error::other("no etcd quorum response"))
@@ -251,14 +355,16 @@ impl Cluster {
         checks: &[(&str, i64)],
         writes: &[(&str, Option<&[u8]>)],
     ) -> io::Result<()> {
-        let mut compare:Vec<_>=checks.iter().map(|(name,rev)|json!({"key":self.key(name),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()})).collect();
-        if let Some(rev) = self.fence {
-            compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
-        }
-        if self.gc && self.fence.is_some() {
-            self.guard_commit(&mut compare)?;
-        }
-        let mut success = vec![];
+        self.commit_with(checks, writes, Vec::new())
+    }
+    pub(super) fn commit_with(
+        &self,
+        checks: &[(&str, i64)],
+        writes: &[(&str, Option<&[u8]>)],
+        extra: Vec<Value>,
+    ) -> io::Result<()> {
+        let compare:Vec<_>=checks.iter().map(|(name,rev)|json!({"key":self.key(name),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()})).collect();
+        let mut success = extra;
         let mut total = 0;
         for (name, bytes) in writes {
             if self.gc
@@ -297,10 +403,27 @@ impl Cluster {
                 None => json!({"request_delete_range":{"key":key}}),
             });
         }
-        let v = self.request("txn", json!({"compare":compare,"success":success}))?;
+        self.transact(compare, success)
+    }
+    // Adds the topology fence and the reclamation guard to every mutation.
+    pub(super) fn transact(&self, mut compare: Vec<Value>, success: Vec<Value>) -> io::Result<()> {
+        if let Some(rev) = self.fence {
+            compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
+        }
+        if self.gc && self.fence.is_some() {
+            self.guard_commit(&mut compare)?;
+        }
+        let (v, certain) =
+            self.request_once("txn", json!({"compare":compare,"success":success}))?;
         if v["succeeded"] != true {
+            // Only a definite loss may be retried by the caller. After a lost
+            // reply this conflict can be our own, already published write.
             return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+                if certain {
+                    io::ErrorKind::ResourceBusy
+                } else {
+                    io::ErrorKind::AlreadyExists
+                },
                 "catalog revision changed",
             ));
         }
@@ -339,7 +462,10 @@ impl Cluster {
     }
 }
 pub(super) fn conflict(e: io::Error) -> S3Error {
-    if e.kind() == io::ErrorKind::AlreadyExists {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+    ) {
         s3_error!(OperationAborted)
     } else {
         internal(e)

@@ -67,6 +67,7 @@ impl Layout {
         }
     }
     fn commit_directory(&self, rev: i64, d: &Directory) -> S3Result<()> {
+        let _pin = self.pin_gc().map_err(|_| s3_error!(ServiceUnavailable))?;
         let bytes = self.encode(NAME, d).map_err(internal)?;
         if bytes.len() > 384 * 1024 {
             return Err(s3_error!(SlowDown));

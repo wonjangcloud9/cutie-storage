@@ -1,0 +1,116 @@
+# Kubernetes: autoscaled gateways and replicated shards
+
+The Helm chart in [`deploy/helm/cutie-storage`](../deploy/helm/cutie-storage) has two modes.
+
+| | Default | `cluster.enabled=true` |
+| --- | --- | --- |
+| Engine | SQLite, one server | `stripe-v1`, experimental |
+| Scaling | One pod. Never scale it. | HPA adds and removes gateways |
+| Data copies | One volume | 2 data + 1 parity shard on three nodes |
+| Largest PUT or part | 768 MiB | 5 GiB |
+| Largest multipart object | 768 MiB | 10,000 parts, subject to the catalog limit below |
+| External services | None | etcd, 3 to 7 members |
+
+Use the default mode unless you need more than one gateway, tolerance for a lost node, or objects above 768 MiB. The engines do not share data. [Importing a bucket](stripe.md) is an offline step.
+
+## How it scales
+
+- **Gateways are stateless.** They authenticate, encrypt and split objects. A pod holds only the cluster marker and temporary uploads, so the HPA can add or remove one at any time.
+- **Shards do not autoscale.** Each of the three roles must stay on its own node. One role can be lost without losing data or stopping writes. Capacity grows by three pods at a time.
+- **etcd decides every publication.** Gateways that write to the same bucket at once retry on the newest catalog. Conditions, policies and locks are evaluated again on each attempt. A result that may already be published is returned as `409 OperationAborted`, never repeated.
+- **Scale-in waits for transfers.** A stopping pod serves new connections for `preStopSeconds`, then finishes requests in progress for up to `drainSeconds`. A transfer that needs longer is cut and must be retried by the client.
+- **Readiness follows metadata.** `/_ready` answers 503 when the gateway cannot read etcd through a quorum. `/_health` stays 200, because restarting the pod would not help.
+
+## Install
+
+You need Kubernetes 1.28 or later, metrics-server for the HPA, three schedulable nodes, block storage, and a dedicated etcd cluster with client certificates.
+
+1. Create the Secrets. `profile.json` is described in [stripe.md](stripe.md); its paths start with `/run/cutie/`. The server certificate must cover the address clients use.
+
+   ```sh
+   kubectl create namespace storage
+   head -c 32 /dev/urandom > nodes.key
+   kubectl -n storage create secret generic cutie-nodes --from-file=nodes.key
+   kubectl -n storage create secret generic cutie-etcd \
+     --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
+   kubectl -n storage create secret generic cutie-profile \
+     --from-file=profile.json --from-file=s3.pem --from-file=s3.key --from-file=body.key
+   kubectl -n storage create secret generic cutie-admin \
+     --from-literal=CUTIE_ACCESS_KEY=admin \
+     --from-literal=CUTIE_SECRET_KEY="$(openssl rand -hex 32)"
+   ```
+
+2. Write `values.yaml`.
+
+   ```yaml
+   auth: {existingSecret: cutie-admin}
+   securityProfile: {existingSecret: cutie-profile}
+   cluster:
+     enabled: true
+     nodeKeySecret: cutie-nodes
+     etcd:
+       existingSecret: cutie-etcd
+       endpoints:
+         - https://etcd-0.etcd.storage.svc:2379
+         - https://etcd-1.etcd.storage.svc:2379
+         - https://etcd-2.etcd.storage.svc:2379
+     shards:
+       persistence: {size: 500Gi}
+     gateway:
+       autoscaling: {minReplicas: 2, maxReplicas: 10}
+   ```
+
+3. Install, then watch the HPA. The image must contain cluster mode, so until the next release build it from `main` and set `image.repository` and `image.tag`.
+
+   ```sh
+   helm install cutie deploy/helm/cutie-storage -n storage -f values.yaml --wait
+   kubectl -n storage get hpa,pods -w
+   ```
+
+Back up `nodes.key`, `body.key`, etcd and the shard volumes. Objects cannot be read if any key or the catalog is lost.
+
+## Tune the HPA
+
+The default target is 65% of the gateway CPU request. Hashing, encryption and TLS are CPU work, so CPU follows throughput. For many slow clients, add the in-flight gauge from `/_cutie/metrics` through a Prometheus adapter:
+
+```yaml
+cluster:
+  gateway:
+    autoscaling:
+      metrics:
+        - type: Pods
+          pods:
+            metric: {name: cutie_s3_requests_in_flight}
+            target: {type: AverageValue, averageValue: "8"}
+```
+
+A gateway runs 12 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Scale before those limits.
+
+Clients reuse connections, so a new gateway receives new connections only. A layer 4 load balancer behaves the same way.
+
+## Large objects
+
+- Set the client part size from the object size. S3 allows 10,000 parts: 64 MiB parts reach 625 GiB, and 512 MiB parts reach 4.8 TiB.
+- Bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Allow for parallel uploads per pod times the part size.
+- `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
+
+## Limits to check first
+
+- **One catalog record per bucket, 64 MiB at most.** It holds every key and version, and the part references of finished objects, and is rewritten whenever an object is published or deleted. Many small objects make writes slower long before the limit. Split such data across buckets. Parts of an unfinished upload are separate records and do not rewrite it.
+- **Reclamation needs short gaps between transfers.** A sweep holds new requests for about two seconds, longer with large catalogs, and deletes only when no request is in progress. Constant long downloads delay it. Watch shard volume usage.
+- **A killed gateway pauses reclamation for up to a minute.** Its marker in etcd expires after 60 seconds.
+- **Adding shard capacity is offline.** Stop the gateways, start the new shard pods, run `--expand-stripes` as in [stripe-cluster.md](stripe-cluster.md), then raise `cluster.shards.perRole`. Shards cannot be removed.
+- **Upgrades are offline while the engine is experimental.** Scale the gateways and the maintenance pod to zero before changing the image. An older collector can delete records that a newer gateway wrote.
+- **Shard traffic has no TLS.** It is authenticated and bodies are encrypted, but sizes and access patterns are visible. Keep the NetworkPolicy and use a CNI that enforces it.
+
+## Reproduce the test
+
+[`tests/kubernetes.py`](../tests/kubernetes.py) creates a disposable kind cluster with three workers, a TLS etcd quorum and metrics-server. It waits for the HPA to add gateways under real load, deletes a shard pod and a gateway, waits for scale-in with traffic still flowing, and verifies every object by SHA-256. [`tests/stripe_scale.py`](../tests/stripe_scale.py) covers the same behaviour as local processes and adds an 832 MiB part.
+
+```sh
+docker build -t cutie-storage:scale-test .
+.venv/bin/python tests/kubernetes.py
+ETCD_BIN=/opt/etcd/etcd .venv/bin/python tests/stripe_scale.py
+```
+
+Both run on one host. Separate machines, zone loss and sustained load still need their own test.

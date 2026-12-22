@@ -28,6 +28,7 @@ impl Engine {
     pub(crate) async fn save_session(&self, s: Saved) -> S3Result<()> {
         let l = self.layout.clone();
         tokio::task::spawn_blocking(move || {
+            let _pin = l.pin_gc().map_err(|_| s3_error!(ServiceUnavailable))?;
             let _lock = l.gate.lock().map_err(internal)?;
             let (revision, mut rows) = l.sessions().map_err(internal)?;
             let now = ::time::OffsetDateTime::now_utc().unix_timestamp();

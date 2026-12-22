@@ -99,7 +99,7 @@ SQLite では `botocore 1.45.0` の 119 操作を検証しています。Python 
 
 - ネイティブ実行時は `data/cutie.db`、Compose では `cutie-data` ボリュームに保存します。データディレクトリごとにサーバーは 1 台だけ起動してください。`docker compose down -v` はボリュームを削除します。
 - 導入前に SDK、負荷、復元手順を検証してください。`CUTIE_SECURITY_FILE` で TLS 1.3、SQLCipher、ユーザー別バケット権限、JSON 監査ログを設定します。平文のデータベースをバックアップし、別の場所に暗号化して移行してください。
-- 実験段階の `stripe-v1` は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。既存の SQLite データは自動変換されません。
+- 実験段階の `stripe-v1` は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。Kubernetes では Helm チャートのクラスターモードが HPA でゲートウェイを自動スケールし、5 GiB までのパートを受け付けます。既存の SQLite データは自動変換されません。
 
 ### [技術ガイド](https://wonjangcloud9.github.io/cutie-storage/ja.html#more)
 

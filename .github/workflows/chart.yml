@@ -1,10 +1,17 @@
 name: Helm chart
 on:
+  workflow_dispatch:
   pull_request:
-    paths: ['deploy/helm/**']
+    paths: &paths
+      - 'deploy/helm/**'
+      - 'src/store/stripe/**'
+      - 'src/store/stripe.rs'
+      - 'tests/kubernetes.py'
+      - 'Dockerfile'
+      - '.github/workflows/chart.yml'
   push:
     branches: [main]
-    paths: ['deploy/helm/**']
+    paths: *paths
 
 permissions:
   contents: read
@@ -31,3 +38,39 @@ jobs:
               echo "::error::chart rendered with invalid values: $bad"; exit 1
             fi
           done
+          cat > cluster.yaml <<'YAML'
+          auth: {existingSecret: admin}
+          securityProfile: {existingSecret: profile}
+          cluster:
+            enabled: true
+            nodeKeySecret: nodes
+            etcd:
+              existingSecret: etcd
+              endpoints: ["https://a.example:2379", "https://b.example:2379", "https://c.example:2379"]
+          YAML
+          helm lint "$chart" -f cluster.yaml
+          helm template t "$chart" -f cluster.yaml > cluster-out.yaml
+          grep -q 'kind: HorizontalPodAutoscaler' cluster-out.yaml
+          grep -q 'path: /_ready' cluster-out.yaml
+          for bad in "cluster.nodeKeySecret=" "cluster.shards.perRole=5" "cluster.etcd.endpoints={https://a.example:2379}" "cluster.gateway.autoscaling.maxReplicas=1" "auth.existingSecret="; do
+            if helm template t "$chart" -f cluster.yaml --set "$bad" > /dev/null 2>&1; then
+              echo "::error::cluster mode rendered with invalid values: $bad"; exit 1
+            fi
+          done
+
+  autoscale:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned kind release
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+      - run: docker build -t cutie-storage:scale-test .
+      - run: python3 -m venv .venv && .venv/bin/pip install boto3==1.45.0
+      - name: Scale gateways with an HPA under load
+        run: .venv/bin/python -u tests/kubernetes.py --kind "$RUNNER_TEMP/kind"

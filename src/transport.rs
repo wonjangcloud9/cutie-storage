@@ -49,6 +49,7 @@ pub struct Limits {
     pub queue: Duration,
     pub idle: Duration,
     pub head: Duration,
+    pub drain: Duration,
 }
 
 impl Limits {
@@ -70,6 +71,8 @@ impl Limits {
             queue: Duration::from_millis(number("CUTIE_QUEUE_MS", 1500, 0..=60_000)? as u64),
             idle: Duration::from_secs(number("CUTIE_IDLE_SECONDS", 60, 5..=3600)? as u64),
             head: Duration::from_secs(number("CUTIE_KEEPALIVE_SECONDS", 30, 1..=600)? as u64),
+            // Time for transfers in progress to finish after SIGTERM.
+            drain: Duration::from_secs(number("CUTIE_DRAIN_SECONDS", 8, 1..=3600)? as u64),
         })
     }
 }

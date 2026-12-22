@@ -94,10 +94,10 @@ COPY = {
         "導入前に SDK、負荷、復元手順を検証してください。CUTIE_SECURITY_FILE で TLS 1.3、SQLCipher、ユーザー別バケット権限、JSON 監査ログを設定します。平文のデータベースをバックアップし、別の場所に暗号化して移行してください。",
     ],
     "stripe": [
-        "The experimental stripe-v1 engine uses three local volumes or network storage nodes with external etcd. Existing SQLite data is not converted automatically.",
-        "实验性 stripe-v1 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。现有 SQLite 数据不会自动转换。",
-        "실험용 stripe-v1 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.",
-        "実験段階の stripe-v1 は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。既存の SQLite データは自動変換されません。",
+        "The experimental stripe-v1 engine uses three local volumes or network storage nodes with external etcd. On Kubernetes, its Helm chart mode autoscales gateways with an HPA and accepts parts up to 5 GiB. Existing SQLite data is not converted automatically.",
+        "实验性 stripe-v1 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。在 Kubernetes 上，Helm chart 的集群模式可通过 HPA 自动扩缩网关，单个分段最大 5 GiB。现有 SQLite 数据不会自动转换。",
+        "실험용 stripe-v1 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. Kubernetes에서는 Helm 차트의 클러스터 모드가 HPA로 게이트웨이를 자동 확장하고 파트를 5 GiB까지 받습니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.",
+        "実験段階の stripe-v1 は、ローカルボリューム 3 個、または外部 etcd とネットワークストレージノードを使用します。Kubernetes では Helm チャートのクラスターモードが HPA でゲートウェイを自動スケールし、5 GiB までのパートを受け付けます。既存の SQLite データは自動変換されません。",
     ],
     "more": [
         "Manuals",

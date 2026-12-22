@@ -11,6 +11,7 @@ on:
       - 'tests/cutie_cli.py'
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
+      - 'tests/stripe_scale.py'
       - '.github/workflows/cutover.yml'
 permissions:
   contents: read
@@ -56,6 +57,8 @@ jobs:
       - name: Exercise Raft failover and shard replacement on one runner
         run: |
           .venv/bin/python -u tests/stripe_cluster.py --matrix "$RUNNER_TEMP/operations.json" --seconds 90 --segments
+      - name: Scale gateways by DNS name with a part above 768 MiB
+        run: .venv/bin/python -u tests/stripe_scale.py
       - name: Verify automatic reclamation across three shard servers
         run: .venv/bin/python -u tests/stripe_cluster.py --gc
       - name: Verify distributed IAM revocation after leader failure

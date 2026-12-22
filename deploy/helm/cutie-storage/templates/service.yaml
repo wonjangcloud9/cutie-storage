@@ -12,6 +12,9 @@ spec:
   type: {{ .Values.service.type }}
   selector:
     {{- include "cutie.selectorLabels" . | nindent 4 }}
+    {{- if .Values.cluster.enabled }}
+    app.kubernetes.io/component: gateway
+    {{- end }}
   ports:
     - name: s3
       port: {{ .Values.service.port }}

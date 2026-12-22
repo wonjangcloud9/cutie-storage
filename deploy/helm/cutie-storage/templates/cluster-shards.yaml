@@ -1,0 +1,200 @@
+{{- if .Values.cluster.enabled }}
+{{- include "cutie.validate" . -}}
+{{- $s := .Values.cluster.shards }}
+{{- $name := printf "%s-shard" (include "cutie.fullname" .) }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "cutie.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: shard
+  ports:
+    - name: shard
+      port: 9400
+      targetPort: shard
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: shard
+spec:
+  replicas: {{ mul 3 (int $s.perRole) }}
+  serviceName: {{ $name }}
+  podManagementPolicy: Parallel
+  # One pod at a time. Every page stays readable from the other two roles.
+  updateStrategy:
+    type: RollingUpdate
+  minReadySeconds: 10
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: shard
+  template:
+    metadata:
+      labels:
+        {{- include "cutie.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: shard
+    spec:
+      serviceAccountName: {{ include "cutie.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- include "cutie.podSecurity" . | nindent 8 }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq $s.antiAffinity "required" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "cutie.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: shard
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "cutie.selectorLabels" . | nindent 20 }}
+                    app.kubernetes.io/component: shard
+          {{- end }}
+      containers:
+        - name: shard
+          image: {{ include "cutie.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--stripe-node"]
+          securityContext:
+            {{- include "cutie.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: shard
+              containerPort: 9400
+              protocol: TCP
+          env:
+            - name: CUTIE_NODE_ORDINAL
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            - name: CUTIE_NODE_BIND
+              value: "0.0.0.0:9400"
+            - name: CUTIE_NODE_KEY_FILE
+              value: /run/cutie-node/nodes.key
+            - name: CUTIE_NODE_SLOTS
+              value: {{ $s.slots | quote }}
+            - name: CUTIE_DATA
+              value: /data/shards
+            {{- if .Values.cluster.garbageCollection }}
+            - name: CUTIE_STRIPE_GC_SECONDS
+              value: "0"
+            {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: shard
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: shard
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- toYaml $s.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: node-key
+              mountPath: /run/cutie-node/nodes.key
+              subPath: nodes.key
+              readOnly: true
+      initContainers:
+        # A new filesystem may contain lost+found. The shard directory must
+        # start empty, so it is a subdirectory of the volume.
+        - name: directory
+          image: {{ include "cutie.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["mkdir", "-p", "/data/shards"]
+          securityContext:
+            {{- include "cutie.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: node-key
+          secret:
+            secretName: {{ .Values.cluster.nodeKeySecret }}
+            defaultMode: 0440
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $s.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $s.persistence.size }}
+---
+# Two missing roles stop writes and can hide pages, so evictions go one by one.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: shard
+{{- if $s.networkPolicy }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: shard
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "cutie.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [gateway, maintenance]
+      ports:
+        - port: shard
+          protocol: TCP
+{{- end }}
+{{- end }}

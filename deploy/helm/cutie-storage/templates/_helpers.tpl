@@ -50,7 +50,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{/* Refuse configurations the server would reject or that lose data. */}}
 {{- define "cutie.validate" -}}
 {{- if ne (int .Values.replicaCount) 1 -}}
-{{- fail "replicaCount must be 1: the default engine supports one server per data directory" -}}
+{{- fail "replicaCount must be 1: the default engine supports one server per data directory. Use cluster.enabled for more gateways" -}}
+{{- end -}}
+{{- if .Values.cluster.enabled -}}
+{{- include "cutie.validateCluster" . -}}
 {{- end -}}
 {{- if and (not .Values.securityProfile.existingSecret) (not .Values.insecureHttp) -}}
 {{- fail "set securityProfile.existingSecret for TLS, or insecureHttp=true to accept plain HTTP and an unencrypted database" -}}

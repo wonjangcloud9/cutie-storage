@@ -111,11 +111,15 @@ fn lock_directory(
 }
 
 fn upload_bytes(name: &str, default: usize) -> Result<usize, String> {
+    bounded_bytes(name, default, store::MAX_BODY)
+}
+
+fn bounded_bytes(name: &str, default: usize, max: usize) -> Result<usize, String> {
     let Some(raw) = env::var_os(name) else {
         return Ok(default);
     };
     let mib = 1024 * 1024;
-    let max = store::MAX_BODY / mib;
+    let max = max / mib;
     raw.to_str()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|n| (32..=max).contains(n))
@@ -568,9 +572,14 @@ async fn run(
     if let (Some(accounts), Some(name)) = (&accounts, &target) {
         accounts.forbid(name);
     }
-    let put_limit = upload_bytes("CUTIE_PUT_MIB", store::LIMIT)?;
-    let part_limit = upload_bytes("CUTIE_PART_MIB", store::LIMIT)?;
-    let copy_part_limit = upload_bytes("CUTIE_COPY_PART_MIB", part_limit)?;
+    let largest = if stripe {
+        store::MAX_STRIPE_BODY
+    } else {
+        store::MAX_BODY
+    };
+    let put_limit = bounded_bytes("CUTIE_PUT_MIB", store::LIMIT, largest)?;
+    let part_limit = bounded_bytes("CUTIE_PART_MIB", store::LIMIT, largest)?;
+    let copy_part_limit = bounded_bytes("CUTIE_COPY_PART_MIB", part_limit, largest)?;
     let multipart_limit = upload_bytes(
         "CUTIE_MULTIPART_MIB",
         store::DEFAULT_MULTIPART_MIB as usize * 1024 * 1024,
@@ -892,8 +901,12 @@ async fn run(
                             req.uri().path(),
                             "/_cutie/" | "/_cutie/files" | "/_cutie/metrics"
                         );
-                    let health =
-                        !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_health";
+                    let ready =
+                        !virtual_bucket && req.method() == "GET" && req.uri().path() == "/_ready";
+                    let health = ready
+                        || !virtual_bucket
+                            && req.method() == "GET"
+                            && req.uri().path() == "/_health";
                     let admin_api =
                         !virtual_bucket && req.uri().path().starts_with("/_cutie/admin/");
                     // Admin requests are audited as console events.
@@ -934,6 +947,15 @@ async fn run(
                                     read_only,
                                 )
                                 .await);
+                            }
+                            if ready
+                                && let Some(engine) = &stripe_engine
+                                && !engine.ready().await
+                            {
+                                let mut response =
+                                    Response::new(Body::from("unavailable".to_string()));
+                                *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                                return Ok(response);
                             }
                             if health {
                                 return Ok(Response::new(Body::from("ok".to_string())));
@@ -1282,12 +1304,10 @@ async fn run(
         task.abort();
     }
     // Each connection owns one permit until its response completes.
-    let _drained = tokio::time::timeout(
-        Duration::from_secs(8),
-        slots.acquire_many(limits.connections as u32),
-    )
-    .await
-    .map_err(|_| "connections still active at shutdown deadline")??;
+    let _drained =
+        tokio::time::timeout(limits.drain, slots.acquire_many(limits.connections as u32))
+            .await
+            .map_err(|_| "connections still active at shutdown deadline")??;
     if let Some(totals) = tls_totals {
         totals.report();
     }
