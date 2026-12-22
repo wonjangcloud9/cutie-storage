@@ -1424,30 +1424,30 @@ impl S3 for Engine {
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
             )?;
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 if c.generation != generation {
                     return Err(s3_error!(NoSuchBucket));
                 }
-                check_write(c, &i.key, i.if_match, i.if_none_match)?;
+                check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
                 let mut entry = Entry {
-                    info,
-                    headers,
+                    info: info.clone(),
+                    headers: headers.clone(),
                     etag: etag.clone(),
                     updated: now(),
-                    parts: vec![part],
+                    parts: vec![part.clone()],
                 };
                 if auto_archive {
                     entry.enroll(c)?
                 }
-                let version_id = publish(c, i.key, entry, Some("ObjectCreated:Put"))?;
+                let version_id = publish(c, i.key.clone(), entry, Some("ObjectCreated:Put"))?;
                 Ok(S3Response::new(PutObjectOutput {
                     version_id,
-                    e_tag: Some(ETag::Strong(etag)),
+                    e_tag: Some(ETag::Strong(etag.clone())),
                     server_side_encryption: aes(),
-                    checksum_crc32: i.checksum_crc32,
-                    checksum_crc32c: i.checksum_crc32c,
-                    checksum_crc64nvme: i.checksum_crc64nvme,
-                    checksum_sha256: i.checksum_sha256,
+                    checksum_crc32: i.checksum_crc32.clone(),
+                    checksum_crc32c: i.checksum_crc32c.clone(),
+                    checksum_crc64nvme: i.checksum_crc64nvme.clone(),
+                    checksum_sha256: i.checksum_sha256.clone(),
                     ..Default::default()
                 }))
             })
@@ -1496,8 +1496,8 @@ impl S3 for Engine {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
-                remove(c, &i.key, i.version_id, i.if_match).map(S3Response::new)
+            l.update(&i.bucket, |c| {
+                remove(c, &i.key, i.version_id.clone(), i.if_match.clone()).map(S3Response::new)
             })
         })
         .await
@@ -1606,28 +1606,28 @@ impl S3 for Engine {
         let info = info!(i);
         let headers = headers!(i);
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check_put(c, &i.key, &info)?;
                 info.check(c)?;
                 let id = id().map_err(internal)?;
                 c.uploads.insert(
                     id.clone(),
                     Upload {
-                        owner,
+                        owner: owner.clone(),
                         created: now(),
-                        info,
+                        info: info.clone(),
                         key: i.key.clone(),
-                        headers,
-                        algorithm,
+                        headers: headers.clone(),
+                        algorithm: algorithm.clone(),
                         parts: Default::default(),
                     },
                 );
                 Ok(S3Response::new(CreateMultipartUploadOutput {
                     bucket: Some(i.bucket.clone()),
-                    key: Some(i.key),
+                    key: Some(i.key.clone()),
                     upload_id: Some(id),
                     server_side_encryption: aes(),
-                    checksum_algorithm: i.checksum_algorithm,
+                    checksum_algorithm: i.checksum_algorithm.clone(),
                     ..Default::default()
                 }))
             })
@@ -1691,7 +1691,7 @@ impl S3 for Engine {
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
             )?;
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads
@@ -1703,12 +1703,12 @@ impl S3 for Engine {
                 {
                     return Err(s3_error!(InvalidRequest));
                 }
-                u.parts.insert(number, part);
+                u.parts.insert(number, part.clone());
                 Ok(S3Response::new(UploadPartOutput {
-                    e_tag: Some(ETag::Strong(etag)),
+                    e_tag: Some(ETag::Strong(etag.clone())),
                     server_side_encryption: aes(),
-                    checksum_crc32: i.checksum_crc32,
-                    checksum_sha256: i.checksum_sha256,
+                    checksum_crc32: i.checksum_crc32.clone(),
+                    checksum_sha256: i.checksum_sha256.clone(),
                     ..Default::default()
                 }))
             })
@@ -1725,7 +1725,7 @@ impl S3 for Engine {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check(c, &i.key, "s3:AbortMultipartUpload")?;
                 c.uploads
                     .remove(&i.upload_id)
@@ -1803,8 +1803,8 @@ impl S3 for Engine {
             .filter(|p| !p.is_empty() && p.len() <= 10000)
             .ok_or_else(|| s3_error!(InvalidPart))?;
         self.task(move |l| {
-            l.bucket(&i.bucket, true, |c| {
-                check_write(c, &i.key, i.if_match, i.if_none_match)?;
+            l.update(&i.bucket, |c| {
+                check_write(c, &i.key, i.if_match.clone(), i.if_none_match.clone())?;
                 let mut u = c
                     .uploads
                     .remove(&i.upload_id)
@@ -1865,7 +1865,7 @@ impl S3 for Engine {
                 Ok(S3Response::new(CompleteMultipartUploadOutput {
                     version_id,
                     bucket: Some(i.bucket.clone()),
-                    key: Some(i.key),
+                    key: Some(i.key.clone()),
                     e_tag: Some(ETag::Strong(etag)),
                     server_side_encryption: aes(),
                     ..Default::default()
@@ -2756,22 +2756,22 @@ impl S3 for Engine {
                 checksum_crc32.clone(),
                 checksum_sha256.clone(),
             )?;
-            l.bucket(&i.bucket, true, |c| {
+            l.update(&i.bucket, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 c.uploads
                     .get_mut(&i.upload_id)
                     .filter(|u| u.key == i.key && u.visible(&owner))
                     .ok_or_else(|| s3_error!(NoSuchUpload))?
                     .parts
-                    .insert(i.part_number, part);
+                    .insert(i.part_number, part.clone());
                 Ok(S3Response::new(UploadPartCopyOutput {
                     server_side_encryption: aes(),
-                    copy_source_version_id,
+                    copy_source_version_id: copy_source_version_id.clone(),
                     copy_part_result: Some(CopyPartResult {
-                        e_tag: Some(ETag::Strong(etag)),
+                        e_tag: Some(ETag::Strong(etag.clone())),
                         last_modified: Some(time(now() as i64)),
-                        checksum_crc32,
-                        checksum_sha256,
+                        checksum_crc32: checksum_crc32.clone(),
+                        checksum_sha256: checksum_sha256.clone(),
                         ..Default::default()
                     }),
                     ..Default::default()

@@ -92,7 +92,7 @@ def tls_material(root):
             name + ".csr",
         )
         (root / "ext").write_text(
-            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=clientAuth,serverAuth\nauthorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=clientAuth,serverAuth\nauthorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
         )
         openssl(
             "x509",
@@ -204,6 +204,19 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
         with urlopen(req, context=raft.ctx, timeout=5) as response:
             return json.load(response)
 
+    def lease(operation, **fields):
+        req = Request(raft.clients[0] + "/v3/lease/" + operation, data=json.dumps(fields).encode(),
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, context=raft.ctx, timeout=5) as response:
+            return json.load(response)
+
+    a.list_buckets()
+    b.list_buckets()
+    started = time.monotonic()
+    pins = [row["ID"] for row in lease("leases").get("leases", [])]
+    assert len(pins) >= 2, "each gateway needs a lease for its request markers"
+
+    # Not leased: stands for a request in progress on another gateway.
     control("put", "pin/test", value="MQ==")
     bucket = "gc-test"
     a.create_bucket(Bucket=bucket)
@@ -228,8 +241,14 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
             end = base64.b64encode(b"/cutie/stripe-v1/test/gc/index0").decode()
             assert not control("range", "index/", range_end=end).get("kvs")
 
-    time.sleep(2.5)
-    count(6)
+    # A sweep that starts now must give up without deleting anything.
+    attempt = control("range", "epoch").get("kvs")
+
+    def attempted():
+        assert control("range", "epoch").get("kvs") != attempt
+
+    eventually(attempted)
+    eventually(lambda: count(6))
     before = control("range", "epoch").get("kvs", [{"mod_revision": "0"}])[0]
     stop(nodes[2])
     control("deleterange", "pin/test")
@@ -253,6 +272,47 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     for row in b.list_object_versions(Bucket=bucket)["Versions"]:
         a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
     eventually(lambda: count(0))
+    # Without versioning, every overwrite leaves garbage for a sweep.
+    # No request may be refused meanwhile.
+    b.delete_bucket(Bucket=bucket)
+    bucket = "gc-busy"
+    a.create_bucket(Bucket=bucket)
+    epoch = control("range", "epoch")["kvs"][0]["mod_revision"]
+    until, writes = time.monotonic() + 12, 0
+
+    def overwrite(i):
+        done = 0
+        while time.monotonic() < until:
+            body = os.urandom(70000)
+            clients[i % 2].put_object(Bucket=bucket, Key=f"busy-{i}", Body=body)
+            assert clients[1 - i % 2].get_object(Bucket=bucket, Key=f"busy-{i}")["Body"].read() == body
+            done += 1
+        return done
+
+    with ThreadPoolExecutor(3) as pool:
+        writes = sum(pool.map(overwrite, range(3)))
+    assert control("range", "epoch")["kvs"][0]["mod_revision"] != epoch, "no sweep ran under load"
+    # Only the last body of each key remains.
+    eventually(lambda: count(3))
+    # A gateway suspended past its lease must recover on the next request.
+    for i in pins:
+        lease("revoke", ID=i)
+    for client in (a, b):
+        client.put_object(Bucket=bucket, Key="new-lease", Body=b"available")
+    started = time.monotonic()
+    pins = [row["ID"] for row in lease("leases")["leases"]]
+    # A collector killed while it holds the lock leaves a lease, not an outage.
+    control("put", "sweep", value="MQ==", lease=lease("grant", TTL="4")["ID"])
+    begin = time.monotonic()
+    a.put_object(Bucket=bucket, Key="after-crash", Body=b"available")
+    assert time.monotonic() - begin > 1
+    for row in b.list_object_versions(Bucket=bucket)["Versions"]:
+        a.delete_object(Bucket=bucket, Key=row["Key"], VersionId=row["VersionId"])
+    # Without renewal these leases would have less than 40 seconds left.
+    time.sleep(max(0, 22 - (time.monotonic() - started)))
+    # Finished sweeps leave leases that are meant to run out.
+    assert sum(int(lease("timetolive", ID=i)["TTL"]) > 40 for i in pins) >= 2
+    print(f"{writes} write/read pairs crossed running sweeps without an error")
     b.delete_bucket(Bucket=bucket)
     print("Automatic Raft GC preserved aliases, versions and staged parts, then reclaimed every shard")
 

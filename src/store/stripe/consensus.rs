@@ -1,17 +1,17 @@
 //! etcd v3 JSON gateway. Linearizable reads and revision-checked transactions.
 //! The cluster owns election and persistent Raft state. No local fallback.
+use super::endpoint::Endpoint;
 use super::*;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{
     env,
     io::{BufRead, BufReader},
-    net::{SocketAddr, TcpStream},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio_rustls::rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -21,11 +21,12 @@ mod gc;
 pub(super) use gc::Pin;
 pub(super) struct Cluster {
     pub(super) gc: bool,
-    endpoints: Vec<SocketAddr>,
+    endpoints: Vec<Endpoint>,
     tls: Option<Arc<ClientConfig>>,
     next: AtomicUsize,
     prefix: String,
     fence: Option<i64>,
+    lease: Mutex<Option<String>>,
 }
 trait Wire: Read + Write {}
 impl<T: Read + Write> Wire for T {}
@@ -80,7 +81,11 @@ fn response(wire: impl Read) -> io::Result<Value> {
         body.resize(n, 0);
         r.read_exact(&mut body)?;
     }
-    let v: Value = serde_json::from_slice(&body)?;
+    let mut v: Value = serde_json::from_slice(&body)?;
+    // Lease renewal is a streaming call, whose messages are wrapped.
+    if v["result"].is_object() {
+        v = v["result"].take();
+    }
     if !v["header"]["cluster_id"].is_string() {
         return Err(invalid());
     }
@@ -103,15 +108,12 @@ impl Cluster {
         let scheme = if secure { "https://" } else { "http://" };
         let mut endpoints = Vec::new();
         for item in raw {
-            let addr: SocketAddr = item
+            let addr: Endpoint = item
                 .strip_prefix(scheme)
                 .ok_or("inconsistent etcd scheme")?
-                .parse()?;
-            if addr.port() == 0
-                || addr.ip().is_unspecified()
-                || !secure && !addr.ip().is_loopback()
-                || endpoints.contains(&addr)
-            {
+                .to_owned()
+                .try_into()?;
+            if !secure && !addr.is_loopback() || endpoints.contains(&addr) {
                 return Err("invalid etcd endpoint, non-loopback requires mTLS".into());
             }
             endpoints.push(addr);
@@ -149,16 +151,17 @@ impl Cluster {
             endpoints,
             tls,
             fence: None,
+            lease: Mutex::new(None),
             next: AtomicUsize::new(0),
             prefix: format!("/cutie/stripe-v1/{ns}/"),
         }))
     }
-    fn post(&self, addr: SocketAddr, op: &str, data: &[u8]) -> io::Result<Value> {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(600))?;
+    fn post(&self, addr: &Endpoint, op: &str, data: &[u8]) -> io::Result<Value> {
+        let stream = addr.connect(Duration::from_millis(600))?;
         stream.set_read_timeout(Some(Duration::from_secs(3)))?;
         stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let mut wire: Box<dyn Wire> = if let Some(tls) = &self.tls {
-            let conn = ClientConnection::new(tls.clone(), ServerName::IpAddress(addr.ip().into()))
+            let conn = ClientConnection::new(tls.clone(), addr.server_name()?)
                 .map_err(io::Error::other)?;
             Box::new(StreamOwned::new(conn, stream))
         } else {
@@ -166,7 +169,7 @@ impl Cluster {
         };
         write!(
             wire,
-            "POST /v3/kv/{op} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "POST /v3/{op} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             data.len()
         )?;
         wire.write_all(data)?;
@@ -174,13 +177,23 @@ impl Cluster {
         response(wire)
     }
     fn request(&self, op: &str, v: Value) -> io::Result<Value> {
+        Ok(self.request_once(op, v)?.0)
+    }
+    // The flag is true when the first contacted member answered. Otherwise an
+    // earlier member may have applied the request before its reply was lost.
+    fn request_once(&self, op: &str, v: Value) -> io::Result<(Value, bool)> {
+        let path = if op.contains('/') {
+            op.to_owned()
+        } else {
+            format!("kv/{op}")
+        };
         let data = serde_json::to_vec(&v)?;
         let start = self.next.load(Ordering::Relaxed);
         for i in 0..self.endpoints.len() {
             let idx = (start + i) % self.endpoints.len();
-            if let Ok(v) = self.post(self.endpoints[idx], op, &data) {
+            if let Ok(v) = self.post(&self.endpoints[idx], &path, &data) {
                 self.next.store(idx, Ordering::Relaxed);
-                return Ok(v);
+                return Ok((v, i == 0));
             }
         }
         Err(io::Error::other("no etcd quorum response"))
@@ -297,10 +310,17 @@ impl Cluster {
                 None => json!({"request_delete_range":{"key":key}}),
             });
         }
-        let v = self.request("txn", json!({"compare":compare,"success":success}))?;
+        let (v, certain) =
+            self.request_once("txn", json!({"compare":compare,"success":success}))?;
         if v["succeeded"] != true {
+            // Only a definite loss may be retried by the caller. After a lost
+            // reply this conflict can be our own, already published write.
             return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+                if certain {
+                    io::ErrorKind::ResourceBusy
+                } else {
+                    io::ErrorKind::AlreadyExists
+                },
                 "catalog revision changed",
             ));
         }
@@ -339,7 +359,10 @@ impl Cluster {
     }
 }
 pub(super) fn conflict(e: io::Error) -> S3Error {
-    if e.kind() == io::ErrorKind::AlreadyExists {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::ResourceBusy
+    ) {
         s3_error!(OperationAborted)
     } else {
         internal(e)

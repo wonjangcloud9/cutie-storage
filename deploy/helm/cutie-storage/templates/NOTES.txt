@@ -5,6 +5,12 @@ S3 endpoint inside the cluster:
 
 Administrator keys are in the Secret {{ include "cutie.authSecret" . }}:
   kubectl -n {{ .Release.Namespace }} get secret {{ include "cutie.authSecret" . }} -o jsonpath='{.data.CUTIE_SECRET_KEY}' | base64 -d
+{{- if .Values.cluster.enabled }}
+
+Cluster mode is experimental. Scaling:
+  kubectl -n {{ .Release.Namespace }} get hpa,pods -l app.kubernetes.io/instance={{ .Release.Name }}
+Back up etcd, the shard volumes and the referenced Secrets together.
+{{- end }}
 {{- if .Values.insecureHttp }}
 
 WARNING: plain HTTP and an unencrypted database (insecureHttp=true).

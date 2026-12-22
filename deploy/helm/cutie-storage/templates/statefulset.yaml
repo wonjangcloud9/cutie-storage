@@ -1,4 +1,5 @@
 {{- include "cutie.validate" . -}}
+{{- if not .Values.cluster.enabled }}
 {{- $scheme := ternary "HTTPS" "HTTP" (not (empty .Values.securityProfile.existingSecret)) }}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -170,3 +171,4 @@ spec:
           requests:
             storage: {{ .Values.persistence.size }}
   {{- end }}
+{{- end }}

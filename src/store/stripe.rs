@@ -16,6 +16,7 @@ use std::{
 mod api;
 mod consensus;
 mod disk;
+mod endpoint;
 mod iam;
 mod import;
 pub(crate) mod network;
@@ -286,7 +287,13 @@ impl Engine {
                 )?;
                 println!("Verified and upgraded local stripe catalog");
             }
-            Some("--init-stripes" | "--join-stripes") => {
+            Some("--init-stripes" | "--join-stripes" | "--attach-stripes") => {
+                // An orchestrator may restart this step. A finished attachment
+                // is checked again when the server opens it.
+                if cmd == "--attach-stripes" && root.join("stripe-v1").try_exists()? {
+                    println!("Gateway directory is already attached");
+                    return Ok(());
+                }
                 if root.read_dir()?.next().is_some() {
                     return Err("catalog directory must be empty".into());
                 }
@@ -300,15 +307,30 @@ impl Engine {
                     }
                     let key = cipher(key)?;
                     let aad = raft.marker()?;
-                    let marker = if cmd == "--init-stripes" {
+                    let marker = if cmd != "--join-stripes" {
                         let generation = id()?;
                         let marker = seal(&key, &aad, generation.as_bytes().to_vec())?;
                         let index = seal(&key, &format!("{generation}/buckets"), b"[]".to_vec())?;
-                        raft.commit(
+                        match raft.commit(
                             &[("id", 0), ("buckets", 0)],
                             &[("id", Some(&marker)), ("buckets", Some(&index))],
-                        )?;
-                        marker
+                        ) {
+                            Ok(()) => marker,
+                            // Another gateway initialized this namespace. Accept
+                            // it only if our key and topology open its marker.
+                            Err(e)
+                                if cmd == "--attach-stripes"
+                                    && matches!(
+                                        e.kind(),
+                                        io::ErrorKind::ResourceBusy | io::ErrorKind::AlreadyExists
+                                    ) =>
+                            {
+                                let (_, marker) = raft.read("id")?;
+                                unseal(&key, &aad, marker.clone())?;
+                                marker
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     } else {
                         let (_, marker) = raft.read("id")?;
                         unseal(&key, &aad, marker.clone())?;
@@ -318,7 +340,7 @@ impl Engine {
                     println!("Connected to stripe-v1 Raft metadata");
                     return Ok(());
                 }
-                if cmd == "--join-stripes" {
+                if cmd != "--init-stripes" {
                     return Err("joining requires etcd".into());
                 }
                 let volumes = if remote {
@@ -399,6 +421,7 @@ impl Engine {
         part_limit: usize,
     ) -> Result<Self, Failure> {
         let root = Path::new(dir).canonicalize()?;
+        disk::window()?;
         let nodes = network::Nodes::configured()?;
         let key = cipher(key)?;
         let mut raft = consensus::Cluster::configured()?;
@@ -452,6 +475,27 @@ impl Engine {
             put_limit,
             part_limit,
         })
+    }
+    /// Whether this gateway can read shared metadata. Unauthenticated probes
+    /// share one answer per second, so they cannot load the quorum.
+    pub(crate) async fn ready(&self) -> bool {
+        static LAST: tokio::sync::Mutex<Option<(std::time::Instant, bool)>> =
+            tokio::sync::Mutex::const_new(None);
+        let mut last = LAST.lock().await;
+        if let Some((at, answer)) = *last
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return answer;
+        }
+        let layout = self.layout.clone();
+        let read =
+            tokio::task::spawn_blocking(move || layout.load::<BTreeSet<String>>("buckets").is_ok());
+        let answer = matches!(
+            tokio::time::timeout(Duration::from_secs(2), read).await,
+            Ok(Ok(true))
+        );
+        *last = Some((std::time::Instant::now(), answer));
+        answer
     }
     async fn task<T: Send + 'static>(
         &self,
@@ -610,6 +654,33 @@ impl Layout {
         write: bool,
         f: impl FnOnce(&mut Catalog) -> S3Result<T>,
     ) -> S3Result<T> {
+        self.attempt(b, write, f)?
+            .ok_or_else(|| s3_error!(OperationAborted))
+    }
+    /// Publish through contention with other gateways. The closure runs again
+    /// on the newest catalog, so conditions, policies and locks are judged
+    /// against the state that is actually replaced. A result that might
+    /// already be published is reported as a conflict and never repeated.
+    fn update<T>(&self, b: &str, f: impl Fn(&mut Catalog) -> S3Result<T>) -> S3Result<T> {
+        const ATTEMPTS: u32 = 40;
+        for attempt in 0..ATTEMPTS {
+            if let Some(value) = self.attempt(b, true, &f)? {
+                return Ok(value);
+            }
+            // Full jitter, up to 5 ms at first and 320 ms under sustained load.
+            let cap = 5_000u64 << attempt.min(6);
+            let wait = u64::from_be_bytes(random().map_err(internal)?) % cap;
+            std::thread::sleep(Duration::from_micros(wait));
+        }
+        Err(s3_error!(OperationAborted))
+    }
+    // None means another gateway definitely published first.
+    fn attempt<T>(
+        &self,
+        b: &str,
+        write: bool,
+        f: impl FnOnce(&mut Catalog) -> S3Result<T>,
+    ) -> S3Result<Option<T>> {
         let name = bucket_file(b)?;
         let _lock = self.gate.lock().map_err(internal)?;
         let buckets: BTreeSet<String> = self.load("buckets").map_err(internal)?;
@@ -629,8 +700,10 @@ impl Layout {
         if write {
             if let Some(raft) = &self.raft {
                 let data = self.encode(&name, &catalog).map_err(internal)?;
-                raft.commit(&[(&name, version)], &[(&name, Some(&data))])
-                    .map_err(consensus::conflict)?;
+                match raft.commit(&[(&name, version)], &[(&name, Some(&data))]) {
+                    Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(None),
+                    result => result.map_err(consensus::conflict)?,
+                }
             } else {
                 self.record(&name, &catalog).map_err(internal)?
             }
@@ -640,7 +713,7 @@ impl Layout {
                 .refresh(b, &catalog.metric_rules)
                 .map_err(internal)?;
         }
-        Ok(result)
+        Ok(Some(result))
     }
 }
 fn bucket_file(b: &str) -> S3Result<String> {

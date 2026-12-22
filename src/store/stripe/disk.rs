@@ -1,4 +1,24 @@
 use super::*;
+use std::{collections::VecDeque, sync::LazyLock};
+
+// Pages in flight per transfer. Each holds up to 4 MiB of plaintext and its
+// three shards, so a large object is limited by bandwidth, not round trips.
+static WINDOW: LazyLock<Result<usize, String>> =
+    LazyLock::new(|| match std::env::var("CUTIE_STRIPE_PIPELINE") {
+        Err(std::env::VarError::NotPresent) => Ok(4),
+        value => value
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=16).contains(n))
+            .ok_or_else(|| "CUTIE_STRIPE_PIPELINE must be an integer from 1 to 16".into()),
+    });
+pub(super) fn window() -> Result<usize, String> {
+    WINDOW.clone()
+}
+fn joined<T>(task: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Result<T> {
+    task.join().unwrap_or_else(|_| Err(invalid()))
+}
+
 fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b).map(|(a, b)| a ^ b).collect()
 }
@@ -126,20 +146,42 @@ impl Layout {
     ) -> S3Result<PartRef> {
         self.check_volumes().map_err(internal)?;
         let size = body.len() as u64;
-        let mut pages = Vec::new();
+        let window = window().map_err(internal)?;
+        let mut pages = Vec::with_capacity(body.len().div_ceil(PAGE));
         let mut pending = Vec::with_capacity(PAGE.min(body.len()));
-        body.replay(|_, bytes| {
-            pending.extend_from_slice(bytes);
-            if pending.len() >= PAGE {
-                pages.push(
-                    self.write_page(std::mem::take(&mut pending))
-                        .map_err(internal)?,
-                );
+        if body.len() <= PAGE {
+            body.replay(|_, bytes| {
+                pending.extend_from_slice(bytes);
+                Ok(())
+            })?;
+            if !pending.is_empty() {
+                pages.push(self.write_page(pending).map_err(internal)?)
             }
-            Ok(())
-        })?;
-        if !pending.is_empty() {
-            pages.push(self.write_page(pending).map_err(internal)?)
+        } else {
+            // Leaving the scope waits for every started page, also on error.
+            std::thread::scope(|scope| -> S3Result<()> {
+                let mut tasks = VecDeque::with_capacity(window);
+                body.replay(|_, bytes| {
+                    pending.extend_from_slice(bytes);
+                    if pending.len() >= PAGE {
+                        if tasks.len() == window
+                            && let Some(task) = tasks.pop_front()
+                        {
+                            pages.push(joined(task).map_err(internal)?);
+                        }
+                        let page = std::mem::replace(&mut pending, Vec::with_capacity(PAGE));
+                        tasks.push_back(scope.spawn(move || self.write_page(page)));
+                    }
+                    Ok(())
+                })?;
+                for task in tasks {
+                    pages.push(joined(task).map_err(internal)?);
+                }
+                Ok(())
+            })?;
+            if !pending.is_empty() {
+                pages.push(self.write_page(pending).map_err(internal)?)
+            }
         }
         let id = id().map_err(internal)?;
         self.record(&format!("part-{id}"), &pages)
@@ -172,37 +214,61 @@ impl Layout {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tokio::task::spawn_blocking(move || {
             let _pin = pin;
+            let layout = &self;
+            // Read ahead in order. The client still receives page by page and
+            // a closed connection stops after the pages already requested.
             let send = || -> io::Result<()> {
-                let mut pos = 0;
-                for part in entry.parts {
-                    if pos + part.size <= range.start {
-                        pos += part.size;
-                        continue;
-                    }
-                    let key = self.part_cipher(&part)?;
-                    for page in self.pages(&part)? {
-                        if tx.is_closed() || pos >= range.end {
-                            return Ok(());
+                let window = window().map_err(io::Error::other)?;
+                std::thread::scope(|scope| {
+                    let mut tasks = VecDeque::with_capacity(window);
+                    let deliver = |task| -> io::Result<bool> {
+                        let bytes: hyper::body::Bytes = joined(task)?;
+                        Ok(tx.blocking_send(Ok(bytes)).is_ok())
+                    };
+                    let mut pos = 0;
+                    'parts: for part in entry.parts {
+                        if pos + part.size <= range.start {
+                            pos += part.size;
+                            continue;
                         }
-                        let end = pos + page.len as u64;
-                        if end > range.start {
-                            let (bytes, _) =
-                                self.read_page(&page, false, key.as_ref().unwrap_or(&self.key))?;
-                            let start = range.start.saturating_sub(pos) as usize;
-                            let stop = (range.end.min(end) - pos) as usize;
-                            if tx
-                                .blocking_send(Ok(
-                                    hyper::body::Bytes::from(bytes).slice(start..stop)
-                                ))
-                                .is_err()
-                            {
+                        if pos >= range.end {
+                            break;
+                        }
+                        let key = layout.part_cipher(&part)?.map(Arc::new);
+                        for page in layout.pages(&part)? {
+                            if tx.is_closed() {
                                 return Ok(());
                             }
+                            if pos >= range.end {
+                                break 'parts;
+                            }
+                            let end = pos + page.len as u64;
+                            if end > range.start {
+                                let start = range.start.saturating_sub(pos) as usize;
+                                let stop = (range.end.min(end) - pos) as usize;
+                                let key = key.clone();
+                                if tasks.len() == window
+                                    && let Some(task) = tasks.pop_front()
+                                    && !deliver(task)?
+                                {
+                                    return Ok(());
+                                }
+                                tasks.push_back(scope.spawn(move || {
+                                    let key = key.as_deref().unwrap_or(&layout.key);
+                                    let (bytes, _) = layout.read_page(&page, false, key)?;
+                                    Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
+                                }));
+                            }
+                            pos = end;
                         }
-                        pos = end;
                     }
-                }
-                Ok(())
+                    for task in tasks {
+                        if !deliver(task)? {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })
             };
             if let Err(e) = send() {
                 let _ = tx.blocking_send(Err(e));

@@ -1,11 +1,53 @@
-//! Only initialized, guarded clusters can opt into collection. Pins never
-//! expire: losing a paused writer's pin would be worse than leaking space.
+//! Only initialized, guarded clusters can opt into collection. Every request
+//! that touches pages holds a pin, and a sweep deletes nothing while one exists.
+//! A commit proves that its own pin still exists, so a paused writer whose pin
+//! expired can never publish pages that a sweep may have removed. That makes
+//! expiry safe: pins and the sweep lock belong to leases, and a killed process
+//! stops neither the service nor reclamation.
 use super::*;
+use std::time::Instant;
+
+// A sweep must finish reading the live graph well inside its lease. Garbage
+// proven under a valid lock can never become reachable again, because no pin
+// existed at that moment and a commit without its pin is refused.
+const SWEEP_LEASE: u64 = 60;
+const PIN_LEASE: u64 = 60;
+const RENEW: Duration = Duration::from_secs(15);
+const SWEEP_LIMIT: Duration = Duration::from_secs(30);
+const RECLAIM: Duration = Duration::from_secs(1);
+const DRAIN: Duration = Duration::from_secs(1);
+const PIN_WAIT: Duration = Duration::from_secs(10);
 
 pub(in crate::store::stripe) struct Pin {
     raft: Arc<Cluster>,
     key: String,
     owner: String,
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+}
+/// A pin whose key guards every commit made by the current thread.
+pub(in crate::store::stripe) struct Held {
+    _pin: Pin,
+    outer: Option<(String, String)>,
+    // The guard belongs to one thread.
+    _local: std::marker::PhantomData<*const ()>,
+}
+impl Held {
+    fn new(pin: Pin) -> Self {
+        let mine = (pin.key.clone(), pin.owner.clone());
+        Self {
+            outer: HELD.with(|h| h.replace(Some(mine))),
+            _pin: pin,
+            _local: std::marker::PhantomData,
+        }
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD.with(|h| h.replace(self.outer.take()));
+    }
 }
 
 impl Drop for Pin {
@@ -18,7 +60,7 @@ impl Drop for Pin {
             }),
         );
         if result.is_err() {
-            eprintln!("stripe GC pin release uncertain, check idle cluster before maintenance");
+            eprintln!("stripe GC pin release uncertain, it expires with this gateway's lease");
         }
     }
 }
@@ -26,6 +68,61 @@ impl Drop for Pin {
 impl Cluster {
     pub(super) fn gc_key(&self, suffix: &str) -> String {
         STANDARD.encode(format!("{}gc/{suffix}", self.prefix))
+    }
+
+    fn grant(&self, seconds: u64) -> io::Result<String> {
+        let lease = self.request("lease/grant", json!({"TTL":seconds.to_string()}))?;
+        Ok(lease["ID"].as_str().ok_or_else(invalid)?.to_owned())
+    }
+    // All pins of this process share one lease, renewed until it exits.
+    fn pin_lease(self: &Arc<Self>) -> io::Result<String> {
+        let mut lease = self.lease.lock().map_err(|_| invalid())?;
+        if let Some(id) = lease.as_ref() {
+            return Ok(id.clone());
+        }
+        let id = self.grant(PIN_LEASE)?;
+        *lease = Some(id.clone());
+        let (weak, current) = (Arc::downgrade(self), id.clone());
+        std::thread::spawn(move || {
+            let mut renewed = Instant::now();
+            loop {
+                std::thread::sleep(RENEW);
+                let Some(raft) = weak.upgrade() else { return };
+                let alive = raft
+                    .request("lease/keepalive", json!({"ID":current}))
+                    .map(|v| v["TTL"].as_str().is_some_and(|ttl| ttl != "0"));
+                match alive {
+                    Ok(true) => renewed = Instant::now(),
+                    // Keep trying through a short outage, then start over.
+                    Err(_) if renewed.elapsed() < Duration::from_secs(PIN_LEASE) => {}
+                    _ => {
+                        if let Ok(mut lease) = raft.lease.lock()
+                            && lease.as_deref() == Some(&current)
+                        {
+                            *lease = None;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(id)
+    }
+
+    // A suspended process can outlive its lease. Forget it only when etcd says
+    // that it is gone, because pins of running requests still depend on it.
+    fn lease_lost(&self, used: &Option<String>) -> io::Result<bool> {
+        let mut lease = self.lease.lock().map_err(|_| invalid())?;
+        // Another request may have replaced it already.
+        let Some(id) = lease.as_ref().filter(|_| *lease == *used) else {
+            return Ok(used.is_some());
+        };
+        let state = self.request("lease/timetolive", json!({"ID":id}))?;
+        let lost = state["TTL"].as_str().is_some_and(|ttl| ttl == "-1");
+        if lost {
+            *lease = None;
+        }
+        Ok(lost)
     }
 
     fn acquire(self: &Arc<Self>, exclusive: bool) -> io::Result<Pin> {
@@ -40,7 +137,13 @@ impl Cluster {
             key,
             owner: STANDARD.encode(token),
         };
-        let mut success = vec![json!({"request_put":{"key":pin.key,"value":pin.owner}})];
+        let lease = if exclusive {
+            self.grant(SWEEP_LEASE)?
+        } else {
+            self.pin_lease()?
+        };
+        let mut success =
+            vec![json!({"request_put":{"key":pin.key,"value":pin.owner,"lease":lease}})];
         if exclusive {
             success.push(json!({"request_put":{"key":self.gc_key("epoch"),"value":pin.owner}}));
         }
@@ -58,6 +161,10 @@ impl Cluster {
     // The server may process a timed-out commit after its caller dropped the pin.
     // Preserve these comparisons across retries, including segmented writes.
     pub(super) fn guard_commit(&self, compare: &mut Vec<Value>) -> io::Result<()> {
+        if let Some((key, owner)) = HELD.with(|h| h.borrow().clone()) {
+            compare.push(json!({"key":key,"target":"VALUE","result":"EQUAL","value":owner}));
+            return Ok(());
+        }
         let epoch = self.gc_key("epoch");
         let result = self.request("range", json!({"key":epoch,"keys_only":true}))?;
         if !result["header"]["revision"].is_string() {
@@ -155,14 +262,13 @@ impl Cluster {
         }
         Ok(())
     }
-    fn collect(self: &Arc<Self>, l: &Layout) -> io::Result<()> {
-        if self.busy()? {
-            return Ok(());
-        }
-        let guard = self.acquire(true)?;
-        if self.busy()? {
-            return Ok(());
-        }
+    // Everything reachable from the catalogs. Part records are immutable, so a
+    // second pass only loads parts that were published after the first one.
+    fn mark(
+        &self,
+        l: &Layout,
+        parts: &mut BTreeMap<String, Vec<String>>,
+    ) -> io::Result<BTreeSet<String>> {
         let mut live = BTreeSet::new();
         let buckets: BTreeSet<String> = l.load("buckets")?;
         self.segments("buckets", &mut live)?;
@@ -178,16 +284,47 @@ impl Cluster {
                 .chain(c.uploads.values().flat_map(|u| u.parts.values()))
             {
                 let name = format!("part-{}", part.id);
-                if live.insert(name.clone()) {
-                    for page in l.pages(part)? {
-                        live.insert(format!("page/{}", page.id));
-                    }
-                    self.segments(&name, &mut live)?;
+                if !live.insert(name.clone()) {
+                    continue;
                 }
+                if !parts.contains_key(&name) {
+                    let mut found = BTreeSet::new();
+                    for page in l.pages(part)? {
+                        found.insert(format!("page/{}", page.id));
+                    }
+                    self.segments(&name, &mut found)?;
+                    parts.insert(name.clone(), found.into_iter().collect());
+                }
+                live.extend(parts[&name].iter().cloned());
             }
         }
+        Ok(live)
+    }
+    fn collect(self: &Arc<Self>, l: &Layout) -> io::Result<()> {
+        // Scan while the service runs. Only confirmed garbage takes the lock.
+        let mut parts = BTreeMap::new();
+        let mut garbage = self.candidates()?;
+        let live = self.mark(l, &mut parts)?;
+        garbage.retain(|name| !live.contains(name));
+        if garbage.is_empty() {
+            return Ok(());
+        }
+        let guard = self.acquire(true)?;
+        let begin = Instant::now();
+        // New requests now wait. Give the ones in progress a moment to end.
+        while self.busy()? {
+            if begin.elapsed() > DRAIN {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let live = self.mark(l, &mut parts)?;
+        if begin.elapsed() > SWEEP_LIMIT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let sweep = Instant::now();
         let mut count = 0;
-        for name in self.candidates()? {
+        for name in garbage {
             if live.contains(&name) {
                 continue;
             }
@@ -207,7 +344,7 @@ impl Cluster {
                 return Err(invalid());
             }
             count += 1;
-            if count >= 128 {
+            if count >= 128 || sweep.elapsed() > RECLAIM {
                 break;
             }
         }
@@ -219,12 +356,35 @@ impl Cluster {
 }
 
 impl Layout {
-    pub(in crate::store::stripe) fn pin_gc(&self) -> io::Result<Option<Pin>> {
-        self.raft
-            .as_ref()
-            .filter(|r| r.gc)
-            .map(|r| r.acquire(false))
-            .transpose()
+    pub(in crate::store::stripe) fn pin_gc(&self) -> io::Result<Option<Held>> {
+        Ok(self.pin_stream()?.map(Held::new))
+    }
+    fn pin_stream(&self) -> io::Result<Option<Pin>> {
+        let Some(raft) = self.raft.as_ref().filter(|r| r.gc) else {
+            return Ok(None);
+        };
+        // A sweep is short. Wait for it instead of refusing the request.
+        let begin = Instant::now();
+        let mut renewed = false;
+        loop {
+            let used = raft.lease.lock().map_err(|_| invalid())?.clone();
+            let error = match raft.acquire(false) {
+                Ok(pin) => return Ok(Some(pin)),
+                Err(e) => e,
+            };
+            if error.kind() == io::ErrorKind::WouldBlock && begin.elapsed() < PIN_WAIT {
+                let wait = 10 + u64::from(random::<1>()?[0]) / 4;
+                std::thread::sleep(Duration::from_millis(wait));
+            } else if error.kind() != io::ErrorKind::WouldBlock
+                && !renewed
+                && raft.lease_lost(&used).unwrap_or(false)
+            {
+                renewed = true;
+            } else {
+                eprintln!("stripe request marker refused: {error}");
+                return Err(error);
+            }
+        }
     }
 }
 impl Engine {
@@ -233,9 +393,11 @@ impl Engine {
             return Ok(None);
         }
         let l = self.layout.clone();
-        tokio::task::spawn_blocking(move || l.pin_gc().map_err(|_| s3_error!(ServiceUnavailable)))
-            .await
-            .map_err(internal)?
+        tokio::task::spawn_blocking(move || {
+            l.pin_stream().map_err(|_| s3_error!(ServiceUnavailable))
+        })
+        .await
+        .map_err(internal)?
     }
     pub(crate) fn start_gc(&self) -> Result<(), Failure> {
         let Some(v) = env::var_os("CUTIE_STRIPE_GC_SECONDS") else {
@@ -255,11 +417,10 @@ impl Engine {
                 tokio::time::sleep(Duration::from_secs(interval)).await;
                 let Some(l) = weak.upgrade() else { break };
                 let r = raft.clone();
-                if !matches!(
-                    tokio::task::spawn_blocking(move || r.collect(&l)).await,
-                    Ok(Ok(()))
-                ) {
-                    eprintln!("stripe GC incomplete, retry scheduled");
+                match tokio::task::spawn_blocking(move || r.collect(&l)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("stripe GC incomplete, retry scheduled: {e}"),
+                    Err(_) => eprintln!("stripe GC incomplete, retry scheduled"),
                 }
             }
         });

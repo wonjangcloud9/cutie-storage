@@ -1,10 +1,118 @@
 # Default values for cutie-storage.
-# The chart deploys the default SQLite engine only. The experimental stripe-v1
-# engine is not supported by this chart.
+# The chart has two modes. By default it deploys one server with the SQLite
+# engine. cluster.enabled=true deploys the experimental stripe-v1 engine:
+# stateless gateways behind an HPA, and three or more shard servers.
 
-# Must stay 1. The default engine is single-writer and supports one server per
-# data directory. Any other value fails rendering.
+# Must stay 1 in the default mode. That engine is single-writer and supports
+# one server per data directory. Any other value fails rendering. In cluster
+# mode use cluster.gateway instead.
 replicaCount: 1
+
+cluster:
+  enabled: false
+  # Metadata lives in an existing etcd cluster dedicated to this service. The
+  # chart does not install etcd.
+  etcd:
+    # 3 to 7 client URLs by IP or DNS name. All must use https.
+    endpoints: []
+    #  - https://etcd-0.etcd.storage.svc:2379
+    #  - https://etcd-1.etcd.storage.svc:2379
+    #  - https://etcd-2.etcd.storage.svc:2379
+    # Key prefix of this installation: letters, digits, "-" and "_".
+    namespace: cutie
+    # Secret with ca.crt, tls.crt and tls.key for client authentication.
+    existingSecret: ""
+  # Secret whose key nodes.key holds 32 random bytes shared by gateways and
+  # shards: head -c 32 /dev/urandom > nodes.key
+  nodeKeySecret: ""
+  # Reclaim shards of overwritten and deleted objects. Fixed at installation:
+  # it is part of the cluster binding and cannot be switched later.
+  garbageCollection: true
+  # Creates the empty cluster before the first install. Later runs find the
+  # existing one and change nothing. Set false after installation if losing
+  # etcd must never be followed by a new empty cluster.
+  initialize: true
+
+  shards:
+    # 3 pods per step, one for each erasure role (2 data + 1 parity). 1 to 4.
+    # Raising it needs the offline step in docs/kubernetes.md first.
+    perRole: 1
+    # CUTIE_NODE_SLOTS: parallel shard requests per pod, 1 to 256.
+    slots: 64
+    # "required" keeps every shard on its own node, so one lost node never
+    # removes two roles. "preferred" is for test clusters only.
+    antiAffinity: required
+    # Shard traffic is authenticated but not encrypted by TLS. Object bodies
+    # are encrypted before they leave the gateway. The policy admits only
+    # gateways and needs a CNI that enforces NetworkPolicy.
+    networkPolicy: true
+    persistence:
+      storageClass: ""
+      size: 100Gi
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+
+  gateway:
+    # Used when autoscaling is disabled.
+    replicas: 2
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      # Average CPU use as a percentage of gateway.resources.requests.cpu.
+      targetCPUUtilizationPercentage: 65
+      # Empty disables the memory metric.
+      targetMemoryUtilizationPercentage: ""
+      # More autoscaling/v2 metrics, for example the Pods metric
+      # cutie_s3_requests_in_flight through a Prometheus adapter.
+      metrics: []
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 30
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+          selectPolicy: Max
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 60
+    # CUTIE_PUT_MIB and CUTIE_PART_MIB: 32 to 5120, the S3 limit.
+    putMiB: 5120
+    partMiB: 5120
+    # CUTIE_STRIPE_PIPELINE: 4 MiB pages in flight per transfer, 1 to 16.
+    pipeline: 4
+    # Encrypted temporary space for bodies above 32 MiB in progress. Plan for
+    # the parallel uploads per pod times their part size.
+    scratchSize: 50Gi
+    # Seconds a stopping pod keeps serving while load balancers remove it.
+    preStopSeconds: 10
+    # CUTIE_DRAIN_SECONDS: time for transfers in progress after that.
+    drainSeconds: 300
+    # Share STS sessions between gateways (CUTIE_STRIPE_STS).
+    sharedSessions: true
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+
+  # One extra gateway outside the Service that repairs and reclaims shards.
+  maintenance:
+    enabled: true
+    repairSeconds: 3600
+    collectSeconds: 600
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
 
 image:
   repository: ghcr.io/wonjangcloud9/cutie-storage

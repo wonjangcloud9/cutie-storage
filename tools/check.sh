@@ -29,6 +29,7 @@ cargo build --locked --release
 .venv/bin/python tests/stripe_acceptance.py
 if [ -n "${ETCD_BIN:-}" ]; then
   .venv/bin/python tests/stripe_cluster.py
+  .venv/bin/python tests/stripe_scale.py
 fi
 .venv/bin/python tests/kms_recovery.py
 .venv/bin/python tests/pkcs11_publish.py

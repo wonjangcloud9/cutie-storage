@@ -2,6 +2,7 @@
 //! authenticate requests before nodes allocate shard buffers. The node's
 //! challenge prevents request replay and the gateway nonce prevents replay
 //! of a previous durable acknowledgement, even by a fake challenge server.
+use super::endpoint::Endpoint;
 use super::*;
 use std::{
     env,
@@ -15,7 +16,7 @@ const TIME: Duration = Duration::from_secs(6);
 const PREFIX: &[u8] = b"cutie/stripe-node/v1";
 
 pub(super) struct Nodes {
-    addresses: [Vec<SocketAddr>; 3],
+    addresses: [Vec<Endpoint>; 3],
     key: hmac::Key,
 }
 fn key() -> Result<hmac::Key, Failure> {
@@ -126,8 +127,8 @@ impl Nodes {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Pool {
-            Single(SocketAddr),
-            Many(Vec<SocketAddr>),
+            Single(Endpoint),
+            Many(Vec<Endpoint>),
         }
         let pools: [Pool; 3] = serde_json::from_str(paths.to_str().ok_or("invalid stripe nodes")?)?;
         let addresses = pools.map(|pool| match pool {
@@ -136,10 +137,7 @@ impl Nodes {
         });
         let mut distinct = BTreeSet::new();
         if addresses.iter().any(|v| !(1..=4).contains(&v.len()))
-            || addresses
-                .iter()
-                .flatten()
-                .any(|a| !distinct.insert(*a) || a.ip().is_unspecified() || a.port() == 0)
+            || addresses.iter().flatten().any(|a| !distinct.insert(a))
         {
             return Err("three shard roles with 1..4 distinct node addresses each required".into());
         }
@@ -163,7 +161,7 @@ impl Nodes {
             .map_err(|_| invalid())? as usize;
         let mut error = invalid();
         for offset in 0..if primary_only { 1 } else { pool.len() } {
-            let addr = pool[(start + offset) % pool.len()];
+            let addr = &pool[(start + offset) % pool.len()];
             match self.request(addr, i, cluster, id, body, false) {
                 Ok(bytes) => return Ok((bytes, offset > 0)),
                 Err(e) => error = e,
@@ -174,7 +172,7 @@ impl Nodes {
     pub(super) fn reclaim(&self, cluster: &str, id: &str) -> io::Result<()> {
         for (i, pool) in self.addresses.iter().enumerate() {
             for addr in pool {
-                if !self.request(*addr, i, cluster, id, None, true)?.is_empty() {
+                if !self.request(addr, i, cluster, id, None, true)?.is_empty() {
                     return Err(invalid());
                 }
             }
@@ -183,7 +181,7 @@ impl Nodes {
     }
     fn request(
         &self,
-        address: SocketAddr,
+        address: &Endpoint,
         i: usize,
         cluster: &str,
         id: &str,
@@ -201,10 +199,7 @@ impl Nodes {
         header[65..97].copy_from_slice(&random::<32>()?);
         header[97..101].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
         header[101..].copy_from_slice(&Sha256::digest(bytes));
-        let mut peer = Peer::new(TcpStream::connect_timeout(
-            &address,
-            Duration::from_millis(800),
-        )?)?;
+        let mut peer = Peer::new(address.connect(Duration::from_millis(800))?)?;
         let mut challenge = [0; 32];
         peer.get(&mut challenge)?;
         let tag = hmac::sign(&self.key, &transcript(0, i, &challenge, &header, &[]));
@@ -290,13 +285,33 @@ impl Node {
         peer.send(&result)
     }
 }
+// An orchestrator numbers replicas from zero. Ordinals 0, 3, 6 and 9 hold role
+// zero, so adding three replicas appends one node to every pool.
+fn role(index: Option<&str>, ordinal: Option<&str>) -> Result<usize, Failure> {
+    match (index, ordinal) {
+        (Some(v), None) => v.parse().ok().filter(|n| *n < 3),
+        (None, Some(v)) => v.parse::<usize>().ok().filter(|n| *n < 12).map(|n| n % 3),
+        _ => return Err("set exactly one of CUTIE_NODE_INDEX and CUTIE_NODE_ORDINAL".into()),
+    }
+    .ok_or_else(|| "node index must be 0 to 2, or node ordinal 0 to 11".into())
+}
+
 pub(crate) async fn serve() -> Result<(), Failure> {
     let root = PathBuf::from(env::var_os("CUTIE_DATA").ok_or("dedicated CUTIE_DATA required")?)
         .canonicalize()?;
-    let index = env::var("CUTIE_NODE_INDEX")?.parse::<usize>()?;
-    if index >= 3 {
-        return Err("node index must be 0, 1 or 2".into());
-    }
+    let index = role(
+        env::var("CUTIE_NODE_INDEX").ok().as_deref(),
+        env::var("CUTIE_NODE_ORDINAL").ok().as_deref(),
+    )?;
+    let capacity = match env::var("CUTIE_NODE_SLOTS") {
+        Ok(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=256).contains(n))
+            .ok_or("CUTIE_NODE_SLOTS must be an integer from 1 to 256")?,
+        Err(env::VarError::NotPresent) => 64,
+        Err(e) => return Err(e.into()),
+    };
     let address: SocketAddr = env::var("CUTIE_NODE_BIND")?.parse()?;
     let key = key()?;
     #[cfg(unix)]
@@ -309,15 +324,20 @@ pub(crate) async fn serve() -> Result<(), Failure> {
         return Err("unexpected node directory, key or index".into());
     }
     let node = Arc::new(Node { root, index, key });
-    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    let slots = Arc::new(tokio::sync::Semaphore::new(capacity as usize));
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Stripe node {index} listening {}", listener.local_addr()?);
     let stop = crate::shutdown();
     tokio::pin!(stop);
     loop {
-        let (socket, _) = tokio::select! {_=&mut stop=>break,conn=listener.accept()=>conn?};
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            continue;
+        // Take a slot before accepting. A busy node leaves new peers in the
+        // listen queue, so more gateways see latency instead of lost shards.
+        let (permit, socket) = tokio::select! {
+            _ = &mut stop => break,
+            next = async {
+                let permit = slots.clone().acquire_owned().await?;
+                Ok::<_, Failure>((permit, listener.accept().await?.0))
+            } => next?,
         };
         let socket = socket.into_std()?;
         socket.set_nonblocking(false)?;
@@ -327,7 +347,7 @@ pub(crate) async fn serve() -> Result<(), Failure> {
             let _ = node.serve(socket);
         });
     }
-    let _all = slots.acquire_many(32).await?;
+    let _all = slots.acquire_many(capacity).await?;
     Ok(())
 }
 
@@ -365,5 +385,28 @@ impl Engine {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role;
+    #[test]
+    fn ordinals_rotate_through_the_three_roles() {
+        let of = |n: &str| role(None, Some(n)).ok();
+        assert_eq!(
+            ["0", "1", "2", "3", "11"].map(of),
+            [0, 1, 2, 0, 2].map(Some)
+        );
+        assert_eq!(role(Some("2"), None).unwrap(), 2);
+        for (index, ordinal) in [
+            (Some("3"), None),
+            (None, Some("12")),
+            (None, Some("x")),
+            (Some("0"), Some("0")),
+            (None, None),
+        ] {
+            assert!(role(index, ordinal).is_err());
+        }
     }
 }

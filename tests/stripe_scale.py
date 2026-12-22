@@ -1,0 +1,211 @@
+"""Scale gateways out and in under load, with every peer addressed by DNS name.
+
+Runs three etcd members, three shard servers and up to five gateways on one
+host. It covers what a Kubernetes HPA does to the service: simultaneous first
+starts, new replicas during an upload, SIGTERM during a transfer and a lost
+metadata quorum. It does not measure separate hosts."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+from botocore.exceptions import ClientError
+from recovery import release, server
+from sealed_parts import setup
+from stripe_cluster import Raft, eventually, kill
+from stripe_network import start_node
+
+MIB = 1024**2
+
+
+class Pattern:
+    """A seekable deterministic body that never sits in memory as a whole."""
+
+    def __init__(self, size, pause=0.0):
+        self.block = hashlib.sha256(b"cutie").digest() * (MIB // 32)
+        self.size, self.pos, self.pause = size, 0, pause
+        self.started = threading.Event()
+
+    def __len__(self):
+        return self.size
+
+    def seek(self, offset, whence=0):
+        self.pos = offset + (0, self.pos, self.size)[whence]
+        return self.pos
+
+    def tell(self):
+        return self.pos
+
+    def read(self, n=-1):
+        left = self.size - self.pos
+        n = left if n is None or n < 0 else min(n, left, MIB)
+        if n and self.pause and self.pos:
+            self.started.set()
+            time.sleep(self.pause)
+        start = self.pos % MIB
+        self.pos += n
+        return (self.block + self.block)[start : start + n]
+
+
+def digest(stream):
+    h = hashlib.sha256()
+    while chunk := stream.read(MIB):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--large-mib", type=int, default=832, help="single part size, above the 768 MiB SQLite limit")
+    parser.add_argument("--parts", type=int, default=48, help="parts uploaded concurrently to one key")
+    args = parser.parse_args()
+    if not __debug__ or not 32 < args.large_mib <= 5120:
+        parser.error("Enable assertions and use --large-mib from 33 to 5120")
+    with tempfile.TemporaryDirectory() as work, patch.dict(os.environ), ExitStack() as stack:
+        root = Path(work).resolve()
+        if shutil.disk_usage(root).free < (args.large_mib * 3 + 2048) * MIB:
+            raise RuntimeError("insufficient temporary space")
+        profile, key = root / "tls", root / "shard-secret"
+        setup(profile)
+        key.write_bytes(os.urandom(32))
+        raft = Raft(root, stack)
+        config = profile / "profile.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()),
+                                          certificate=str(root / "server.pem"), private_key=str(root / "server.key"))))
+        shutil.copyfile(root / "ca.pem", profile / "cert")
+        named = lambda address: address.replace("127.0.0.1", "localhost")
+        os.environ.pop("CUTIE_VOLUMES", None)
+        nodes = [named(start_node(stack, root / f"node-{i}", key, i)[1]) for i in range(3)]
+        os.environ.update(
+            CUTIE_ENGINE="stripe-v1", CUTIE_ETCD_NAMESPACE="scale", CUTIE_NODE_KEY_FILE=str(key),
+            CUTIE_STRIPE_NODES=json.dumps(nodes), CUTIE_ETCD_ENDPOINTS=json.dumps([named(c) for c in raft.clients]),
+            CUTIE_SECURITY_FILE=str(profile / "profile.json"), CUTIE_PART_MIB="5120", CUTIE_PUT_MIB="5120",
+            CUTIE_DRAIN_SECONDS="60",
+        )
+
+        def attach(i):
+            path = root / f"gateway{i}"
+            path.mkdir(exist_ok=True)
+            subprocess.run([release, "--attach-stripes"], env=dict(os.environ, CUTIE_DATA=str(path)),
+                           check=True, timeout=20, capture_output=True)
+            return path
+
+        with ThreadPoolExecutor(4) as pool:
+            paths = list(pool.map(attach, range(4)))
+        assert len({(p / "stripe-v1").read_bytes() for p in paths}) == 1
+        attach(0)
+        print("Four simultaneous first starts agreed on one cluster", flush=True)
+
+        def start(path):
+            return stack.enter_context(server(path, security=profile, read_timeout=120))
+
+        fleet = [start(p) for p in paths]
+        clients = [c for c, _ in fleet]
+        tls = ssl.create_default_context(cafile=profile / "cert")
+
+        def probe(client, path):
+            try:
+                with urlopen(client.meta.endpoint_url + path, context=tls, timeout=8) as r:
+                    return r.status
+            except HTTPError as e:
+                return e.code
+
+        assert {probe(c, p) for c in clients for p in ("/_health", "/_ready")} == {200}
+        bucket = dict(Bucket="scale")
+        clients[0].create_bucket(**bucket)
+
+        # Every gateway publishes parts of one upload at once. SDK retries are off,
+        # so one surfaced catalog conflict fails the test.
+        obj = dict(**bucket, Key="contended")
+        session = dict(**obj, UploadId=clients[1].create_multipart_upload(**obj)["UploadId"])
+        payloads = [os.urandom(5 * MIB) for _ in range(4)]
+        joined = threading.Event()
+
+        def part(n):
+            if n == args.parts // 3:
+                clients.append(start(attach(4))[0])
+                joined.set()
+            pool = clients[: 5 if joined.is_set() else 4]
+            r = pool[n % len(pool)].upload_part(**session, PartNumber=n, Body=payloads[n % 4])
+            return dict(PartNumber=n, ETag=r["ETag"])
+
+        begin = time.monotonic()
+        with ThreadPoolExecutor(12) as pool:
+            parts = list(pool.map(part, range(1, args.parts + 1)))
+        clients[4].complete_multipart_upload(**session, MultipartUpload={"Parts": parts})
+        expected = hashlib.sha256(b"".join(payloads[p["PartNumber"] % 4] for p in parts)).hexdigest()
+        assert digest(clients[0].get_object(**obj)["Body"]) == expected
+        edge = 5 * MIB
+        got = clients[2].get_object(**obj, Range=f"bytes={edge - 9}-{edge + 8}")["Body"].read()
+        assert got == payloads[1][-9:] + payloads[2][:9]
+        print(f"{args.parts} concurrent parts through 4-5 gateways, no conflicts, {time.monotonic() - begin:.1f}s", flush=True)
+
+        def create(i):
+            try:
+                clients[i].put_object(**bucket, Key="once", Body=bytes([i]), IfNoneMatch="*")
+                return i
+            except ClientError as e:
+                assert e.response["ResponseMetadata"]["HTTPStatusCode"] in (409, 412), e
+
+        with ThreadPoolExecutor(5) as pool:
+            winners = [i for i in pool.map(create, range(5)) if i is not None]
+        assert len(winners) == 1 and clients[0].get_object(**bucket, Key="once")["Body"].read() == bytes(winners)
+
+        big = Pattern(args.large_mib * MIB)
+        obj = dict(**bucket, Key="large")
+        session = dict(**obj, UploadId=clients[0].create_multipart_upload(**obj)["UploadId"])
+        begin = time.monotonic()
+        etag = clients[0].upload_part(**session, PartNumber=1, Body=big, ContentLength=big.size)["ETag"]
+        sent = time.monotonic()
+        clients[1].complete_multipart_upload(**session, MultipartUpload={"Parts": [dict(PartNumber=1, ETag=etag)]})
+        body = clients[3].get_object(**obj)
+        assert body["ContentLength"] == big.size and digest(body["Body"]) == digest(Pattern(big.size))
+        print(f"One {args.large_mib} MiB part: upload {args.large_mib / (sent - begin):.0f} MiB/s, "
+              f"verified download {args.large_mib / (time.monotonic() - sent):.0f} MiB/s", flush=True)
+
+        # Scale in: the transfer in progress finishes, new connections are refused.
+        slow = Pattern(24 * MIB, pause=0.15)
+        victim, process = fleet[3]
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(victim.put_object, **bucket, Key="draining", Body=slow, ContentLength=slow.size)
+            assert slow.started.wait(20)
+            process.send_signal(signal.SIGTERM)
+            job.result(timeout=60)
+        assert process.wait(timeout=60) == 0
+        assert digest(clients[0].get_object(**bucket, Key="draining")["Body"]) == digest(Pattern(slow.size))
+        print("SIGTERM drained an upload in progress without losing it", flush=True)
+
+        for i in (0, 1):
+            kill(raft.procs[i])
+
+        def unready():
+            assert probe(clients[0], "/_ready") == 503
+
+        eventually(unready)
+        assert probe(clients[0], "/_health") == 200
+        for i in (0, 1):
+            raft.start(i)
+
+        def ready():
+            assert probe(clients[0], "/_ready") == 200
+
+        eventually(ready)
+        print("Readiness followed the metadata quorum while liveness stayed up", flush=True)
+
+
+if __name__ == "__main__":
+    main()

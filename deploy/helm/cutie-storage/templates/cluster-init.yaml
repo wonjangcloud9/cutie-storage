@@ -1,0 +1,55 @@
+{{- if and .Values.cluster.enabled .Values.cluster.initialize }}
+{{- include "cutie.validate" . -}}
+# Writes the empty catalog to etcd before the gateways start. It needs only
+# etcd and the referenced Secrets, which must exist before the install.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "cutie.fullname" . }}-init
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        {{- include "cutie.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: init
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "cutie.podSecurity" . | nindent 8 }}
+      containers:
+        - name: init
+          image: {{ include "cutie.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--attach-stripes"]
+          securityContext:
+            {{- include "cutie.containerSecurity" . | nindent 12 }}
+          env:
+            {{- include "cutie.clusterEnv" . | nindent 12 }}
+            {{- if .Values.cluster.garbageCollection }}
+            - name: CUTIE_STRIPE_GC_SECONDS
+              value: "0"
+            {{- end }}
+          volumeMounts:
+            {{- include "cutie.clusterMounts" . | nindent 12 }}
+      volumes:
+        {{- include "cutie.clusterVolumes" . | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

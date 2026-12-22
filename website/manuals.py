@@ -169,6 +169,12 @@ TITLES = {
         "stripe-v1 · 분산 구성과 장애 시험",
         "stripe-v1 · 分散構成と障害試験",
     ],
+    "kubernetes": [
+        "Kubernetes · Autoscaled gateways",
+        "Kubernetes · 网关自动扩缩",
+        "Kubernetes · 게이트웨이 자동 확장",
+        "Kubernetes · ゲートウェイの自動スケール",
+    ],
     "roadmap": [
         "Roadmap and test history",
         "路线图与测试历史",

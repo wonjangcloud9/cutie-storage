@@ -99,7 +99,7 @@ SQLite에서 `botocore 1.45.0`의 작업 119개를 검증했습니다. Python은
 
 - 직접 실행하면 `data/cutie.db`에, Compose로 실행하면 `cutie-data` 볼륨에 저장됩니다. 데이터 디렉터리 하나에는 서버 한 대만 연결하세요. `docker compose down -v`는 볼륨을 삭제합니다.
 - 배포 전 SDK와 부하, 복원 절차를 시험하세요. `CUTIE_SECURITY_FILE`로 TLS 1.3, SQLCipher, 사용자별 버킷 권한과 JSON 감사 로그를 설정합니다. 평문 DB는 먼저 백업하고 별도 경로에 암호화 사본을 만드세요.
-- 실험용 `stripe-v1` 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.
+- 실험용 `stripe-v1` 엔진은 로컬 볼륨 3개 또는 외부 etcd와 네트워크 저장 노드를 사용합니다. Kubernetes에서는 Helm 차트의 클러스터 모드가 HPA로 게이트웨이를 자동 확장하고 파트를 5 GiB까지 받습니다. 기존 SQLite 데이터는 자동 변환되지 않습니다.
 
 ### [상세 기술 문서](https://wonjangcloud9.github.io/cutie-storage/ko.html#more)
 

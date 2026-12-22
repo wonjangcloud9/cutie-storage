@@ -99,7 +99,7 @@ SQLite tests cover 119 operations from `botocore 1.45.0`. Python calls all 119 d
 
 - Native builds store data in `data/cutie.db`. Compose uses the `cutie-data` volume. Run only one server per data directory. Avoid `docker compose down -v` unless you intend to delete the volume.
 - Before deployment, test your SDK, workload and restore procedure. Configure `CUTIE_SECURITY_FILE` for TLS 1.3, SQLCipher, per-user bucket permissions and JSON audit logs. Back up plaintext data before migrating to a separate encrypted database.
-- The experimental `stripe-v1` engine uses three local volumes or network storage nodes with external etcd. Existing SQLite data is not converted automatically.
+- The experimental `stripe-v1` engine uses three local volumes or network storage nodes with external etcd. On Kubernetes, its Helm chart mode autoscales gateways with an HPA and accepts parts up to 5 GiB. Existing SQLite data is not converted automatically.
 
 ### [Manuals](https://wonjangcloud9.github.io/cutie-storage/index.html#more)
 

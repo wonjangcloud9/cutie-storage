@@ -66,6 +66,8 @@ mod versions;
 // Reduce retained WAL space at a safe reset, without blocking active readers.
 const RETAINED_WAL_BYTES: i64 = 16 * 1024 * 1024;
 pub const MAX_BODY: usize = 768 * 1024 * 1024;
+/// The S3 limit for one PUT or part. stripe-v1 stores pages, not one SQLite value.
+pub const MAX_STRIPE_BODY: usize = 5 * 1024 * 1024 * 1024;
 pub const LIMIT: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MULTIPART_MIB: i64 = 512;
 // Read-only connections kept between requests. Opening one costs a file open,

@@ -99,7 +99,7 @@ SQLite 测试涵盖 `botocore 1.45.0` 的 119 项操作。Python 直接调用全
 
 - 本机运行时数据保存在 `data/cutie.db`，Compose 使用 `cutie-data` 卷。每个数据目录只能运行一个服务实例。`docker compose down -v` 会删除数据卷。
 - 部署前请验证 SDK、实际负载和恢复流程。通过 `CUTIE_SECURITY_FILE` 配置 TLS 1.3、SQLCipher、用户级存储桶权限和 JSON 审计日志。将明文数据迁移到独立的加密数据库前，请先备份。
-- 实验性 `stripe-v1` 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。现有 SQLite 数据不会自动转换。
+- 实验性 `stripe-v1` 引擎使用三个本地卷，或使用网络存储节点和外部 etcd。在 Kubernetes 上，Helm chart 的集群模式可通过 HPA 自动扩缩网关，单个分段最大 5 GiB。现有 SQLite 数据不会自动转换。
 
 ### [技术手册](https://wonjangcloud9.github.io/cutie-storage/zh.html#more)
 

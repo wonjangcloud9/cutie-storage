@@ -1,0 +1,96 @@
+{{- if .Values.cluster.enabled }}
+{{- include "cutie.validate" . -}}
+{{- $c := .Values.cluster }}
+{{- $name := include "cutie.fullname" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  # Omitted with autoscaling, so an upgrade never resets the current scale.
+  {{- if not $c.gateway.autoscaling.enabled }}
+  replicas: {{ $c.gateway.replicas }}
+  {{- end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: gateway
+  template:
+    {{- include "cutie.gatewayPod" (dict "root" . "component" "gateway") | nindent 4 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: gateway
+{{- with $c.gateway.autoscaling }}
+{{- if .enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}-gateway
+  labels:
+    {{- include "cutie.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}-gateway
+  minReplicas: {{ .minReplicas }}
+  maxReplicas: {{ .maxReplicas }}
+  metrics:
+    {{- range $resource, $target := dict "cpu" .targetCPUUtilizationPercentage "memory" .targetMemoryUtilizationPercentage }}
+    {{- if $target }}
+    - type: Resource
+      resource:
+        name: {{ $resource }}
+        target:
+          type: Utilization
+          averageUtilization: {{ $target }}
+    {{- end }}
+    {{- end }}
+    {{- with .metrics }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  behavior:
+    {{- toYaml .behavior | nindent 4 }}
+{{- end }}
+{{- end }}
+{{- if $c.maintenance.enabled }}
+---
+# Never more than one: parallel repair scans would only repeat the reads.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-maintenance
+  labels:
+    {{- include "cutie.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maintenance
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "cutie.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: maintenance
+  template:
+    {{- include "cutie.gatewayPod" (dict "root" . "component" "maintenance") | nindent 4 }}
+{{- end }}
+{{- end }}
