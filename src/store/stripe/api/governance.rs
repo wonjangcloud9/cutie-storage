@@ -1,7 +1,7 @@
 //! The installation has exactly one canonical owner. Storing an explicit
 //! private ACL pins that owner, never creating new principals or public grants.
 use super::*;
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Settings {
     #[serde(default)]
     pub(super) abac: bool,

@@ -2,7 +2,7 @@ mod delivery;
 use super::*;
 use crate::security::fields::Fields;
 use base64::Engine as _;
-mod events;
+pub(super) mod events;
 mod expiry;
 mod governance;
 mod history;
@@ -11,7 +11,7 @@ pub(super) mod reports;
 mod route;
 mod tiering;
 use history::*;
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Features {
     #[serde(default)]
     delivery: events::Delivery,

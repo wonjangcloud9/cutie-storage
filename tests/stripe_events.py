@@ -104,7 +104,10 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), ExitStack(
         s3.put_object(**obj, Body=b"content")
         s3.put_object(**source, Key="excluded", Body=b"excluded")
         assert len(records(s3, "events/", 1)) == 1
-        logs = b"".join(records(s3, "logs/", 6))
+        deadline = time.monotonic() + 15
+        while (logs := b"".join(records(s3, "logs/", 1))).count(b"\n") < 6:
+            assert time.monotonic() < deadline, logs
+            time.sleep(0.1)
         assert b"confidential" not in logs and b"REST.PUT.OBJECT" in logs
         assert hashlib.sha256(obj["Key"].encode()).hexdigest().encode() in logs
         proc.kill()

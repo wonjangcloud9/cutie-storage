@@ -216,8 +216,10 @@ impl Cluster {
     // The server may process a timed-out commit after its caller dropped the pin.
     // Preserve these comparisons across retries, including segmented writes.
     pub(super) fn guard_commit(&self, compare: &mut Vec<Value>) -> io::Result<()> {
-        if let Some((key, owner)) = HELD.with(|h| h.borrow().clone()) {
-            compare.push(json!({"key":key,"target":"VALUE","result":"EQUAL","value":owner}));
+        if let Some(mine) = Self::held_pin() {
+            for (key, owner) in std::iter::once(mine).chain(group::others()) {
+                compare.push(json!({"key":key,"target":"VALUE","result":"EQUAL","value":owner}));
+            }
             return Ok(());
         }
         let epoch = self.gc_key("epoch");
@@ -238,8 +240,9 @@ impl Cluster {
         );
         Ok(())
     }
-    pub(super) fn held() -> Option<String> {
-        HELD.with(|h| h.borrow().as_ref().map(|held| held.0.clone()))
+    /// The key and the owner of the pin that guards this thread.
+    pub(in crate::store::stripe) fn held_pin() -> Option<(String, String)> {
+        HELD.with(|h| h.borrow().clone())
     }
     // The key behind a shared pin went away with its lease. No other request
     // may join it.

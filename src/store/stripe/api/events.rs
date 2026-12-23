@@ -5,6 +5,11 @@ use super::*;
 use crate::store::access_log::{Probe, Record};
 use ::time::OffsetDateTime;
 use serde_json::json;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 #[derive(Serialize, Deserialize, Clone)]
 struct Target {
     bucket: String,
@@ -22,14 +27,50 @@ struct Message {
     target: Target,
     record: serde_json::Value,
 }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Delivery {
     log: Option<Logging>,
     route: Option<(Target, notifications::Rule)>,
     counter: u64,
     pending: BTreeMap<String, Message>,
 }
+/// Which buckets have a log to write or notifications to hand over, as far as
+/// this gateway knows from its own reads and commits.
+#[derive(Default)]
+pub(in crate::store::stripe) struct Watch(Mutex<HashMap<String, (i64, bool, Instant)>>);
+impl Watch {
+    // Another gateway may have changed the bucket since.
+    const FRESH: Duration = Duration::from_secs(30);
+
+    /// Take in a catalog unless a newer one was seen. `then` runs in the same order.
+    pub(in crate::store::stripe) fn note(
+        &self,
+        b: &str,
+        revision: i64,
+        busy: bool,
+        then: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.get(b).is_some_and(|known| known.0 > revision) {
+            return Ok(());
+        }
+        seen.insert(b.to_owned(), (revision, busy, Instant::now()));
+        then()
+    }
+    fn quiet(&self, b: &str) -> bool {
+        let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        seen.get(b)
+            .is_some_and(|(_, busy, at)| !busy && at.elapsed() < Self::FRESH)
+    }
+    pub(in crate::store::stripe) fn forget(&self, b: &str) {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        seen.remove(b);
+    }
+}
 impl Features {
+    pub(in crate::store::stripe) fn needs_delivery(&self) -> bool {
+        self.delivery.log.is_some() || self.has_pending_events()
+    }
     pub(in crate::store::stripe) fn has_pending_events(&self) -> bool {
         !self.delivery.pending.is_empty()
     }
@@ -243,17 +284,14 @@ impl Layout {
             Ok(())
         })
     }
-    fn drain(&self, source: &str, record: Option<(&Record, u16)>) -> S3Result<()> {
-        let (generation, pending, log) = self.bucket(source, false, |c| {
-            Ok((
-                c.generation.clone(),
-                std::mem::take(&mut c.features.delivery.pending),
-                c.features.delivery.log.take(),
-            ))
-        })?;
-        if let (Some(log), Some((record, status))) = (log, record)
-            && record.timestamp.unix_timestamp_nanos() >= i128::from(log.activated)
-        {
+    // Requests that were waiting together become lines of one object, as in S3.
+    fn write_log(&self, source: &str, log: &Logging, records: &[(&Record, u16)]) -> S3Result<()> {
+        let mut lines = String::new();
+        let mut name = None;
+        for (record, status) in records {
+            if record.timestamp.unix_timestamp_nanos() < i128::from(log.activated) {
+                continue;
+            }
             let id = id().map_err(internal)?;
             let (y, m, d) = record.timestamp.to_calendar_date();
             let (h, min, s) = record.timestamp.to_hms();
@@ -261,6 +299,7 @@ impl Layout {
                 "{}{y:04}-{:02}-{d:02}-{h:02}-{min:02}-{s:02}-{id}",
                 log.prefix, m as u8
             );
+            name.get_or_insert(key);
             let operation = match record.operation.as_str() {
                 "GetObject" => "REST.GET.OBJECT",
                 "PutObject" => "REST.PUT.OBJECT",
@@ -273,18 +312,33 @@ impl Layout {
             let month = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
             ][m as usize - 1];
-            let line = format!(
+            lines += &format!(
                 "{} {source} [{d:02}/{month}/{y:04}:{h:02}:{min:02}:{s:02} +0000] - {} {id} {operation} {} \"-\" {status} - - - - - \"-\" \"-\" - - SigV4 - - - - - - -\n",
                 self.acl().0.id.unwrap_or_default(),
                 record.actor,
                 record.key
             );
-            if self
-                .deliver(&log.target, key, line.into_bytes(), "text/plain")
-                .is_err()
-            {
-                eprintln!("stripe access log delivery failed")
-            }
+        }
+        let Some(key) = name else { return Ok(()) };
+        if self
+            .deliver(&log.target, key, lines.into_bytes(), "text/plain")
+            .is_err()
+        {
+            eprintln!("stripe access log delivery failed")
+        }
+        Ok(())
+    }
+    /// Write the access log lines of a bucket and hand over its notifications.
+    fn drain(&self, source: &str, records: &[(&Record, u16)]) -> S3Result<()> {
+        let (generation, pending, log) = self.bucket(source, false, |c| {
+            Ok((
+                c.generation.clone(),
+                std::mem::take(&mut c.features.delivery.pending),
+                c.features.delivery.log.take(),
+            ))
+        })?;
+        if let Some(log) = log {
+            self.write_log(source, &log, records)?;
         }
         if pending.is_empty() {
             return Ok(());
@@ -323,29 +377,94 @@ impl Engine {
         tokio::task::JoinHandle<()>,
     ) {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(Probe, u16)>(1024);
-        let engine = self.clone();
-        let worker = tokio::spawn(async move {
+        // Notifications that no request of this gateway delivered.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (engine, stop) = (self.clone(), stopped.clone());
+        let retry = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                item=rx.recv()=>{
-                let Some((probe,status))=item else{break};
-                let _=engine.task(move|l|{
-                if let Some(record)=probe.record.get(){l.drain(&record.source,Some((record,status)))?}
-                Ok(())
-                }).await;
-                }
-                _=interval.tick()=>{
-                let _=engine.task(|l|{
-                let buckets:BTreeSet<String>=l.load("buckets").map_err(internal)?;
-                for b in buckets{if l.drain(&b,None).is_err(){eprintln!("stripe notification retry pending")}}
-                Ok(())
-                }).await;
-                }
-                }
+            for round in 0u64.. {
+                interval.tick().await;
+                let stop = stop.clone();
+                let _ = engine
+                    .task(move |l| {
+                        // One gateway looks for all. Now and then each looks by
+                        // itself, to learn the metrics filters set elsewhere.
+                        if !round.is_multiple_of(12)
+                            && l.turn("delivery", 4).map_err(internal)?.is_none()
+                        {
+                            return Ok(());
+                        }
+                        let buckets: BTreeSet<String> = l.load("buckets").map_err(internal)?;
+                        for b in buckets {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if l.drain(&b, &[]).is_err() {
+                                eprintln!("stripe notification retry pending")
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
             }
         });
+        let engine = self.clone();
+        let worker = tokio::spawn(async move {
+            let mut batch = Vec::new();
+            while rx.recv_many(&mut batch, 512).await > 0 {
+                let mut sources = BTreeMap::<String, Vec<(Probe, u16)>>::new();
+                for (probe, status) in batch.drain(..) {
+                    // The request itself has just read the bucket. Most need nothing.
+                    if let Some(record) = probe.record.get()
+                        && !engine.layout.watch.quiet(&record.source)
+                    {
+                        let source = record.source.clone();
+                        sources.entry(source).or_default().push((probe, status));
+                    }
+                }
+                for (source, waiting) in sources {
+                    let _ = engine
+                        .task(move |l| {
+                            let records: Vec<_> = waiting
+                                .iter()
+                                .filter_map(|(probe, status)| Some((probe.record.get()?, *status)))
+                                .collect();
+                            l.drain(&source, &records)
+                        })
+                        .await;
+                }
+            }
+            stopped.store(true, Ordering::Relaxed);
+            retry.abort();
+        });
         (tx, worker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_catalog_never_hides_a_newer_one() {
+        let watch = Watch::default();
+        let note = |revision, busy| {
+            let mut ran = false;
+            let then = || {
+                ran = true;
+                Ok(())
+            };
+            watch.note("b", revision, busy, then).unwrap();
+            ran
+        };
+        assert!(!watch.quiet("b"));
+        assert!(note(5, false) && watch.quiet("b"));
+        assert!(note(8, true) && !watch.quiet("b"));
+        // A read that began before the change and ended after it.
+        assert!(!note(5, false) && !watch.quiet("b"));
+        assert!(note(9, false) && watch.quiet("b"));
+        watch.forget("b");
+        assert!(!watch.quiet("b"));
     }
 }

@@ -39,7 +39,7 @@ pub(super) fn cache_limit() -> Result<usize, String> {
     CACHE_MIB.clone().map(|n| n * 1024 * 1024)
 }
 
-/// Reads leaves and remembers recent ones. Sizes count the encoded bytes.
+/// Reads leaves and remembers recent ones, and page lists of parts. Sizes count the encoded bytes.
 pub(super) struct Leaves {
     raft: Arc<consensus::Cluster>,
     key: Arc<LessSafeKey>,
@@ -67,7 +67,8 @@ impl Leaves {
             cache: Mutex::default(),
         }))
     }
-    fn cached<V: Value>(&self, token: &str) -> Option<Arc<Map<V>>> {
+    /// An immutable record in the cache, by its unique token.
+    pub(super) fn recall<T: Send + Sync + 'static>(&self, token: &str) -> Option<Arc<T>> {
         let mut cache = self.cache.lock().ok()?;
         cache.clock += 1;
         let clock = cache.clock;
@@ -75,8 +76,13 @@ impl Leaves {
         *used = clock;
         found.clone().downcast().ok()
     }
-    fn keep<V: Value>(&self, saved: &Saved, map: Arc<Map<V>>) {
-        if saved.len > self.limit {
+    pub(super) fn remember<T: Send + Sync + 'static>(
+        &self,
+        token: &str,
+        len: usize,
+        value: Arc<T>,
+    ) {
+        if len > self.limit {
             return;
         }
         let Ok(mut cache) = self.cache.lock() else {
@@ -84,9 +90,9 @@ impl Leaves {
         };
         cache.clock += 1;
         let clock = cache.clock;
-        let item = (clock, saved.len, map as Arc<dyn Any + Send + Sync>);
-        cache.bytes += saved.len;
-        if let Some((_, len, _)) = cache.items.insert(saved.token.clone(), item) {
+        let item = (clock, len, value as Arc<dyn Any + Send + Sync>);
+        cache.bytes += len;
+        if let Some((_, len, _)) = cache.items.insert(token.to_owned(), item) {
             cache.bytes -= len;
         }
         while cache.bytes > self.limit {
@@ -100,7 +106,7 @@ impl Leaves {
         }
     }
     fn fetch<V: Value>(&self, saved: &Saved) -> io::Result<Arc<Map<V>>> {
-        if let Some(map) = self.cached(&saved.token) {
+        if let Some(map) = self.recall::<Map<V>>(&saved.token) {
             return Ok(map);
         }
         let name = saved.name();
@@ -110,7 +116,7 @@ impl Leaves {
         if data.len() != saved.len || map.is_empty() {
             return Err(invalid());
         }
-        self.keep(saved, map.clone());
+        self.remember(&saved.token, saved.len, map.clone());
         Ok(map)
     }
 }
@@ -126,6 +132,7 @@ impl Saved {
         format!("segment/{}/0", self.token)
     }
 }
+#[derive(Clone)]
 pub(super) struct Leaf<V> {
     // Keys from here up to the next leaf. The first leaf also takes lower ones.
     first: String,
@@ -146,6 +153,7 @@ impl<V: Value> Leaf<V> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Table<V> {
     leaves: Vec<Leaf<V>>,
     source: Option<Arc<Leaves>>,
@@ -358,7 +366,7 @@ impl<V: Value> Table<V> {
                 let name = saved.name();
                 writes.push((name.clone(), encode(&name, data)?));
                 if let Some(source) = &self.source {
-                    source.keep(&saved, map.clone());
+                    source.remember(&saved.token, saved.len, map.clone());
                 }
                 leaves.push(Leaf {
                     first: map.keys().next().cloned().ok_or_else(invalid)?,
@@ -482,12 +490,15 @@ impl Catalog {
 impl Layout {
     /// Read a catalog. Its large maps are fetched when they are used.
     pub(super) fn catalog(&self, name: &str) -> io::Result<(i64, Catalog)> {
-        let (revision, mut catalog): (i64, Catalog) = self.revision(name)?;
+        let (revision, catalog): (i64, Catalog) = self.revision(name)?;
+        Ok((revision, self.attached(catalog)))
+    }
+    pub(super) fn attached(&self, mut catalog: Catalog) -> Catalog {
         if let Some(leaves) = &self.leaves {
             catalog.objects.attach(leaves);
             catalog.features.history.attach(leaves);
         }
-        Ok((revision, catalog))
+        catalog
     }
     /// Publish catalogs in one transaction. New leaves join it when they fit.
     /// Otherwise they go first, where nothing refers to them yet.

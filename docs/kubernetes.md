@@ -17,7 +17,7 @@ Use the default mode unless you need more than one gateway, tolerance for a lost
 
 - **Gateways are stateless.** They authenticate, encrypt and split objects. A pod holds only the cluster marker and temporary uploads, so the HPA can add or remove one at any time.
 - **Shards do not autoscale.** Each of the three roles must stay on its own node. One role can be lost without losing data or stopping writes. Capacity grows by three pods at a time.
-- **etcd decides every publication.** Gateways that write to the same bucket at once retry on the newest catalog. Conditions, policies and locks are evaluated again on each attempt. A result that may already be published is returned as `409 OperationAborted`, never repeated.
+- **etcd decides every publication.** Changes that reach one gateway together share a commit, and gateways that write to the same bucket at once retry on the newest catalog. Conditions, policies and locks are evaluated again on each attempt. A result that may already be published is returned as `409 OperationAborted`, never repeated.
 - **Scale-in waits for transfers.** A stopping pod serves new connections for `preStopSeconds`, then finishes requests in progress for up to `drainSeconds`. A transfer that needs longer is cut and must be retried by the client.
 - **Readiness follows metadata.** `/_ready` answers 503 when the gateway cannot read etcd through a quorum. `/_health` stays 200, because restarting the pod would not help.
 
@@ -93,13 +93,13 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 - Set the client part size from the object size. S3 allows 10,000 parts: 64 MiB parts reach 625 GiB, and 512 MiB parts reach 4.8 TiB.
 - With `cluster.garbageCollection` on, the default, bodies above 4 MiB go to the shard nodes while they arrive and need no temporary space. Bodies of unknown length are limited to 32 MiB. With reclamation off, bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Then allow for parallel uploads per pod times the part size.
 - A read uses two data shards. If one is damaged, unreachable or 100 ms late, the gateway asks for parity and avoids a slow or unreachable node for five seconds. Keep the maintenance pod running, because only its scan checks parity. It scans `CUTIE_STRIPE_PIPELINE` parts at a time, does not hold up reclamation, and exits a round with an error if data is beyond repair.
-- `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves in each gateway. Decoded leaves take a few times that size in memory.
+- `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves and page lists of parts in each gateway. Decoded leaves take a few times that size in memory.
 - `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
 
 ## Limits to check first
 
 - **Every publication replaces one catalog root per bucket.** Keys and versions live in leaves of up to 64 KiB, so the cost of a change hardly grows with the bucket. Writers to one bucket still take turns at its root. Spread write-heavy data across buckets.
-- **The catalog lives in etcd.** A small plain object took about 1 KB across three records in our measurement. Metadata, versions and many parts add to that. Plan for it, and stay within the etcd quota (2 GiB by default). Enable etcd auto-compaction and defragment on a schedule, because each change leaves an old revision behind.
+- **The catalog lives in etcd.** A small plain object took about 1 KB across three records in our measurement. Metadata, versions and many parts add to that. Large objects took 30 KB of records per GiB in 256 MiB parts and 53 KB in 8 MiB parts, so prefer large parts for large files. Plan for it, and stay within the etcd quota (2 GiB by default). Enable etcd auto-compaction and defragment on a schedule, because each change leaves an old revision behind.
 - **Reclamation needs short gaps between transfers.** A sweep holds new requests until those in progress end, for two seconds at most, and then checks what is still in use. It gives up if a transfer runs longer, so constant long downloads delay it. Uploads in progress do not. Watch shard volume usage.
 - **A killed gateway pauses reclamation for up to a minute.** Its marker in etcd expires after 60 seconds.
 - **Adding shard capacity is offline.** Stop the gateways, start the new shard pods, run `--expand-stripes` as in [stripe-cluster.md](stripe-cluster.md), then raise `cluster.shards.perRole`. Shards cannot be removed.

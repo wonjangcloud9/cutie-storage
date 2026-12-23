@@ -224,8 +224,7 @@ impl Layout {
             .map(|k| k.material(&self.binding(&id)))
             .transpose()
             .map_err(internal)?;
-        self.record(&format!("part-{id}"), &pages)
-            .map_err(internal)?;
+        self.save_pages(&id, &pages).map_err(internal)?;
         Ok(PartRef {
             material,
             id,
@@ -234,13 +233,6 @@ impl Layout {
             crc,
             sha,
         })
-    }
-    pub(super) fn pages(&self, part: &PartRef) -> io::Result<Vec<Page>> {
-        let pages: Vec<Page> = self.load(&format!("part-{}", part.id))?;
-        if pages.iter().map(|p| p.len as u64).sum::<u64>() != part.size {
-            return Err(invalid());
-        }
-        Ok(pages)
     }
     pub(super) fn stream(
         self: Arc<Self>,
@@ -276,7 +268,8 @@ impl Layout {
                             break;
                         }
                         let key = layout.unlock(&part, customer.as_ref())?.map(Arc::new);
-                        for page in layout.pages(&part)? {
+                        let pages = layout.known_pages(&part)?;
+                        for (n, page) in pages.iter().enumerate() {
                             if tx.is_closed() {
                                 return Ok(());
                             }
@@ -287,7 +280,7 @@ impl Layout {
                             if end > range.start {
                                 let start = range.start.saturating_sub(pos) as usize;
                                 let stop = (range.end.min(end) - pos) as usize;
-                                let key = key.clone();
+                                let (key, pages) = (key.clone(), pages.clone());
                                 if tasks.len() == window
                                     && let Some(task) = tasks.pop_front()
                                     && !deliver(task)?
@@ -296,7 +289,8 @@ impl Layout {
                                 }
                                 tasks.push_back(scope.spawn(move || {
                                     let key = key.as_deref().unwrap_or(&layout.key);
-                                    let (bytes, _) = layout.read_page(&page, false, Some(key))?;
+                                    let (bytes, _) =
+                                        layout.read_page(&pages[n], false, Some(key))?;
                                     Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
                                 }));
                             }
@@ -509,7 +503,7 @@ impl Layout {
                 part.material = Some(
                     kms::wrap(arn, &self.binding(&part.id), raw.as_mut()).map_err(|_| invalid())?,
                 );
-                self.record(&format!("part-{}", part.id), &pages)?;
+                self.save_pages(&part.id, &pages)?;
             }
             self.verify_part(part, &mut BTreeSet::new())?;
         }

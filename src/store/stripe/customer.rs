@@ -307,7 +307,7 @@ impl Layout {
         let id = id()?;
         let binding = self.binding(&id);
         let material = sealed.map(|k| k.material(&binding)).transpose()?;
-        self.record(&format!("part-{id}"), &pages)?;
+        self.save_pages(&id, &pages)?;
         Ok(PartRef {
             id,
             material,

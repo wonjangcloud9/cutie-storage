@@ -16,11 +16,13 @@ use std::{
 mod api;
 mod consensus;
 mod intake;
+mod manifest;
 pub(super) use consensus::LOST_PIN;
 pub(super) use intake::Intake;
 mod customer;
 mod disk;
 mod endpoint;
+mod group;
 mod iam;
 mod import;
 pub(crate) mod network;
@@ -51,7 +53,10 @@ struct Layout {
     metrics: metrics::Index,
     // When this process last did each periodic job, without etcd.
     turns: Mutex<BTreeMap<String, std::time::Instant>>,
+    // Orders changes to local files. With etcd, changes to buckets use lanes.
     gate: Mutex<()>,
+    lanes: group::Lanes,
+    watch: api::events::Watch,
     #[cfg(unix)]
     _locks: Vec<File>,
 }
@@ -66,7 +71,7 @@ impl IngestTarget for Engine {
         Intake::open(&self.layout, size, None).await
     }
 }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 struct Catalog {
     #[serde(default)]
     metric_rules: BTreeMap<String, Option<String>>,
@@ -118,7 +123,7 @@ impl Entry {
         (UNIX_EPOCH + Duration::from_secs(self.updated)).into()
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Upload {
     #[serde(default)]
     owner: Option<String>,
@@ -309,6 +314,8 @@ impl Engine {
                     metrics: Default::default(),
                     turns: Default::default(),
                     gate: Mutex::new(()),
+                    lanes: Default::default(),
+                    watch: Default::default(),
                     nodes: None,
                     raft: None,
                     #[cfg(unix)]
@@ -503,6 +510,8 @@ impl Engine {
             metrics: Default::default(),
             turns: Default::default(),
             gate: Mutex::new(()),
+            lanes: Default::default(),
+            watch: Default::default(),
         };
         if let Some(i) = layout.missing_volume()? {
             eprintln!("stripe volume {i} unavailable, reads only");
@@ -638,9 +647,11 @@ impl Layout {
         } else {
             (0, read(&self.root.join(name), MAX_RECORD + 28)?)
         };
-        let value =
-            serde_json::from_slice(&unseal(&self.key, &format!("{}/{name}", self.id), data)?)?;
-        Ok((rev, value))
+        Ok((rev, self.decode(name, data)?))
+    }
+    fn decode<T: DeserializeOwned>(&self, name: &str, data: Vec<u8>) -> io::Result<T> {
+        let data = unseal(&self.key, &format!("{}/{name}", self.id), data)?;
+        Ok(serde_json::from_slice(&data)?)
     }
     fn load<T: DeserializeOwned>(&self, name: &str) -> io::Result<T> {
         Ok(self.revision(name)?.1)
@@ -700,7 +711,18 @@ impl Layout {
             self.record("buckets", &index).map_err(internal)?;
         }
         self.metrics.remove(b);
+        self.watch.forget(b);
         Ok(())
+    }
+    /// Remember what a catalog says about metrics and deliveries, in the order
+    /// of its revisions, because reads run at the same time.
+    fn note(&self, b: &str, revision: i64, catalog: &Catalog) -> S3Result<()> {
+        let busy = catalog.features.needs_delivery();
+        self.watch
+            .note(b, revision, busy, || {
+                self.metrics.refresh(b, &catalog.metric_rules)
+            })
+            .map_err(internal)
     }
     fn bucket<T>(
         &self,
@@ -708,8 +730,21 @@ impl Layout {
         write: bool,
         f: impl FnOnce(&mut Catalog) -> S3Result<T>,
     ) -> S3Result<T> {
-        self.attempt(b, write, f)?
-            .ok_or_else(|| s3_error!(OperationAborted))
+        let Some(raft) = &self.raft else {
+            return self.local(b, write, f);
+        };
+        if write {
+            return match self.change(raft, b, true, f)? {
+                group::Step::Done(value) => Ok(value),
+                _ => Err(s3_error!(OperationAborted)),
+            };
+        }
+        // The root of a catalog is one record and its leaves never change, so a
+        // read needs no lock and no turn.
+        let (revision, mut catalog) = self.open_bucket(raft, b, &bucket_file(b)?)?;
+        self.note(b, revision, &catalog)?;
+        catalog.expire();
+        f(&mut catalog)
     }
     /// Publish through contention with other gateways. The closure runs again
     /// on the newest catalog, so conditions, policies and locks are judged
@@ -717,9 +752,15 @@ impl Layout {
     /// already be published is reported as a conflict and never repeated.
     fn update<T>(&self, b: &str, f: impl Fn(&mut Catalog) -> S3Result<T>) -> S3Result<T> {
         const ATTEMPTS: u32 = 40;
+        let Some(raft) = &self.raft else {
+            return self.local(b, true, f);
+        };
+        let mut alone = false;
         for attempt in 0..ATTEMPTS {
-            if let Some(value) = self.attempt(b, true, &f)? {
-                return Ok(value);
+            match self.change(raft, b, alone, &f)? {
+                group::Step::Done(value) => return Ok(value),
+                group::Step::Again => {}
+                group::Step::Alone => alone = true,
             }
             // Full jitter, up to 5 ms at first and 320 ms under sustained load.
             let cap = 5_000u64 << attempt.min(6);
@@ -728,24 +769,21 @@ impl Layout {
         }
         Err(s3_error!(OperationAborted))
     }
-    // None means another gateway definitely published first.
-    fn attempt<T>(
+    // The same for a catalog in local files, which one process owns.
+    fn local<T>(
         &self,
         b: &str,
         write: bool,
         f: impl FnOnce(&mut Catalog) -> S3Result<T>,
-    ) -> S3Result<Option<T>> {
+    ) -> S3Result<T> {
         let name = bucket_file(b)?;
         let _lock = self.gate.lock().map_err(internal)?;
         let buckets: BTreeSet<String> = self.load("buckets").map_err(internal)?;
         if !buckets.contains(b) {
             return Err(s3_error!(NoSuchBucket));
         }
-        let (version, mut catalog) = self.catalog(&name).map_err(internal)?;
-        self.metrics
-            .refresh(b, &catalog.metric_rules)
-            .map_err(internal)?;
-        let uploads = catalog.staged();
+        let (_, mut catalog) = self.catalog(&name).map_err(internal)?;
+        self.note(b, 0, &catalog)?;
         catalog.expire();
         let before = catalog.capture(write)?;
         let result = f(&mut catalog)?;
@@ -753,32 +791,10 @@ impl Layout {
             catalog.track(before)?
         }
         if write {
-            if let Some(raft) = &self.raft {
-                let (now, later) = self.markers(raft, &uploads, &catalog.staged());
-                match self.commit_catalogs(
-                    raft,
-                    &[(&name, version)],
-                    &mut [(&name, &mut catalog)],
-                    Vec::new(),
-                    now,
-                ) {
-                    Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(None),
-                    result => result.map_err(consensus::conflict)?,
-                }
-                for batch in later.chunks(100) {
-                    // The uploads are gone. A failure here leaves unused keys only.
-                    let _ = raft.transact(Vec::new(), batch.to_vec());
-                }
-            } else {
-                self.record(&name, &catalog).map_err(internal)?
-            }
+            self.record(&name, &catalog).map_err(internal)?;
+            self.note(b, 0, &catalog)?;
         }
-        if write {
-            self.metrics
-                .refresh(b, &catalog.metric_rules)
-                .map_err(internal)?;
-        }
-        Ok(Some(result))
+        Ok(result)
     }
 }
 fn bucket_file(b: &str) -> S3Result<String> {

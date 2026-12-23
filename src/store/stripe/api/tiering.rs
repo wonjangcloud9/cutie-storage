@@ -2,7 +2,7 @@
 //! changes accessibility only; scrub always includes archived pages.
 use super::*;
 const CLASS: &str = crate::store::tiering::CLASS;
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Rule {
     pub(super) id: String,
     days: i32,

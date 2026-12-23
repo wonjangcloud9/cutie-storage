@@ -1,14 +1,14 @@
 //! The journal and the affected bucket commit at the same revision.
 use super::*;
 use serde_json::{Value, json};
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(in crate::store::stripe) struct Reports {
     config: Option<metadata::Config>,
     journal: Vec<Event>,
     #[serde(default)]
     pub(super) analytics: BTreeMap<String, Option<String>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Event {
     recorded: u64,
     key: String,

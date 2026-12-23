@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 const PAGE_LIMIT: &str = "512";
 // etcd allows 128 operations in one transaction by default.
-const REMOVALS: usize = 100;
+const REMOVALS: usize = 64;
 
 pub(super) type Parts = BTreeMap<i32, PartRef>;
 

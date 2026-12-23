@@ -66,7 +66,7 @@ impl Engine {
                 pages.push(l.write_page(data, None)?);
             }
             let id = id()?;
-            l.record(&format!("part-{id}"), &pages)?;
+            l.save_pages(&id, &pages)?;
             let part = PartRef {
                 material: None,
                 id,

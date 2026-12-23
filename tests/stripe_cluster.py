@@ -276,6 +276,70 @@ class Paused:
         return chunk
 
 
+def verify_groups(a, b, control):
+    """Changes that arrive together share a commit, yet each is judged alone."""
+    bucket = dict(Bucket="gc-groups")
+    a.create_bucket(**bucket)
+    a.put_object(**bucket, Key="zero", Body=b"0")
+    root = b"/cutie/stripe-v1/test/" + hashlib.sha256(b"bucket-gc-groups").hexdigest().encode()
+
+    def version():
+        rows = control("txn", "", success=[{"request_range": {
+            "key": base64.b64encode(root).decode()}}])["responses"][0]["response_range"]["kvs"]
+        return int(rows[0]["version"])
+
+    def attempt(client, **args):
+        try:
+            return client.put_object(**bucket, **args)
+        except ClientError as e:
+            assert e.response["Error"]["Code"] in ("PreconditionFailed", "OperationAborted"), e
+            return e.response["Error"]["Code"]
+
+    with ThreadPoolExecutor(12) as pool:
+        # One gateway, many keys: fewer publications than changes, none lost.
+        before = version()
+        list(pool.map(lambda i: a.put_object(**bucket, Key=f"many/{i:03}", Body=b"%d" % i), range(96)))
+        assert version() - before < 72, version() - before
+        # Exactly one creation wins, in one gateway and across two.
+        for clients in ((a,), (a, b)):
+            for n in range(6):
+                key = f"once/{len(clients)}/{n}"
+                found = list(pool.map(lambda i: attempt(clients[i % len(clients)], Key=key, Body=b"%d" % i,
+                                                        IfNoneMatch="*"), range(12)))
+                won = [i for i, r in enumerate(found) if isinstance(r, dict)]
+                assert len(won) == 1 and found.count("PreconditionFailed") == 11, found
+                assert b.get_object(**bucket, Key=key)["Body"].read() == b"%d" % won[0]
+
+        # A counter that only moves by If-Match counts every success once.
+        def count(i):
+            client, done = (a, b)[i % 2], 0
+            while done < 5:
+                now = client.get_object(**bucket, Key="zero")
+                value = int(now["Body"].read()) + 1
+                done += isinstance(attempt(client, Key="zero", Body=b"%d" % value, IfMatch=now["ETag"]), dict)
+        list(pool.map(count, range(4)))
+        assert a.get_object(**bucket, Key="zero")["Body"].read() == b"20"
+
+        # Refused changes leave nothing behind for the others in their group.
+        def mixed(i):
+            if i % 3:
+                return attempt(a, Key=f"mixed/{i:03}", Body=b"x")
+            return attempt(a, Key="zero", Body=b"never", IfNoneMatch="*")
+        found = list(pool.map(mixed, range(60)))
+        assert all((r == "PreconditionFailed") == (i % 3 == 0) for i, r in enumerate(found)), found
+        uploads = list(pool.map(lambda i: a.create_multipart_upload(**bucket, Key=f"up/{i}")["UploadId"], range(24)))
+        listed = {u["UploadId"] for u in b.list_multipart_uploads(**bucket)["Uploads"]}
+        assert listed == set(uploads) and len(listed) == 24
+        list(pool.map(lambda i: a.abort_multipart_upload(**bucket, Key=f"up/{i}", UploadId=uploads[i]), range(24)))
+    names = [r["Key"] for r in b.list_objects_v2(**bucket)["Contents"]]
+    expected = [f"many/{i:03}" for i in range(96)] + [f"mixed/{i:03}" for i in range(60) if i % 3]
+    assert names == sorted(expected + ["zero"] + [f"once/{c}/{n}" for c in (1, 2) for n in range(6)])
+    for page in [names[i:i + 500] for i in range(0, len(names), 500)]:
+        a.delete_objects(**bucket, Delete={"Objects": [{"Key": k} for k in page]})
+    a.delete_bucket(**bucket)
+    print("Changes that arrived together shared commits and kept their conditions")
+
+
 def verify_uploads(a, b, control, count, lease):
     """Large bodies go to the shards as they arrive, without holding up sweeps."""
     bucket = dict(Bucket="gc-uploads")
@@ -423,6 +487,7 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     eventually(lambda: count(0))
     verify_leaves(a, b, control, count)
     verify_uploads(a, b, control, count, lease)
+    verify_groups(a, b, control)
     # Without versioning, every overwrite leaves garbage for a sweep.
     # No request may be refused meanwhile.
     b.delete_bucket(Bucket=bucket)

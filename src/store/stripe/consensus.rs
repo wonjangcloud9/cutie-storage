@@ -305,7 +305,37 @@ impl Cluster {
         STANDARD.encode(format!("{}{}", self.prefix, digest(name.as_bytes())))
     }
     pub(super) fn read(&self, name: &str) -> io::Result<(i64, Vec<u8>)> {
-        let (rev, value) = self.read_raw(name)?;
+        self.whole(self.read_raw(name)?)
+    }
+    /// Two records of the same moment, in one request. The second may be absent.
+    pub(super) fn read_two(&self, first: &str, second: &str) -> io::Result<(Row, Option<Row>)> {
+        let ranges: Vec<_> = [first, second]
+            .iter()
+            .map(|name| json!({"request_range":{"key":self.key(name),"serializable":false}}))
+            .collect();
+        let compare: Vec<_> = self
+            .fence
+            .iter()
+            .map(|rev| json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}))
+            .collect();
+        let reply = self.request("txn", json!({"compare":compare,"success":ranges}))?;
+        if reply["succeeded"] != true {
+            return Err(io::Error::other("gateway configuration is stale"));
+        }
+        let of = |i: usize| &reply["responses"][i]["response_range"];
+        let first = self.whole(row(of(0))?)?;
+        // Tell a missing record from a reply that is not whole.
+        let second = of(1);
+        if !second["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        if second["kvs"].is_null() && second["count"].as_str().unwrap_or("0") == "0" {
+            return Ok((first, None));
+        }
+        Ok((first, Some(self.whole(row(second)?)?)))
+    }
+    // Put a value together that was too large for one record.
+    fn whole(&self, (rev, value): Row) -> io::Result<Row> {
         if !value.starts_with(b"CUTIE_SEGMENTS_1/") {
             return Ok((rev, value));
         }
@@ -346,19 +376,7 @@ impl Cluster {
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        let kv = &v["kvs"][0];
-        let revision = kv["mod_revision"]
-            .as_str()
-            .ok_or_else(invalid)?
-            .parse::<i64>()
-            .map_err(|_| invalid())?;
-        if revision <= 0 {
-            return Err(invalid());
-        }
-        let bytes = STANDARD
-            .decode(kv["value"].as_str().ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-        Ok((revision, bytes))
+        row(&v)
     }
     // Every retry retains the original comparisons. A lost acknowledgement
     // can yield a conflict but can never reapply a mutation to newer state.
@@ -425,20 +443,31 @@ impl Cluster {
         if self.gc && self.fence.is_some() {
             self.guard_commit(&mut compare)?;
         }
-        let pin = self.fence.filter(|_| self.gc).and_then(|_| Self::held());
-        let look: Vec<_> = pin
+        let mut pins = Vec::new();
+        if self.gc
+            && self.fence.is_some()
+            && let Some(mine) = Self::held_pin()
+        {
+            pins.push(mine);
+            pins.extend(group::others());
+        }
+        let look: Vec<_> = pins
             .iter()
-            .map(|key| json!({"request_range":{"key":key,"keys_only":true}}))
+            .map(|(key, _)| json!({"request_range":{"key":key,"keys_only":true}}))
             .collect();
         let (v, certain) = self.request_once(
             "txn",
             json!({"compare":compare,"success":success,"failure":look}),
         )?;
         if v["succeeded"] != true {
-            if let Some(key) = pin
-                && v["responses"][0]["response_range"]["kvs"][0].is_null()
-            {
-                self.forget(&key);
+            let mut lost = false;
+            for (i, (key, _)) in pins.iter().enumerate() {
+                if v["responses"][i]["response_range"]["kvs"][0].is_null() {
+                    self.forget(key);
+                    lost = true;
+                }
+            }
+            if lost {
                 return Err(io::Error::other(LOST_PIN));
             }
             // Only a definite loss may be retried by the caller. After a lost
@@ -489,6 +518,23 @@ impl Cluster {
 /// The marker of this request expired, so what it stored may be gone. Nothing
 /// is published by this attempt and the client can send the request again.
 pub(in crate::store) const LOST_PIN: &str = "stripe request marker expired";
+type Row = (i64, Vec<u8>);
+// The revision and the value of the only record in a reply.
+fn row(v: &Value) -> io::Result<Row> {
+    let kv = &v["kvs"][0];
+    let revision = kv["mod_revision"]
+        .as_str()
+        .ok_or_else(invalid)?
+        .parse::<i64>()
+        .map_err(|_| invalid())?;
+    if revision <= 0 {
+        return Err(invalid());
+    }
+    let bytes = STANDARD
+        .decode(kv["value"].as_str().ok_or_else(invalid)?)
+        .map_err(|_| invalid())?;
+    Ok((revision, bytes))
+}
 pub(super) fn conflict(e: io::Error) -> S3Error {
     if matches!(
         e.kind(),
