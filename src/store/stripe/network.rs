@@ -412,6 +412,7 @@ impl Nodes {
 }
 struct Node {
     root: PathBuf,
+    flush: flush::Flush,
     index: usize,
     key: hmac::Key,
 }
@@ -463,12 +464,12 @@ impl Node {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                     Err(e) => return Err(e),
                 }
-                sync(&self.root)?;
+                self.flush.wait(|| sync(&self.root))?;
                 self.check_marker()?;
                 Vec::new()
             }
             1 if !data.is_empty() => {
-                atomic(&path, &data)?;
+                atomic_with(&path, &data, |dir| self.flush.wait(|| sync(dir)))?;
                 self.check_marker()?;
                 Vec::new()
             }
@@ -567,7 +568,12 @@ pub(crate) async fn serve() -> Result<(), Failure> {
     if !root.join(DISK).try_exists()? {
         atomic(&root.join(DISK), &random::<32>()?)?;
     }
-    let node = Arc::new(Node { root, index, key });
+    let node = Arc::new(Node {
+        root,
+        flush: Default::default(),
+        index,
+        key,
+    });
     let slots = Arc::new(tokio::sync::Semaphore::new(capacity as usize));
     let idle = Arc::new(tokio::sync::Semaphore::new(IDLE_NODE));
     let listener = tokio::net::TcpListener::bind(address).await?;

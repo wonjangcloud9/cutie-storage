@@ -22,6 +22,7 @@ pub(super) use intake::Intake;
 mod customer;
 mod disk;
 mod endpoint;
+mod flush;
 mod group;
 mod iam;
 mod import;
@@ -236,6 +237,9 @@ fn sync(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 fn atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_with(path, data, sync)
+}
+fn atomic_with(path: &Path, data: &[u8], sync: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let dir = path.parent().ok_or_else(invalid)?;
     let temp = dir.join(format!(".pending-{}", id()?));
     let mut opts = OpenOptions::new();

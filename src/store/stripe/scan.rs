@@ -12,7 +12,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-const BATCH_PARTS: usize = 64;
+const BATCH_PARTS: usize = 256;
+// Small parts at a time, for each page that a large one has in flight. Their
+// memory is bounded by BATCH_BYTES.
+const NEIGHBOURS: usize = 4;
 const BATCH_BYTES: u64 = 64 * 1024 * 1024;
 // Parts up to this size are checked next to each other, larger ones by page.
 const SMALL: u64 = 16 * 1024 * 1024;
@@ -204,7 +207,7 @@ impl Layout {
         let _pin = self.pin_gc()?;
         let mut used = self.in_use(bucket, &batch)?.into_iter();
         batch.retain(|_| used.next() == Some(true));
-        let window = disk::window().map_err(io::Error::other)?;
+        let window = NEIGHBOURS * disk::window().map_err(io::Error::other)?;
         let next = AtomicUsize::new(0);
         let work = || {
             let mut done = Vec::new();
