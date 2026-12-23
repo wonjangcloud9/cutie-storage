@@ -7,11 +7,13 @@ use std::{
     cell::Cell,
     collections::HashMap,
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
+
+use tokio::sync::Semaphore;
 
 tokio::task_local! {
     static OPERATION: Cell<&'static str>;
@@ -30,6 +32,8 @@ struct Histogram {
 
 static REQUESTS: LazyLock<Mutex<HashMap<(&'static str, &'static str), Histogram>>> =
     LazyLock::new(Mutex::default);
+/// Name, size and free slots of each request pool.
+static POOLS: OnceLock<[(&'static str, usize, Arc<Semaphore>); 3]> = OnceLock::new();
 static INFLIGHT: AtomicI64 = AtomicI64::new(0);
 static SLOWDOWN: AtomicU64 = AtomicU64::new(0);
 static DEGRADED: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +55,12 @@ pub fn operation(name: &str) {
         None => "Other",
     };
     let _ = OPERATION.try_with(|op| op.set(interned));
+}
+
+/// Watch the slots that limit how many requests run at once. Unlike a request
+/// in flight, a slot stays taken until the last byte of the response is sent.
+pub fn watch(pools: [(&'static str, usize, Arc<Semaphore>); 3]) {
+    let _ = POOLS.set(pools);
 }
 
 /// A request refused with 503 SlowDown because no slot freed in time.
@@ -146,8 +156,33 @@ pub fn render(out: &mut String) {
             ));
         }
     }
+    if let Some(pools) = POOLS.get() {
+        out.push_str("# HELP cutie_s3_slots_in_use Request slots taken, until the last byte is sent.\n# TYPE cutie_s3_slots_in_use gauge\n");
+        let used = |(_, size, free): &(_, usize, Arc<Semaphore>)| size - free.available_permits();
+        for pool in pools {
+            let line = format!(
+                "cutie_s3_slots_in_use{{pool=\"{}\"}} {}\n",
+                pool.0,
+                used(pool)
+            );
+            out.push_str(&line);
+        }
+        out.push_str(
+            "# HELP cutie_s3_slots Request slots of this process.\n# TYPE cutie_s3_slots gauge\n",
+        );
+        for (name, size, _) in pools {
+            out.push_str(&format!("cutie_s3_slots{{pool=\"{name}\"}} {size}\n"));
+        }
+        let fullest = pools
+            .iter()
+            .map(|pool| used(pool) as f64 / pool.1 as f64)
+            .fold(0.0, f64::max);
+        out.push_str(&format!(
+            "# HELP cutie_s3_slot_utilization Share of the slots in use in the fullest pool, 0 to 1.\n# TYPE cutie_s3_slot_utilization gauge\ncutie_s3_slot_utilization {fullest}\n"
+        ));
+    }
     out.push_str(&format!(
-        "# HELP cutie_s3_requests_in_flight S3 requests being served.\n# TYPE cutie_s3_requests_in_flight gauge\ncutie_s3_requests_in_flight {}\n# HELP cutie_s3_slowdown_total Requests refused with 503 SlowDown after waiting for a slot.\n# TYPE cutie_s3_slowdown_total counter\ncutie_s3_slowdown_total {}\n\
+        "# HELP cutie_s3_requests_in_flight S3 requests without a response head yet.\n# TYPE cutie_s3_requests_in_flight gauge\ncutie_s3_requests_in_flight {}\n# HELP cutie_s3_slowdown_total Requests refused with 503 SlowDown after waiting for a slot.\n# TYPE cutie_s3_slowdown_total counter\ncutie_s3_slowdown_total {}\n\
          # HELP cutie_stripe_degraded_pages_total Pages stored on two shard nodes because the third was away.\n# TYPE cutie_stripe_degraded_pages_total counter\ncutie_stripe_degraded_pages_total {}\n\
          # HELP cutie_stripe_mended_parts_total Parts of such pages that have all shards again.\n# TYPE cutie_stripe_mended_parts_total counter\ncutie_stripe_mended_parts_total {}\n",
         INFLIGHT.load(Relaxed),

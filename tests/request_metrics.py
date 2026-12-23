@@ -1,6 +1,8 @@
 """Per-operation latency histograms, in-flight and size gauges on the metrics endpoint."""
+import os
 import re
 import tempfile
+import time
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -10,7 +12,8 @@ from local_store import new_client, start
 
 def scrape(console):
     req = console
-    req.full_url = console.full_url.rstrip("/") + "/metrics"
+    if not req.full_url.endswith("/metrics"):
+        req.full_url = console.full_url.rstrip("/") + "/metrics"
     with urlopen(req) as r:
         return r.read().decode()
 
@@ -23,6 +26,7 @@ def value(text, name, **labels):
 
 
 if __name__ == "__main__":
+    os.environ["CUTIE_READ_SLOTS"] = "4"
     with tempfile.TemporaryDirectory() as directory:
         with start(Path(directory)) as (s3, _, console):
             s3.create_bucket(Bucket="metered")
@@ -41,6 +45,24 @@ if __name__ == "__main__":
             except ClientError as e:
                 assert e.response["Error"]["Code"] == "SignatureDoesNotMatch"
             text = scrape(console)
+            # Slow downloads keep their slots, although their responses have begun.
+            # Even when none is left, the metrics can be read.
+            s3.put_object(Bucket="metered", Key="large", Body=bytes(24 * 1024**2))
+            slow = [s3.get_object(Bucket="metered", Key="large")["Body"] for _ in range(4)]
+            busy = scrape(console)
+            assert value(busy, "cutie_s3_slots", pool="read") == 4
+            assert value(busy, "cutie_s3_slots_in_use", pool="read") == 4, busy
+            assert value(busy, "cutie_s3_slot_utilization") == 1
+            assert value(busy, "cutie_s3_requests_in_flight") == 0
+            for body in slow:
+                body.close()
+            for _ in range(100):
+                idle = scrape(console)
+                if value(idle, "cutie_s3_slots_in_use", pool="read") == 0:
+                    break
+                time.sleep(0.05)
+            assert value(idle, "cutie_s3_slots_in_use", pool="read") == 0, idle
+            assert value(idle, "cutie_s3_slot_utilization") < 0.1
 
         count = lambda op, status: value(text, "cutie_s3_request_duration_seconds_count", operation=op, status=status)
         assert count("PutObject", "2xx") == 3, text

@@ -29,6 +29,7 @@ mod import;
 mod mend;
 pub(crate) mod network;
 mod pace;
+pub(super) use pace::Download;
 mod rounds;
 pub(crate) mod router;
 mod scan;

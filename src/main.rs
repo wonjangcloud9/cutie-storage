@@ -133,6 +133,13 @@ fn bounded_bytes(name: &str, default: usize, max: usize) -> Result<usize, String
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Return page buffers to the system when they are freed. glibc otherwise
+    // raises this limit by itself and keeps them in the heap of each thread.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes a setting of the allocator.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
     store::sealed_parts::kms::configure().await?;
     run(env::args_os().skip(1)).await
 }
@@ -745,6 +752,11 @@ async fn run(
     let reads = Arc::new(Semaphore::new(limits.reads));
     let writes = Arc::new(Semaphore::new(limits.writes));
     let control = Arc::new(Semaphore::new(limits.control));
+    telemetry::watch([
+        ("read", limits.reads, reads.clone()),
+        ("write", limits.writes, writes.clone()),
+        ("control", limits.control, control.clone()),
+    ]);
     let peers = transport::Peers::default();
     // Idle keep-alive sockets close at shutdown. A request in flight finishes first.
     let (closing, _) = tokio::sync::watch::channel(false);
@@ -883,6 +895,8 @@ async fn run(
                 let addressed = domain.as_ref().map_or(Ok(false), |d| d.classify(&mut req));
                 let log_queue = log_queue.clone();
                 let pool = match *req.method() {
+                    // Downloads that fill their slots must not hide it from a scraper.
+                    hyper::Method::GET if req.uri().path() == "/_cutie/metrics" => control.clone(),
                     hyper::Method::GET => reads.clone(),
                     hyper::Method::PUT | hyper::Method::POST => writes.clone(),
                     _ => control.clone(),

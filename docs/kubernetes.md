@@ -71,20 +71,31 @@ Back up `nodes.key`, `body.key`, etcd and the shard volumes. Objects cannot be r
 
 ## Tune the HPA
 
-The default target is 65% of the gateway CPU request. Hashing, encryption and TLS are CPU work, so CPU follows throughput. For many slow clients, add the in-flight gauge from `/_cutie/metrics` through a Prometheus adapter:
+The default target is 65% of the gateway CPU request. Hashing, encryption and TLS are CPU work, so CPU follows throughput. Slow clients are different: they hold request slots while the processor idles. `cutie_s3_slot_utilization` from `/_cutie/metrics` shows this, as the share of slots in use in the fullest pool. Let Prometheus scrape the gateways with a [metrics token](security.md#지표-수집-전용-토큰), offer the gauge to the HPA with a [Prometheus Adapter](https://github.com/kubernetes-sigs/prometheus-adapter/blob/master/docs/config.md) rule, and add it to the targets. The HPA follows whichever target asks for more gateways. `tests/kubernetes.py --slots` runs this setup and checks that slow downloads alone add a gateway.
 
 ```yaml
+# Prometheus Adapter
+rules:
+  custom:
+    - seriesQuery: 'cutie_s3_slot_utilization{namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+          pod: {resource: pod}
+      metricsQuery: 'max(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'
+---
+# Chart values
 cluster:
   gateway:
     autoscaling:
       metrics:
         - type: Pods
           pods:
-            metric: {name: cutie_s3_requests_in_flight}
-            target: {type: AverageValue, averageValue: "8"}
+            metric: {name: cutie_s3_slot_utilization}
+            target: {type: AverageValue, averageValue: 500m}
 ```
 
-A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Slow clients hold a slot without using the processor, so a CPU target alone does not see them. If you expect more than that per gateway, raise the slots and the memory request together, or add `cutie_s3_requests_in_flight` to `metrics`. With 60 slow downloads a gateway used 1.1 GiB, with 60 slow uploads 0.4 GiB and 1.2 GiB for a moment at the start.
+A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Metrics can still be read when all are taken. If you expect more slow clients per gateway, raise the slots and the memory request together. On Linux a gateway used 0.4 GiB with 60 slow downloads, and 0.6 GiB for a moment at the start. On macOS 60 slow uploads took 0.4 GiB, and 1.2 GiB for a moment at the start.
 
 Clients reuse connections, and a Service or layer 4 load balancer only spreads new ones. So a gateway asks its clients to reconnect after about two minutes (`connections.maxAgeSeconds`, `CUTIE_CONNECTION_SECONDS`), and a gateway that the HPA added gets its share of a steady load. The request travels with a complete response (`Connection: close`), so no transfer is cut. Lower it if the HPA should take effect sooner. Each new connection costs a TLS handshake. An ingress controller that reuses its own connections spreads requests itself.
 
@@ -97,7 +108,7 @@ Clients reuse connections, and a Service or layer 4 load balancer only spreads n
 - If a shard pod comes back with an empty volume, the maintenance pod notices the new disk within about ten seconds and starts a full scan, which rebuilds its shards. The time of the last complete scan is kept in etcd, so a maintenance pod that restarts often still finishes its rounds. Plan the time by the number of objects: on one test machine a lost disk was rebuilt at about 1,500 small objects per second, or at 400 MiB/s of large ones.
 - An object of 10,000 parts, the S3 limit, is no special case. On one test machine it was completed in 0.2 s, copied in 0.16 s, and a read at its end took 5 ms.
 - `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves and page lists of parts in each gateway. Decoded leaves take a few times that size in memory.
-- `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory. A download widens its window only while its client keeps up.
+- `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory. A download widens its window only while its client keeps up, and a slow client gets the next page when it asks for it.
 - `CUTIE_STRIPE_BUFFERS` (default 64) limits the pages in flight beyond the first of each transfer, for the whole gateway. Without a free place a transfer goes on page by page.
 
 ## Limits to check first

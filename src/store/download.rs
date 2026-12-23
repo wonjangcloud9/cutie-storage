@@ -560,6 +560,7 @@ impl Store {
 pub(super) enum PendingBody {
     Complete(Bytes),
     Streaming(mpsc::Receiver<Result<Bytes, std::io::Error>>),
+    Paced(super::stripe::Download),
 }
 
 impl PendingBody {
@@ -570,6 +571,18 @@ impl PendingBody {
         let mut rx = match self {
             Self::Complete(bytes) => return Ok(StreamingBlob::from_bytes(bytes)),
             Self::Streaming(rx) => rx,
+            Self::Paced(mut pages) => {
+                let first = pages.next().await;
+                let first = first
+                    .ok_or_else(|| s3_error!(InternalError))?
+                    .map_err(internal)?;
+                let rest = futures_util::stream::unfold(pages, |mut pages| async move {
+                    pages.next().await.map(|chunk| (chunk, pages))
+                });
+                return Ok(StreamingBlob::wrap(
+                    futures_util::stream::once(async move { Ok(first) }).chain(rest),
+                ));
+            }
         };
         let first = rx
             .recv()

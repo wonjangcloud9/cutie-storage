@@ -27,6 +27,8 @@ from botocore.config import Config
 ROOT = Path(__file__).resolve().parents[1]
 NS = "cutie"
 ETCD = "gcr.io/etcd-development/etcd:v3.7.5"
+PROMETHEUS = "prom/prometheus:v3.0.0"
+ADAPTER = "registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.12.0"
 METRICS = "https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.2/components.yaml"
 
 
@@ -89,11 +91,80 @@ spec:
 """
 
 
+def monitoring():
+    """Prometheus and its adapter, which offers the slot gauge to the HPA as in docs/kubernetes.md."""
+    scrape = {"global": {"scrape_interval": "5s"}, "scrape_configs": [{
+        "job_name": "cutie", "scheme": "https", "metrics_path": "/_cutie/metrics",
+        "authorization": {"credentials_file": "/token/metrics.token"},
+        "tls_config": {"ca_file": "/token/ca.pem", "server_name": f"cutie-cutie-storage.{NS}.svc"},
+        "kubernetes_sd_configs": [{"role": "pod", "namespaces": {"names": [NS]}}],
+        "relabel_configs": [
+            {"source_labels": ["__meta_kubernetes_pod_label_app_kubernetes_io_component",
+                               "__meta_kubernetes_pod_container_port_name"], "regex": "gateway;s3", "action": "keep"},
+            {"source_labels": ["__meta_kubernetes_namespace"], "target_label": "namespace"},
+            {"source_labels": ["__meta_kubernetes_pod_name"], "target_label": "pod"}]}]}
+    rules = {"rules": [{
+        "seriesQuery": 'cutie_s3_slot_utilization{namespace!="",pod!=""}',
+        "resources": {"overrides": {"namespace": {"resource": "namespace"}, "pod": {"resource": "pod"}}},
+        "metricsQuery": "max(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)"}]}
+    rbac = "rbac.authorization.k8s.io"
+    account = [{"kind": "ServiceAccount", "name": "monitoring", "namespace": NS}]
+
+    def bind(name, role, subjects=account):
+        return {"apiVersion": f"{rbac}/v1", "kind": "ClusterRoleBinding", "metadata": {"name": name},
+                "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": role}, "subjects": subjects}
+
+    def role(name, group, resources, verbs):
+        return {"apiVersion": f"{rbac}/v1", "kind": "ClusterRole", "metadata": {"name": name},
+                "rules": [{"apiGroups": [group], "resources": resources, "verbs": verbs}]}
+
+    def deploy(name, image, arguments, port, mounts, volumes):
+        labels = {"app": name}
+        return [
+            {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": name, "namespace": NS},
+             "spec": {"selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": {
+                 "serviceAccountName": "monitoring", "volumes": volumes,
+                 "containers": [{"name": name, "image": image, "args": arguments, "volumeMounts": mounts,
+                                 "ports": [{"containerPort": port}]}]}}}},
+            {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": NS},
+             "spec": {"selector": labels, "ports": [{"port": 443 if port == 6443 else port, "targetPort": port}]}}]
+
+    settings = {"name": "config", "configMap": {"name": "monitoring"}}
+    items = [
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "monitoring", "namespace": NS}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "monitoring", "namespace": NS},
+         "data": {"prometheus.yml": json.dumps(scrape), "adapter.yml": json.dumps(rules)}},
+        role("cutie-monitoring", "", ["pods", "namespaces"], ["get", "list", "watch"]),
+        role("cutie-slot-metrics", "custom.metrics.k8s.io", ["*"], ["*"]),
+        bind("cutie-monitoring", "cutie-monitoring"), bind("cutie-delegator", "system:auth-delegator"),
+        bind("cutie-slot-metrics", "cutie-slot-metrics", [
+            {"kind": "ServiceAccount", "name": "horizontal-pod-autoscaler", "namespace": "kube-system"}]),
+        {"apiVersion": f"{rbac}/v1", "kind": "RoleBinding",
+         "metadata": {"name": "cutie-auth-reader", "namespace": "kube-system"}, "subjects": account,
+         "roleRef": {"apiGroup": rbac, "kind": "Role", "name": "extension-apiserver-authentication-reader"}},
+        *deploy("prometheus", PROMETHEUS, ["--config.file=/config/prometheus.yml"], 9090,
+                [{"name": "config", "mountPath": "/config"}, {"name": "token", "mountPath": "/token"}],
+                [settings, {"name": "token", "secret": {"secretName": "cutie-metrics"}}]),
+        *deploy("adapter", ADAPTER, [
+            "--cert-dir=/tmp/cert", "--secure-port=6443", f"--prometheus-url=http://prometheus.{NS}.svc:9090/",
+            "--metrics-relist-interval=15s", "--config=/config/adapter.yml"], 6443,
+            [{"name": "config", "mountPath": "/config"}, {"name": "tmp", "mountPath": "/tmp"}],
+            [settings, {"name": "tmp", "emptyDir": {}}]),
+        {"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+         "metadata": {"name": "v1beta1.custom.metrics.k8s.io"},
+         "spec": {"group": "custom.metrics.k8s.io", "version": "v1beta1", "insecureSkipTLSVerify": True,
+                  "groupPriorityMinimum": 100, "versionPriority": 100,
+                  "service": {"name": "adapter", "namespace": NS}}}]
+    return json.dumps({"apiVersion": "v1", "kind": "List", "items": items})
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--image", default="cutie-storage:scale-test", help="local image, already built")
     parser.add_argument("--kind", default="kind")
     parser.add_argument("--helm", default="helm")
+    parser.add_argument("--slots", action="store_true",
+                        help="then scale on request slots alone, through Prometheus and its adapter")
     parser.add_argument("--keep", action="store_true", help="leave the cluster running for inspection")
     args = parser.parse_args()
     if not __debug__:
@@ -134,7 +205,8 @@ def main():
                 (work / key).write_bytes(os.urandom(32))
             (work / "profile.json").write_text(json.dumps(dict(
                 certificate="/run/cutie/s3.pem", private_key="/run/cutie/s3.key", db_key_file="/run/cutie/body.key",
-                users=[], protected_buckets=[], hybrid_only=False)))
+                metrics_token_file="/run/cutie/metrics.token", users=[], protected_buckets=[], hybrid_only=False)))
+            (work / "metrics.token").write_text(secrets.token_hex(32))
             secret = secrets.token_hex(24)
             run("kubectl", "create", "namespace", NS)
             files = lambda *pairs: [f"--from-file={k}={work / v}" for k, v in pairs]
@@ -142,7 +214,7 @@ def main():
                     *files(("ca.crt", "ca.pem"), ("tls.crt", "etcd.pem"), ("tls.key", "etcd.key")))
             kubectl("create", "secret", "generic", "cutie-nodes", *files(("nodes.key", "nodes.key")))
             kubectl("create", "secret", "generic", "cutie-profile",
-                    *files(*((f, f) for f in ("profile.json", "s3.pem", "s3.key", "body.key"))))
+                    *files(*((f, f) for f in ("profile.json", "s3.pem", "s3.key", "body.key", "metrics.token"))))
             kubectl("create", "secret", "generic", "cutie-admin", "--from-literal=CUTIE_ACCESS_KEY=test",
                     f"--from-literal=CUTIE_SECRET_KEY={secret}")
             kubectl("apply", "-f", "-", stdin=ETCD_MANIFEST)
@@ -271,6 +343,40 @@ def main():
                     job.result()
             for key, digest in written.items():
                 assert hashlib.sha256(first.get_object(Bucket="scale", Key=key)["Body"].read()).hexdigest() == digest, key
+            if args.slots:
+                kubectl("create", "secret", "generic", "cutie-metrics",
+                        *files(("metrics.token", "metrics.token"), ("ca.pem", "ca.pem")))
+                run("kubectl", "apply", "-f", "-", stdin=monitoring())
+                for part in ("prometheus", "adapter"):
+                    kubectl("rollout", "status", f"deployment/{part}", "--timeout=240s")
+                scaling = values["cluster"]["gateway"]["autoscaling"]
+                scaling["targetCPUUtilizationPercentage"] = ""
+                scaling["metrics"] = [{"type": "Pods", "pods": {
+                    "metric": {"name": "cutie_s3_slot_utilization"},
+                    "target": {"type": "AverageValue", "averageValue": "500m"}}}]
+                (work / "values.json").write_text(json.dumps(values))
+                run(args.helm, "upgrade", "cutie", ROOT / "deploy/helm/cutie-storage", "-n", NS,
+                    "-f", work / "values.json", "--wait", "--timeout", "5m")
+                first.put_object(Bucket="scale", Key="slow", Body=bytes(192 * 1024**2))
+                enough = threading.Event()
+
+                def dawdle(_):
+                    body = connect().get_object(Bucket="scale", Key="slow")["Body"]
+                    while not enough.is_set() and body.read(256 * 1024):
+                        time.sleep(1)
+                    body.close()
+
+                assert ready() == 2
+                # 96 of 128 slots on two gateways: 75%, above the target of 50%.
+                with ThreadPoolExecutor(96) as pool:
+                    jobs = [pool.submit(dawdle, n) for n in range(96)]
+                    try:
+                        until(lambda: ready() >= 3, 180, jobs)
+                        step(f"slow downloads alone scaled gateways 2 -> {ready()} by their slots")
+                    finally:
+                        enough.set()
+                    for job in jobs:
+                        job.result()
             step(f"{counts['pairs']} pairs, {counts['bytes'] / 1024**3:.1f} GiB written, {len(written)} final objects verified")
         except BaseException:
             for cmd in (("get", "pods", "-o", "wide"), ("logs", "-l", "app.kubernetes.io/component=gateway", "--all-containers", "--tail=15", "--prefix")):

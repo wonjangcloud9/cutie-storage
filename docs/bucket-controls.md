@@ -443,7 +443,8 @@ cutie_s3_requests_total{bucket="archive",filter_id="monthly",status="2xx"} 17
 | 지표 | 내용 |
 | --- | --- |
 | `cutie_s3_request_duration_seconds` | 작업 이름과 상태 분류별 응답 헤더까지의 시간 히스토그램 |
-| `cutie_s3_requests_in_flight`, `cutie_s3_slowdown_total` | 처리 중인 요청 수, 슬롯 대기 후 503 SlowDown 수 |
+| `cutie_s3_requests_in_flight`, `cutie_s3_slowdown_total` | 응답 헤더를 보내기 전인 요청 수, 슬롯 대기 후 503 SlowDown 수 |
+| `cutie_s3_slots_in_use`, `cutie_s3_slots`, `cutie_s3_slot_utilization` | 응답 본문을 다 보낼 때까지 쓰는 슬롯 수, 전체 슬롯 수, 가장 찬 묶음의 사용 비율(0~1) |
 | `cutie_database_bytes`, `cutie_wal_bytes` | DB 파일과 WAL 크기 |
 | `cutie_scrub_*`, `cutie_webhook_*` | 스크럽 진행과 웹훅 전달 |
 

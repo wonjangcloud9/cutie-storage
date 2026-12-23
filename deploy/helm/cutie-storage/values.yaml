@@ -66,7 +66,7 @@ cluster:
       # Empty disables the memory metric.
       targetMemoryUtilizationPercentage: ""
       # More autoscaling/v2 metrics, for example the Pods metric
-      # cutie_s3_requests_in_flight through a Prometheus adapter.
+      # cutie_s3_slot_utilization through a Prometheus adapter.
       metrics: []
       behavior:
         scaleUp:

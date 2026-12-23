@@ -1,5 +1,5 @@
 use super::*;
-use std::{collections::VecDeque, sync::LazyLock, thread::ScopedJoinHandle, time::Instant};
+use std::{collections::VecDeque, sync::LazyLock};
 
 // Pages in flight per transfer. Each holds up to 4 MiB of plaintext and its
 // three shards, so a large object is limited by bandwidth, not round trips.
@@ -315,74 +315,55 @@ impl Layout {
         if range.is_empty() {
             return download::PendingBody::Complete(Default::default());
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (mut feed, download) = match window() {
+            Ok(window) => pace::download(window),
+            Err(_) => pace::download(1),
+        };
         tokio::task::spawn_blocking(move || {
             let _pin = pin;
             let layout = &self;
-            // Read ahead in order. The client still receives page by page and
-            // a closed connection stops after the pages already requested.
-            let send = || -> io::Result<()> {
-                let window = window().map_err(io::Error::other)?;
-                let pace = std::cell::RefCell::new(pace::Pace::new(window));
-                std::thread::scope(|scope| {
-                    let mut tasks = VecDeque::with_capacity(window);
-                    // The page keeps its place in the budget until it is sent.
-                    let deliver = |(task, _extra): (ScopedJoinHandle<'_, _>, _)| {
-                        let ready = task.is_finished();
-                        let bytes: hyper::body::Bytes = joined(task)?;
-                        let sending = Instant::now();
-                        if tx.blocking_send(Ok(bytes)).is_err() {
-                            return Err(io::ErrorKind::BrokenPipe.into());
-                        }
-                        pace.borrow_mut().learn(ready, sending);
-                        Ok(())
-                    };
-                    let mut pos = 0;
-                    'parts: for part in entry.parts {
-                        if pos + part.size <= range.start {
-                            pos += part.size;
-                            continue;
-                        }
-                        if pos >= range.end {
-                            break;
-                        }
-                        let key = layout.unlock(&part, customer.as_ref())?.map(Arc::new);
-                        let pages = layout.known_pages(&part)?;
-                        for (n, page) in pages.iter().enumerate() {
-                            if tx.is_closed() {
-                                return Ok(());
-                            }
-                            if pos >= range.end {
-                                break 'parts;
-                            }
-                            let end = pos + page.len as u64;
-                            if end > range.start {
-                                let start = range.start.saturating_sub(pos) as usize;
-                                let stop = (range.end.min(end) - pos) as usize;
-                                let (key, pages) = (key.clone(), pages.clone());
-                                let window = || pace.borrow().window();
-                                let extra: Option<pace::Extra> =
-                                    pace::admit(&mut tasks, window, deliver)?;
-                                let task = scope.spawn(move || {
-                                    let key = key.as_deref().unwrap_or(&layout.key);
-                                    let (bytes, _) =
-                                        layout.read_page(&pages[n], false, Some(key))?;
-                                    Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
-                                });
-                                tasks.push_back((task, extra));
-                            }
-                            pos = end;
-                        }
+            // Read ahead in order. A closed connection stops after the pages
+            // already requested.
+            let result = std::thread::scope(|scope| -> io::Result<()> {
+                let mut tasks = VecDeque::new();
+                let mut pos = 0;
+                'parts: for part in entry.parts {
+                    if pos + part.size <= range.start {
+                        pos += part.size;
+                        continue;
                     }
-                    tasks.into_iter().try_for_each(deliver)
-                })
-            };
-            // Nobody listens to it when the client is gone.
-            if let Err(e) = send() {
-                let _ = tx.blocking_send(Err(e));
+                    if pos >= range.end {
+                        break;
+                    }
+                    let key = layout.unlock(&part, customer.as_ref())?.map(Arc::new);
+                    let pages = layout.known_pages(&part)?;
+                    for (n, page) in pages.iter().enumerate() {
+                        if pos >= range.end {
+                            break 'parts;
+                        }
+                        let end = pos + page.len as u64;
+                        if end > range.start {
+                            let start = range.start.saturating_sub(pos) as usize;
+                            let stop = (range.end.min(end) - pos) as usize;
+                            let (key, pages) = (key.clone(), pages.clone());
+                            let extra = feed.admit(&mut tasks)?;
+                            let task = scope.spawn(move || {
+                                let key = key.as_deref().unwrap_or(&layout.key);
+                                let (bytes, _) = layout.read_page(&pages[n], false, Some(key))?;
+                                Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
+                            });
+                            tasks.push_back((task, extra));
+                        }
+                        pos = end;
+                    }
+                }
+                tasks.into_iter().try_for_each(|task| feed.deliver(task))
+            });
+            if let Err(e) = result {
+                feed.fail(e);
             }
         });
-        download::PendingBody::Streaming(rx)
+        download::PendingBody::Paced(download)
     }
     pub(super) fn verify_part(
         &self,

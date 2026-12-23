@@ -73,4 +73,4 @@ jobs:
       - run: docker build -t cutie-storage:scale-test .
       - run: python3 -m venv .venv && .venv/bin/pip install boto3==1.45.0
       - name: Scale gateways with an HPA under load
-        run: .venv/bin/python -u tests/kubernetes.py --kind "$RUNNER_TEMP/kind"
+        run: .venv/bin/python -u tests/kubernetes.py --slots --kind "$RUNNER_TEMP/kind"
