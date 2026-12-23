@@ -41,8 +41,38 @@ pub(super) struct Nodes {
     idle: Mutex<HashMap<Endpoint, Vec<(TcpStream, Instant)>>>,
     late: Mutex<[Option<Instant>; 3]>,
 }
+/// Bytes with their SHA-256. The hash is computed once, where they arrive, and
+/// then serves every comparison.
+pub(super) struct Hashed {
+    pub(super) bytes: Vec<u8>,
+    hash: [u8; 32],
+}
+impl Hashed {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        let hash = Sha256::digest(&bytes).into();
+        Self { bytes, hash }
+    }
+    /// Compare with the expected size and hexadecimal hash.
+    pub(super) fn is(&self, len: usize, hash: &str) -> bool {
+        self.bytes.len() == len && raw_hash(hash).is_ok_and(|h| h == self.hash)
+    }
+}
+fn raw_hash(hex: &str) -> io::Result<[u8; 32]> {
+    let mut out = [0; 32];
+    // Only lower case digits, exactly as they are written.
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(invalid());
+    }
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+        *byte = digit(pair[0]) << 4 | digit(pair[1]);
+    }
+    Ok(out)
+}
+/// A shard to store and its hexadecimal hash.
+pub(super) type Copy<'a> = (&'a [u8], &'a str);
 /// A shard and whether it came from another address than the first choice.
-pub(super) type Shard = io::Result<(Vec<u8>, bool)>;
+pub(super) type Shard = io::Result<(Hashed, bool)>;
 
 // Writing a copy to a peer that does not answer would only cost more time.
 fn unreachable(e: &io::Error) -> bool {
@@ -120,10 +150,11 @@ impl Peer {
         }
         Ok(())
     }
-    fn payload(&mut self, info: &[u8]) -> io::Result<Vec<u8>> {
+    fn payload(&mut self, info: &[u8]) -> io::Result<Hashed> {
         let mut out = vec![0; size(&info[..4])?];
         self.get(&mut out)?;
-        if Sha256::digest(&out)[..] != info[4..] {
+        let out = Hashed::new(out);
+        if out.hash[..] != info[4..] {
             return Err(invalid());
         }
         Ok(out)
@@ -194,9 +225,9 @@ impl Nodes {
         i: usize,
         cluster: &str,
         id: &str,
-        body: Option<&[u8]>,
+        body: Option<Copy>,
         primary_only: bool,
-    ) -> io::Result<(Vec<u8>, bool)> {
+    ) -> Shard {
         let pool = &self.addresses[i];
         let start = u32::from_str_radix(id.get(..8).ok_or_else(invalid)?, 16)
             .map_err(|_| invalid())? as usize;
@@ -239,7 +270,7 @@ impl Nodes {
             std::thread::spawn(move || {
                 let result = nodes.exchange(i, &cluster, &id, None, false);
                 let result = result.and_then(|(bytes, moved)| {
-                    if bytes.len() == len && digest(&bytes) == hash {
+                    if bytes.is(len, &hash) {
                         Ok((bytes, moved))
                     } else {
                         Err(invalid())
@@ -287,6 +318,7 @@ impl Nodes {
             for addr in pool {
                 if !self
                     .request(addr, i, cluster, id, None, Op::Reclaim)?
+                    .bytes
                     .is_empty()
                 {
                     return Err(invalid());
@@ -302,7 +334,7 @@ impl Nodes {
         for (i, pool) in self.addresses.iter().enumerate() {
             for addr in pool {
                 if let Ok(disk) = self.request(addr, i, cluster, &none, None, Op::Disk) {
-                    found.insert(addr.to_string(), digest(&disk));
+                    found.insert(addr.to_string(), digest(&disk.bytes));
                 }
             }
         }
@@ -336,9 +368,9 @@ impl Nodes {
         i: usize,
         cluster: &str,
         id: &str,
-        body: Option<&[u8]>,
+        body: Option<Copy>,
         op: Op,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Hashed> {
         if let Some(socket) = self.idle(address) {
             match self.request_on(socket, address, i, cluster, id, body, op) {
                 Ok(data) => return Ok(data),
@@ -367,10 +399,13 @@ impl Nodes {
         i: usize,
         cluster: &str,
         id: &str,
-        body: Option<&[u8]>,
+        body: Option<Copy>,
         op: Op,
-    ) -> io::Result<Vec<u8>> {
-        let bytes = body.unwrap_or_default();
+    ) -> io::Result<Hashed> {
+        let (bytes, hash) = match body {
+            Some((bytes, hash)) => (bytes, raw_hash(hash)?),
+            None => (&[][..], Sha256::digest([]).into()),
+        };
         if cluster.len() != 32 || id.len() != 32 || bytes.len() > MAX {
             return Err(invalid());
         }
@@ -384,7 +419,7 @@ impl Nodes {
         header[33..65].copy_from_slice(id.as_bytes());
         header[65..97].copy_from_slice(&random::<32>()?);
         header[97..101].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
-        header[101..].copy_from_slice(&Sha256::digest(bytes));
+        header[101..].copy_from_slice(&hash);
         let mut peer = Peer::new(socket)?;
         let mut challenge = [0; 32];
         peer.get(&mut challenge)?;
@@ -453,7 +488,7 @@ impl Node {
         }
         let name = std::str::from_utf8(&header[1..65]).map_err(|_| invalid())?;
         let path = self.root.join(format!("{name}.shard"));
-        let data = peer.payload(&header[97..])?;
+        let data = peer.payload(&header[97..])?.bytes;
         self.check_marker()?;
         let result = match header[0] {
             0 if data.is_empty() => read(&path, MAX)?,
@@ -601,7 +636,16 @@ pub(crate) async fn serve() -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::role;
+    use super::{Hashed, role};
+    #[test]
+    fn a_hash_is_compared_exactly() {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let shard = Hashed::new(b"abc".to_vec());
+        assert!(shard.is(3, hash));
+        assert!(!shard.is(4, hash) && !shard.is(3, &hash.to_uppercase()));
+        assert!(!shard.is(3, &hash[1..]) && !shard.is(3, &hash.replace("ad", "ae")));
+        assert!(!shard.is(3, "") && !Hashed::new(b"abd".to_vec()).is(3, hash));
+    }
     #[test]
     fn ordinals_rotate_through_the_three_roles() {
         let of = |n: &str| role(None, Some(n)).ok();

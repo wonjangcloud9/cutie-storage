@@ -132,6 +132,7 @@ impl Layout {
             patience.keep(|| {
                 std::thread::scope(|scope| {
                     for ((i, shard), stored) in shards.into_iter().enumerate().zip(&mut stored) {
+                        let shard = (shard, hashes[i].as_str());
                         let id = &id;
                         if !*stored {
                             scope.spawn(move || {
@@ -191,7 +192,7 @@ impl Layout {
         } else {
             self.volumes
                 .each_ref()
-                .map(|v| Some(read(&v.join(&name), n).map(|bytes| (bytes, false))))
+                .map(|v| Some(read(&v.join(&name), n).map(|b| (network::Hashed::new(b), false))))
         };
         // A node that is away may come back, unlike a damaged shard. A node
         // without the shard, or with another key, answers by hanging up.
@@ -209,11 +210,9 @@ impl Layout {
         };
         for (i, result) in results.into_iter().enumerate() {
             match result {
-                Some(Ok((bytes, fallback)))
-                    if bytes.len() == n && digest(&bytes) == page.hashes[i] =>
-                {
+                Some(Ok((shard, fallback))) if shard.is(n, &page.hashes[i]) => {
                     rewrite[i] = fallback;
-                    shards[i] = Some(bytes)
+                    shards[i] = Some(shard.bytes)
                 }
                 Some(_) => rewrite[i] = true,
                 None => {}
@@ -250,7 +249,7 @@ impl Layout {
             };
             let result = match &self.nodes {
                 Some(nodes) => nodes
-                    .exchange(i, &self.id, &page.id, Some(shard), true)
+                    .exchange(i, &self.id, &page.id, Some((shard, &page.hashes[i])), true)
                     .map(drop),
                 None => self
                     .check_volumes()

@@ -95,7 +95,7 @@ cluster:
             target: {type: AverageValue, averageValue: 500m}
 ```
 
-A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Metrics can still be read when all are taken. If you expect more slow clients per gateway, raise the slots and the memory request together. On Linux a gateway used 0.4 GiB with 60 slow downloads, and 0.6 GiB for a moment at the start. On macOS 60 slow uploads took 0.4 GiB, and 1.2 GiB for a moment at the start.
+A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Metrics can still be read when all are taken. If you expect more slow clients per gateway, raise the slots and the memory request together. On Linux a gateway used 0.4 GiB with 60 slow downloads and 0.3 GiB with 60 slow uploads. The peaks were 0.6 and 0.4 GiB.
 
 Clients reuse connections, and a Service or layer 4 load balancer only spreads new ones. So a gateway asks its clients to reconnect after about two minutes (`connections.maxAgeSeconds`, `CUTIE_CONNECTION_SECONDS`), and a gateway that the HPA added gets its share of a steady load. The request travels with a complete response (`Connection: close`), so no transfer is cut. Lower it if the HPA should take effect sooner. Each new connection costs a TLS handshake. An ingress controller that reuses its own connections spreads requests itself.
 
