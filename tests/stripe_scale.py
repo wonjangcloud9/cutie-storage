@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -24,6 +25,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from recovery import release, server
 from sealed_parts import setup
@@ -69,6 +72,77 @@ def digest(stream):
     return h.hexdigest()
 
 
+class Balancer:
+    """A layer 4 balancer: every new connection goes to the next gateway."""
+
+    def __init__(self, stack):
+        self.ports, self.opened = [], []
+        self.door = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        self.port = self.door.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                near = self.door.accept()[0]
+            except OSError:
+                return
+            port = self.ports[len(self.opened) % len(self.ports)]
+            self.opened.append(port)
+            far = socket.create_connection(("127.0.0.1", port))
+            for a, b in ((near, far), (far, near)):
+                threading.Thread(target=self.copy, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def copy(source, target):
+        try:
+            while data := source.recv(1 << 16):
+                target.sendall(data)
+            target.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def rebalance(stack, fleet, profile):
+    """Busy clients that never drop a connection must reach a gateway added later."""
+    ports = [int(c.meta.endpoint_url.rsplit(":", 1)[1]) for c, _ in fleet]
+    front = Balancer(stack)
+    front.ports.append(ports[0])
+    model = fleet[0][0]
+    keys = model._request_signer._credentials
+    client = boto3.client(
+        "s3", endpoint_url=f"https://127.0.0.1:{front.port}", verify=str(profile / "cert"),
+        region_name="us-east-1", aws_access_key_id=keys.access_key, aws_secret_access_key=keys.secret_key,
+        config=Config(max_pool_connections=8, read_timeout=60, retries={"max_attempts": 0}))
+    client.put_object(Bucket="scale", Key="steady", Body=b"steady")
+    stop, served = threading.Event(), []
+
+    def work(_):
+        n = 0
+        while not stop.is_set():
+            assert client.get_object(Bucket="scale", Key="steady")["Body"].read() == b"steady"
+            n += 1
+        return n
+
+    with ThreadPoolExecutor(8) as pool:
+        jobs = pool.map(work, range(8))
+        try:
+            time.sleep(1)
+            front.ports.append(ports[1])
+            begin = time.monotonic()
+            while front.opened.count(ports[1]) < 3 and time.monotonic() - begin < 30:
+                time.sleep(0.1)
+            took = time.monotonic() - begin
+        finally:
+            stop.set()
+        served = list(jobs)
+    assert front.opened.count(ports[1]) >= 3, "connections never moved to the new gateway"
+    # The connections must still be reused in between.
+    assert sum(served) > 5 * len(front.opened), (served, len(front.opened))
+    print(f"Busy clients reached a new gateway after {took:.1f} s: {sum(served)} requests "
+          f"without an error over {len(front.opened)} connections", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--large-mib", type=int, default=832, help="single part size, above the 768 MiB SQLite limit")
@@ -98,7 +172,7 @@ def main():
             CUTIE_ENGINE="stripe-v1", CUTIE_ETCD_NAMESPACE="scale", CUTIE_NODE_KEY_FILE=str(key),
             CUTIE_STRIPE_NODES=json.dumps(nodes), CUTIE_ETCD_ENDPOINTS=json.dumps([named(c) for c in raft.clients]),
             CUTIE_SECURITY_FILE=str(profile / "profile.json"), CUTIE_PART_MIB="5120", CUTIE_PUT_MIB="5120",
-            CUTIE_DRAIN_SECONDS="60",
+            CUTIE_DRAIN_SECONDS="60", CUTIE_CONNECTION_SECONDS="4",
         )
 
         def attach(i):
@@ -131,6 +205,7 @@ def main():
         assert {probe(c, p) for c in clients for p in ("/_health", "/_ready")} == {200}
         bucket = dict(Bucket="scale")
         clients[0].create_bucket(**bucket)
+        rebalance(stack, fleet, profile)
 
         # Every gateway publishes parts of one upload at once. SDK retries are off,
         # so one surfaced catalog conflict fails the test.

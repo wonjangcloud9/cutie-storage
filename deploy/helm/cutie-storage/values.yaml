@@ -184,6 +184,9 @@ connections:
   perAddress: ""
   # CUTIE_IDLE_SECONDS [60]: close a peer that stops reading or sending.
   idleSeconds: ""
+  # CUTIE_CONNECTION_SECONDS [120 in cluster mode, otherwise 0 = no limit]: ask
+  # clients to reconnect after this time, so that new gateways receive work.
+  maxAgeSeconds: ""
   # CUTIE_QUEUE_MS [1500]: wait for a request slot before 503 SlowDown.
   queueMs: ""
 

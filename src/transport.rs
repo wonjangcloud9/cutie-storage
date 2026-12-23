@@ -9,7 +9,10 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -50,6 +53,7 @@ pub struct Limits {
     pub idle: Duration,
     pub head: Duration,
     pub drain: Duration,
+    pub age: Option<Duration>,
 }
 
 impl Limits {
@@ -75,8 +79,28 @@ impl Limits {
             head: Duration::from_secs(number("CUTIE_KEEPALIVE_SECONDS", 30, 1..=600)? as u64),
             // Time for transfers in progress to finish after SIGTERM.
             drain: Duration::from_secs(number("CUTIE_DRAIN_SECONDS", 8, 1..=3600)? as u64),
+            // Clients reuse connections for hours. Unless they reconnect now and
+            // then, gateways that an autoscaler adds receive no work from them.
+            age: Some(number(
+                "CUTIE_CONNECTION_SECONDS",
+                if stripe { 120 } else { 0 },
+                0..=86_400,
+            )?)
+            .filter(|n| *n > 0)
+            .map(|n| Duration::from_secs(n as u64)),
         })
     }
+}
+
+/// How long one connection takes requests. Connections that opened together get
+/// limits from 75% to 100% of `age`, so they do not all return at once.
+pub fn lifetime(age: Duration) -> Duration {
+    static OPENED: AtomicU32 = AtomicU32::new(0);
+    // Steps of the golden ratio spread any number of neighbours evenly.
+    let step = OPENED
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9e37_79b9);
+    age.mul_f64(0.75 + 0.25 * f64::from(step) / f64::from(u32::MAX))
 }
 
 /// Wait briefly for a request slot. A burst queues; sustained overload still
@@ -306,6 +330,19 @@ pub fn hold(response: &mut hyper::Response<s3s::Body>, permit: OwnedSemaphorePer
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn connections_that_open_together_end_apart() {
+        let age = Duration::from_secs(100);
+        let mut ends: Vec<_> = (0..16).map(|_| lifetime(age)).collect();
+        ends.sort();
+        assert!(ends[0] >= Duration::from_secs(75) && ends[15] <= age);
+        assert!(ends[15] - ends[0] > Duration::from_secs(15));
+        assert!(
+            ends.windows(2)
+                .all(|w| w[1] - w[0] < Duration::from_secs(6))
+        );
+    }
 
     #[test]
     fn one_address_cannot_take_every_slot() {

@@ -113,8 +113,8 @@ impl Engine {
                     if part.needs_customer() {
                         return Err(s3_error!(InvalidRequest));
                     }
-                    l.verify_part(&part, &mut BTreeSet::new())
-                        .map_err(internal)?;
+                    // The stream checks every page before it sends it.
+                    l.known_pages(&part).map_err(internal)?;
                     Ok((part, version, staged))
                 })
             })

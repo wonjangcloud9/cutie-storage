@@ -86,7 +86,7 @@ cluster:
 
 A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Slow clients hold a slot without using the processor, so a CPU target alone does not see them. If you expect more than that per gateway, raise the slots and the memory request together, or add `cutie_s3_requests_in_flight` to `metrics`. With 60 slow downloads a gateway used 1.1 GiB, with 60 slow uploads 0.4 GiB and 1.2 GiB for a moment at the start.
 
-Clients reuse connections, so a new gateway receives new connections only. A layer 4 load balancer behaves the same way.
+Clients reuse connections, and a Service or layer 4 load balancer only spreads new ones. So a gateway asks its clients to reconnect after about two minutes (`connections.maxAgeSeconds`, `CUTIE_CONNECTION_SECONDS`), and a gateway that the HPA added gets its share of a steady load. The request travels with a complete response (`Connection: close`), so no transfer is cut. Lower it if the HPA should take effect sooner. Each new connection costs a TLS handshake. An ingress controller that reuses its own connections spreads requests itself.
 
 ## Large objects
 

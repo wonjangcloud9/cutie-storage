@@ -210,7 +210,7 @@ spec:
         - name: CUTIE_S3_DOMAIN
           value: {{ . | quote }}
         {{- end }}
-        {{- range $name, $value := dict "CUTIE_CONNECTIONS" $root.Values.connections.total "CUTIE_CONNECTIONS_PER_ADDRESS" $root.Values.connections.perAddress "CUTIE_IDLE_SECONDS" $root.Values.connections.idleSeconds "CUTIE_QUEUE_MS" $root.Values.connections.queueMs }}
+        {{- range $name, $value := dict "CUTIE_CONNECTIONS" $root.Values.connections.total "CUTIE_CONNECTIONS_PER_ADDRESS" $root.Values.connections.perAddress "CUTIE_IDLE_SECONDS" $root.Values.connections.idleSeconds "CUTIE_CONNECTION_SECONDS" $root.Values.connections.maxAgeSeconds "CUTIE_QUEUE_MS" $root.Values.connections.queueMs }}
         {{- if ne (toString $value) "" }}
         - name: {{ $name }}
           value: {{ $value | quote }}

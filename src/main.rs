@@ -23,7 +23,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper::{Request, Response, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use s3s::{Body, auth::SimpleAuth, service::S3ServiceBuilder};
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{net::TcpListener, sync::Semaphore};
 
 // Optional liveness listener remains independent of S3 sockets, TLS handshakes
@@ -827,6 +831,7 @@ async fn run(
         };
         let mut closed = closing.subscribe();
         let (queue, idle, head) = (limits.queue, limits.idle, limits.head);
+        let age = limits.age;
         let stripe_engine = stripe_engine.clone();
         let cors = cors.clone();
         let browser_post = browser_post.clone();
@@ -873,6 +878,7 @@ async fn run(
             } else {
                 (Box::new(socket), None)
             };
+            let (opened, lifetime) = (Instant::now(), age.map(transport::lifetime));
             let svc = service_fn(move |mut req: Request<Incoming>| {
                 let addressed = domain.as_ref().map_or(Ok(false), |d| d.classify(&mut req));
                 let log_queue = log_queue.clone();
@@ -890,7 +896,7 @@ async fn run(
                 let accounts = accounts.clone();
                 let audit = audit.clone();
                 let metrics_token = metrics_token.clone();
-                async move {
+                let served = async move {
                     let Ok(virtual_bucket) = addressed else {
                         let mut response = Response::new(Body::from(
                             "<Error><Code>InvalidRequest</Code></Error>".to_owned(),
@@ -1276,6 +1282,19 @@ async fn run(
                             },
                         )
                         .await
+                };
+                async move {
+                    let mut result = served.await;
+                    // The client learns it with a response, so no request is lost.
+                    if let Ok(response) = &mut result
+                        && lifetime.is_some_and(|limit| opened.elapsed() >= limit)
+                    {
+                        response.headers_mut().insert(
+                            hyper::header::CONNECTION,
+                            hyper::header::HeaderValue::from_static("close"),
+                        );
+                    }
+                    result
                 }
             });
             // The head timer also closes a kept-alive socket that sends no next request.

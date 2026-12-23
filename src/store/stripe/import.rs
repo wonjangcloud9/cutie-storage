@@ -1,6 +1,7 @@
 //! Publish one verified, unversioned bucket into an empty namespace.
 //! No object names are ever used as filesystem paths.
 use super::*;
+use std::collections::VecDeque;
 impl Engine {
     pub(crate) async fn import(
         dir: &str,
@@ -20,6 +21,7 @@ impl Engine {
             .ok_or("destination security profile required")?;
         let engine = Self::open(dir, &key, 0, 0)?;
         let l = &engine.layout;
+        let window = disk::window()?;
         let _pin = l.pin_gc()?;
         l.check_volumes()?;
         let (rev, mut index): (i64, BTreeSet<String>) = l.revision("buckets")?;
@@ -59,13 +61,25 @@ impl Engine {
             let mut hash = Md5::new();
             let (names, run) = l.reserve(reader.len().div_ceil(PAGE), None)?;
             let mut names = names.into_iter();
-            for start in (0..reader.len()).step_by(PAGE) {
-                let mut data = vec![0; PAGE.min(reader.len() - start)];
-                reader.read_at_exact(&mut data, start)?;
-                hash.update(&data);
-                let name = names.next().ok_or_else(invalid)?;
-                pages.push(l.write_with(name, data, &l.key)?);
-            }
+            std::thread::scope(|scope| -> Result<(), Failure> {
+                let mut tasks = VecDeque::with_capacity(window);
+                for start in (0..reader.len()).step_by(PAGE) {
+                    let mut data = vec![0; PAGE.min(reader.len() - start)];
+                    reader.read_at_exact(&mut data, start)?;
+                    hash.update(&data);
+                    let name = names.next().ok_or_else(invalid)?;
+                    if tasks.len() == window
+                        && let Some(task) = tasks.pop_front()
+                    {
+                        pages.push(disk::joined(task)?);
+                    }
+                    tasks.push_back(scope.spawn(move || l.write_with(name, data, &l.key)));
+                }
+                for task in tasks {
+                    pages.push(disk::joined(task)?);
+                }
+                Ok(())
+            })?;
             let id = id()?;
             l.save_pages(&id, &pages)?;
             run.settle();

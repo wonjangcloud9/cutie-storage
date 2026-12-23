@@ -86,7 +86,7 @@ spec:
               value: {{ .Values.uploads.largeWrites | quote }}
             - name: CUTIE_RESERVE_MIB
               value: {{ .Values.uploads.reserveMiB | quote }}
-            {{- range $name, $key := dict "CUTIE_CONNECTIONS" "total" "CUTIE_CONNECTIONS_PER_ADDRESS" "perAddress" "CUTIE_IDLE_SECONDS" "idleSeconds" "CUTIE_QUEUE_MS" "queueMs" }}
+            {{- range $name, $key := dict "CUTIE_CONNECTIONS" "total" "CUTIE_CONNECTIONS_PER_ADDRESS" "perAddress" "CUTIE_IDLE_SECONDS" "idleSeconds" "CUTIE_CONNECTION_SECONDS" "maxAgeSeconds" "CUTIE_QUEUE_MS" "queueMs" }}
             {{- with index $.Values.connections $key }}
             - name: {{ $name }}
               value: {{ . | quote }}
