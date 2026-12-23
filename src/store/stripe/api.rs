@@ -4,7 +4,7 @@ use crate::security::fields::Fields;
 use base64::Engine as _;
 pub(super) mod events;
 mod expiry;
-mod governance;
+pub(super) mod governance;
 mod history;
 mod notes;
 pub(super) mod reports;
@@ -2698,9 +2698,9 @@ impl S3 for Engine {
                         .rekey(part, source_key.as_ref().map(|(key, _)| key), wrap.as_ref())
                         .map_err(internal)?;
                 } else {
-                    // Validate the immutable source before a new key refers to it.
-                    l.verify_part(part, &mut BTreeSet::new())
-                        .map_err(internal)?;
+                    // The copy shares the immutable pages. Every read of either key
+                    // checks their hashes, and the scan checks each part once.
+                    l.known_pages(part).map_err(internal)?;
                 }
             }
             if replace {
@@ -2941,6 +2941,7 @@ impl S3 for Engine {
         else {
             return Err(s3_error!(NotImplemented));
         };
+        let origin = (bucket.clone(), key.clone(), version_id.clone());
         let initial = owner.clone();
         let (dest, object, upload) = (i.bucket.clone(), i.key.clone(), i.upload_id.clone());
         let keys = (
@@ -2995,6 +2996,47 @@ impl S3 for Engine {
             return Err(s3_error!(EntityTooLarge));
         }
         let copy_source_version_id = source.info.version.clone();
+        if let Some(part) = source
+            .whole_part(range.start as u64, size as u64, algorithm.as_deref())
+            .filter(|_| protection.wrap().is_none())
+        {
+            let (dest, object, upload) = (i.bucket.clone(), i.key.clone(), i.upload_id.clone());
+            let (owner, sent) = (owner.clone(), protection.key().cloned());
+            let shared = self
+                .task(move |l| {
+                    // The marker of this task guards the commit, so the source
+                    // must still hold the part now.
+                    let (bucket, key, version) = origin;
+                    let held = l.bucket(&bucket, false, |c| {
+                        governance::check_read(c, &key, version.as_deref())?;
+                        let entry = lookup(c, &key, version.as_deref())?;
+                        Ok(entry.parts.iter().any(|p| p.id == part.id))
+                    });
+                    if !held.unwrap_or(false) {
+                        return Ok(None);
+                    }
+                    let part = disk::Staged::known(part);
+                    l.put_part(&dest, &upload, i.part_number, &part, |c| {
+                        l.admits_part(c, &object, &upload, &owner, sent.as_ref())
+                    })?;
+                    Ok(Some(part.part))
+                })
+                .await?;
+            if let Some(part) = shared {
+                return Ok(S3Response::new(UploadPartCopyOutput {
+                    server_side_encryption: protection.sse(),
+                    copy_source_version_id,
+                    copy_part_result: Some(CopyPartResult {
+                        e_tag: Some(ETag::Strong(part.etag)),
+                        last_modified: Some(time(now() as i64)),
+                        checksum_crc32: part.crc,
+                        checksum_sha256: part.sha,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            }
+        }
         let mut input = PutObjectInput::builder()
             .bucket(i.bucket.clone())
             .key(i.key.clone())
@@ -3036,13 +3078,7 @@ impl S3 for Engine {
                 body_key.as_ref(),
             )?;
             l.put_part(&i.bucket, &i.upload_id, i.part_number, &staged, |c| {
-                governance::check(c, &i.key, "s3:PutObject")?;
-                let u = c
-                    .uploads
-                    .get(&i.upload_id)
-                    .filter(|u| u.key == i.key && u.visible(&owner))
-                    .ok_or_else(|| s3_error!(NoSuchUpload))?;
-                l.check_upload(&i.upload_id, u, protection.key())
+                l.admits_part(c, &i.key, &i.upload_id, &owner, protection.key())
             })?;
             Ok(S3Response::new(UploadPartCopyOutput {
                 server_side_encryption: protection.sse(),

@@ -84,7 +84,7 @@ cluster:
             target: {type: AverageValue, averageValue: "8"}
 ```
 
-A gateway runs 12 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Scale before those limits.
+A gateway runs 64 uploads and 64 downloads at once by default (`CUTIE_WRITE_SLOTS`, `CUTIE_READ_SLOTS`) and answers `503 SlowDown` beyond that. Slow clients hold a slot without using the processor, so a CPU target alone does not see them. If you expect more than that per gateway, raise the slots and the memory request together, or add `cutie_s3_requests_in_flight` to `metrics`. With 60 slow downloads a gateway used 1.1 GiB, with 60 slow uploads 0.4 GiB and 1.2 GiB for a moment at the start.
 
 Clients reuse connections, so a new gateway receives new connections only. A layer 4 load balancer behaves the same way.
 
@@ -94,7 +94,8 @@ Clients reuse connections, so a new gateway receives new connections only. A lay
 - With `cluster.garbageCollection` on, the default, bodies above 4 MiB go to the shard nodes while they arrive and need no temporary space. Bodies of unknown length are limited to 32 MiB. With reclamation off, bodies above 32 MiB are first written, encrypted, to the pod's `scratchSize` volume. Then allow for parallel uploads per pod times the part size.
 - A read uses two data shards. If one is damaged, unreachable or 100 ms late, the gateway asks for parity and avoids a slow or unreachable node for five seconds. Keep the maintenance pod running, because only its scan checks parity. It scans `CUTIE_STRIPE_PIPELINE` parts at a time, does not hold up reclamation, and exits a round with an error if data is beyond repair.
 - `CUTIE_STRIPE_CACHE_MIB` (default 32) keeps recent catalog leaves and page lists of parts in each gateway. Decoded leaves take a few times that size in memory.
-- `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory.
+- `CUTIE_STRIPE_PIPELINE` sets how many 4 MiB pages one transfer moves at a time. Each page in flight uses about 10 MiB of memory. A download widens its window only while its client keeps up.
+- `CUTIE_STRIPE_BUFFERS` (default 64) limits the pages in flight beyond the first of each transfer, for the whole gateway. Without a free place a transfer goes on page by page.
 
 ## Limits to check first
 

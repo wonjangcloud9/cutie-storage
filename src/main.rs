@@ -693,7 +693,7 @@ async fn run(
         None
     };
     let s3 = builder.build();
-    let limits = transport::Limits::configured()?;
+    let limits = transport::Limits::configured(stripe)?;
     store::validate_wal_limit()?;
     let sweep = store::sweep_period()?;
     let scrub = store::scrub_rate()?;

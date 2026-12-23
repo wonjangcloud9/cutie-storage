@@ -45,8 +45,10 @@ struct Lane {
 struct State {
     // Someone loads, gathers or commits.
     busy: bool,
-    // Threads that would join a group.
-    waiting: usize,
+    // Who waits, in order of arrival, and whether it may join a group. The
+    // first one leads next, so nobody is overtaken again and again.
+    waiting: BTreeMap<u64, bool>,
+    next: u64,
     open: Option<Group>,
 }
 struct Group {
@@ -57,6 +59,8 @@ struct Group {
     pins: BTreeSet<Pin>,
     members: usize,
     room: usize,
+    // The last ticket that this group waits for.
+    last: u64,
     // Whether any member succeeded.
     dirty: bool,
     outcome: Arc<OnceLock<Outcome>>,
@@ -181,23 +185,31 @@ impl Layout {
         f: impl FnOnce(&mut Catalog) -> S3Result<T>,
     ) -> S3Result<Step<T>> {
         let mut state = lane.lock();
-        state.waiting += usize::from(!alone);
+        let ticket = state.next;
+        state.next += 1;
+        state.waiting.insert(ticket, !alone);
         loop {
-            if !alone && let Some(group) = state.open.as_mut().filter(|g| g.room > 0) {
+            if !alone
+                && let Some(group) = state
+                    .open
+                    .as_mut()
+                    .filter(|g| g.room > 0 && ticket <= g.last)
+            {
                 group.room -= 1;
                 let result = group.apply(f);
                 let outcome = group.outcome.clone();
-                state.waiting -= 1;
+                state.waiting.remove(&ticket);
                 lane.changed.notify_all();
                 return step(lane.settled(state, &outcome), result);
             }
-            if !state.busy {
+            let first = state.waiting.first_key_value();
+            if !state.busy && first.is_some_and(|(first, _)| *first == ticket) {
                 break;
             }
             state = lane.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.busy = true;
-        state.waiting -= usize::from(!alone);
+        state.waiting.remove(&ticket);
         drop(state);
         let leader = Leader {
             lane,
@@ -214,13 +226,16 @@ impl Layout {
             pins: BTreeSet::new(),
             members: 0,
             room: MEMBERS - 1,
+            last: 0,
             dirty: false,
             outcome: leader.outcome.clone(),
         };
         let result = group.apply(f);
         let mut state = lane.lock();
-        if !alone && group.room > 0 && state.waiting > 0 {
-            group.room = group.room.min(state.waiting);
+        let ready = state.waiting.iter().filter(|(_, joins)| **joins);
+        let ready: Vec<u64> = ready.map(|(n, _)| *n).take(group.room).collect();
+        if !alone && let Some(last) = ready.last() {
+            (group.room, group.last) = (ready.len(), *last);
             state.open = Some(group);
             lane.changed.notify_all();
             let deadline = Instant::now() + GATHER;

@@ -226,6 +226,20 @@ def main():
         print(f"One {args.large_mib} MiB part: upload {args.large_mib / (sent - begin):.0f} MiB/s, "
               f"verified download {args.large_mib / (time.monotonic() - sent):.0f} MiB/s", flush=True)
 
+        # Slow clients must not use up the upload slots of an idle gateway.
+        crowd = [Pattern(8 * MIB, pause=0.2) for _ in range(20)]
+        with ThreadPoolExecutor(len(crowd)) as pool:
+            jobs = [pool.submit(clients[0].put_object, **bucket, Key=f"slow/{i}", Body=body,
+                                ContentLength=body.size) for i, body in enumerate(crowd)]
+            assert all(body.started.wait(20) for body in crowd)
+            begin = time.monotonic()
+            clients[0].put_object(**bucket, Key="quick", Body=b"quick")
+            waited = time.monotonic() - begin
+            assert sum(not job.done() for job in jobs) > 12, "the crowd was not slow enough"
+            for job in jobs:
+                job.result(timeout=120)
+        print(f"A small upload took {waited:.2f} s beside {len(crowd)} slow ones", flush=True)
+
         # Scale in: the transfer in progress finishes, new connections are refused.
         slow = Pattern(24 * MIB, pause=0.15)
         victim, process = fleet[3]

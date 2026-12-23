@@ -53,7 +53,9 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn configured() -> Result<Self, String> {
+    /// `stripe` engines store bodies page by page, so a slow upload costs little
+    /// memory. The default engine keeps fewer, larger ones.
+    pub fn configured(stripe: bool) -> Result<Self, String> {
         let connections = number("CUTIE_CONNECTIONS", 1024, 16..=65536)?;
         // One address can never take the last eighth, so a single misbehaving
         // client or proxy leaves room for health checks and other callers.
@@ -66,7 +68,7 @@ impl Limits {
             connections,
             per_address,
             reads: number("CUTIE_READ_SLOTS", 64, 1..=4096)?,
-            writes: number("CUTIE_WRITE_SLOTS", 12, 1..=4096)?,
+            writes: number("CUTIE_WRITE_SLOTS", if stripe { 64 } else { 12 }, 1..=4096)?,
             control: number("CUTIE_CONTROL_SLOTS", 32, 1..=4096)?,
             queue: Duration::from_millis(number("CUTIE_QUEUE_MS", 1500, 0..=60_000)? as u64),
             idle: Duration::from_secs(number("CUTIE_IDLE_SECONDS", 60, 5..=3600)? as u64),

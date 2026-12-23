@@ -1,17 +1,10 @@
 use super::*;
-use std::{collections::VecDeque, sync::LazyLock};
+use std::{collections::VecDeque, sync::LazyLock, thread::ScopedJoinHandle, time::Instant};
 
 // Pages in flight per transfer. Each holds up to 4 MiB of plaintext and its
 // three shards, so a large object is limited by bandwidth, not round trips.
 static WINDOW: LazyLock<Result<usize, String>> =
-    LazyLock::new(|| match std::env::var("CUTIE_STRIPE_PIPELINE") {
-        Err(std::env::VarError::NotPresent) => Ok(4),
-        value => value
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|n| (1..=16).contains(n))
-            .ok_or_else(|| "CUTIE_STRIPE_PIPELINE must be an integer from 1 to 16".into()),
-    });
+    LazyLock::new(|| pace::setting("CUTIE_STRIPE_PIPELINE", 4, 1..=16));
 pub(super) fn window() -> Result<usize, String> {
     WINDOW.clone()
 }
@@ -31,6 +24,17 @@ pub(super) struct Staged {
     pub(super) run: Arc<consensus::Run>,
     // Its key must outlive the commit.
     _upload: Option<Arc<consensus::Pin>>,
+}
+impl Staged {
+    /// A part whose pages and page list are published already.
+    pub(super) fn known(part: PartRef) -> Self {
+        Self {
+            part,
+            record: None,
+            run: Arc::default(),
+            _upload: None,
+        }
+    }
 }
 impl Layout {
     /// Names for the pages of one body.
@@ -244,14 +248,18 @@ impl Layout {
                 body.replay(|_, bytes| {
                     pending.extend_from_slice(bytes);
                     if pending.len() >= PAGE {
-                        if tasks.len() == window
-                            && let Some(task) = tasks.pop_front()
-                        {
-                            pages.push(joined(task).map_err(internal)?);
-                        }
+                        let extra = pace::admit(
+                            &mut tasks,
+                            || window,
+                            |task| joined(task).map(|page| pages.push(page)),
+                        )
+                        .map_err(internal)?;
                         let page = std::mem::replace(&mut pending, Vec::with_capacity(PAGE));
                         let id = name(&mut names)?;
-                        tasks.push_back(scope.spawn(move || self.write_with(id, page, cipher)));
+                        tasks.push_back(scope.spawn(move || {
+                            let _extra = extra;
+                            self.write_with(id, page, cipher)
+                        }));
                     }
                     Ok(())
                 })?;
@@ -303,11 +311,19 @@ impl Layout {
             // a closed connection stops after the pages already requested.
             let send = || -> io::Result<()> {
                 let window = window().map_err(io::Error::other)?;
+                let pace = std::cell::RefCell::new(pace::Pace::new(window));
                 std::thread::scope(|scope| {
                     let mut tasks = VecDeque::with_capacity(window);
-                    let deliver = |task| -> io::Result<bool> {
+                    // The page keeps its place in the budget until it is sent.
+                    let deliver = |(task, _extra): (ScopedJoinHandle<'_, _>, _)| {
+                        let ready = task.is_finished();
                         let bytes: hyper::body::Bytes = joined(task)?;
-                        Ok(tx.blocking_send(Ok(bytes)).is_ok())
+                        let sending = Instant::now();
+                        if tx.blocking_send(Ok(bytes)).is_err() {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                        pace.borrow_mut().learn(ready, sending);
+                        Ok(())
                     };
                     let mut pos = 0;
                     'parts: for part in entry.parts {
@@ -332,30 +348,24 @@ impl Layout {
                                 let start = range.start.saturating_sub(pos) as usize;
                                 let stop = (range.end.min(end) - pos) as usize;
                                 let (key, pages) = (key.clone(), pages.clone());
-                                if tasks.len() == window
-                                    && let Some(task) = tasks.pop_front()
-                                    && !deliver(task)?
-                                {
-                                    return Ok(());
-                                }
-                                tasks.push_back(scope.spawn(move || {
+                                let window = || pace.borrow().window();
+                                let extra: Option<pace::Extra> =
+                                    pace::admit(&mut tasks, window, deliver)?;
+                                let task = scope.spawn(move || {
                                     let key = key.as_deref().unwrap_or(&layout.key);
                                     let (bytes, _) =
                                         layout.read_page(&pages[n], false, Some(key))?;
                                     Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
-                                }));
+                                });
+                                tasks.push_back((task, extra));
                             }
                             pos = end;
                         }
                     }
-                    for task in tasks {
-                        if !deliver(task)? {
-                            break;
-                        }
-                    }
-                    Ok(())
+                    tasks.into_iter().try_for_each(deliver)
                 })
             };
+            // Nobody listens to it when the client is gone.
             if let Err(e) = send() {
                 let _ = tx.blocking_send(Err(e));
             }

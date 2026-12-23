@@ -95,6 +95,23 @@ impl Layout {
             }
         }
     }
+    /// Whether the live catalog takes a part for this upload.
+    pub(super) fn admits_part(
+        &self,
+        c: &Catalog,
+        key: &str,
+        id: &str,
+        owner: &Option<String>,
+        sent: Option<&customer::Key>,
+    ) -> S3Result<()> {
+        api::governance::check(c, key, "s3:PutObject")?;
+        let upload = c
+            .uploads
+            .get(id)
+            .filter(|u| u.key == key && u.visible(owner))
+            .ok_or_else(|| s3_error!(NoSuchUpload))?;
+        self.check_upload(id, upload, sent)
+    }
     /// Record a stored part. `check` judges the upload in the live catalog.
     pub(super) fn put_part(
         &self,

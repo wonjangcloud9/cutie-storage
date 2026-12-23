@@ -94,7 +94,7 @@ impl Engine {
         .await
     }
 }
-pub(super) fn check(c: &Catalog, key: &str, action: &str) -> S3Result<()> {
+pub(in crate::store::stripe) fn check(c: &Catalog, key: &str, action: &str) -> S3Result<()> {
     if let Some((bucket, doc)) = &c.features.governance.policy {
         let tags = c
             .features
@@ -153,7 +153,7 @@ pub(super) fn principal<T>(req: &S3Request<T>) -> S3Result<Option<String>> {
     }
 }
 impl Upload {
-    pub(super) fn visible(&self, owner: &Option<String>) -> bool {
+    pub(in crate::store::stripe) fn visible(&self, owner: &Option<String>) -> bool {
         owner.is_none() || self.owner == *owner
     }
 }

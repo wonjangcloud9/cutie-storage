@@ -91,7 +91,14 @@ impl Intake {
     }
     async fn send(&mut self, hashes: &mut ingest::Hashes) -> S3Result<()> {
         // A full window stops reading from the client.
-        if self.tasks.len() >= self.window {
+        let mut extra = None;
+        while !self.tasks.is_empty() {
+            if self.tasks.len() < self.window {
+                extra = pace::Extra::take();
+            }
+            if extra.is_some() {
+                break;
+            }
             self.next().await?;
         }
         let page = std::mem::take(&mut self.pending);
@@ -101,7 +108,7 @@ impl Intake {
         let cipher = self.cipher.clone().unwrap_or_else(|| layout.key.clone());
         self.tasks.push_back(tokio::task::spawn_blocking(move || {
             // The task holds them until its last shard is written.
-            let _hold = hold;
+            let _hold = (hold, extra);
             layout.write_with(name, page, &cipher)
         }));
         Ok(())

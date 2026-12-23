@@ -26,6 +26,7 @@ mod group;
 mod iam;
 mod import;
 pub(crate) mod network;
+mod pace;
 pub(crate) mod router;
 mod scan;
 mod sessions;
@@ -123,6 +124,28 @@ impl Entry {
             Some(class) if self.info.class() == "STANDARD" => class,
             _ => self.info.class(),
         }
+    }
+    /// The part that a copied range covers exactly, if an upload with this
+    /// checksum algorithm can take it over as it is.
+    fn whole_part(&self, start: u64, size: u64, algorithm: Option<&str>) -> Option<PartRef> {
+        let mut at = 0;
+        let mut part = self
+            .parts
+            .iter()
+            .find(|p| {
+                let begin = at;
+                at += p.size;
+                begin == start && p.size == size && size > 0
+            })?
+            .clone();
+        // A part with a key of its own is bound to its object.
+        if part.material.is_some() {
+            return None;
+        }
+        part.crc = part.crc.filter(|_| algorithm == Some("CRC32"));
+        part.sha = part.sha.filter(|_| algorithm == Some("SHA256"));
+        let known = algorithm.is_none() || part.crc.is_some() || part.sha.is_some();
+        known.then_some(part)
     }
     fn modified(&self) -> Timestamp {
         (UNIX_EPOCH + Duration::from_secs(self.updated)).into()
@@ -469,6 +492,7 @@ impl Engine {
     ) -> Result<Self, Failure> {
         let root = Path::new(dir).canonicalize()?;
         disk::window()?;
+        pace::Extra::check()?;
         let nodes = network::Nodes::configured()?.map(Arc::new);
         let key = cipher(key)?;
         let mut raft = consensus::Cluster::configured()?;

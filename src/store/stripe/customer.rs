@@ -290,12 +290,13 @@ impl Layout {
         std::thread::scope(|scope| -> io::Result<()> {
             let mut tasks = VecDeque::with_capacity(window);
             for (page, name) in old.iter().zip(names) {
-                if tasks.len() == window
-                    && let Some(task) = tasks.pop_front()
-                {
-                    pages.push(disk::joined(task)?);
-                }
+                let extra = pace::admit(
+                    &mut tasks,
+                    || window,
+                    |task| disk::joined(task).map(|page| pages.push(page)),
+                )?;
                 tasks.push_back(scope.spawn(move || {
+                    let _extra = extra;
                     let (plain, _) = self.read_page(page, false, Some(from))?;
                     self.write_with(name, plain, to)
                 }));

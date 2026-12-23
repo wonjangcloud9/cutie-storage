@@ -56,7 +56,7 @@ struct Idle {
 }
 const IDLE: Duration = Duration::from_secs(10);
 const AGE: Duration = Duration::from_secs(300);
-const SPARE: usize = 16;
+const SPARE: usize = 64;
 impl Idle {
     // Silence is the only valid state here. Pending bytes or a closed peer
     // mean that this connection cannot carry another request.

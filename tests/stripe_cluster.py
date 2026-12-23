@@ -378,8 +378,31 @@ def verify_runs(a, b, root, control):
     # Three bodies of several pages and one small part.
     assert (index("run") - before[1], index("page") - before[2]) == (3, 1)
     kept = shards()
+    # A copied range that is a whole part shares it, also twice. Others are new.
+    nine = 9 * 1024 * 1024
+    ranges = [(0, nine), (0, nine), (nine, nine + 12)]
+    for name, spans, checksum in (("shared", ranges, {}), ("cut", [(1, nine + 12)], {}),
+                                  ("summed", [(0, nine)], dict(ChecksumAlgorithm="SHA256"))):
+        copy = dict(**bucket, Key=name)
+        copy["UploadId"] = b.create_multipart_upload(**copy, **checksum)["UploadId"]
+        done, stored = [], shards()
+        for n, (start, stop) in enumerate(spans, 1):
+            result = b.upload_part_copy(**copy, PartNumber=n, CopySource="gc-runs/parts",
+                                        CopySourceRange=f"bytes={start}-{stop - 1}")["CopyPartResult"]
+            piece = bodies["parts"][start:stop]
+            assert result["ETag"] == '"%s"' % hashlib.md5(piece).hexdigest()
+            assert ("ChecksumSHA256" in result) == bool(checksum)
+            done.append({"PartNumber": n, "ETag": result["ETag"]}
+                        | ({"ChecksumSHA256": result["ChecksumSHA256"]} if checksum else {}))
+        assert (shards() == stored) == (name == "shared"), name
+        b.complete_multipart_upload(**copy, MultipartUpload={"Parts": done})
+        bodies[name] = b"".join(bodies["parts"][x:y] for x, y in spans)
+    a.delete_object(**bucket, Key="parts")
+    del bodies["parts"]
+    kept, runs = shards(), index("run") - before[1]
+    assert runs == 5
     # The page list of a refused body is never written, yet its shards go.
-    for key in ("whole", "parts"):
+    for key in ("whole", "shared"):
         try:
             a.put_object(**bucket, Key=key, Body=os.urandom(9 * 1024 * 1024), IfNoneMatch="*")
             raise AssertionError("condition ignored")
@@ -388,7 +411,7 @@ def verify_runs(a, b, root, control):
     # The copy keeps the pages of a deleted original.
     a.delete_object(**bucket, Key="whole")
     del bodies["whole"]
-    eventually(lambda: check(shards() == kept and index("run") - before[1] == 3), 60)
+    eventually(lambda: check(shards() == kept and index("run") - before[1] == runs), 60)
     swept()
     for client in (a, b):
         for name, body in bodies.items():
