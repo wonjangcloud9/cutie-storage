@@ -1553,7 +1553,9 @@ impl S3 for Engine {
                 i.checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
-            l.note_thin(&staged, &i.bucket, &i.key, None);
+            if staged.thin {
+                l.note_thin(&staged.part.id, &i.bucket, &i.key, None);
+            }
             let result = l.update(&i.bucket, |c| {
                 if c.generation != generation {
                     return Err(s3_error!(NoSuchBucket));
@@ -2693,11 +2695,15 @@ impl S3 for Engine {
             {
                 return Err(s3_error!(InvalidRequest));
             }
+            let mut thin = Vec::new();
             for part in &mut e.parts {
                 if rekeyed {
-                    *part = l
-                        .rekey(part, source_key.as_ref().map(|(key, _)| key), wrap.as_ref())
-                        .map_err(internal)?;
+                    let source = source_key.as_ref().map(|(key, _)| key);
+                    let degraded;
+                    (*part, degraded) = l.rekey(part, source, wrap.as_ref()).map_err(internal)?;
+                    if degraded {
+                        thin.push(part.id.clone());
+                    }
                 } else {
                     // The copy shares the immutable pages. Every read of either key
                     // checks their hashes, and the scan checks each part once.
@@ -2721,6 +2727,9 @@ impl S3 for Engine {
                 last_modified: Some(e.modified()),
                 ..Default::default()
             };
+            for id in &thin {
+                l.note_thin(id, &i.bucket, &i.key, None);
+            }
             l.update(&i.bucket, |c| {
                 if sealed {
                     c.admits_customer()?;

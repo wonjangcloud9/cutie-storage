@@ -143,16 +143,38 @@ def rebalance(stack, fleet, profile):
           f"without an error over {len(front.opened)} connections", flush=True)
 
 
-def complete(stack, root, key, started, client):
-    """Data written while a shard node restarts gets its third shard soon after."""
+def complete(stack, root, key, started, path):
+    """Missing shards return soon, long before the next full scan."""
+    with patch.dict(os.environ, CUTIE_MINIO_COMPAT="1"):
+        client = stack.enter_context(server(path, security=root / "tls", read_timeout=60))[0]
     names = lambda i: {f.name for f in (root / f"node-{i}").glob("*.shard")}
     bucket, before = dict(Bucket="scale"), names(2)
     assert before == names(0)
+    path = root / "keeper"
+    path.mkdir()
+
+    def keeper():
+        # The maintenance process. Its full scan is a week away.
+        with patch.dict(os.environ, CUTIE_STRIPE_REPAIR_SECONDS="604800"):
+            return stack.enter_context(server(path, security=root / "tls", read_timeout=60))[1]
+
+    def halt(process):
+        process.terminate()
+        assert process.wait(timeout=20) is not None
+
+    subprocess.run([release, "--attach-stripes"], env=dict(os.environ, CUTIE_DATA=str(path)),
+                   check=True, timeout=20, capture_output=True)
+    keeping = keeper()
+    time.sleep(2)
     process, address = started[2]
-    process.terminate()
-    process.wait(timeout=20)
+    halt(process)
     large = os.urandom(5 * MIB)
+    client.put_bucket_encryption(**bucket, ServerSideEncryptionConfiguration={"Rules": [{
+        "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"},
+        "BlockedEncryptionTypes": {"EncryptionType": ["NONE"]}}]})
+    secret = dict(SSECustomerAlgorithm="AES256", SSECustomerKey=os.urandom(32))
     client.put_object(**bucket, Key="thin", Body=b"written with two shards")
+    client.copy_object(**bucket, Key="thin-copy", CopySource="scale/thin", **secret)
     client.put_object(**bucket, Key="removed", Body=b"gone before the repair")
     client.delete_object(**bucket, Key="removed")
     parts = {}
@@ -163,33 +185,52 @@ def complete(stack, root, key, started, client):
         parts[name] = dict(**obj, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": tag}]})
     client.complete_multipart_upload(**parts["thin-parts"])
     added = names(0) - before
-    assert len(added) == 6 and names(2) == before, len(added)
-    # One maintenance process. Its full scan is a week away.
-    keeper = root / "keeper"
-    keeper.mkdir()
-    with patch.dict(os.environ, CUTIE_STRIPE_REPAIR_SECONDS="604800"):
-        subprocess.run([release, "--attach-stripes"], env=dict(os.environ, CUTIE_DATA=str(keeper)),
-                       check=True, timeout=20, capture_output=True)
-        stack.enter_context(server(keeper, security=root / "tls", read_timeout=60))
-    time.sleep(7)
+    assert len(added) == 7 and names(2) == before, len(added)
     begin = time.monotonic()
     started[2] = start_node(stack, root / "node-2", key, 2, address)
 
     def whole():
         # All but the page of the removed object, which nobody uses.
-        assert len(names(2) - before) == 5, len(names(2) - before)
+        assert len(names(2) - before) == 6, len(names(2) - before)
 
     eventually(whole, 90)
     took = time.monotonic() - begin
-    process, address = started[0]
-    process.terminate()
-    process.wait(timeout=20)
+
+    def readable():
+        for name in ("thin-parts", "thin-staged"):
+            assert client.get_object(**bucket, Key=name)["Body"].read() == large
+        for name, extra in (("thin", {}), ("thin-copy", secret)):
+            body = client.get_object(**bucket, Key=name, **extra)["Body"].read()
+            assert body == b"written with two shards"
+
     client.complete_multipart_upload(**parts["thin-staged"])
-    for name in ("thin-parts", "thin-staged"):
-        assert client.get_object(**bucket, Key=name)["Body"].read() == large
-    assert client.get_object(**bucket, Key="thin")["Body"].read() == b"written with two shards"
+    process, address = started[0]
+    halt(process)
+    readable()
     started[0] = start_node(stack, root / "node-0", key, 0, address)
     print(f"Writes during a node restart were complete again {took:.0f} s after it", flush=True)
+
+    # Replace a disk while the maintenance process is down as well.
+    used = names(2)
+    halt(keeping)
+    process, address = started[1]
+    halt(process)
+    (root / "node-1").rename(root / "lost-disk")
+    started[1] = start_node(stack, root / "node-1", key, 1, address)
+    begin = time.monotonic()
+    keeping = keeper()
+
+    def rebuilt():
+        assert names(1) >= used, len(used - names(1))
+
+    eventually(rebuilt, 60)
+    took = time.monotonic() - begin
+    process, address = started[2]
+    halt(process)
+    readable()
+    started[2] = start_node(stack, root / "node-2", key, 2, address)
+    halt(keeping)
+    print(f"A replaced disk had its {len(used)} shards again after {took:.1f} s", flush=True)
 
 
 def main():
@@ -256,7 +297,7 @@ def main():
         bucket = dict(Bucket="scale")
         clients[0].create_bucket(**bucket)
         rebalance(stack, fleet, profile)
-        complete(stack, root, key, started, clients[0])
+        complete(stack, root, key, started, attach(9))
 
         # Every gateway publishes parts of one upload at once. SDK retries are off,
         # so one surfaced catalog conflict fails the test.

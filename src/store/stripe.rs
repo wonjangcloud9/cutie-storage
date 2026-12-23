@@ -28,6 +28,7 @@ mod import;
 mod mend;
 pub(crate) mod network;
 mod pace;
+mod rounds;
 pub(crate) mod router;
 mod scan;
 mod sessions;

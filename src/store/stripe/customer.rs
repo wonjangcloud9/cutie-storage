@@ -272,13 +272,14 @@ impl Layout {
                 .map_err(|_| wrong()),
         }
     }
-    /// Copy a part to new pages under another key.
+    /// Copy a part to new pages under another key. The flag tells whether one of
+    /// them has only two shards.
     pub(super) fn rekey(
         &self,
         part: &PartRef,
         source: Option<&Key>,
         target: Option<&Wrap>,
-    ) -> io::Result<PartRef> {
+    ) -> io::Result<(PartRef, bool)> {
         let from = self.unlock(part, source)?;
         let from = from.as_ref().unwrap_or(&self.key);
         let sealed = target.cloned().map(BodyKey::new).transpose()?;
@@ -311,10 +312,11 @@ impl Layout {
         let material = sealed.map(|k| k.material(&binding)).transpose()?;
         self.save_pages(&id, &pages)?;
         run.settle();
-        Ok(PartRef {
+        let part = PartRef {
             id,
             material,
             ..part.clone()
-        })
+        };
+        Ok((part, pages.iter().any(|page| page.thin)))
     }
 }

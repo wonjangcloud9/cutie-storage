@@ -25,9 +25,16 @@ const AVOID: Duration = Duration::from_secs(5);
 // so a gateway rarely picks one that is just being closed.
 const KEEP: Duration = Duration::from_secs(20);
 const REUSE: Duration = Duration::from_secs(10);
+const DISK: &str = "stripe-disk";
 const IDLE_NODE: usize = 256;
 const IDLE_GATEWAY: usize = 16;
 
+#[derive(Clone, Copy)]
+enum Op {
+    Page,
+    Reclaim,
+    Disk,
+}
 pub(super) struct Nodes {
     addresses: [Vec<Endpoint>; 3],
     key: hmac::Key,
@@ -196,7 +203,7 @@ impl Nodes {
         let mut error = invalid();
         for offset in 0..if primary_only { 1 } else { pool.len() } {
             let addr = &pool[(start + offset) % pool.len()];
-            match self.request(addr, i, cluster, id, body, false) {
+            match self.request(addr, i, cluster, id, body, Op::Page) {
                 Ok(bytes) => return Ok((bytes, offset > 0)),
                 Err(e) => error = e,
             }
@@ -278,12 +285,28 @@ impl Nodes {
     pub(super) fn reclaim(&self, cluster: &str, id: &str) -> io::Result<()> {
         for (i, pool) in self.addresses.iter().enumerate() {
             for addr in pool {
-                if !self.request(addr, i, cluster, id, None, true)?.is_empty() {
+                if !self
+                    .request(addr, i, cluster, id, None, Op::Reclaim)?
+                    .is_empty()
+                {
                     return Err(invalid());
                 }
             }
         }
         Ok(())
+    }
+    /// The identity of the disk of every node that answers.
+    pub(super) fn disks(&self, cluster: &str) -> BTreeMap<String, String> {
+        let none = "0".repeat(32);
+        let mut found = BTreeMap::new();
+        for (i, pool) in self.addresses.iter().enumerate() {
+            for addr in pool {
+                if let Ok(disk) = self.request(addr, i, cluster, &none, None, Op::Disk) {
+                    found.insert(addr.to_string(), digest(&disk));
+                }
+            }
+        }
+        found
     }
     fn idle(&self, address: &Endpoint) -> Option<TcpStream> {
         let mut idle = self.idle.lock().ok()?;
@@ -314,10 +337,10 @@ impl Nodes {
         cluster: &str,
         id: &str,
         body: Option<&[u8]>,
-        reclaim: bool,
+        op: Op,
     ) -> io::Result<Vec<u8>> {
         if let Some(socket) = self.idle(address) {
-            match self.request_on(socket, address, i, cluster, id, body, reclaim) {
+            match self.request_on(socket, address, i, cluster, id, body, op) {
                 Ok(data) => return Ok(data),
                 Err(e) => {
                     // The others are probably dead too.
@@ -334,7 +357,7 @@ impl Nodes {
             }
         }
         let socket = address.connect(Duration::from_millis(800))?;
-        self.request_on(socket, address, i, cluster, id, body, reclaim)
+        self.request_on(socket, address, i, cluster, id, body, op)
     }
     #[allow(clippy::too_many_arguments)]
     fn request_on(
@@ -345,14 +368,18 @@ impl Nodes {
         cluster: &str,
         id: &str,
         body: Option<&[u8]>,
-        reclaim: bool,
+        op: Op,
     ) -> io::Result<Vec<u8>> {
         let bytes = body.unwrap_or_default();
         if cluster.len() != 32 || id.len() != 32 || bytes.len() > MAX {
             return Err(invalid());
         }
         let mut header = [0; HEADER];
-        header[0] = if reclaim { 2 } else { u8::from(body.is_some()) };
+        header[0] = match op {
+            Op::Page => u8::from(body.is_some()),
+            Op::Reclaim => 2,
+            Op::Disk => 3,
+        };
         header[1..33].copy_from_slice(cluster.as_bytes());
         header[33..65].copy_from_slice(id.as_bytes());
         header[65..97].copy_from_slice(&random::<32>()?);
@@ -429,6 +456,7 @@ impl Node {
         self.check_marker()?;
         let result = match header[0] {
             0 if data.is_empty() => read(&path, MAX)?,
+            3 if data.is_empty() => read(&self.root.join(DISK), 32)?,
             2 if data.is_empty() && env::var_os("CUTIE_STRIPE_GC_SECONDS").is_some() => {
                 match fs::remove_file(path) {
                     Ok(()) => (),
@@ -535,6 +563,10 @@ pub(crate) async fn serve() -> Result<(), Failure> {
     } else if read(&marker, 32)? != expected.as_ref() {
         return Err("unexpected node directory, key or index".into());
     }
+    // A replaced disk is known by a new identity, and gets its shards back.
+    if !root.join(DISK).try_exists()? {
+        atomic(&root.join(DISK), &random::<32>()?)?;
+    }
     let node = Arc::new(Node { root, index, key });
     let slots = Arc::new(tokio::sync::Semaphore::new(capacity as usize));
     let idle = Arc::new(tokio::sync::Semaphore::new(IDLE_NODE));
@@ -559,57 +591,6 @@ pub(crate) async fn serve() -> Result<(), Failure> {
     }
     let _all = slots.acquire_many(capacity).await?;
     Ok(())
-}
-
-// The scanner only touches authenticated, immutable page IDs. A concurrent
-// catalog update may leave an orphan but can never be overwritten by a repair.
-impl Engine {
-    pub(crate) fn start_repair(&self) -> Result<(), Failure> {
-        let Some(value) = env::var_os("CUTIE_STRIPE_REPAIR_SECONDS") else {
-            return Ok(());
-        };
-        let seconds = value
-            .to_str()
-            .ok_or("expected scan interval")?
-            .parse::<u64>()?;
-        if !(1..=604800).contains(&seconds) || self.layout.nodes.is_none() {
-            return Err("CUTIE_STRIPE_REPAIR_SECONDS requires remote nodes and 1..604800".into());
-        }
-        self.start_mending();
-        let weak = Arc::downgrade(&self.layout);
-        tokio::spawn(async move {
-            let mut wait = seconds;
-            let mut retry = 60;
-            loop {
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                let Some(layout) = weak.upgrade() else { break };
-                // When the runtime cancels this task, the marker is dropped.
-                // The blocking scan exits between pages, including on large objects.
-                let marker = Arc::new(());
-                let running = Arc::downgrade(&marker);
-                let result = tokio::task::spawn_blocking(move || {
-                    layout.scan(false, || running.strong_count() > 0)
-                })
-                .await;
-                drop(marker);
-                // A node may be back soon. Damage that stays is not worth a
-                // full scan every minute.
-                (wait, retry) = match result {
-                    Ok(Ok(())) => (seconds, 60),
-                    failed => {
-                        let reason = match failed {
-                            Ok(Err(e)) => e.to_string(),
-                            _ => "stopped".into(),
-                        };
-                        let wait = seconds.min(retry);
-                        eprintln!("network stripe scan incomplete, retry in {wait}s: {reason}");
-                        (wait, retry.saturating_mul(2))
-                    }
-                };
-            }
-        });
-        Ok(())
-    }
 }
 
 #[cfg(test)]

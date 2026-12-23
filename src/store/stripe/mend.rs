@@ -49,20 +49,13 @@ fn allowed() -> bool {
 }
 
 impl Layout {
-    /// Leave a note if a page of this part has only two shards. Call it before
+    /// Leave a note for a part that has a page with only two shards. Call it before
     /// the commit, so that a crash in between cannot lose it.
-    pub(super) fn note_thin(
-        &self,
-        staged: &disk::Staged,
-        bucket: &str,
-        key: &str,
-        upload: Option<&str>,
-    ) {
-        let Some(raft) = self.raft.as_ref().filter(|_| staged.thin && allowed()) else {
+    pub(super) fn note_thin(&self, id: &str, bucket: &str, key: &str, upload: Option<&str>) {
+        let Some(raft) = self.raft.as_ref().filter(|_| allowed()) else {
             return;
         };
         let write = || -> io::Result<()> {
-            let id = &staged.part.id;
             let note = serde_json::to_vec(&Note {
                 bucket: bucket.into(),
                 key: key.into(),

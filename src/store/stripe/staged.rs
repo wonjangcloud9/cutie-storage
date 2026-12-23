@@ -122,7 +122,9 @@ impl Layout {
         staged: &disk::Staged,
         check: impl Fn(&Catalog) -> S3Result<()>,
     ) -> S3Result<()> {
-        self.note_thin(staged, bucket, key, Some(id));
+        if staged.thin {
+            self.note_thin(&staged.part.id, bucket, key, Some(id));
+        }
         self.try_put_part(bucket, id, number, staged, check)?;
         staged.run.settle();
         Ok(())
