@@ -24,6 +24,8 @@ pub(in crate::store) struct Intake {
     tasks: VecDeque<JoinHandle<io::Result<Page>>>,
     pages: Vec<Page>,
     pending: Vec<u8>,
+    // Without a client nobody needs the pages that still wait for a node.
+    until: disk::Until,
     size: usize,
     len: usize,
 }
@@ -57,6 +59,7 @@ impl Intake {
             tasks: VecDeque::with_capacity(window),
             pages: Vec::with_capacity(size.div_ceil(PAGE)),
             pending: Vec::new(),
+            until: disk::Until(disk::Patience::long()),
             size,
             len: 0,
         }))
@@ -105,11 +108,12 @@ impl Intake {
         let name = self.names.next().ok_or_else(|| internal(invalid()))?;
         tokio::task::block_in_place(|| hashes.update(&page));
         let (layout, hold) = (self.layout.clone(), (self.key.clone(), self.run.clone()));
+        let patience = self.until.0.clone();
         let cipher = self.cipher.clone().unwrap_or_else(|| layout.key.clone());
         self.tasks.push_back(tokio::task::spawn_blocking(move || {
             // The task holds them until its last shard is written.
             let _hold = (hold, extra);
-            layout.write_with(name, page, &cipher)
+            layout.write_with(name, page, &cipher, &patience)
         }));
         Ok(())
     }

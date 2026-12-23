@@ -89,7 +89,7 @@ type Sent = io::Result<(Bytes, Option<Extra>)>;
 
 /// The two ends of one download. The client's end asks for every page and tells
 /// how long it took for the last one, so the other end knows what to read early.
-pub(super) fn download(limit: usize) -> (Feed, Download) {
+pub(super) fn download(limit: usize, until: disk::Until) -> (Feed, Download) {
     let (pages, received) = tokio::sync::mpsc::unbounded_channel();
     let (asks, asked) = std::sync::mpsc::channel();
     let feed = Feed {
@@ -107,6 +107,7 @@ pub(super) fn download(limit: usize) -> (Feed, Download) {
         page: Bytes::new(),
         place: None,
         since: None,
+        _until: until,
     };
     (feed, download)
 }
@@ -193,6 +194,8 @@ pub(in crate::store) struct Download {
     // The page keeps its place in the budget until it is sent.
     place: Option<Extra>,
     since: Option<Instant>,
+    // A client that left needs no more pages.
+    _until: disk::Until,
 }
 impl Download {
     pub(in crate::store) async fn next(&mut self) -> Option<io::Result<Bytes>> {
@@ -219,7 +222,7 @@ mod tests {
     /// Send `count` pages to a client that takes `pause` for each frame. Returns
     /// the most pages that were read but not yet asked for.
     fn transfer(count: usize, limit: usize, pause: Duration) -> usize {
-        let (mut feed, mut download) = download(limit);
+        let (mut feed, mut download) = download(limit, disk::Until(disk::Patience::none()));
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -264,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_client_that_leaves_ends_the_download() {
-        let (mut feed, download) = download(4);
+        let (mut feed, download) = download(4, disk::Until(disk::Patience::none()));
         drop(download);
         assert!(feed.admit(&mut VecDeque::new()).is_err());
     }

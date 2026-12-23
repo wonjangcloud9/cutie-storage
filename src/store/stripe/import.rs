@@ -73,7 +73,11 @@ impl Engine {
                     {
                         pages.push(disk::joined(task)?);
                     }
-                    tasks.push_back(scope.spawn(move || l.write_with(name, data, &l.key)));
+                    tasks.push_back(
+                        scope.spawn(move || {
+                            l.write_with(name, data, &l.key, &disk::Patience::long())
+                        }),
+                    );
                 }
                 for task in tasks {
                     pages.push(disk::joined(task)?);

@@ -165,11 +165,11 @@ def rebuild(stack, root, key, profile):
             denied(s3.get_object, **bucket, Key="0-first")
 
 
-def denied(call, **params):
+def denied(call, code="InternalError", **params):
     try:
         call(**params)
     except ClientError as e:
-        assert e.response["Error"]["Code"] == "InternalError", e
+        assert e.response["Error"]["Code"] == code, e
     else:
         raise AssertionError("unexpected success without two authenticated nodes")
 
@@ -312,8 +312,10 @@ def main():
             assert s3.get_object(**obj)["Body"].read() == data
             s3.put_object(**obj, Body=data[::-1])
             stop(nodes[1])
-            denied(s3.put_object, **obj, Body=b"not enough nodes")
-            denied(s3.get_object, **obj)
+            denied(s3.put_object, "ServiceUnavailable", **obj, Body=b"not enough nodes")
+            begin = time.monotonic()
+            denied(s3.get_object, "ServiceUnavailable", **obj)
+            assert time.monotonic() - begin < 5
             start_node(stack, disks[1], key, 1, addresses[1])
             assert s3.get_object(**obj)["Body"].read() == data[::-1]
         run("--scrub-stripes", fail=True)
@@ -351,7 +353,7 @@ def main():
         wrong.write_bytes(os.urandom(32))
         with patch.dict(os.environ, CUTIE_NODE_KEY_FILE=str(wrong)):
             with server(catalog, security=profile) as (s3, _):
-                denied(s3.put_object, **obj, Body=b"untrusted")
+                denied(s3.put_object, "ServiceUnavailable", **obj, Body=b"untrusted")
                 denied(s3.get_object, **obj)
         with server(catalog, security=profile) as (s3, _):
             assert s3.get_object(**obj)["Body"].read() == data[::-1]

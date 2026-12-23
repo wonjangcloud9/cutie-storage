@@ -1,5 +1,12 @@
 use super::*;
-use std::{collections::VecDeque, sync::LazyLock};
+use std::{
+    collections::VecDeque,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 // Pages in flight per transfer. Each holds up to 4 MiB of plaintext and its
 // three shards, so a large object is limited by bandwidth, not round trips.
@@ -39,6 +46,54 @@ impl Staged {
         }
     }
 }
+/// Fewer than two shard roles could store or deliver a page.
+pub(in crate::store) const NO_QUORUM: &str = "stripe quorum unavailable";
+/// How long a body of several pages waits for nodes that restart or stall. A
+/// client repeats a small request sooner than that, but may need hours for a
+/// part, and many cannot continue a broken download.
+#[derive(Clone)]
+pub(super) struct Patience {
+    time: Duration,
+    over: Arc<AtomicBool>,
+}
+impl Patience {
+    pub(super) fn none() -> Self {
+        Self {
+            time: Duration::ZERO,
+            over: Arc::default(),
+        }
+    }
+    pub(super) fn long() -> Self {
+        Self {
+            time: Duration::from_secs(30),
+            ..Self::none()
+        }
+    }
+    /// Repeat `work` while too few nodes answer.
+    fn keep<T>(&self, mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let until = Instant::now() + self.time;
+        let mut pause = Duration::from_millis(200);
+        loop {
+            match work() {
+                Err(e)
+                    if e.to_string() == NO_QUORUM
+                        && Instant::now() + pause < until
+                        && !self.over.load(Ordering::Relaxed) => {}
+                result => return result,
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    }
+}
+/// Ends the patience of a transfer when it is dropped.
+pub(super) struct Until(pub(super) Patience);
+impl Drop for Until {
+    fn drop(&mut self) {
+        self.0.over.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Layout {
     /// Names for the pages of one body.
     pub(super) fn reserve(
@@ -59,6 +114,7 @@ impl Layout {
         id: String,
         bytes: Vec<u8>,
         key: &LessSafeKey,
+        patience: &Patience,
     ) -> io::Result<Page> {
         let len = bytes.len();
         let mut data = seal(key, &format!("{}/page/{id}", self.id), bytes)?;
@@ -71,25 +127,26 @@ impl Layout {
         let hashes = shards.map(digest);
         let mut thin = false;
         if let Some(nodes) = &self.nodes {
-            let count = std::thread::scope(|scope| {
-                let tasks = shards
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, shard)| {
+            let mut stored = [false; 3];
+            // A page keeps its name and content, so it may be sent again.
+            patience.keep(|| {
+                std::thread::scope(|scope| {
+                    for ((i, shard), stored) in shards.into_iter().enumerate().zip(&mut stored) {
                         let id = &id;
-                        scope.spawn(move || nodes.exchange(i, &self.id, id, Some(shard), false))
-                    })
-                    .collect::<Vec<_>>();
-                tasks
-                    .into_iter()
-                    .map(|t| t.join())
-                    .filter(|r| matches!(r, Ok(Ok(_))))
-                    .count()
-            });
-            if count < 2 {
-                return Err(io::Error::other("stripe write quorum unavailable"));
-            }
-            if count < 3 {
+                        if !*stored {
+                            scope.spawn(move || {
+                                *stored =
+                                    nodes.exchange(i, &self.id, id, Some(shard), false).is_ok();
+                            });
+                        }
+                    }
+                });
+                if stored.iter().filter(|s| **s).count() < 2 {
+                    return Err(io::Error::other(NO_QUORUM));
+                }
+                Ok(())
+            })?;
+            if stored.contains(&false) {
                 eprintln!("stripe write has two durable shards, repair pending");
                 crate::telemetry::degraded();
                 thin = true;
@@ -136,6 +193,20 @@ impl Layout {
                 .each_ref()
                 .map(|v| Some(read(&v.join(&name), n).map(|bytes| (bytes, false))))
         };
+        // A node that is away may come back, unlike a damaged shard. A node
+        // without the shard, or with another key, answers by hanging up.
+        let away = results.iter().any(|r| match r {
+            None => true,
+            Some(Err(e)) => !matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ),
+            Some(Ok(_)) => false,
+        });
+        let lost = || match &self.nodes {
+            Some(_) if away => io::Error::other(NO_QUORUM),
+            _ => invalid(),
+        };
         for (i, result) in results.into_iter().enumerate() {
             match result {
                 Some(Ok((bytes, fallback)))
@@ -154,7 +225,7 @@ impl Layout {
                 continue;
             }
             let (Some(a), Some(b)) = (&shards[(i + 1) % 3], &shards[(i + 2) % 3]) else {
-                return Err(invalid());
+                return Err(lost());
             };
             let recovered = xor(a, b);
             if digest(&recovered) != page.hashes[i] {
@@ -246,7 +317,8 @@ impl Layout {
             })?;
             if !pending.is_empty() {
                 let id = name(&mut names)?;
-                pages.push(self.write_with(id, pending, cipher).map_err(internal)?)
+                let page = self.write_with(id, pending, cipher, &Patience::none());
+                pages.push(page.map_err(internal)?)
             }
         } else {
             let count = body.len().div_ceil(PAGE);
@@ -269,7 +341,7 @@ impl Layout {
                         let id = name(&mut names)?;
                         tasks.push_back(scope.spawn(move || {
                             let _extra = extra;
-                            self.write_with(id, page, cipher)
+                            self.write_with(id, page, cipher, &Patience::long())
                         }));
                     }
                     Ok(())
@@ -281,7 +353,8 @@ impl Layout {
             })?;
             if !pending.is_empty() {
                 let id = name(&mut names)?;
-                pages.push(self.write_with(id, pending, cipher).map_err(internal)?)
+                let page = self.write_with(id, pending, cipher, &Patience::long());
+                pages.push(page.map_err(internal)?)
             }
         }
         let id = id().map_err(internal)?;
@@ -315,9 +388,10 @@ impl Layout {
         if range.is_empty() {
             return download::PendingBody::Complete(Default::default());
         }
+        let long = Patience::long();
         let (mut feed, download) = match window() {
-            Ok(window) => pace::download(window),
-            Err(_) => pace::download(1),
+            Ok(window) => pace::download(window, Until(long.clone())),
+            Err(_) => pace::download(1, Until(long.clone())),
         };
         tokio::task::spawn_blocking(move || {
             let _pin = pin;
@@ -325,6 +399,8 @@ impl Layout {
             // Read ahead in order. A closed connection stops after the pages
             // already requested.
             let result = std::thread::scope(|scope| -> io::Result<()> {
+                // After an error, the other pages are no longer needed.
+                let _until = Until(long.clone());
                 let mut tasks = VecDeque::new();
                 let mut pos = 0;
                 'parts: for part in entry.parts {
@@ -346,10 +422,18 @@ impl Layout {
                             let start = range.start.saturating_sub(pos) as usize;
                             let stop = (range.end.min(end) - pos) as usize;
                             let (key, pages) = (key.clone(), pages.clone());
+                            // Before the first page the client can still get an error.
+                            let begun = pos > range.start;
+                            let patience = if begun {
+                                long.clone()
+                            } else {
+                                Patience::none()
+                            };
                             let extra = feed.admit(&mut tasks)?;
                             let task = scope.spawn(move || {
                                 let key = key.as_deref().unwrap_or(&layout.key);
-                                let (bytes, _) = layout.read_page(&pages[n], false, Some(key))?;
+                                let (bytes, _) = patience
+                                    .keep(|| layout.read_page(&pages[n], false, Some(key)))?;
                                 Ok(hyper::body::Bytes::from(bytes).slice(start..stop))
                             });
                             tasks.push_back((task, extra));
@@ -553,7 +637,7 @@ impl Layout {
                 let (names, run) = self.reserve(old.len(), None)?;
                 for (p, id) in old.iter().zip(names) {
                     let (bytes, _) = self.read_page(p, true, Some(&self.key))?;
-                    pages.push(self.write_with(id, bytes, &dek)?);
+                    pages.push(self.write_with(id, bytes, &dek, &Patience::long())?);
                 }
                 part.id = id()?;
                 part.material = Some(

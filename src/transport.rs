@@ -1,6 +1,7 @@
 //! Connection budgets and stall timers. Never bound a healthy transfer by
 //! wall-clock time: every timer here measures a peer that stopped making
 //! progress, so a slow link can finish a large object.
+use crate::leftover::{Leftover, Linger, Unread};
 use hyper::body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint};
 use std::{
     collections::HashMap,
@@ -172,13 +173,17 @@ impl Stall {
 pub struct Idle<S> {
     io: S,
     stall: Stall,
+    shut: bool,
+    linger: Linger,
 }
 
 impl<S> Idle<S> {
-    pub fn new(io: S, limit: Duration) -> Self {
+    pub fn new(io: S, limit: Duration, unread: Unread) -> Self {
         Self {
             io,
             stall: Stall(limit, None),
+            shut: false,
+            linger: Linger::new(unread),
         }
     }
     fn settle<T>(
@@ -210,7 +215,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Idle<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Idle<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Idle<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -235,23 +240,39 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Idle<S> {
         self.settle(cx, poll)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let poll = Pin::new(&mut self.io).poll_shutdown(cx);
-        self.settle(cx, poll)
+        if !self.shut {
+            let poll = Pin::new(&mut self.io).poll_shutdown(cx);
+            std::task::ready!(self.settle(cx, poll))?;
+            self.shut = true;
+        }
+        let this = &mut *self;
+        this.linger.poll(&mut this.io, cx).map(Ok)
     }
 }
 
 /// Fail a request body whose sender is silent for the idle limit. The timer
 /// runs only while a handler is waiting for the next frame.
 pub struct Timed {
-    body: Incoming,
+    // Taken only when it is dropped.
+    body: Option<Incoming>,
     stall: Stall,
+    leftover: Leftover,
 }
 
 impl Timed {
-    pub fn new(body: Incoming, limit: Duration) -> Self {
+    pub fn new(body: Incoming, limit: Duration, leftover: Leftover) -> Self {
         Self {
-            body,
+            body: Some(body),
             stall: Stall(limit, None),
+            leftover,
+        }
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take() {
+            self.leftover.abandon(body);
         }
     }
 }
@@ -264,7 +285,12 @@ impl HttpBody for Timed {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        match Pin::new(&mut self.body).poll_frame(cx) {
+        let Some(body) = &mut self.body else {
+            return Poll::Ready(None);
+        };
+        let poll = Pin::new(body).poll_frame(cx);
+        self.leftover.asked();
+        match poll {
             Poll::Pending if self.stall.expired(cx) => Poll::Ready(Some(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "request body stalled",
@@ -272,15 +298,20 @@ impl HttpBody for Timed {
             Poll::Pending => Poll::Pending,
             Poll::Ready(frame) => {
                 self.stall.progress();
+                if frame.is_none() || self.is_end_stream() {
+                    self.leftover.finished();
+                }
                 Poll::Ready(frame.map(|f| f.map_err(io::Error::other)))
             }
         }
     }
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.body.as_ref().is_none_or(|b| b.is_end_stream())
     }
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        self.body
+            .as_ref()
+            .map_or_else(SizeHint::new, |b| b.size_hint())
     }
 }
 
@@ -377,7 +408,7 @@ mod tests {
     async fn stalled_writer_times_out_but_progress_resets_the_timer() {
         // A 64-byte pipe: the reader decides when the writer makes progress.
         let (near, mut far) = tokio::io::duplex(64);
-        let mut io = Idle::new(near, Duration::from_secs(10));
+        let mut io = Idle::new(near, Duration::from_secs(10), Unread::default());
         io.write_all(&[0; 64]).await.unwrap();
         let reader = tokio::spawn(async move {
             let mut buf = [0; 64];

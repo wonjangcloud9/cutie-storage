@@ -18,6 +18,7 @@ mod consensus;
 mod intake;
 mod manifest;
 pub(super) use consensus::LOST_PIN;
+pub(super) use disk::NO_QUORUM;
 pub(super) use intake::Intake;
 mod customer;
 mod disk;

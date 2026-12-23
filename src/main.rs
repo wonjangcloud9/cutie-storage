@@ -6,6 +6,7 @@ mod console;
 mod form_post;
 #[cfg(test)]
 mod fuzzing;
+mod leftover;
 #[cfg(test)]
 mod recovery;
 mod security;
@@ -891,7 +892,13 @@ async fn run(
                 (Box::new(socket), None)
             };
             let (opened, lifetime) = (Instant::now(), age.map(transport::lifetime));
-            let svc = service_fn(move |mut req: Request<Incoming>| {
+            let unread = leftover::Unread::default();
+            let ending = unread.clone();
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let ending = ending.clone();
+                let on_demand = req.headers().contains_key(hyper::header::EXPECT);
+                let left = leftover::Leftover::new(req.body(), on_demand);
+                let mut req = req.map(|body| transport::Timed::new(body, idle, left.clone()));
                 let addressed = domain.as_ref().map_or(Ok(false), |d| d.classify(&mut req));
                 let log_queue = log_queue.clone();
                 let pool = match *req.method() {
@@ -992,13 +999,9 @@ async fn run(
                                 .get("x-amz-content-sha256")
                                 .is_some_and(|v| v == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")
                             {
-                                req.map(|body| {
-                                    signed_chunks::wrap(transport::Timed::new(body, idle))
-                                })
+                                req.map(signed_chunks::wrap)
                             } else {
-                                req.map(|body| {
-                                    Body::http_body_unsync(transport::Timed::new(body, idle))
-                                })
+                                req.map(Body::http_body_unsync)
                             };
                             let overhead = if req.method() == "PUT" {
                                 store::representation::fold_transport(req.headers_mut());
@@ -1299,6 +1302,9 @@ async fn run(
                 };
                 async move {
                     let mut result = served.await;
+                    if let Ok(response) = &mut result {
+                        left.settle(response, &ending).await;
+                    }
                     // The client learns it with a response, so no request is lost.
                     if let Ok(response) = &mut result
                         && lifetime.is_some_and(|limit| opened.elapsed() >= limit)
@@ -1315,7 +1321,10 @@ async fn run(
             let mut http = http1::Builder::new();
             http.timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(head);
-            let conn = http.serve_connection(TokioIo::new(transport::Idle::new(socket, idle)), svc);
+            let conn = http.serve_connection(
+                TokioIo::new(transport::Idle::new(socket, idle, unread)),
+                svc,
+            );
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => {}

@@ -136,7 +136,7 @@ fn internal(e: impl std::fmt::Display) -> S3Error {
         return refused;
     }
     eprintln!("storage error: {e}");
-    if e.to_string() == stripe::LOST_PIN {
+    if [stripe::LOST_PIN, stripe::NO_QUORUM].contains(&e.to_string().as_str()) {
         return s3_error!(ServiceUnavailable);
     }
     s3_error!(InternalError)

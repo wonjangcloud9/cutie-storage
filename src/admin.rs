@@ -4,7 +4,8 @@
 //! Writes require `Content-Type: application/json` or no body, and PUT or DELETE,
 //! so a browser that cached the credential cannot be driven by a cross-site form.
 use crate::store::Store;
-use hyper::{Method, Request, Response, StatusCode, body::Incoming};
+use crate::transport::Timed;
+use hyper::{Method, Request, Response, StatusCode};
 use s3s::Body;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -25,7 +26,7 @@ fn error(status: StatusCode, message: &str) -> Response<Body> {
     reply(status, json!({ "error": message }))
 }
 
-async fn read(body: Incoming) -> Option<Vec<u8>> {
+async fn read(body: Timed) -> Option<Vec<u8>> {
     use hyper::body::Body as _;
     let mut body = std::pin::pin!(body);
     let mut out = Vec::new();
@@ -54,7 +55,7 @@ async fn audited(operation: &str, detail: Value) -> bool {
 }
 
 pub async fn handle(
-    req: Request<Incoming>,
+    req: Request<Timed>,
     db: Option<Store>,
     accounts: Option<std::sync::Arc<crate::security::accounts::Accounts>>,
     auth: &str,
@@ -197,7 +198,7 @@ fn quota_result(r: s3s::S3Result<()>) -> Response<Body> {
     }
 }
 
-async fn json(req: Request<Incoming>) -> Result<Vec<u8>, Response<Body>> {
+async fn json(req: Request<Timed>) -> Result<Vec<u8>, Response<Body>> {
     let json = req
         .headers()
         .get("content-type")
@@ -216,7 +217,7 @@ async fn json(req: Request<Incoming>) -> Result<Vec<u8>, Response<Body>> {
 }
 
 async fn create_user(
-    req: Request<Incoming>,
+    req: Request<Timed>,
     db: Store,
     accounts: &crate::security::accounts::Accounts,
     name: String,

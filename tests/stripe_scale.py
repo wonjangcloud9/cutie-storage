@@ -233,6 +233,63 @@ def complete(stack, root, key, started, path):
     print(f"A replaced disk had its {len(used)} shards again after {took:.1f} s", flush=True)
 
 
+def interrupt(client, stack, root, key, started):
+    """Large transfers survive a restart of two shard nodes. Small requests fail at once."""
+    bucket = dict(Bucket="scale")
+    obj = dict(**bucket, Key="interrupted")
+    size = 96 * MIB
+    client.put_object(**bucket, Key="small", Body=b"x")
+
+    def refused(call, **params):
+        begin = time.monotonic()
+        try:
+            call(**bucket, **params)
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "ServiceUnavailable", e
+        else:
+            raise AssertionError("One shard role is not enough")
+        assert time.monotonic() - begin < 5
+
+    def outage(running):
+        for i in (0, 1):
+            started[i][0].terminate()
+            assert started[i][0].wait(timeout=20) is not None
+        assert not running.done()
+        refused(client.put_object, Key="refused", Body=b"x")
+        refused(client.get_object, Key="small")
+        time.sleep(4)
+        for i in (0, 1):
+            started[i] = start_node(stack, root / f"node-{i}", key, i, started[i][1])
+
+    with ThreadPoolExecutor(1) as pool:
+        obj["UploadId"] = client.create_multipart_upload(**obj)["UploadId"]
+        body = Pattern(size, pause=0.03)
+        part = pool.submit(client.upload_part, **obj, PartNumber=1, Body=body, ContentLength=size)
+        assert body.started.wait(20)
+        time.sleep(0.5)
+        outage(part)
+        tag = part.result(timeout=60)["ETag"]
+        client.complete_multipart_upload(**obj, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": tag}]})
+        stream = client.get_object(**bucket, Key="interrupted")["Body"]
+        begun = threading.Event()
+
+        def receive():
+            h = hashlib.sha256()
+            while chunk := stream.read(MIB):
+                h.update(chunk)
+                begun.set()
+                time.sleep(0.03)
+            return h.hexdigest()
+
+        download = pool.submit(receive)
+        assert begun.wait(20)
+        outage(download)
+        assert download.result(timeout=60) == digest(Pattern(size))
+    for name in ("interrupted", "small"):
+        client.delete_object(**bucket, Key=name)
+    print("96 MiB went up and down while two shard nodes were away for four seconds", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--large-mib", type=int, default=832, help="single part size, above the 768 MiB SQLite limit")
@@ -298,6 +355,7 @@ def main():
         clients[0].create_bucket(**bucket)
         rebalance(stack, fleet, profile)
         complete(stack, root, key, started, attach(9))
+        interrupt(clients[0], stack, root, key, started)
 
         # Every gateway publishes parts of one upload at once. SDK retries are off,
         # so one surfaced catalog conflict fails the test.

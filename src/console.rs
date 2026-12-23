@@ -1,9 +1,10 @@
 use crate::store::{Store, capacity};
-use hyper::{Request, Response, body::Incoming};
+use crate::transport::Timed;
+use hyper::{Request, Response};
 use s3s::Body;
 use subtle::ConstantTimeEq;
 pub async fn render(
-    req: Request<Incoming>,
+    req: Request<Timed>,
     db: Option<Store>,
     stripe: Option<crate::store::stripe::Engine>,
     auth: &str,

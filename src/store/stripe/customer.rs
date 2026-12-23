@@ -299,7 +299,7 @@ impl Layout {
                 tasks.push_back(scope.spawn(move || {
                     let _extra = extra;
                     let (plain, _) = self.read_page(page, false, Some(from))?;
-                    self.write_with(name, plain, to)
+                    self.write_with(name, plain, to, &disk::Patience::long())
                 }));
             }
             for task in tasks {
