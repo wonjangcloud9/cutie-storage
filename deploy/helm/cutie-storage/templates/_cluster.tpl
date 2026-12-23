@@ -18,6 +18,9 @@
 {{- if not (has $c.shards.antiAffinity (list "required" "preferred")) -}}
 {{- fail "cluster.shards.antiAffinity must be required or preferred" -}}
 {{- end -}}
+{{- if not (has $c.shards.zoneSpread (list "required" "preferred")) -}}
+{{- fail "cluster.shards.zoneSpread must be required or preferred" -}}
+{{- end -}}
 {{- with $c.gateway.autoscaling -}}
 {{- if and .enabled (or (lt (int .minReplicas) 1) (lt (int .maxReplicas) (int .minReplicas))) -}}
 {{- fail "cluster.gateway.autoscaling needs 1 <= minReplicas <= maxReplicas" -}}
@@ -144,13 +147,15 @@ spec:
     {{- include "cutie.podSecurity" $root | nindent 4 }}
   {{- if $serving }}
   topologySpreadConstraints:
+    {{- range list "topology.kubernetes.io/zone" "kubernetes.io/hostname" }}
     - maxSkew: 1
-      topologyKey: kubernetes.io/hostname
+      topologyKey: {{ . }}
       whenUnsatisfiable: ScheduleAnyway
       labelSelector:
         matchLabels:
           {{- include "cutie.selectorLabels" $root | nindent 10 }}
           app.kubernetes.io/component: gateway
+    {{- end }}
   {{- end }}
   initContainers:
     # The directory only holds the cluster marker and temporary uploads. It
@@ -262,8 +267,16 @@ spec:
   affinity:
     {{- toYaml . | nindent 4 }}
   {{- end }}
-  {{- with $root.Values.tolerations }}
+  # Kubernetes waits five minutes by default before it replaces the pods of a
+  # lost node. These keep nothing there, so another node can take over early.
   tolerations:
+    {{- range list "not-ready" "unreachable" }}
+    - key: node.kubernetes.io/{{ . }}
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: {{ $c.gateway.replaceAfterSeconds }}
+    {{- end }}
+    {{- with $root.Values.tolerations }}
     {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- end }}
 {{- end -}}

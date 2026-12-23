@@ -107,8 +107,9 @@ jobs:
           rustup override set 1.96.0
           python tests/stripe_format.py
           git worktree add --detach "$RUNNER_TEMP/oldest" "$(python tests/stripe_format.py --oldest)"
-          cargo build --release --locked --manifest-path "$RUNNER_TEMP/oldest/Cargo.toml" --target-dir target
-          cp target/release/cutie-storage "$RUNNER_TEMP/cutie-oldest"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/oldest/Cargo.toml"
+          # A shared target directory would make cargo reuse the older build.
+          cp "$RUNNER_TEMP/oldest/target/release/cutie-storage" "$RUNNER_TEMP/cutie-oldest"
           cargo build --release --locked
           python -m venv .venv
           .venv/bin/python -m pip install boto3==1.45.0 botocore==1.45.0

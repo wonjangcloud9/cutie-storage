@@ -54,6 +54,14 @@ spec:
       terminationGracePeriodSeconds: 30
       securityContext:
         {{- include "cutie.podSecurity" . | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ eq $s.zoneSpread "required" | ternary "DoNotSchedule" "ScheduleAnyway" }}
+          labelSelector:
+            matchLabels:
+              {{- include "cutie.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: shard
       affinity:
         podAntiAffinity:
           {{- if eq $s.antiAffinity "required" }}

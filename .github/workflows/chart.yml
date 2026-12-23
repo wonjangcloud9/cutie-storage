@@ -54,7 +54,7 @@ jobs:
           helm template t "$chart" -f cluster.yaml > cluster-out.yaml
           grep -q 'kind: HorizontalPodAutoscaler' cluster-out.yaml
           grep -q 'path: /_ready' cluster-out.yaml
-          for bad in "cluster.nodeKeySecret=" "cluster.shards.perRole=5" "cluster.etcd.endpoints={https://a.example:2379}" "cluster.gateway.autoscaling.maxReplicas=1" "auth.existingSecret="; do
+          for bad in "cluster.nodeKeySecret=" "cluster.shards.perRole=5" "cluster.shards.zoneSpread=no" "cluster.etcd.endpoints={https://a.example:2379}" "cluster.gateway.autoscaling.maxReplicas=1" "auth.existingSecret="; do
             if helm template t "$chart" -f cluster.yaml --set "$bad" > /dev/null 2>&1; then
               echo "::error::cluster mode rendered with invalid values: $bad"; exit 1
             fi
@@ -81,3 +81,5 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install boto3==1.45.0
       - name: Upgrade in place and scale gateways with an HPA under load
         run: .venv/bin/python -u tests/kubernetes.py --upgrade-from cutie-storage:oldest --slots --rollout --kind "$RUNNER_TEMP/kind"
+      - name: Lose a zone, repair it and lose another one
+        run: .venv/bin/python -u tests/kubernetes.py --zone-loss --kind "$RUNNER_TEMP/kind"

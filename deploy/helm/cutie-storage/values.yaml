@@ -45,6 +45,11 @@ cluster:
     # "required" keeps every shard on its own node, so one lost node never
     # removes two roles. "preferred" is for test clusters only.
     antiAffinity: required
+    # Spread the shard pods over topology.kubernetes.io/zone, so that a lost
+    # zone removes only one role. "preferred" also schedules without zones or
+    # with fewer than three. "required" leaves pods pending instead. Set it
+    # before the installation: a volume usually stays in its first zone.
+    zoneSpread: preferred
     # Shard traffic is authenticated but not encrypted by TLS. Object bodies
     # are encrypted before they leave the gateway. The policy admits only
     # gateways and needs a CNI that enforces NetworkPolicy.
@@ -97,6 +102,9 @@ cluster:
     # Encrypted temporary space for bodies above 32 MiB in progress. Plan for
     # the parallel uploads per pod times their part size.
     scratchSize: 50Gi
+    # Replace gateways and the maintenance pod after their node has been lost
+    # for so many seconds. They keep no data on it.
+    replaceAfterSeconds: 30
     # Seconds a stopping pod keeps serving while load balancers remove it.
     preStopSeconds: 10
     # CUTIE_DRAIN_SECONDS: time for transfers in progress after that.

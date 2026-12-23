@@ -9,6 +9,7 @@ independent failures."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ from urllib.request import urlopen
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ConnectionClosedError
+from botocore.exceptions import BotoCoreError, ClientError, ConnectionClosedError
 
 ROOT = Path(__file__).resolve().parents[1]
 NS = "cutie"
@@ -67,6 +68,8 @@ spec:
   template:
     metadata: {{labels: {{app: etcd}}}}
     spec:
+      topologySpreadConstraints:
+        - {{maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: DoNotSchedule, labelSelector: {{matchLabels: {{app: etcd}}}}}}
       containers:
         - name: etcd
           image: {ETCD}
@@ -168,6 +171,8 @@ def main():
                         help="then scale on request slots alone, through Prometheus and its adapter")
     parser.add_argument("--rollout", action="store_true",
                         help="also restart all shard nodes and gateways in turn, with clients that never retry")
+    parser.add_argument("--zone-loss", action="store_true",
+                        help="then cut one zone of three off the network, bring it back and cut off another one")
     parser.add_argument("--upgrade-from", metavar="IMAGE", help="install this older image and upgrade it under load first")
     parser.add_argument("--keep", action="store_true", help="leave the cluster running for inspection")
     args = parser.parse_args()
@@ -194,12 +199,15 @@ def main():
             port = s.getsockname()[1]
         mapping = {"containerPort": 30443, "hostPort": port, "listenAddress": "127.0.0.1"}
         config = {"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4",
-                  "nodes": [{"role": "control-plane", "extraPortMappings": [mapping]}] + [{"role": "worker"}] * 3}
+                  "nodes": [{"role": "control-plane", "extraPortMappings": [mapping]}] + [
+                      # Two nodes in one zone are a trap for shards that only avoid the same node.
+                      {"role": "worker", "labels": {"topology.kubernetes.io/zone": zone}}
+                      for zone in ("aabc" if args.zone_loss else "abc")]}
         try:
             run(args.kind, "create", "cluster", "--name", name, "--wait", "120s", "--config", "-", stdin=json.dumps(config))
             for image in filter(None, (args.image, args.upgrade_from)):
                 run(args.kind, "load", "docker-image", image, "--name", name)
-            step("kind cluster with three workers")
+            step(f"kind cluster with {len(config['nodes']) - 1} workers in three zones")
 
             openssl(work, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test CA",
                     "-keyout", "ca.key", "-out", "ca.pem", "-addext", "basicConstraints=critical,CA:true",
@@ -262,14 +270,19 @@ def main():
             pods = json.loads(kubectl("get", "pods", "-o", "json"))["items"]
             shard_nodes = {p["spec"]["nodeName"] for p in pods if p["metadata"]["labels"].get("app.kubernetes.io/component") == "shard"}
             assert len(shard_nodes) == 3, shard_nodes
-            step("chart installed, one shard role per node")
+            zones = {}
+            for node in json.loads(kubectl("get", "nodes", "-o", "json"))["items"]:
+                zones.setdefault(node["metadata"]["labels"].get("topology.kubernetes.io/zone"), []).append(node["metadata"]["name"])
+            spread = {zone for zone, nodes in zones.items() if zone and shard_nodes & set(nodes)}
+            assert len(spread) == 3, (shard_nodes, zones)
+            step("chart installed, one shard role per zone")
 
-            def connect(attempts=4):
+            def connect(attempts=4, **timeouts):
                 # Each client opens its own connection, so kube-proxy spreads them.
                 return boto3.client(
                     "s3", endpoint_url=f"https://127.0.0.1:{port}", verify=str(work / "ca.pem"), region_name="us-east-1",
                     aws_access_key_id="test", aws_secret_access_key=secret,
-                    config=Config(signature_version="s3v4", read_timeout=60, s3={"addressing_style": "path"},
+                    config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, **{"read_timeout": 60, **timeouts},
                                   retries={"total_max_attempts": attempts, "mode": "standard"}))
 
             # The node port exists before kube-proxy routes it.
@@ -458,6 +471,86 @@ def main():
                         enough.set()
                     for job in jobs:
                         job.result()
+            if args.zone_loss:
+                def cut(zone, off):
+                    """Drop every packet from and to the nodes of a zone, as if it lost its network."""
+                    for node in zones[zone]:
+                        # kubelet talks to the control plane over IPv6.
+                        for tool, (table, chain, way) in itertools.product(
+                                ("iptables", "ip6tables"), (("raw", "PREROUTING", "-i"), ("mangle", "POSTROUTING", "-o"))):
+                            run("docker", "exec", node, tool, "-t", table, "-I" if off else "-D", chain, way, "eth0", "-j", "DROP")
+
+                def shards():
+                    return [int(kubectl("exec", f"cutie-cutie-storage-shard-{i}", "--", "sh", "-c",
+                                        "find /data/shards -name '*.shard' | wc -l")) for i in range(3)]
+
+                kept, slowest, failed, over = {}, [0.0], [0], threading.Event()
+
+                def serve(n):
+                    i = 0
+                    while not over.is_set():
+                        # A client that gives up on a silent gateway and tries another one.
+                        s3 = connect(attempts=10, connect_timeout=2, read_timeout=10)
+                        for _ in range(8):
+                            key, body = f"zone/{n}/{i}", os.urandom((i % 3 * 4 + 1) * 1024**2)
+                            begin = time.monotonic()
+                            while True:
+                                try:
+                                    s3.put_object(Bucket="scale", Key=key, Body=body)
+                                    assert s3.get_object(Bucket="scale", Key=key)["Body"].read() == body, key
+                                    break
+                                except (BotoCoreError, ClientError):
+                                    # Nobody answers while all gateways are in the lost zone.
+                                    failed[0] += 1
+                                    if time.monotonic() - begin > 150:
+                                        raise
+                            with guard:
+                                slowest[0] = max(slowest[0], time.monotonic() - begin)
+                                kept[key] = hashlib.sha256(body).hexdigest()
+                            i += 1
+                            time.sleep(0.2)
+                        s3.close()
+
+                def verify(what):
+                    s3 = connect(attempts=10, connect_timeout=2, read_timeout=10)
+                    for key, digest in what.items():
+                        got = s3.get_object(Bucket="scale", Key=key)["Body"].read()
+                        assert hashlib.sha256(got).hexdigest() == digest, key
+
+                with ThreadPoolExecutor(4) as pool:
+                    jobs = [pool.submit(serve, n) for n in range(4)]
+                    try:
+                        until(lambda: len(kept) > 40, 120, jobs)
+                        def homes():
+                            """The zones of the gateways that answer."""
+                            pods = json.loads(kubectl("get", "pods", "-l", "app.kubernetes.io/component=gateway", "-o", "json"))["items"]
+                            return sorted(zone for zone, nodes in zones.items() for p in pods if p["spec"]["nodeName"] in nodes)
+
+                        at = homes()
+                        slowest[0] = 0.0
+                        cut("a", True)
+                        before = len(kept)
+                        time.sleep(120)
+                        until(lambda: len(kept) > before + 80, 60, jobs)
+                        verify(dict(written) | dict(kept))
+                        step(f"zone a cut off, {len(kept) - before} objects written meanwhile, "
+                             f"gateways were in {at}, are in {homes()}, the slowest write and read took {slowest[0]:.1f} s, "
+                             f"{failed[0]} requests failed after all SDK retries")
+                        if set(at) != {"a"}:
+                            assert slowest[0] < 60, slowest
+                        cut("a", False)
+                    finally:
+                        over.set()
+                    for job in jobs:
+                        job.result()
+                # The zone brings back a shard node that missed those objects.
+                kubectl("wait", "pod", "--all", "--for=condition=Ready", "--timeout=180s", "-l", "app.kubernetes.io/component=shard")
+                until(lambda: len(set(shards())) == 1, 180, [])
+                time.sleep(15)
+                cut("b", True)
+                verify(dict(written) | dict(kept))
+                cut("b", False)
+                step(f"zone a repaired, then zone b cut off: all {len(written) + len(kept)} objects readable")
             step(f"{counts['pairs']} pairs, {counts['bytes'] / 1024**3:.1f} GiB written, {len(written)} final objects verified")
         except BaseException:
             ended = ("jsonpath={range .items[*]}{.metadata.name}{\"  \"}{.status.containerStatuses[*].restartCount}"
