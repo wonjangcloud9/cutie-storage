@@ -38,6 +38,8 @@ static INFLIGHT: AtomicI64 = AtomicI64::new(0);
 static SLOWDOWN: AtomicU64 = AtomicU64::new(0);
 static DEGRADED: AtomicU64 = AtomicU64::new(0);
 static MENDED: AtomicU64 = AtomicU64::new(0);
+/// Negative in a process that does not repair.
+static THIN: AtomicI64 = AtomicI64::new(-1);
 
 /// Called from the access check once s3s has parsed the operation.
 pub fn operation(name: &str) {
@@ -75,6 +77,10 @@ pub fn degraded() {
 /// Parts of such pages that have all their shards again.
 pub fn mended(parts: u64) {
     MENDED.fetch_add(parts, Relaxed);
+}
+/// Parts that still wait for their third shard.
+pub fn thin(parts: i64) {
+    THIN.store(parts, Relaxed);
 }
 
 fn class(status: u16) -> &'static str {
@@ -190,6 +196,12 @@ pub fn render(out: &mut String) {
         DEGRADED.load(Relaxed),
         MENDED.load(Relaxed)
     ));
+    let thin = THIN.load(Relaxed);
+    if thin >= 0 {
+        out.push_str(&format!(
+            "# HELP cutie_stripe_thin_parts Parts that wait for their third shard.\n# TYPE cutie_stripe_thin_parts gauge\ncutie_stripe_thin_parts {thin}\n"
+        ));
+    }
 }
 
 #[cfg(test)]

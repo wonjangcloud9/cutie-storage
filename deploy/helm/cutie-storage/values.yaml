@@ -37,6 +37,9 @@ cluster:
     # 3 pods per step, one for each erasure role (2 data + 1 parity). 1 to 4.
     # Raising it needs the offline step in docs/kubernetes.md first.
     perRole: 1
+    # How long an updated pod runs before the next one is replaced. Data written
+    # meanwhile gets its missing shard in this time and stays readable.
+    minReadySeconds: 30
     # CUTIE_NODE_SLOTS: parallel shard requests per pod, 1 to 256.
     slots: 64
     # "required" keeps every shard on its own node, so one lost node never

@@ -143,6 +143,10 @@ def rebalance(stack, fleet, profile):
           f"without an error over {len(front.opened)} connections", flush=True)
 
 
+def equal(found, expected):
+    assert found == expected, found
+
+
 def complete(stack, root, key, started, path):
     """Missing shards return soon, long before the next full scan."""
     with patch.dict(os.environ, CUTIE_MINIO_COMPAT="1"):
@@ -156,7 +160,7 @@ def complete(stack, root, key, started, path):
     def keeper():
         # The maintenance process. Its full scan is a week away.
         with patch.dict(os.environ, CUTIE_STRIPE_REPAIR_SECONDS="604800"):
-            return stack.enter_context(server(path, security=root / "tls", read_timeout=60))[1]
+            return stack.enter_context(server(path, security=root / "tls", read_timeout=60))
 
     def halt(process):
         process.terminate()
@@ -164,7 +168,18 @@ def complete(stack, root, key, started, path):
 
     subprocess.run([release, "--attach-stripes"], env=dict(os.environ, CUTIE_DATA=str(path)),
                    check=True, timeout=20, capture_output=True)
-    keeping = keeper()
+    repairing, keeping = keeper()
+
+    def thin():
+        # How many parts wait for a shard. Only the maintenance process knows.
+        url = repairing.meta.endpoint_url + "/_cutie/metrics"
+        user = repairing._get_credentials()
+        login = base64.b64encode(f"{user.access_key}:{user.secret_key}".encode()).decode()
+        context = ssl.create_default_context(cafile=root / "tls" / "cert")
+        with urlopen(Request(url, headers={"Authorization": f"Basic {login}"}), context=context, timeout=10) as r:
+            lines = r.read().decode().splitlines()
+        return next(int(line.split()[1]) for line in lines if line.startswith("cutie_stripe_thin_parts "))
+
     time.sleep(2)
     process, address = started[2]
     halt(process)
@@ -186,6 +201,10 @@ def complete(stack, root, key, started, path):
     client.complete_multipart_upload(**parts["thin-parts"])
     added = names(0) - before
     assert len(added) == 7 and names(2) == before, len(added)
+    # A rolling update stops the next node soon after this one is back, however
+    # long it was away.
+    time.sleep(20)
+    assert thin() == 5
     begin = time.monotonic()
     started[2] = start_node(stack, root / "node-2", key, 2, address)
 
@@ -195,6 +214,9 @@ def complete(stack, root, key, started, path):
 
     eventually(whole, 90)
     took = time.monotonic() - begin
+    assert took < 10, took
+    # The note of the removed object stays until no commit can use it.
+    eventually(lambda: equal(thin(), 1), 20)
 
     def readable():
         for name in ("thin-parts", "thin-staged"):
@@ -218,7 +240,7 @@ def complete(stack, root, key, started, path):
     (root / "node-1").rename(root / "lost-disk")
     started[1] = start_node(stack, root / "node-1", key, 1, address)
     begin = time.monotonic()
-    keeping = keeper()
+    _, keeping = keeper()
 
     def rebuilt():
         assert names(1) >= used, len(used - names(1))

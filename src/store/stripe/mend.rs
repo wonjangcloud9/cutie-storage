@@ -73,6 +73,25 @@ impl Layout {
             eprintln!("stripe repair note failed, the scan will find the part: {e}");
         }
     }
+    /// How many parts wait for their third shard.
+    fn thin_parts(&self) -> io::Result<i64> {
+        let Some(raft) = &self.raft else {
+            return Ok(0);
+        };
+        let found = raft.request(
+            "range",
+            json!({"key":raft.gc_key("mend/"),"range_end":raft.gc_key("mend0"),"count_only":true}),
+        )?;
+        // etcd leaves out a count of zero.
+        match found["count"].as_str() {
+            Some(count) => count.parse().map_err(|_| invalid()),
+            None => Ok(0),
+        }
+    }
+    fn answering(&self) -> BTreeMap<String, String> {
+        let nodes = self.nodes.as_ref();
+        nodes.map(|n| n.disks(&self.id)).unwrap_or_default()
+    }
     fn note_name(&self, id: &str) -> String {
         format!("{}/mend/{id}", self.id)
     }
@@ -184,8 +203,27 @@ impl Engine {
         tokio::spawn(async move {
             let mut wait = EVERY;
             let mut cursor = String::new();
+            // The nodes that answered after a pass in vain.
+            let mut before = None;
             loop {
-                tokio::time::sleep(wait).await;
+                // A rolling update stops the next node soon after one is back.
+                // So look for its return often, and only then try all parts again.
+                let until = Instant::now() + wait;
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(left.min(EVERY)).await;
+                    if left <= EVERY {
+                        break;
+                    }
+                    let Some(known) = before.clone() else {
+                        continue;
+                    };
+                    let Some(layout) = weak.upgrade() else { return };
+                    let now = tokio::task::spawn_blocking(move || layout.answering()).await;
+                    if now.is_ok_and(|now| now != known) {
+                        break;
+                    }
+                }
                 let Some(layout) = weak.upgrade() else { break };
                 let marker = Arc::new(());
                 let running = Arc::downgrade(&marker);
@@ -193,14 +231,20 @@ impl Engine {
                 let task = tokio::task::spawn_blocking(move || {
                     let begin = Instant::now();
                     let result = layout.mend(&mut at, &|| running.strong_count() > 0);
-                    (at, result, begin.elapsed())
+                    if let Ok(parts) = layout.thin_parts() {
+                        crate::telemetry::thin(parts);
+                    }
+                    let vain = matches!(&result, Ok((0, true)));
+                    let answering = vain.then(|| layout.answering());
+                    (at, result, begin.elapsed(), answering)
                 });
                 let result = task.await;
                 drop(marker);
                 // Reading the same parts in vain costs more than a short delay.
                 wait = match result {
-                    Ok((at, Ok((done, left)), spent)) => {
+                    Ok((at, Ok((done, left)), spent, answering)) => {
                         cursor = at;
+                        before = answering;
                         if done > 0 {
                             crate::telemetry::mended(done as u64);
                             println!("stripe repair completed {done} parts of degraded writes");
@@ -211,7 +255,7 @@ impl Engine {
                             EVERY
                         }
                     }
-                    Ok((_, Err(e), _)) => {
+                    Ok((_, Err(e), ..)) => {
                         eprintln!("stripe repair of degraded writes incomplete: {e}");
                         LONGEST
                     }

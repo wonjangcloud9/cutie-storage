@@ -30,10 +30,11 @@ spec:
   replicas: {{ mul 3 (int $s.perRole) }}
   serviceName: {{ $name }}
   podManagementPolicy: Parallel
-  # One pod at a time. Every page stays readable from the other two roles.
+  # One pod at a time. Every page stays readable from the other two roles, and
+  # the maintenance pod completes new pages before the next pod is replaced.
   updateStrategy:
     type: RollingUpdate
-  minReadySeconds: 10
+  minReadySeconds: {{ $s.minReadySeconds }}
   selector:
     matchLabels:
       {{- include "cutie.selectorLabels" . | nindent 6 }}
