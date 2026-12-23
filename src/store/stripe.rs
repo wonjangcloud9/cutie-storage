@@ -25,6 +25,7 @@ mod endpoint;
 mod group;
 mod iam;
 mod import;
+mod mend;
 pub(crate) mod network;
 mod pace;
 pub(crate) mod router;
@@ -187,6 +188,9 @@ struct Page {
     id: String,
     hashes: [String; 3],
     len: usize,
+    /// Written just now, with one of its shards missing.
+    #[serde(skip)]
+    thin: bool,
 }
 fn now() -> u64 {
     std::time::SystemTime::now()

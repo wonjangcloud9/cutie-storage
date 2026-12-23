@@ -116,11 +116,13 @@ impl Layout {
     pub(super) fn put_part(
         &self,
         bucket: &str,
+        key: &str,
         id: &str,
         number: i32,
         staged: &disk::Staged,
         check: impl Fn(&Catalog) -> S3Result<()>,
     ) -> S3Result<()> {
+        self.note_thin(staged, bucket, key, Some(id));
         self.try_put_part(bucket, id, number, staged, check)?;
         staged.run.settle();
         Ok(())

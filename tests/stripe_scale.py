@@ -143,6 +143,55 @@ def rebalance(stack, fleet, profile):
           f"without an error over {len(front.opened)} connections", flush=True)
 
 
+def complete(stack, root, key, started, client):
+    """Data written while a shard node restarts gets its third shard soon after."""
+    names = lambda i: {f.name for f in (root / f"node-{i}").glob("*.shard")}
+    bucket, before = dict(Bucket="scale"), names(2)
+    assert before == names(0)
+    process, address = started[2]
+    process.terminate()
+    process.wait(timeout=20)
+    large = os.urandom(5 * MIB)
+    client.put_object(**bucket, Key="thin", Body=b"written with two shards")
+    client.put_object(**bucket, Key="removed", Body=b"gone before the repair")
+    client.delete_object(**bucket, Key="removed")
+    parts = {}
+    for name in ("thin-parts", "thin-staged"):
+        obj = dict(**bucket, Key=name)
+        obj["UploadId"] = client.create_multipart_upload(**obj)["UploadId"]
+        tag = client.upload_part(**obj, PartNumber=1, Body=large)["ETag"]
+        parts[name] = dict(**obj, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": tag}]})
+    client.complete_multipart_upload(**parts["thin-parts"])
+    added = names(0) - before
+    assert len(added) == 6 and names(2) == before, len(added)
+    # One maintenance process. Its full scan is a week away.
+    keeper = root / "keeper"
+    keeper.mkdir()
+    with patch.dict(os.environ, CUTIE_STRIPE_REPAIR_SECONDS="604800"):
+        subprocess.run([release, "--attach-stripes"], env=dict(os.environ, CUTIE_DATA=str(keeper)),
+                       check=True, timeout=20, capture_output=True)
+        stack.enter_context(server(keeper, security=root / "tls", read_timeout=60))
+    time.sleep(7)
+    begin = time.monotonic()
+    started[2] = start_node(stack, root / "node-2", key, 2, address)
+
+    def whole():
+        # All but the page of the removed object, which nobody uses.
+        assert len(names(2) - before) == 5, len(names(2) - before)
+
+    eventually(whole, 90)
+    took = time.monotonic() - begin
+    process, address = started[0]
+    process.terminate()
+    process.wait(timeout=20)
+    client.complete_multipart_upload(**parts["thin-staged"])
+    for name in ("thin-parts", "thin-staged"):
+        assert client.get_object(**bucket, Key=name)["Body"].read() == large
+    assert client.get_object(**bucket, Key="thin")["Body"].read() == b"written with two shards"
+    started[0] = start_node(stack, root / "node-0", key, 0, address)
+    print(f"Writes during a node restart were complete again {took:.0f} s after it", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--large-mib", type=int, default=832, help="single part size, above the 768 MiB SQLite limit")
@@ -167,7 +216,8 @@ def main():
         # As in the Helm chart: gateways do not sweep, but allow a collector.
         # Large bodies then go to the shards without a temporary file.
         os.environ["CUTIE_STRIPE_GC_SECONDS"] = "0"
-        nodes = [named(start_node(stack, root / f"node-{i}", key, i)[1]) for i in range(3)]
+        started = [start_node(stack, root / f"node-{i}", key, i) for i in range(3)]
+        nodes = [named(address) for _, address in started]
         os.environ.update(
             CUTIE_ENGINE="stripe-v1", CUTIE_ETCD_NAMESPACE="scale", CUTIE_NODE_KEY_FILE=str(key),
             CUTIE_STRIPE_NODES=json.dumps(nodes), CUTIE_ETCD_ENDPOINTS=json.dumps([named(c) for c in raft.clients]),
@@ -206,6 +256,7 @@ def main():
         bucket = dict(Bucket="scale")
         clients[0].create_bucket(**bucket)
         rebalance(stack, fleet, profile)
+        complete(stack, root, key, started, clients[0])
 
         # Every gateway publishes parts of one upload at once. SDK retries are off,
         # so one surfaced catalog conflict fails the test.

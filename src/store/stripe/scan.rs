@@ -27,13 +27,19 @@ struct Unit<'a> {
     part: &'a PartRef,
 }
 #[derive(Default)]
-struct Tally {
+pub(super) struct Tally {
     files: usize,
     repaired: usize,
     failed: usize,
     streak: usize,
 }
 impl Tally {
+    pub(super) fn checked(&self) -> bool {
+        self.files > 0
+    }
+    pub(super) fn failed(&self) -> bool {
+        self.failed > 0
+    }
     fn add(&mut self, part: &PartRef, result: io::Result<(usize, usize)>) -> io::Result<()> {
         match result {
             Ok((files, repaired)) => {
@@ -149,6 +155,22 @@ impl Layout {
             self.scan_small(bucket, batch, tally)?;
         }
         Ok(())
+    }
+    /// Check and repair one part, if it is still in use.
+    pub(super) fn scan_part(
+        &self,
+        bucket: &str,
+        upload: Option<&str>,
+        key: &str,
+        part: &PartRef,
+        running: &impl Fn() -> bool,
+        tally: &mut Tally,
+    ) -> io::Result<()> {
+        let unit = Unit { upload, key, part };
+        if part.size > SMALL {
+            return self.scan_large(bucket, &unit, running, tally);
+        }
+        self.scan_small(bucket, vec![unit], tally)
     }
     /// Which of these parts are still in use. Call it with a pin.
     fn in_use(&self, bucket: &str, units: &[Unit]) -> io::Result<Vec<bool>> {

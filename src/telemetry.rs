@@ -32,6 +32,8 @@ static REQUESTS: LazyLock<Mutex<HashMap<(&'static str, &'static str), Histogram>
     LazyLock::new(Mutex::default);
 static INFLIGHT: AtomicI64 = AtomicI64::new(0);
 static SLOWDOWN: AtomicU64 = AtomicU64::new(0);
+static DEGRADED: AtomicU64 = AtomicU64::new(0);
+static MENDED: AtomicU64 = AtomicU64::new(0);
 
 /// Called from the access check once s3s has parsed the operation.
 pub fn operation(name: &str) {
@@ -54,6 +56,15 @@ pub fn operation(name: &str) {
 /// A request refused with 503 SlowDown because no slot freed in time.
 pub fn slowdown() {
     SLOWDOWN.fetch_add(1, Relaxed);
+}
+
+/// A page stored on two shard nodes because the third was away.
+pub fn degraded() {
+    DEGRADED.fetch_add(1, Relaxed);
+}
+/// Parts of such pages that have all their shards again.
+pub fn mended(parts: u64) {
+    MENDED.fetch_add(parts, Relaxed);
 }
 
 fn class(status: u16) -> &'static str {
@@ -136,9 +147,13 @@ pub fn render(out: &mut String) {
         }
     }
     out.push_str(&format!(
-        "# HELP cutie_s3_requests_in_flight S3 requests being served.\n# TYPE cutie_s3_requests_in_flight gauge\ncutie_s3_requests_in_flight {}\n# HELP cutie_s3_slowdown_total Requests refused with 503 SlowDown after waiting for a slot.\n# TYPE cutie_s3_slowdown_total counter\ncutie_s3_slowdown_total {}\n",
+        "# HELP cutie_s3_requests_in_flight S3 requests being served.\n# TYPE cutie_s3_requests_in_flight gauge\ncutie_s3_requests_in_flight {}\n# HELP cutie_s3_slowdown_total Requests refused with 503 SlowDown after waiting for a slot.\n# TYPE cutie_s3_slowdown_total counter\ncutie_s3_slowdown_total {}\n\
+         # HELP cutie_stripe_degraded_pages_total Pages stored on two shard nodes because the third was away.\n# TYPE cutie_stripe_degraded_pages_total counter\ncutie_stripe_degraded_pages_total {}\n\
+         # HELP cutie_stripe_mended_parts_total Parts of such pages that have all shards again.\n# TYPE cutie_stripe_mended_parts_total counter\ncutie_stripe_mended_parts_total {}\n",
         INFLIGHT.load(Relaxed),
-        SLOWDOWN.load(Relaxed)
+        SLOWDOWN.load(Relaxed),
+        DEGRADED.load(Relaxed),
+        MENDED.load(Relaxed)
     ));
 }
 

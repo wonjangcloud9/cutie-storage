@@ -22,6 +22,8 @@ pub(super) struct Staged {
     pub(super) record: Option<(String, Vec<u8>)>,
     /// To settle after that commit.
     pub(super) run: Arc<consensus::Run>,
+    /// Whether a page has only two shards.
+    pub(super) thin: bool,
     // Its key must outlive the commit.
     _upload: Option<Arc<consensus::Pin>>,
 }
@@ -32,6 +34,7 @@ impl Staged {
             part,
             record: None,
             run: Arc::default(),
+            thin: false,
             _upload: None,
         }
     }
@@ -66,6 +69,7 @@ impl Layout {
         let parity = xor(a, b);
         let shards = [a, b, &parity];
         let hashes = shards.map(digest);
+        let mut thin = false;
         if let Some(nodes) = &self.nodes {
             let count = std::thread::scope(|scope| {
                 let tasks = shards
@@ -86,14 +90,21 @@ impl Layout {
                 return Err(io::Error::other("stripe write quorum unavailable"));
             }
             if count < 3 {
-                eprintln!("stripe write has two durable shards, repair pending")
+                eprintln!("stripe write has two durable shards, repair pending");
+                crate::telemetry::degraded();
+                thin = true;
             }
         } else {
             for (dir, shard) in self.volumes.iter().zip(shards) {
                 atomic(&dir.join(format!("{id}.shard")), shard)?
             }
         }
-        Ok(Page { id, hashes, len })
+        Ok(Page {
+            id,
+            hashes,
+            len,
+            thin,
+        })
     }
     pub(super) fn read_page(
         &self,
@@ -290,6 +301,7 @@ impl Layout {
             },
             record,
             run,
+            thin: pages.iter().any(|page| page.thin),
             _upload: upload,
         })
     }

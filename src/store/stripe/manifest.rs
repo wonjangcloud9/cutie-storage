@@ -57,6 +57,7 @@ fn unpack(data: &[u8]) -> io::Result<Vec<Page>> {
                 id: text(&row[..16]),
                 hashes: [text(&row[16..48]), text(&row[48..80]), text(&row[80..112])],
                 len: u32::from_be_bytes(len) as usize,
+                thin: false,
             })
         })
         .collect()
@@ -123,6 +124,7 @@ mod tests {
             id: id().unwrap(),
             hashes: [hash(), hash(), hash()],
             len: n,
+            thin: false,
         }
     }
 

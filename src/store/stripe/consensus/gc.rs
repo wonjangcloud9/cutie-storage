@@ -186,7 +186,7 @@ impl Drop for Pin {
 }
 
 impl Cluster {
-    pub(super) fn gc_key(&self, suffix: &str) -> String {
+    pub(in crate::store::stripe) fn gc_key(&self, suffix: &str) -> String {
         STANDARD.encode(format!("{}gc/{suffix}", self.prefix))
     }
 

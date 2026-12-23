@@ -575,6 +575,7 @@ impl Engine {
         if !(1..=604800).contains(&seconds) || self.layout.nodes.is_none() {
             return Err("CUTIE_STRIPE_REPAIR_SECONDS requires remote nodes and 1..604800".into());
         }
+        self.start_mending();
         let weak = Arc::downgrade(&self.layout);
         tokio::spawn(async move {
             let mut wait = seconds;

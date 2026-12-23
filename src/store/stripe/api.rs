@@ -1553,6 +1553,7 @@ impl S3 for Engine {
                 i.checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
+            l.note_thin(&staged, &i.bucket, &i.key, None);
             let result = l.update(&i.bucket, |c| {
                 if c.generation != generation {
                     return Err(s3_error!(NoSuchBucket));
@@ -1868,7 +1869,7 @@ impl S3 for Engine {
                 body_key.as_ref(),
             )?;
             let part = &staged.part;
-            l.put_part(&i.bucket, &upload, number, &staged, |c| {
+            l.put_part(&i.bucket, &i.key, &upload, number, &staged, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads
@@ -3016,7 +3017,7 @@ impl S3 for Engine {
                         return Ok(None);
                     }
                     let part = disk::Staged::known(part);
-                    l.put_part(&dest, &upload, i.part_number, &part, |c| {
+                    l.put_part(&dest, &object, &upload, i.part_number, &part, |c| {
                         l.admits_part(c, &object, &upload, &owner, sent.as_ref())
                     })?;
                     Ok(Some(part.part))
@@ -3077,9 +3078,14 @@ impl S3 for Engine {
                 checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
-            l.put_part(&i.bucket, &i.upload_id, i.part_number, &staged, |c| {
-                l.admits_part(c, &i.key, &i.upload_id, &owner, protection.key())
-            })?;
+            l.put_part(
+                &i.bucket,
+                &i.key,
+                &i.upload_id,
+                i.part_number,
+                &staged,
+                |c| l.admits_part(c, &i.key, &i.upload_id, &owner, protection.key()),
+            )?;
             Ok(S3Response::new(UploadPartCopyOutput {
                 server_side_encryption: protection.sse(),
                 ssekms_key_id: protection.kms.clone(),
