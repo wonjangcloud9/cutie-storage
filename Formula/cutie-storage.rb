@@ -2,8 +2,8 @@ class CutieStorage < Formula
   desc "Self-hosted S3 object store with a local file console"
   homepage "https://github.com/wonjangcloud9/cutie-storage"
   url "https://github.com/wonjangcloud9/cutie-storage.git",
-      revision: "20de5809522be36c0005dd371e3ad9291d8d0107"
-  version "0.1.0-preview.20de580"
+      revision: "18125394af334d1901d11ba9af9a0d05bc57b43a"
+  version "0.1.0-preview.1812539"
   license "Apache-2.0"
 
   depends_on "rust" => :build
