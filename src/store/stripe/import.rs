@@ -44,9 +44,6 @@ impl Engine {
         let mut count = 0;
         while let Some(row) = rows.next()? {
             let stored = representation::decode(&row.get::<_, String>(5)?)?;
-            if stored.3.expires.is_some() {
-                return Err("expiration headers are unsupported".into());
-            }
             let headers = Headers {
                 mime: row.get(4)?,
                 meta: stored.0,
@@ -55,18 +52,23 @@ impl Engine {
                 encoding: stored.3.encoding,
                 language: stored.3.language,
                 class: None,
+                expires: stored.3.expires,
             };
             let reader = sealed_parts::Reader::open(&db, "objects", row.get(0)?)?;
             let mut pages = Vec::new();
             let mut hash = Md5::new();
+            let (names, run) = l.reserve(reader.len().div_ceil(PAGE), None)?;
+            let mut names = names.into_iter();
             for start in (0..reader.len()).step_by(PAGE) {
                 let mut data = vec![0; PAGE.min(reader.len() - start)];
                 reader.read_at_exact(&mut data, start)?;
                 hash.update(&data);
-                pages.push(l.write_page(data, None)?);
+                let name = names.next().ok_or_else(invalid)?;
+                pages.push(l.write_with(name, data, &l.key)?);
             }
             let id = id()?;
             l.save_pages(&id, &pages)?;
+            run.settle();
             let part = PartRef {
                 material: None,
                 id,

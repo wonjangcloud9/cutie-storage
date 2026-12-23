@@ -87,6 +87,9 @@ struct Catalog {
     created: u64,
     objects: table::Table<Entry>,
     uploads: BTreeMap<String, Upload>,
+    // Page lists of new parts. They are published with the catalog.
+    #[serde(skip)]
+    records: Vec<(String, Vec<u8>)>,
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Headers {
@@ -96,6 +99,8 @@ struct Headers {
     disposition: Option<String>,
     encoding: Option<String>,
     language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<String>,
     // A label that the client chose. It changes nothing about the storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     class: Option<String>,

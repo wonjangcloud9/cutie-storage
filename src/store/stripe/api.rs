@@ -166,7 +166,7 @@ fn reject_features(h: &hyper::HeaderMap) -> S3Result<()> {
             || s.starts_with("x-amz-copy-source")
             || matches!(
                 s,
-                "x-amz-cutie-transform-token" | "x-amz-bypass-governance-retention" | "expires"
+                "x-amz-cutie-transform-token" | "x-amz-bypass-governance-retention"
             )
     }) || h
         .get("x-amz-acl")
@@ -205,7 +205,6 @@ macro_rules! headers {
         if $i
             .acl
             .is_some_and(|a| !(minio_compat() && a.as_str() == "private"))
-            || $i.expires.is_some()
             || $i
                 .storage_class
                 .as_ref()
@@ -220,6 +219,7 @@ macro_rules! headers {
             disposition: $i.content_disposition,
             encoding: $i.content_encoding,
             language: $i.content_language,
+            expires: representation::expires($i.expires)?,
             class: $i
                 .storage_class
                 .filter(|c| c.as_str() != "STANDARD")
@@ -361,6 +361,7 @@ macro_rules! fetch {
             content_disposition: e.headers.disposition.clone(),
             content_encoding: e.headers.encoding.clone(),
             content_language: e.headers.language.clone(),
+            expires: e.headers.expires.clone(),
             server_side_encryption: if kms.is_some() {
                 Some(ServerSideEncryption::from_static("aws:kms"))
             } else {
@@ -1545,14 +1546,14 @@ impl S3 for Engine {
         let info = info!(i);
         let headers = headers!(i);
         self.task(move |l| {
-            let part = l.stage(
+            let staged = l.prepare(
                 data,
                 etag.clone(),
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
-            l.update(&i.bucket, |c| {
+            let result = l.update(&i.bucket, |c| {
                 if c.generation != generation {
                     return Err(s3_error!(NoSuchBucket));
                 }
@@ -1565,8 +1566,9 @@ impl S3 for Engine {
                     headers: headers.clone(),
                     etag: etag.clone(),
                     updated: now(),
-                    parts: vec![part.clone()],
+                    parts: vec![staged.part.clone()],
                 };
+                c.records.extend(staged.record.clone());
                 if auto_archive {
                     entry.enroll(c)?
                 }
@@ -1586,7 +1588,9 @@ impl S3 for Engine {
                     checksum_sha256: i.checksum_sha256.clone(),
                     ..Default::default()
                 }))
-            })
+            })?;
+            staged.run.settle();
+            Ok(result)
         })
         .await
     }
@@ -1856,14 +1860,15 @@ impl S3 for Engine {
             return Err(s3_error!(NotImplemented));
         }
         self.task(move |l| {
-            let part = l.stage(
+            let staged = l.prepare(
                 data,
                 etag.clone(),
                 i.checksum_crc32.clone(),
                 i.checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
-            l.put_part(&i.bucket, &upload, number, &part, |c| {
+            let part = &staged.part;
+            l.put_part(&i.bucket, &upload, number, &staged, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads
@@ -3023,14 +3028,14 @@ impl S3 for Engine {
             .then(|| STANDARD.encode(hashes.sha.finalize()));
         let checksum_crc32 = Crc::fields(hashes.crc.map(|h| h.finish())).0;
         self.task(move |l| {
-            let part = l.stage(
+            let staged = l.prepare(
                 data,
                 etag.clone(),
                 checksum_crc32.clone(),
                 checksum_sha256.clone(),
                 body_key.as_ref(),
             )?;
-            l.put_part(&i.bucket, &i.upload_id, i.part_number, &part, |c| {
+            l.put_part(&i.bucket, &i.upload_id, i.part_number, &staged, |c| {
                 governance::check(c, &i.key, "s3:PutObject")?;
                 let u = c
                     .uploads

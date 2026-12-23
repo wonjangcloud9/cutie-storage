@@ -22,7 +22,7 @@ const VALUE_LIMIT: usize = 768 * 1024;
 pub(super) const BATCH: usize = VALUE_LIMIT - 64 * 1024;
 
 mod gc;
-pub(super) use gc::{Pin, Turn};
+pub(super) use gc::{Pin, Run, Turn};
 pub(super) struct Cluster {
     pub(super) gc: bool,
     endpoints: Vec<Endpoint>,
@@ -393,8 +393,15 @@ impl Cluster {
         writes: &[(&str, Option<&[u8]>)],
         extra: Vec<Value>,
     ) -> io::Result<()> {
-        let compare:Vec<_>=checks.iter().map(|(name,rev)|json!({"key":self.key(name),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()})).collect();
-        let mut success = extra;
+        let compare = checks.iter().map(|(name,rev)|json!({"key":self.key(name),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()})).collect();
+        self.transact(compare, self.operations(writes, extra)?)
+    }
+    /// What a transaction has to do for these writes.
+    pub(super) fn operations(
+        &self,
+        writes: &[(&str, Option<&[u8]>)],
+        mut success: Vec<Value>,
+    ) -> io::Result<Vec<Value>> {
         let mut total = 0;
         for (name, bytes) in writes {
             if self.gc
@@ -433,7 +440,7 @@ impl Cluster {
                 None => json!({"request_delete_range":{"key":key}}),
             });
         }
-        self.transact(compare, success)
+        Ok(success)
     }
     // Adds the topology fence and the reclamation guard to every mutation.
     pub(super) fn transact(&self, mut compare: Vec<Value>, success: Vec<Value>) -> io::Result<()> {

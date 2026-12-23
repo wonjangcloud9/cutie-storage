@@ -16,6 +16,26 @@ import public_read
 import versioning_suspend
 
 
+def expires_header(s3):
+    """The cache expiry date is kept like the other representation headers."""
+    bucket, date = dict(Bucket="expires-header"), "Wed, 21 Oct 2026 07:28:00 GMT"
+    s3.create_bucket(**bucket)
+    s3.put_object(**bucket, Key="one", Body=b"1", Expires=date)
+    source = "expires-header/one"
+    s3.copy_object(**bucket, Key="kept", CopySource=source)
+    s3.copy_object(**bucket, Key="dropped", CopySource=source, MetadataDirective="REPLACE")
+    s3.copy_object(**bucket, Key="changed", CopySource="expires-header/dropped", MetadataDirective="REPLACE", Expires=date)
+    parts = dict(**bucket, Key="parts")
+    parts["UploadId"] = s3.create_multipart_upload(**parts, Expires=date)["UploadId"]
+    tag = s3.upload_part(**parts, PartNumber=1, Body=b"p")["ETag"]
+    s3.complete_multipart_upload(**parts, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": tag}]})
+    for key in ("one", "kept", "changed", "parts"):
+        for call in (s3.head_object, s3.get_object):
+            assert call(**bucket, Key=key)["ExpiresString"] == date, (key, call)
+    assert "ExpiresString" not in s3.head_object(**bucket, Key="dropped")
+    print("Expires stayed with objects, copies and multipart uploads")
+
+
 def reject(code, call, **kwargs):
     try:
         call(**kwargs)
@@ -60,6 +80,7 @@ with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
         governance.exercise(s3)
         context = ssl.create_default_context(cafile=str(profile / "cert"))
         public_read.exercise(s3, s3.meta.endpoint_url, context)
+        expires_header(s3)
         versions = versioning_suspend.exercise(s3)
         # Removing the current null version brings the previous one back.
         s3.delete_object(Bucket="suspend", Key="k", VersionId=versions[1])

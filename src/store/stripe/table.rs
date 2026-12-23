@@ -500,7 +500,7 @@ impl Layout {
         }
         catalog
     }
-    /// Publish catalogs in one transaction. New leaves join it when they fit.
+    /// Publish catalogs in one transaction. New leaves and page lists join it when they fit.
     /// Otherwise they go first, where nothing refers to them yet.
     pub(super) fn commit_catalogs(
         &self,
@@ -513,6 +513,7 @@ impl Layout {
         let mut leaves = Vec::new();
         for (name, catalog) in catalogs {
             leaves.append(&mut catalog.leaf_writes(self, raft.inline_limit())?);
+            leaves.append(&mut catalog.records);
             writes.push(((*name).to_owned(), self.encode(name, catalog)?));
         }
         // Oversized values become segments and leave a short descriptor here.

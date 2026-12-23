@@ -22,24 +22,37 @@ pub(super) fn joined<T>(task: std::thread::ScopedJoinHandle<'_, io::Result<T>>) 
 fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b).map(|(a, b)| a ^ b).collect()
 }
+/// A stored body that nothing refers to yet.
+pub(super) struct Staged {
+    pub(super) part: PartRef,
+    /// The page list, for the commit that makes the part known.
+    pub(super) record: Option<(String, Vec<u8>)>,
+    /// To settle after that commit.
+    pub(super) run: Arc<consensus::Run>,
+    // Its key must outlive the commit.
+    _upload: Option<Arc<consensus::Pin>>,
+}
 impl Layout {
-    pub(super) fn write_page(
+    /// Names for the pages of one body.
+    pub(super) fn reserve(
         &self,
-        bytes: Vec<u8>,
+        count: usize,
         upload: Option<&consensus::Pin>,
-    ) -> io::Result<Page> {
-        self.write_with(bytes, &self.key, upload)
+    ) -> io::Result<(Vec<String>, consensus::Run)> {
+        match &self.raft {
+            Some(raft) => raft.reserve(count, upload),
+            None => Ok((
+                (0..count).map(|_| id()).collect::<io::Result<_>>()?,
+                Default::default(),
+            )),
+        }
     }
     pub(super) fn write_with(
         &self,
+        id: String,
         bytes: Vec<u8>,
         key: &LessSafeKey,
-        upload: Option<&consensus::Pin>,
     ) -> io::Result<Page> {
-        let id = id()?;
-        if let Some(raft) = &self.raft {
-            raft.track_page(&id, upload)?;
-        }
         let len = bytes.len();
         let mut data = seal(key, &format!("{}/page/{id}", self.id), bytes)?;
         if !data.len().is_multiple_of(2) {
@@ -165,35 +178,66 @@ impl Layout {
         }
         Ok((plain, repaired))
     }
+    /// Store a body and its page list.
     pub(super) fn stage(
+        &self,
+        body: ingest::Body,
+        etag: String,
+        crc: Option<String>,
+        sha: Option<String>,
+        customer: Option<&customer::BodyKey>,
+    ) -> S3Result<PartRef> {
+        let staged = self.prepare(body, etag, crc, sha, customer)?;
+        if let (Some(raft), Some((name, data))) = (&self.raft, &staged.record) {
+            raft.commit(&[(name, 0)], &[(name, Some(data))])
+                .map_err(internal)?;
+        }
+        staged.run.settle();
+        Ok(staged.part)
+    }
+    /// Store a body, and leave its page list to the commit that refers to it.
+    pub(super) fn prepare(
         &self,
         mut body: ingest::Body,
         etag: String,
         crc: Option<String>,
         sha: Option<String>,
         customer: Option<&customer::BodyKey>,
-    ) -> S3Result<PartRef> {
+    ) -> S3Result<Staged> {
         let cipher = customer.map_or(&*self.key, |k| &*k.cipher);
         self.check_volumes().map_err(internal)?;
         let size = body.len() as u64;
         let window = window().map_err(internal)?;
         let mut pages = Vec::with_capacity(body.len().div_ceil(PAGE));
         let mut pending = Vec::with_capacity(PAGE.min(body.len()));
-        // Its key must outlive the part record that names the pages.
-        let mut _key = None;
+        let mut upload = None;
+        let mut run = Arc::default();
+        let name = |names: &mut std::vec::IntoIter<String>| {
+            names.next().ok_or_else(|| internal(invalid()))
+        };
         if let Some(intake) = body.take_intake() {
-            let (stored, key) = intake.into_pages().map_err(internal)?;
+            let (stored, key, guard) = intake.into_pages().map_err(internal)?;
             pages = stored;
-            _key = Some(key);
+            run = guard;
+            upload = Some(key);
         } else if body.len() <= PAGE {
+            let (names, _) = self
+                .reserve(usize::from(body.len() > 0), None)
+                .map_err(internal)?;
+            let mut names = names.into_iter();
             body.replay(|_, bytes| {
                 pending.extend_from_slice(bytes);
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_with(pending, cipher, None).map_err(internal)?)
+                let id = name(&mut names)?;
+                pages.push(self.write_with(id, pending, cipher).map_err(internal)?)
             }
         } else {
+            let count = body.len().div_ceil(PAGE);
+            let (names, guard) = self.reserve(count, None).map_err(internal)?;
+            run = Arc::new(guard);
+            let mut names = names.into_iter();
             // Leaving the scope waits for every started page, also on error.
             std::thread::scope(|scope| -> S3Result<()> {
                 let mut tasks = VecDeque::with_capacity(window);
@@ -206,7 +250,8 @@ impl Layout {
                             pages.push(joined(task).map_err(internal)?);
                         }
                         let page = std::mem::replace(&mut pending, Vec::with_capacity(PAGE));
-                        tasks.push_back(scope.spawn(move || self.write_with(page, cipher, None)));
+                        let id = name(&mut names)?;
+                        tasks.push_back(scope.spawn(move || self.write_with(id, page, cipher)));
                     }
                     Ok(())
                 })?;
@@ -216,7 +261,8 @@ impl Layout {
                 Ok(())
             })?;
             if !pending.is_empty() {
-                pages.push(self.write_with(pending, cipher, None).map_err(internal)?)
+                let id = name(&mut names)?;
+                pages.push(self.write_with(id, pending, cipher).map_err(internal)?)
             }
         }
         let id = id().map_err(internal)?;
@@ -224,14 +270,19 @@ impl Layout {
             .map(|k| k.material(&self.binding(&id)))
             .transpose()
             .map_err(internal)?;
-        self.save_pages(&id, &pages).map_err(internal)?;
-        Ok(PartRef {
-            material,
-            id,
-            size,
-            etag,
-            crc,
-            sha,
+        let record = self.list_pages(&id, &pages).map_err(internal)?;
+        Ok(Staged {
+            part: PartRef {
+                material,
+                id,
+                size,
+                etag,
+                crc,
+                sha,
+            },
+            record,
+            run,
+            _upload: upload,
         })
     }
     pub(super) fn stream(
@@ -495,15 +546,18 @@ impl Layout {
                     UnboundKey::new(&aead::AES_256_GCM, raw.as_ref()).map_err(|_| invalid())?,
                 );
                 let mut pages = vec![];
-                for p in self.pages(part)? {
-                    let (bytes, _) = self.read_page(&p, true, Some(&self.key))?;
-                    pages.push(self.write_with(bytes, &dek, None)?);
+                let old = self.pages(part)?;
+                let (names, run) = self.reserve(old.len(), None)?;
+                for (p, id) in old.iter().zip(names) {
+                    let (bytes, _) = self.read_page(p, true, Some(&self.key))?;
+                    pages.push(self.write_with(id, bytes, &dek)?);
                 }
                 part.id = id()?;
                 part.material = Some(
                     kms::wrap(arn, &self.binding(&part.id), raw.as_mut()).map_err(|_| invalid())?,
                 );
                 self.save_pages(&part.id, &pages)?;
+                run.settle();
             }
             self.verify_part(part, &mut BTreeSet::new())?;
         }

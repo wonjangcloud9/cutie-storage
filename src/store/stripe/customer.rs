@@ -286,9 +286,10 @@ impl Layout {
         let old = self.pages(part)?;
         let window = disk::window().map_err(io::Error::other)?;
         let mut pages = Vec::with_capacity(old.len());
+        let (names, run) = self.reserve(old.len(), None)?;
         std::thread::scope(|scope| -> io::Result<()> {
             let mut tasks = VecDeque::with_capacity(window);
-            for page in &old {
+            for (page, name) in old.iter().zip(names) {
                 if tasks.len() == window
                     && let Some(task) = tasks.pop_front()
                 {
@@ -296,7 +297,7 @@ impl Layout {
                 }
                 tasks.push_back(scope.spawn(move || {
                     let (plain, _) = self.read_page(page, false, Some(from))?;
-                    self.write_with(plain, to, None)
+                    self.write_with(name, plain, to)
                 }));
             }
             for task in tasks {
@@ -308,6 +309,7 @@ impl Layout {
         let binding = self.binding(&id);
         let material = sealed.map(|k| k.material(&binding)).transpose()?;
         self.save_pages(&id, &pages)?;
+        run.settle();
         Ok(PartRef {
             id,
             material,

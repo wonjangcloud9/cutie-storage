@@ -104,6 +104,16 @@ pub(super) fn encoding(value: Option<String>, streaming: bool) -> S3Result<Optio
     Ok((!codings.is_empty()).then(|| codings.join(",")))
 }
 
+/// An `Expires` header that clients can use as they sent it.
+pub(super) fn expires(value: Option<String>) -> S3Result<Option<String>> {
+    if let Some(value) = &value {
+        Timestamp::parse(TimestampFormat::HttpDate, value)
+            .map_err(|_| s3_error!(InvalidArgument))?;
+        hyper::header::HeaderValue::from_str(value).map_err(|_| s3_error!(InvalidArgument))?;
+    }
+    Ok(value)
+}
+
 impl Extra {
     fn empty(&self) -> bool {
         self.encoding.is_none() && self.language.is_none() && self.expires.is_none()
@@ -113,12 +123,7 @@ impl Extra {
         if let Some(value) = &self.language {
             hyper::header::HeaderValue::from_str(value).map_err(|_| s3_error!(InvalidArgument))?;
         }
-        if let Some(value) = &self.expires {
-            Timestamp::parse(TimestampFormat::HttpDate, value)
-                .map_err(|_| s3_error!(InvalidArgument))?;
-            hyper::header::HeaderValue::from_str(value).map_err(|_| s3_error!(InvalidArgument))?;
-        }
-        Ok(())
+        expires(self.expires.clone()).map(drop)
     }
     pub(super) fn encode(
         self,

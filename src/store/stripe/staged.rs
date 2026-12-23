@@ -101,7 +101,19 @@ impl Layout {
         bucket: &str,
         id: &str,
         number: i32,
-        part: &PartRef,
+        staged: &disk::Staged,
+        check: impl Fn(&Catalog) -> S3Result<()>,
+    ) -> S3Result<()> {
+        self.try_put_part(bucket, id, number, staged, check)?;
+        staged.run.settle();
+        Ok(())
+    }
+    fn try_put_part(
+        &self,
+        bucket: &str,
+        id: &str,
+        number: i32,
+        staged: &disk::Staged,
         check: impl Fn(&Catalog) -> S3Result<()>,
     ) -> S3Result<()> {
         let external = self.bucket(bucket, false, |c| {
@@ -116,14 +128,15 @@ impl Layout {
                     .get_mut(id)
                     .ok_or_else(|| s3_error!(NoSuchUpload))?
                     .parts
-                    .insert(number, part.clone());
+                    .insert(number, staged.part.clone());
+                c.records.extend(staged.record.clone());
                 Ok(())
             });
         };
         let name = self.staged_name(id, number);
         let marker = text(&raft.staged_key(id));
         let key = text(&format!("{}{number:05}", raft.staged_key(id)));
-        let data = serde_json::to_vec(part).map_err(internal)?;
+        let data = serde_json::to_vec(&staged.part).map_err(internal)?;
         let value = STANDARD.encode(seal(&self.key, &name, data).map_err(internal)?);
         let mut certain = true;
         for _ in 0..10 {
@@ -153,7 +166,10 @@ impl Layout {
                 json!({"key":key,"target":"MOD","result":"EQUAL","mod_revision":revision}),
             ];
             let put = json!({"request_put":{"key":key,"value":value}});
-            match raft.transact(compare, vec![put]) {
+            let record = staged.record.iter();
+            let writes: Vec<_> = record.map(|(n, d)| (&n[..], Some(&d[..]))).collect();
+            let puts = raft.operations(&writes, vec![put]).map_err(internal)?;
+            match raft.transact(compare, puts) {
                 Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => certain = false,
                 result => return result.map_err(consensus::conflict),

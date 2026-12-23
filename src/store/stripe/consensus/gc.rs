@@ -5,7 +5,14 @@
 //! expiry safe: pins and the sweep lock belong to leases, and a killed process
 //! stops neither the service nor reclamation.
 use super::*;
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::{
+        Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 // A sweep must finish reading the live graph well inside its lease. Garbage
 // proven under a valid lock can never become reachable again, because no pin
@@ -16,6 +23,9 @@ const RENEW: Duration = Duration::from_secs(15);
 const SWEEP_LIMIT: Duration = Duration::from_secs(30);
 // Records removed together, below etcd's limit of 128 operations.
 const REMOVE: usize = 48;
+// The pages of one body share the start of their names and count up from zero.
+const RUN: usize = 24;
+const RUN_LIMIT: usize = 1 << 16;
 // Requests of one gateway share a pin that starts new ones for this long, so
 // that reads do not each cost two etcd writes. A sweep outwaits it.
 const SHARE: Duration = Duration::from_millis(500);
@@ -64,6 +74,66 @@ impl Turn {
             raft.request("lease/keepalive", json!({"ID":lease}))?;
         }
         Ok(())
+    }
+}
+
+fn run_page(token: &str, n: usize) -> String {
+    format!("{token}{n:08x}")
+}
+/// The run that a page belongs to, if its place in the part fits.
+fn run_of(page: &str, n: usize, pages: usize) -> Option<&str> {
+    let (token, place) = page.split_at_checked(RUN)?;
+    (pages > 1 && place == format!("{n:08x}")).then_some(token)
+}
+fn parse_run(name: &str) -> Option<(&str, usize)> {
+    let (token, count) = name.strip_prefix("run/")?.split_once('/')?;
+    let n: usize = count.parse().ok()?;
+    (token.len() == RUN
+        && token.bytes().all(|c| c.is_ascii_hexdigit())
+        && (2..=RUN_LIMIT).contains(&n)
+        && n.to_string() == count)
+        .then_some((token, n))
+}
+fn is_live(live: &BTreeSet<String>, name: &str) -> bool {
+    match parse_run(name) {
+        Some((token, _)) => live.contains(&format!("run/{token}")),
+        None => live.contains(name),
+    }
+}
+
+/// Keeps the pages of one body findable until they are published.
+///
+/// If the marker of a slow writer expires, a sweep takes the pages written so
+/// far together with their index record. The writer notices only when it tries to
+/// publish. Unless that worked, the record is written again after the last page.
+#[derive(Default)]
+pub(in crate::store::stripe) struct Run(Option<(Weak<Cluster>, String)>, AtomicBool);
+impl Run {
+    /// The pages were published by a commit that proved the marker.
+    pub(in crate::store::stripe) fn settle(&self) {
+        self.1.store(true, Ordering::Relaxed);
+    }
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        let Some((raft, key)) = self.0.take().filter(|_| !*self.1.get_mut()) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            // An outage may be the reason that the writer failed.
+            for attempt in 0..12 {
+                let Some(raft) = raft.upgrade() else { return };
+                if raft
+                    .request("put", json!({"key":key,"value":"MQ=="}))
+                    .is_ok()
+                {
+                    return;
+                }
+                drop(raft);
+                std::thread::sleep(Duration::from_secs(1 << attempt.min(6)));
+            }
+            eprintln!("stripe pages of a failed upload may stay on the shard nodes");
+        });
     }
 }
 
@@ -263,20 +333,40 @@ impl Cluster {
             || result["count"].as_str().is_some_and(|n| n != "0"))
     }
 
-    pub(in crate::store::stripe) fn track_page(
-        &self,
-        id: &str,
+    /// Names for the pages of one body, registered before any shard is written.
+    /// Many pages take one record, so a large part costs etcd one write, not
+    /// one for every 4 MiB.
+    pub(in crate::store::stripe) fn reserve(
+        self: &Arc<Self>,
+        count: usize,
         upload: Option<&Pin>,
-    ) -> io::Result<()> {
-        if !self.gc {
-            return Ok(());
+    ) -> io::Result<(Vec<String>, Run)> {
+        let token = id()?;
+        if count > RUN_LIMIT {
+            return Err(invalid());
         }
-        self.request(
-            "put",
-            json!({"key":self.gc_key(&format!("index/page/{id}")),
-                "value":upload.map_or("MQ==", |pin| &pin.owner)}),
-        )?;
-        Ok(())
+        let (name, ids) = match count {
+            0 => return Ok((Vec::new(), Run::default())),
+            1 => (format!("page/{token}"), vec![token]),
+            _ => {
+                let token = &token[..RUN];
+                let ids = (0..count).map(|n| run_page(token, n)).collect();
+                (format!("run/{token}/{count}"), ids)
+            }
+        };
+        if self.gc {
+            let value = upload.map_or("MQ==", |pin| &pin.owner);
+            let key = self.gc_key(&format!("index/{name}"));
+            self.request("put", json!({"key":key,"value":value}))?;
+            // A single page is written at once. Many may take hours.
+            if count > 1 {
+                return Ok((
+                    ids,
+                    Run(Some((Arc::downgrade(self), key)), AtomicBool::new(false)),
+                ));
+            }
+        }
+        Ok((ids, Run::default()))
     }
 
     // Only enumerate records created by guarded writes. An unrelated etcd
@@ -308,6 +398,8 @@ impl Cluster {
                         v.split_once('/').is_some_and(|(v, n)| {
                             valid_id(v) && n.parse::<usize>().is_ok_and(|i| i.to_string() == n)
                         })
+                    } else if key.starts_with("run/") {
+                        parse_run(key).is_some()
                     } else {
                         key.strip_prefix("part-")
                             .or_else(|| key.strip_prefix("page/"))
@@ -317,7 +409,7 @@ impl Cluster {
                         return Err(invalid());
                     }
                     let value = row["value"].as_str().ok_or_else(invalid)?;
-                    if key.starts_with("page/") && value != "MQ==" {
+                    if (key.starts_with("page/") || key.starts_with("run/")) && value != "MQ==" {
                         let token = STANDARD.decode(value).map_err(|_| invalid())?;
                         let token = String::from_utf8(token).map_err(|_| invalid())?;
                         uploads.insert(key.to_owned(), token);
@@ -439,8 +531,12 @@ impl Cluster {
         }
         if !seen.parts.contains_key(&name) {
             let mut found = BTreeSet::new();
-            for page in l.pages(part)? {
-                found.insert(format!("page/{}", page.id));
+            let pages = l.pages(part)?;
+            for (n, page) in pages.iter().enumerate() {
+                found.insert(match run_of(&page.id, n, pages.len()) {
+                    Some(token) => format!("run/{token}"),
+                    None => format!("page/{}", page.id),
+                });
             }
             self.segments(&name, &mut found)?;
             seen.parts.insert(name.clone(), found.into_iter().collect());
@@ -450,14 +546,18 @@ impl Cluster {
     }
     fn remove(&self, l: &Layout, names: &[String]) -> io::Result<()> {
         let nodes = l.nodes.as_ref().ok_or_else(invalid)?;
-        let pages: Vec<_> = names
-            .iter()
-            .filter_map(|n| n.strip_prefix("page/"))
-            .collect();
+        let mut pages = Vec::new();
+        for name in names {
+            if let Some(id) = name.strip_prefix("page/") {
+                pages.push(id.to_owned());
+            } else if let Some((token, count)) = parse_run(name) {
+                pages.extend((0..count).map(|n| run_page(token, n)));
+            }
+        }
         // Shards go first. Their index entry stays until all three are gone.
         std::thread::scope(|scope| {
             let tasks: Vec<_> = pages
-                .chunks(REMOVE.div_ceil(8))
+                .chunks(pages.len().div_ceil(8).max(1))
                 .map(|ids| scope.spawn(|| ids.iter().try_for_each(|id| nodes.reclaim(&l.id, id))))
                 .collect();
             let mut result = Ok(());
@@ -470,7 +570,7 @@ impl Cluster {
         for name in names {
             let index = self.gc_key(&format!("index/{name}"));
             ops.push(json!({"request_delete_range":{"key":index}}));
-            if !name.starts_with("page/") {
+            if !name.starts_with("page/") && !name.starts_with("run/") {
                 ops.push(json!({"request_delete_range":{"key":self.key(name)}}));
             }
         }
@@ -493,7 +593,7 @@ impl Cluster {
         };
         let active = self.uploads()?;
         let live = self.mark(l, &mut seen)?;
-        garbage.retain(|name| !live.contains(name) && idle(&active, name));
+        garbage.retain(|name| !is_live(&live, name) && idle(&active, name));
         if garbage.is_empty() {
             return Ok(());
         }
@@ -513,7 +613,7 @@ impl Cluster {
         if begin.elapsed() > SWEEP_LIMIT {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        garbage.retain(|name| !live.contains(name) && idle(&active, name));
+        garbage.retain(|name| !is_live(&live, name) && idle(&active, name));
         // The proof outlives the lock: no pin existed, new requests only find
         // what is live, and identifiers are never used twice. The service goes
         // on while the garbage is removed.
@@ -673,5 +773,33 @@ impl Engine {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_lives_while_any_of_its_pages_does() {
+        let token = "0123456789abcdef01234567";
+        let name = format!("run/{token}/1280");
+        assert_eq!(parse_run(&name), Some((token, 1280)));
+        for bad in ["run/0123/2", "run/x", "page/0123456789abcdef01234567/2"] {
+            assert_eq!(parse_run(bad), None, "{bad}");
+        }
+        for count in ["0", "1", "01", "65537", "-2", "+2"] {
+            assert_eq!(parse_run(&format!("run/{token}/{count}")), None, "{count}");
+        }
+        // Only a page in its own place is judged by its run.
+        assert_eq!(run_of(&run_page(token, 7), 7, 9), Some(token));
+        assert_eq!(run_of(&run_page(token, 7), 6, 9), None);
+        assert_eq!(run_of(&run_page(token, 0), 0, 1), None);
+        assert_eq!(run_of("short", 0, 9), None);
+        let mut live = BTreeSet::new();
+        assert!(!is_live(&live, &name) && !is_live(&live, "page/a"));
+        live.insert(format!("run/{token}"));
+        live.insert("page/a".into());
+        assert!(is_live(&live, &name) && is_live(&live, "page/a"));
     }
 }

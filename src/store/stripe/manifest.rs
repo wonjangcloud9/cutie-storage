@@ -63,14 +63,28 @@ fn unpack(data: &[u8]) -> io::Result<Vec<Page>> {
 }
 
 impl Layout {
-    pub(super) fn save_pages(&self, part: &str, pages: &[Page]) -> io::Result<()> {
+    /// The record that lists the pages of a new part. Without etcd it is
+    /// stored right away.
+    pub(super) fn list_pages(
+        &self,
+        part: &str,
+        pages: &[Page],
+    ) -> io::Result<Option<(String, Vec<u8>)>> {
         self.check_volumes()?;
         let name = format!("part-{part}");
         let data = seal(&self.key, &format!("{}/{name}", self.id), pack(pages)?)?;
-        match &self.raft {
-            Some(raft) => raft.commit(&[(&name, 0)], &[(&name, Some(&data))]),
-            None => atomic(&self.root.join(name), &data),
+        if self.raft.is_some() {
+            return Ok(Some((name, data)));
         }
+        atomic(&self.root.join(name), &data)?;
+        Ok(None)
+    }
+    pub(super) fn save_pages(&self, part: &str, pages: &[Page]) -> io::Result<()> {
+        let record = self.list_pages(part, pages)?;
+        if let (Some(raft), Some((name, data))) = (&self.raft, record) {
+            raft.commit(&[(&name, 0)], &[(&name, Some(&data))])?;
+        }
+        Ok(())
     }
     /// The pages of a part, read from the catalog.
     pub(super) fn pages(&self, part: &PartRef) -> io::Result<Vec<Page>> {

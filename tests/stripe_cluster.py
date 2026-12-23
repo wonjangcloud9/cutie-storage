@@ -340,6 +340,66 @@ def verify_groups(a, b, control):
     print("Changes that arrived together shared commits and kept their conditions")
 
 
+def verify_runs(a, b, root, control):
+    """The pages of one body share an index record. They live and go together."""
+    bucket = dict(Bucket="gc-runs")
+    a.create_bucket(**bucket)
+    shards = lambda: sum(len(list((root / f"node-{i}").glob("*.shard"))) for i in range(3))
+
+    def index(kind):
+        start = base64.b64encode(f"/cutie/stripe-v1/test/gc/index/{kind}/".encode()).decode()
+        end = base64.b64encode(f"/cutie/stripe-v1/test/gc/index/{kind}0".encode()).decode()
+        return int(control("txn", "", success=[{"request_range": {
+            "key": start, "range_end": end, "count_only": True}}])
+            ["responses"][0]["response_range"].get("count", "0"))
+
+    def swept():
+        """Wait for two whole scans that found nothing more to remove."""
+        def settled():
+            before = (shards(), index("run"), index("page"))
+            time.sleep(2.5)
+            assert before == (shards(), index("run"), index("page"))
+        eventually(settled)
+
+    swept()
+    before = shards(), index("run"), index("page")
+    bodies = {name: os.urandom(size * 1024 * 1024 + 5) for name, size in (("whole", 10), ("other", 5))}
+    for name, body in bodies.items():
+        a.put_object(**bucket, Key=name, Body=body)
+    parts = [os.urandom(9 * 1024 * 1024), os.urandom(12)]
+    upload = dict(**bucket, Key="parts")
+    upload["UploadId"] = a.create_multipart_upload(**upload)["UploadId"]
+    tags = [b.upload_part(**upload, PartNumber=n, Body=p)["ETag"] for n, p in enumerate(parts, 1)]
+    a.complete_multipart_upload(**upload, MultipartUpload={
+        "Parts": [{"PartNumber": n, "ETag": t} for n, t in enumerate(tags, 1)]})
+    bodies["parts"] = b"".join(parts)
+    b.copy_object(**bucket, Key="alias", CopySource="gc-runs/whole")
+    bodies["alias"] = bodies["whole"]
+    # Three bodies of several pages and one small part.
+    assert (index("run") - before[1], index("page") - before[2]) == (3, 1)
+    kept = shards()
+    # The page list of a refused body is never written, yet its shards go.
+    for key in ("whole", "parts"):
+        try:
+            a.put_object(**bucket, Key=key, Body=os.urandom(9 * 1024 * 1024), IfNoneMatch="*")
+            raise AssertionError("condition ignored")
+        except ClientError as e:
+            assert e.response["Error"]["Code"] == "PreconditionFailed", e
+    # The copy keeps the pages of a deleted original.
+    a.delete_object(**bucket, Key="whole")
+    del bodies["whole"]
+    eventually(lambda: check(shards() == kept and index("run") - before[1] == 3), 60)
+    swept()
+    for client in (a, b):
+        for name, body in bodies.items():
+            assert client.get_object(**bucket, Key=name)["Body"].read() == body
+    for name in bodies:
+        b.delete_object(**bucket, Key=name)
+    eventually(lambda: check((shards(), index("run"), index("page")) == before), 60)
+    a.delete_bucket(**bucket)
+    print("Pages of large bodies shared an index record and were kept or reclaimed together")
+
+
 def verify_uploads(a, b, control, count, lease):
     """Large bodies go to the shards as they arrive, without holding up sweeps."""
     bucket = dict(Bucket="gc-uploads")
@@ -488,6 +548,7 @@ def verify_gc(root, clients, raft, nodes, addrs, stack, key):
     verify_leaves(a, b, control, count)
     verify_uploads(a, b, control, count, lease)
     verify_groups(a, b, control)
+    verify_runs(a, b, root, control)
     # Without versioning, every overwrite leaves garbage for a sweep.
     # No request may be refused meanwhile.
     b.delete_bucket(Bucket=bucket)

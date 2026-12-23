@@ -1,14 +1,15 @@
 //! Store a large body while it arrives, without a copy on the gateway's disk.
 //!
 //! A client may need hours for one part, so an upload must not hold a request
-//! pin: sweeps wait for pins. It holds an upload key instead, and each page it
-//! writes is registered under that key. A sweep skips the pages of uploads
+//! pin: sweeps wait for pins. It holds an upload key instead, and its pages
+//! are registered under that key. A sweep skips the pages of uploads
 //! that still have their key. Before the pages become a part, the request
 //! takes a normal pin and proves that the key never went away.
 use super::*;
 use std::collections::VecDeque;
 use tokio::task::JoinHandle;
 
+type Stored = (Vec<Page>, Arc<consensus::Pin>, Arc<consensus::Run>);
 pub(in crate::store) struct Intake {
     layout: Arc<Layout>,
     // Every running page write holds a reference, so an aborted request
@@ -17,6 +18,9 @@ pub(in crate::store) struct Intake {
     // The body key of an SSE-C part.
     cipher: Option<Arc<LessSafeKey>>,
     window: usize,
+    names: std::vec::IntoIter<String>,
+    // Shared with the writes, like the key.
+    run: Arc<consensus::Run>,
     tasks: VecDeque<JoinHandle<io::Result<Page>>>,
     pages: Vec<Page>,
     pending: Vec<u8>,
@@ -35,15 +39,21 @@ impl Intake {
         }
         let window = disk::window().map_err(internal)?;
         let l = layout.clone();
-        let key = tokio::task::spawn_blocking(move || l.pin_upload())
-            .await
-            .map_err(internal)?
-            .map_err(|_| s3_error!(ServiceUnavailable))?;
+        let (key, (names, run)) = tokio::task::spawn_blocking(move || {
+            let key = l.pin_upload()?;
+            let names = l.reserve(size.div_ceil(PAGE), Some(&key))?;
+            io::Result::Ok((key, names))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|_| s3_error!(ServiceUnavailable))?;
         Ok(Some(Self {
             layout: layout.clone(),
             key: Arc::new(key),
             cipher,
             window,
+            names: names.into_iter(),
+            run: Arc::new(run),
             tasks: VecDeque::with_capacity(window),
             pages: Vec::with_capacity(size.div_ceil(PAGE)),
             pending: Vec::new(),
@@ -85,11 +95,14 @@ impl Intake {
             self.next().await?;
         }
         let page = std::mem::take(&mut self.pending);
+        let name = self.names.next().ok_or_else(|| internal(invalid()))?;
         tokio::task::block_in_place(|| hashes.update(&page));
-        let (layout, key) = (self.layout.clone(), self.key.clone());
+        let (layout, hold) = (self.layout.clone(), (self.key.clone(), self.run.clone()));
         let cipher = self.cipher.clone().unwrap_or_else(|| layout.key.clone());
         self.tasks.push_back(tokio::task::spawn_blocking(move || {
-            layout.write_with(page, &cipher, Some(&key))
+            // The task holds them until its last shard is written.
+            let _hold = hold;
+            layout.write_with(name, page, &cipher)
         }));
         Ok(())
     }
@@ -111,12 +124,12 @@ impl Intake {
         Ok(())
     }
     /// The pages and the key that protects them. Call it with a request pin.
-    pub(super) fn into_pages(self) -> io::Result<(Vec<Page>, Arc<consensus::Pin>)> {
+    pub(super) fn into_pages(self) -> io::Result<Stored> {
         let stored: usize = self.pages.iter().map(|p| p.len).sum();
         if !self.tasks.is_empty() || !self.pending.is_empty() || stored != self.len {
             return Err(invalid());
         }
         self.key.prove()?;
-        Ok((self.pages, self.key))
+        Ok((self.pages, self.key, self.run))
     }
 }
