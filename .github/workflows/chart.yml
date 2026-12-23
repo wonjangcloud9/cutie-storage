@@ -6,6 +6,8 @@ on:
       - 'deploy/helm/**'
       - 'src/store/stripe/**'
       - 'src/store/stripe.rs'
+      - 'src/main.rs'
+      - 'src/transport.rs'
       - 'tests/kubernetes.py'
       - 'Dockerfile'
       - '.github/workflows/chart.yml'
@@ -65,12 +67,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Install the pinned kind release
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/kind"
       - run: docker build -t cutie-storage:scale-test .
+      - name: Build the oldest version that upgrades without a failed request
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/oldest" e81d3ea5d2cd5bcc225610bcf0b810b9f121d999
+          docker build -t cutie-storage:oldest "$RUNNER_TEMP/oldest"
       - run: python3 -m venv .venv && .venv/bin/pip install boto3==1.45.0
-      - name: Scale gateways with an HPA under load
-        run: .venv/bin/python -u tests/kubernetes.py --slots --kind "$RUNNER_TEMP/kind"
+      - name: Upgrade in place and scale gateways with an HPA under load
+        run: .venv/bin/python -u tests/kubernetes.py --upgrade-from cutie-storage:oldest --slots --rollout --kind "$RUNNER_TEMP/kind"

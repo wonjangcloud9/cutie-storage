@@ -12,6 +12,8 @@ on:
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
       - 'tests/stripe_scale.py'
+      - 'tests/stripe_mixed.py'
+      - 'tests/stripe_format.py'
       - '.github/workflows/cutover.yml'
   push:
     branches: [main]
@@ -25,6 +27,8 @@ on:
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
       - 'tests/stripe_scale.py'
+      - 'tests/stripe_mixed.py'
+      - 'tests/stripe_format.py'
       - '.github/workflows/cutover.yml'
 permissions:
   contents: read
@@ -81,3 +85,41 @@ jobs:
           name: distributed-operation-coverage
           path: ${{ runner.temp }}/operations.json
           if-no-files-found: error
+
+  rolling-upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      NO_PROXY: 127.0.0.1,localhost
+      CUTIE_BIN: ${{ github.workspace }}/target/release/cutie-storage
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - name: Build this version and the oldest one that may run beside it
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+          python tests/stripe_format.py
+          git worktree add --detach "$RUNNER_TEMP/oldest" "$(python tests/stripe_format.py --oldest)"
+          cargo build --release --locked --manifest-path "$RUNNER_TEMP/oldest/Cargo.toml" --target-dir target
+          cp target/release/cutie-storage "$RUNNER_TEMP/cutie-oldest"
+          cargo build --release --locked
+          python -m venv .venv
+          .venv/bin/python -m pip install boto3==1.45.0 botocore==1.45.0
+      - name: Verify the etcd archive
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -O https://github.com/etcd-io/etcd/releases/download/v3.7.5/etcd-v3.7.5-linux-amd64.tar.gz
+          echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  etcd-v3.7.5-linux-amd64.tar.gz" | sha256sum -c -
+          tar -xzf etcd-v3.7.5-linux-amd64.tar.gz
+          echo "ETCD_BIN=$RUNNER_TEMP/etcd-v3.7.5-linux-amd64/etcd" >> "$GITHUB_ENV"
+      - name: Run both versions on one cluster
+        run: |
+          if cmp -s "$RUNNER_TEMP/cutie-oldest" "$CUTIE_BIN"; then echo "::error::both binaries are the same"; exit 1; fi
+          .venv/bin/python -u tests/stripe_mixed.py --old "$RUNNER_TEMP/cutie-oldest"

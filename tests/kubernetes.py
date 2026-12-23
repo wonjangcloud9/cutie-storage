@@ -23,6 +23,7 @@ from urllib.request import urlopen
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ConnectionClosedError
 
 ROOT = Path(__file__).resolve().parents[1]
 NS = "cutie"
@@ -165,6 +166,9 @@ def main():
     parser.add_argument("--helm", default="helm")
     parser.add_argument("--slots", action="store_true",
                         help="then scale on request slots alone, through Prometheus and its adapter")
+    parser.add_argument("--rollout", action="store_true",
+                        help="also restart all shard nodes and gateways in turn, with clients that never retry")
+    parser.add_argument("--upgrade-from", metavar="IMAGE", help="install this older image and upgrade it under load first")
     parser.add_argument("--keep", action="store_true", help="leave the cluster running for inspection")
     args = parser.parse_args()
     if not __debug__:
@@ -193,7 +197,8 @@ def main():
                   "nodes": [{"role": "control-plane", "extraPortMappings": [mapping]}] + [{"role": "worker"}] * 3}
         try:
             run(args.kind, "create", "cluster", "--name", name, "--wait", "120s", "--config", "-", stdin=json.dumps(config))
-            run(args.kind, "load", "docker-image", args.image, "--name", name)
+            for image in filter(None, (args.image, args.upgrade_from)):
+                run(args.kind, "load", "docker-image", image, "--name", name)
             step("kind cluster with three workers")
 
             openssl(work, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=Test CA",
@@ -227,14 +232,14 @@ def main():
 
             repository, tag = args.image.rsplit(":", 1)
             values = {
-                "image": {"repository": repository, "tag": tag, "pullPolicy": "Never"},
+                "image": dict(zip(("repository", "tag"), (args.upgrade_from or args.image).rsplit(":", 1)), pullPolicy="Never"),
                 "auth": {"existingSecret": "cutie-admin"}, "securityProfile": {"existingSecret": "cutie-profile"},
                 "cluster": {
                     "enabled": True, "nodeKeySecret": "cutie-nodes",
                     "etcd": {"existingSecret": "cutie-etcd",
                              "endpoints": [f"https://etcd-{i}.etcd.{NS}.svc:2379" for i in range(3)]},
                     "shards": {"persistence": {"size": "5Gi"}, "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}}},
-                    "maintenance": {"repairSeconds": 30, "collectSeconds": 10},
+                    "maintenance": {"collectSeconds": 10},
                     # A small CPU request makes modest test traffic count as load.
                     "gateway": {
                         "preStopSeconds": 5, "drainSeconds": 60, "scratchSize": "5Gi",
@@ -259,13 +264,13 @@ def main():
             assert len(shard_nodes) == 3, shard_nodes
             step("chart installed, one shard role per node")
 
-            def connect():
+            def connect(attempts=4):
                 # Each client opens its own connection, so kube-proxy spreads them.
                 return boto3.client(
                     "s3", endpoint_url=f"https://127.0.0.1:{port}", verify=str(work / "ca.pem"), region_name="us-east-1",
                     aws_access_key_id="test", aws_secret_access_key=secret,
                     config=Config(signature_version="s3v4", read_timeout=60, s3={"addressing_style": "path"},
-                                  retries={"total_max_attempts": 4, "mode": "standard"}))
+                                  retries={"total_max_attempts": attempts, "mode": "standard"}))
 
             # The node port exists before kube-proxy routes it.
             tls = ssl.create_default_context(cafile=work / "ca.pem")
@@ -280,6 +285,88 @@ def main():
                     time.sleep(1)
             first = connect()
             first.create_bucket(Bucket="scale")
+
+            def ready():
+                out = kubectl("get", "deployment", "cutie-cutie-storage-gateway", "-o", "jsonpath={.status.readyReplicas}")
+                return int(out or 0)
+
+            def until(check, seconds, jobs):
+                end = time.monotonic() + seconds
+                while not check():
+                    for job in jobs:
+                        if job.done():
+                            job.result()
+                    if time.monotonic() > end:
+                        raise AssertionError(kubectl("describe", "hpa") + kubectl("get", "pods", "-o", "wide"))
+                    time.sleep(2)
+
+            def undisturbed(label, change, cut=None):
+                """Make a change while clients write and read. Without SDK retries
+                one refused, cut or unreadable request fails the test. Older gateways
+                may close a connection just as a request arrives: count that in `cut`."""
+                over, counted = threading.Event(), []
+
+                def send(call, **params):
+                    try:
+                        return call(Bucket="scale", **params)
+                    except ConnectionClosedError as e:
+                        if cut is None:
+                            raise
+                        cut.append(e)
+                        return call(Bucket="scale", **params)
+
+                def pour(client):
+                    strict, recent, reads, n = connect(attempts=1), [], 0, 0
+                    while not over.is_set():
+                        key, body = f"rollout/{label}{client}/{n}", os.urandom(256 * 1024)
+                        send(strict.put_object, Key=key, Body=body)
+                        recent.append((key, hashlib.sha256(body).hexdigest()))
+                        # Mostly the newest, which are the ones that may lack a shard.
+                        for key, digest in recent[-3:] + recent[:: max(1, len(recent) // 3)]:
+                            got = send(strict.get_object, Key=key)["Body"].read()
+                            assert hashlib.sha256(got).hexdigest() == digest, key
+                            reads += 1
+                        n += 1
+                        time.sleep(0.05)
+                    # Nothing may be missing in the end either.
+                    for key, digest in recent:
+                        got = send(strict.get_object, Key=key)["Body"].read()
+                        assert hashlib.sha256(got).hexdigest() == digest, key
+                    counted.append((n, reads))
+
+                with ThreadPoolExecutor(4) as pool:
+                    jobs = [pool.submit(pour, n) for n in range(4)]
+                    try:
+                        change()
+                        # The last old pod may still drain.
+                        time.sleep(15)
+                    finally:
+                        over.set()
+                    for job in jobs:
+                        job.result()
+                writes, reads = map(sum, zip(*counted))
+                return f"{writes} writes and {reads} reads without a retry"
+
+            if args.upgrade_from:
+                def upgrade():
+                    values["image"].update(repository=repository, tag=tag)
+                    (work / "values.json").write_text(json.dumps(values))
+                    run(args.helm, "upgrade", "cutie", ROOT / "deploy/helm/cutie-storage", "-n", NS,
+                        "-f", work / "values.json")
+                    for part in ("deployment/cutie-cutie-storage-gateway", "deployment/cutie-cutie-storage-maintenance",
+                                 "statefulset/cutie-cutie-storage-shard"):
+                        kubectl("rollout", "status", part, "--timeout=400s")
+
+                # Kubernetes replaces all pods that are younger than minReadySeconds at
+                # once, because they do not count as available yet.
+                kubectl("wait", "statefulset/cutie-cutie-storage-shard", "--timeout=120s",
+                        "--for=jsonpath={.status.availableReplicas}=3")
+                cut = []
+                begin = undisturbed("u", upgrade, cut)
+                images = set(kubectl("get", "pods", "-l", "app.kubernetes.io/instance=cutie", "-o",
+                                     "jsonpath={.items[*].spec.containers[0].image}").split())
+                assert images == {args.image}, images
+                step(f"upgraded {args.upgrade_from} in place, {begin}, {len(cut)} connections cut by old gateways")
             written, guard, stop = {}, threading.Lock(), threading.Event()
             light = threading.Event()
             counts = {"pairs": 0, "bytes": 0}
@@ -307,21 +394,7 @@ def main():
                             time.sleep(2)
                     s3.close()
 
-            def ready():
-                out = kubectl("get", "deployment", "cutie-cutie-storage-gateway", "-o", "jsonpath={.status.readyReplicas}")
-                return int(out or 0)
-
-            def until(check, seconds, jobs):
-                end = time.monotonic() + seconds
-                while not check():
-                    for job in jobs:
-                        if job.done():
-                            job.result()
-                    if time.monotonic() > end:
-                        raise AssertionError(kubectl("describe", "hpa") + kubectl("get", "pods", "-o", "wide"))
-                    time.sleep(2)
-
-            assert ready() == 2
+            until(lambda: ready() == 2, 180, [])
             with ThreadPoolExecutor(8) as pool:
                 jobs = [pool.submit(worker, n) for n in range(8)]
                 try:
@@ -343,6 +416,14 @@ def main():
                     job.result()
             for key, digest in written.items():
                 assert hashlib.sha256(first.get_object(Bucket="scale", Key=key)["Body"].read()).hexdigest() == digest, key
+            if args.rollout:
+                for kind, target in (("shard node", "statefulset/cutie-cutie-storage-shard"),
+                                     ("gateway", "deployment/cutie-cutie-storage-gateway")):
+                    def restart():
+                        kubectl("rollout", "restart", target)
+                        kubectl("rollout", "status", target, "--timeout=400s")
+
+                    step(f"every {kind} restarted in turn, {undisturbed(kind[0], restart)}")
             if args.slots:
                 kubectl("create", "secret", "generic", "cutie-metrics",
                         *files(("metrics.token", "metrics.token"), ("ca.pem", "ca.pem")))
@@ -366,7 +447,7 @@ def main():
                         time.sleep(1)
                     body.close()
 
-                assert ready() == 2
+                until(lambda: ready() == 2, 180, [])
                 # 96 of 128 slots on two gateways: 75%, above the target of 50%.
                 with ThreadPoolExecutor(96) as pool:
                     jobs = [pool.submit(dawdle, n) for n in range(96)]
@@ -379,7 +460,11 @@ def main():
                         job.result()
             step(f"{counts['pairs']} pairs, {counts['bytes'] / 1024**3:.1f} GiB written, {len(written)} final objects verified")
         except BaseException:
-            for cmd in (("get", "pods", "-o", "wide"), ("logs", "-l", "app.kubernetes.io/component=gateway", "--all-containers", "--tail=15", "--prefix")):
+            ended = ("jsonpath={range .items[*]}{.metadata.name}{\"  \"}{.status.containerStatuses[*].restartCount}"
+                     "{\"  \"}{.status.containerStatuses[*].lastState}{\"\\n\"}{end}")
+            for cmd in (("get", "pods", "-o", "wide"), ("get", "pods", "-o", ended),
+                        ("logs", "-l", "app.kubernetes.io/component=gateway", "--previous", "--tail=15", "--prefix"),
+                        ("logs", "-l", "app.kubernetes.io/component=gateway", "--all-containers", "--tail=15", "--prefix")):
                 r = subprocess.run(["kubectl", "-n", NS, *cmd], env=env, capture_output=True, text=True)
                 print(r.stdout[-6000:], r.stderr[-1000:], flush=True)
             raise
@@ -390,7 +475,16 @@ def main():
                 kept.chmod(0o600)
                 print(f"kept {name}, KUBECONFIG={kept}")
             else:
-                subprocess.run([args.kind, "delete", "cluster", "--name", name], env=env, capture_output=True)
+                # kind reports success even if no such cluster exists. Ask Docker.
+                for _ in range(3):
+                    r = subprocess.run([args.kind, "delete", "cluster", "--name", name], env=env, capture_output=True, text=True)
+                    left = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=io.x-k8s.kind.cluster={name}"],
+                                          capture_output=True, text=True)
+                    if left.returncode == 0 and not left.stdout.strip():
+                        break
+                    time.sleep(5)
+                else:
+                    print(f"could not delete cluster {name}: {r.stderr[-500:]}", flush=True)
 
 
 if __name__ == "__main__":

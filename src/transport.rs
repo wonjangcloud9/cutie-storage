@@ -11,8 +11,8 @@ use std::{
     net::IpAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -167,6 +167,41 @@ impl Stall {
     }
 }
 
+/// When a connection last carried bytes, in milliseconds since the first use.
+#[derive(Clone, Default)]
+pub struct Pulse(Arc<AtomicU64>);
+
+impl Pulse {
+    /// A client that was silent for so long is unlikely to send a request in
+    /// the very moment in which its connection closes.
+    const QUIET: u64 = 1000;
+
+    fn now() -> u64 {
+        static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_millis() as u64
+    }
+    fn beat(&self) {
+        self.0.store(Self::now(), Ordering::Relaxed);
+    }
+    /// Only bytes count. hyper also flushes when there is nothing to send, each
+    /// time it is polled, and that would keep a silent connection open.
+    fn wrote(&self, poll: &Poll<io::Result<usize>>) {
+        if matches!(poll, Poll::Ready(Ok(n)) if *n > 0) {
+            self.beat();
+        }
+    }
+    /// Wait until the connection has been silent for a while.
+    pub async fn quiet(&self) {
+        loop {
+            let silent = Self::now().saturating_sub(self.0.load(Ordering::Relaxed));
+            match Self::QUIET.checked_sub(silent) {
+                Some(left) if left > 0 => tokio::time::sleep(Duration::from_millis(left)).await,
+                _ => return,
+            }
+        }
+    }
+}
+
 /// Close a socket whose peer accepts no response bytes for the idle limit.
 /// Reads pass through: hyper bounds the request head and `Timed` bounds the body,
 /// so a long server-side operation is never mistaken for a stalled client.
@@ -175,11 +210,14 @@ pub struct Idle<S> {
     stall: Stall,
     shut: bool,
     linger: Linger,
+    pulse: Pulse,
 }
 
 impl<S> Idle<S> {
-    pub fn new(io: S, limit: Duration, unread: Unread) -> Self {
+    pub fn new(io: S, limit: Duration, unread: Unread, pulse: Pulse) -> Self {
+        pulse.beat();
         Self {
+            pulse,
             io,
             stall: Stall(limit, None),
             shut: false,
@@ -211,7 +249,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for Idle<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.pulse.beat();
+        }
+        poll
     }
 }
 
@@ -222,6 +265,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Idle<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let poll = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.pulse.wrote(&poll);
         self.settle(cx, poll)
     }
     fn poll_write_vectored(
@@ -230,6 +274,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Idle<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let poll = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.pulse.wrote(&poll);
         self.settle(cx, poll)
     }
     fn is_write_vectored(&self) -> bool {
@@ -408,7 +453,12 @@ mod tests {
     async fn stalled_writer_times_out_but_progress_resets_the_timer() {
         // A 64-byte pipe: the reader decides when the writer makes progress.
         let (near, mut far) = tokio::io::duplex(64);
-        let mut io = Idle::new(near, Duration::from_secs(10), Unread::default());
+        let mut io = Idle::new(
+            near,
+            Duration::from_secs(10),
+            Unread::default(),
+            Pulse::default(),
+        );
         io.write_all(&[0; 64]).await.unwrap();
         let reader = tokio::spawn(async move {
             let mut buf = [0; 64];

@@ -894,8 +894,11 @@ async fn run(
             let (opened, lifetime) = (Instant::now(), age.map(transport::lifetime));
             let unread = leftover::Unread::default();
             let ending = unread.clone();
+            let pulse = transport::Pulse::default();
+            let leaving = closed.clone();
             let svc = service_fn(move |req: Request<Incoming>| {
                 let ending = ending.clone();
+                let leaving = leaving.clone();
                 let on_demand = req.headers().contains_key(hyper::header::EXPECT);
                 let left = leftover::Leftover::new(req.body(), on_demand);
                 let mut req = req.map(|body| transport::Timed::new(body, idle, left.clone()));
@@ -1307,7 +1310,8 @@ async fn run(
                     }
                     // The client learns it with a response, so no request is lost.
                     if let Ok(response) = &mut result
-                        && lifetime.is_some_and(|limit| opened.elapsed() >= limit)
+                        && (*leaving.borrow()
+                            || lifetime.is_some_and(|limit| opened.elapsed() >= limit))
                     {
                         response.headers_mut().insert(
                             hyper::header::CONNECTION,
@@ -1322,13 +1326,18 @@ async fn run(
             http.timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(head);
             let conn = http.serve_connection(
-                TokioIo::new(transport::Idle::new(socket, idle, unread)),
+                TokioIo::new(transport::Idle::new(socket, idle, unread, pulse.clone())),
                 svc,
             );
             tokio::pin!(conn);
             tokio::select! {
                 _ = conn.as_mut() => {}
-                _ = closed.changed() => {
+                // A busy client learns with its next response that the connection
+                // ends. Closing it at once could cut off a request on its way.
+                _ = async {
+                    let _ = closed.changed().await;
+                    pulse.quiet().await;
+                } => {
                     conn.as_mut().graceful_shutdown();
                     let _ = conn.await;
                 }
