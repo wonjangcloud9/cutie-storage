@@ -12,6 +12,7 @@ on:
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
       - 'tests/stripe_scale.py'
+      - 'tests/stripe_grow.py'
       - 'tests/stripe_mixed.py'
       - 'tests/stripe_format.py'
       - '.github/workflows/cutover.yml'
@@ -27,6 +28,7 @@ on:
       - 'tests/browser_files.py'
       - 'tests/stripe_cluster.py'
       - 'tests/stripe_scale.py'
+      - 'tests/stripe_grow.py'
       - 'tests/stripe_mixed.py'
       - 'tests/stripe_format.py'
       - '.github/workflows/cutover.yml'
@@ -76,6 +78,8 @@ jobs:
           .venv/bin/python -u tests/stripe_cluster.py --matrix "$RUNNER_TEMP/operations.json" --seconds 90 --segments
       - name: Scale gateways by DNS name with a part above 768 MiB
         run: .venv/bin/python -u tests/stripe_scale.py
+      - name: Grow from three shard servers to six under load
+        run: .venv/bin/python -u tests/stripe_grow.py
       - name: Verify automatic reclamation across three shard servers
         run: .venv/bin/python -u tests/stripe_cluster.py --gc
       - name: Verify distributed IAM revocation after leader failure

@@ -10,8 +10,19 @@
 use super::*;
 use base64::Engine as _;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 
 const LOOK: u64 = 10;
+
+/// After shard nodes were added, half of the pages or more are looked for on
+/// other nodes first. One round copies them there. The next one removes the
+/// copies that are left behind, so a reader never misses both.
+#[derive(Clone, Copy, PartialEq)]
+enum Move {
+    Copy,
+    Remove,
+    Done,
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Round {
@@ -58,6 +69,36 @@ impl Layout {
         }
         Ok(())
     }
+    fn moving(&self, spread: &str) -> io::Result<Move> {
+        let Some(raft) = &self.raft else {
+            return Ok(Move::Done);
+        };
+        let row = raft.request("range", json!({"key":raft.gc_key("moved")}))?;
+        if !row["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        let value = row["kvs"][0]["value"].as_str();
+        Ok(match value {
+            Some(v) if v == STANDARD.encode(format!("copied/{spread}")) => Move::Remove,
+            Some(v) if v == STANDARD.encode(format!("done/{spread}")) => Move::Done,
+            _ => Move::Copy,
+        })
+    }
+    fn save_moving(&self, spread: &str, stage: Move) -> io::Result<()> {
+        let (Some(raft), Some(word)) = (
+            &self.raft,
+            match stage {
+                Move::Copy => Some("copied"),
+                Move::Remove => Some("done"),
+                Move::Done => None,
+            },
+        ) else {
+            return Ok(());
+        };
+        let value = STANDARD.encode(format!("{word}/{spread}"));
+        raft.request("put", json!({"key":raft.gc_key("moved"),"value":value}))?;
+        Ok(())
+    }
     /// Scan if it is time to. `known` is what the last call left there.
     fn round(
         &self,
@@ -84,13 +125,31 @@ impl Layout {
             },
         };
         let replaced = round.misses(&disks);
-        if !replaced && now().abs_diff(round.at) < seconds {
+        let spread = nodes.spread();
+        let stage = match &spread {
+            Some(spread) => self.moving(spread)?,
+            None => Move::Done,
+        };
+        if !replaced && stage == Move::Done && now().abs_diff(round.at) < seconds {
             return Ok(());
         }
         if replaced {
             println!("stripe scan starts early, a shard node has another disk");
         }
-        self.scan(false, running)?;
+        match stage {
+            Move::Copy => println!("stripe scan copies data to the added shard nodes"),
+            Move::Remove => println!("stripe scan removes the copies left on other shard nodes"),
+            Move::Done => {}
+        }
+        nodes
+            .tidying
+            .store(stage == Move::Remove, Ordering::Relaxed);
+        let result = self.scan(false, running);
+        nodes.tidying.store(false, Ordering::Relaxed);
+        result?;
+        if let Some(spread) = &spread {
+            self.save_moving(spread, stage)?;
+        }
         round.finish(disks);
         self.save_round(round)
     }

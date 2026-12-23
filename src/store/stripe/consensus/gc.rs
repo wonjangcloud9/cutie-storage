@@ -195,7 +195,7 @@ impl Cluster {
         Ok(lease["ID"].as_str().ok_or_else(invalid)?.to_owned())
     }
     pub(in crate::store::stripe) fn collects(&self) -> bool {
-        self.gc && self.fence.is_some()
+        self.gc && self.fence().is_some()
     }
     // All pins of this process share one lease, renewed until it exits.
     fn pin_lease(self: &Arc<Self>) -> io::Result<String> {
@@ -204,6 +204,12 @@ impl Cluster {
             return Ok(id.clone());
         }
         let id = self.grant(PIN_LEASE)?;
+        // Tells which nodes this gateway knows, for as long as it runs.
+        let member = self.gc_key(&format!("member/{id}"));
+        self.request(
+            "put",
+            json!({"key":member,"value":STANDARD.encode(&self.knows),"lease":id}),
+        )?;
         *lease = Some(id.clone());
         let (weak, current) = (Arc::downgrade(self), id.clone());
         std::thread::spawn(move || {
@@ -230,6 +236,20 @@ impl Cluster {
             }
         });
         Ok(id)
+    }
+
+    /// How many running gateways know other nodes than those of `binding`.
+    pub(super) fn strangers(&self, binding: &str) -> io::Result<usize> {
+        let found = self.request(
+            "range",
+            json!({"key":self.gc_key("member/"),"range_end":self.gc_key("member0")}),
+        )?;
+        if !found["header"]["revision"].is_string() {
+            return Err(invalid());
+        }
+        let known = STANDARD.encode(binding);
+        let members = found["kvs"].as_array();
+        Ok(members.map_or(0, |all| all.iter().filter(|m| m["value"] != *known).count()))
     }
 
     // A suspended process can outlive its lease. Forget it only when etcd says
@@ -272,12 +292,15 @@ impl Cluster {
         if exclusive {
             success.push(json!({"request_put":{"key":self.gc_key("epoch"),"value":pin.owner}}));
         }
+        let fence = self.fence();
         let response=self.request("txn",json!({
-            "compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":self.fence.ok_or_else(invalid)?.to_string()},
+            "compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":fence.ok_or_else(invalid)?.to_string()},
                        {"key":self.gc_key("sweep"),"target":"MOD","result":"EQUAL","mod_revision":"0"}],
             "success":success
         }))?;
         if response["succeeded"] != true {
+            // The caller tries again, with the new fence if the cluster grew.
+            self.grown(fence);
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(pin)
@@ -574,7 +597,7 @@ impl Cluster {
                 ops.push(json!({"request_delete_range":{"key":self.key(name)}}));
             }
         }
-        let fence = self.fence.ok_or_else(invalid)?.to_string();
+        let fence = self.fence().ok_or_else(invalid)?.to_string();
         let result = self.request("txn", json!({
             "compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":fence}],
             "success":ops

@@ -8,7 +8,7 @@ use std::{
     env,
     io::{BufRead, BufReader},
     net::TcpStream,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
     time::Instant,
 };
 use tokio_rustls::rustls::{
@@ -29,10 +29,20 @@ pub(super) struct Cluster {
     tls: Option<Arc<ClientConfig>>,
     next: AtomicUsize,
     prefix: String,
-    fence: Option<i64>,
+    // The revision of the marker. Zero until this gateway is attached.
+    fence: AtomicI64,
+    growth: Option<Growth>,
+    // The binding of all nodes that this gateway knows.
+    knows: String,
     lease: Mutex<Option<String>>,
     idle: Vec<Mutex<Vec<Idle>>>,
     shared: Mutex<Option<(Arc<Pin>, Instant)>>,
+}
+/// What a gateway needs to follow its cluster to more nodes.
+struct Growth {
+    key: Arc<LessSafeKey>,
+    nodes: Arc<network::Nodes>,
+    id: String,
 }
 trait Wire: Read + Write + Send {
     fn socket(&self) -> &TcpStream;
@@ -198,7 +208,9 @@ impl Cluster {
             idle: endpoints.iter().map(|_| Mutex::default()).collect(),
             endpoints,
             tls,
-            fence: None,
+            fence: AtomicI64::new(0),
+            growth: None,
+            knows: String::new(),
             lease: Mutex::new(None),
             shared: Mutex::new(None),
             next: AtomicUsize::new(0),
@@ -313,15 +325,7 @@ impl Cluster {
             .iter()
             .map(|name| json!({"request_range":{"key":self.key(name),"serializable":false}}))
             .collect();
-        let compare: Vec<_> = self
-            .fence
-            .iter()
-            .map(|rev| json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}))
-            .collect();
-        let reply = self.request("txn", json!({"compare":compare,"success":ranges}))?;
-        if reply["succeeded"] != true {
-            return Err(io::Error::other("gateway configuration is stale"));
-        }
+        let reply = self.fenced(json!(ranges))?;
         let of = |i: usize| &reply["responses"][i]["response_range"];
         let first = self.whole(row(of(0))?)?;
         // Tell a missing record from a reply that is not whole.
@@ -356,13 +360,27 @@ impl Cluster {
         }
         Ok((rev, bytes))
     }
-    fn read_raw(&self, name: &str) -> io::Result<(i64, Vec<u8>)> {
-        let range = json!({"key":self.key(name),"serializable":false});
-        let v = if let Some(fence) = self.fence {
-            let mut reply=self.request("txn",json!({"compare":[{"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":fence.to_string()}],"success":[{"request_range":range}]}))?;
-            if reply["succeeded"] != true {
+    /// Read under the topology that this gateway knows.
+    fn fenced(&self, ranges: Value) -> io::Result<Value> {
+        loop {
+            let used = self.fence();
+            let compare: Vec<_> = used
+                .iter()
+                .map(|rev| json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}))
+                .collect();
+            let reply = self.request("txn", json!({"compare":compare,"success":ranges}))?;
+            if reply["succeeded"] == true {
+                return Ok(reply);
+            }
+            if !self.grown(used) {
                 return Err(io::Error::other("gateway configuration is stale"));
             }
+        }
+    }
+    fn read_raw(&self, name: &str) -> io::Result<(i64, Vec<u8>)> {
+        let range = json!({"key":self.key(name),"serializable":false});
+        let v = if self.fence().is_some() {
+            let mut reply = self.fenced(json!([{"request_range":range}]))?;
             reply["responses"][0]["response_range"].take()
         } else {
             self.request("range", range)?
@@ -443,16 +461,31 @@ impl Cluster {
         Ok(success)
     }
     // Adds the topology fence and the reclamation guard to every mutation.
-    pub(super) fn transact(&self, mut compare: Vec<Value>, success: Vec<Value>) -> io::Result<()> {
-        if let Some(rev) = self.fence {
+    pub(super) fn transact(&self, compare: Vec<Value>, success: Vec<Value>) -> io::Result<()> {
+        loop {
+            let used = self.fence();
+            match self.attempt(used, compare.clone(), &success) {
+                // Nothing was written, so it may be sent again.
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy && self.grown(used) => {}
+                result => return result,
+            }
+        }
+    }
+    fn attempt(
+        &self,
+        fence: Option<i64>,
+        mut compare: Vec<Value>,
+        success: &[Value],
+    ) -> io::Result<()> {
+        if let Some(rev) = fence {
             compare.push(json!({"key":self.key("id"),"target":"MOD","result":"EQUAL","mod_revision":rev.to_string()}));
         }
-        if self.gc && self.fence.is_some() {
+        if self.gc && fence.is_some() {
             self.guard_commit(&mut compare)?;
         }
         let mut pins = Vec::new();
         if self.gc
-            && self.fence.is_some()
+            && fence.is_some()
             && let Some(mine) = Self::held_pin()
         {
             pins.push(mine);
@@ -490,34 +523,147 @@ impl Cluster {
         }
         Ok(())
     }
-    pub(super) fn pin(&mut self, local: &[u8]) -> io::Result<()> {
-        let (rev, data) = self.read("id")?;
-        if data != local {
-            return Err(invalid());
+    /// The generation that a marker names, and whether it was written for all
+    /// nodes of a cluster that grows.
+    pub(super) fn identify(
+        &self,
+        key: &LessSafeKey,
+        nodes: &network::Nodes,
+        marker: &[u8],
+    ) -> io::Result<(String, bool)> {
+        for wide in [false, true] {
+            if wide && !nodes.grows() {
+                break;
+            }
+            if let Ok(id) = unseal(key, &self.binding(nodes, wide), marker.to_vec()) {
+                return Ok((String::from_utf8(id).map_err(|_| invalid())?, wide));
+            }
         }
-        self.fence = Some(rev);
-        Ok(())
+        Err(invalid())
     }
-    pub(super) fn expand(&self, l: &Layout) -> Result<(), Failure> {
-        let _pin = l.pin_gc()?;
-        let old = l.nodes.as_ref().ok_or("missing network volumes")?;
-        let new = old.expansion()?;
-        let marker = seal(&l.key, &self.binding(&new), l.id.as_bytes().to_vec())?;
-        self.commit(&[], &[("id", Some(&marker))])?;
-        atomic(&l.root.join("stripe-v1"), &marker)?;
-        Ok(())
+    /// Bind this gateway to the marker in etcd. `local` is its own copy, which
+    /// may be older only if the same cluster has grown to the nodes known here.
+    pub(super) fn attach(
+        &mut self,
+        key: &Arc<LessSafeKey>,
+        nodes: &Arc<network::Nodes>,
+        local: &Path,
+    ) -> io::Result<String> {
+        let mine = read(local, 128)?;
+        let (rev, marker) = self.read("id")?;
+        let (id, wide) = self.identify(key, nodes, &marker)?;
+        if marker != mine {
+            let same = |n: &network::Nodes| {
+                self.identify(key, n, &mine)
+                    .is_ok_and(|(mine, wide)| mine == id && !wide)
+            };
+            if !same(nodes) && !(1..4).any(|n| nodes.before(n).is_ok_and(|n| same(&n))) {
+                return Err(invalid());
+            }
+            atomic(local, &marker)?;
+        }
+        if wide {
+            nodes.widen();
+        } else if nodes.grows() {
+            self.growth = Some(Growth {
+                key: key.clone(),
+                nodes: nodes.clone(),
+                id: id.clone(),
+            });
+        }
+        self.knows = self.binding(nodes, true);
+        self.fence.store(rev, Ordering::Release);
+        Ok(id)
     }
-    pub(super) fn marker(&self) -> io::Result<String> {
-        let nodes = network::Nodes::configured()
-            .map_err(|_| invalid())?
-            .ok_or_else(invalid)?;
-        Ok(self.binding(&nodes))
+    fn fence(&self) -> Option<i64> {
+        Some(self.fence.load(Ordering::Acquire)).filter(|rev| *rev > 0)
     }
-    fn binding(&self, nodes: &network::Nodes) -> String {
+    /// Whether the cluster has grown since `used` was the fence. Then a request
+    /// that etcd refused because of it may be sent again. Any other change of
+    /// the marker keeps this gateway out.
+    fn grown(&self, used: Option<i64>) -> bool {
+        let Some(growth) = &self.growth else {
+            return false;
+        };
+        if self.fence() != used {
+            return true;
+        }
+        let range = json!({"key":self.key("id"),"serializable":false});
+        let Ok((rev, marker)) = self.request("range", range).and_then(|v| row(&v)) else {
+            return false;
+        };
+        if Some(rev) == used {
+            return false;
+        }
+        match self.identify(&growth.key, &growth.nodes, &marker) {
+            Ok((id, true)) if id == growth.id => {
+                // Pages go to the new nodes before anything is committed.
+                growth.nodes.widen();
+                self.fence.store(rev, Ordering::Release);
+                println!("The cluster has grown, new data uses all shard nodes");
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Let the cluster use all nodes. Gateways that know them follow by
+    /// themselves. This waits for others to end, and keeps out any that is left.
+    /// False if the cluster uses them already.
+    pub(super) fn expand(&self, key: &LessSafeKey, root: &Path) -> Result<bool, Failure> {
+        let mut nodes = network::Nodes::configured()?.ok_or("expansion requires network nodes")?;
+        let (rev, marker) = self.read("id")?;
+        if !nodes.grows() {
+            if self.identify(key, &nodes, &marker).is_ok() {
+                return Ok(false);
+            }
+            // Only the final list is given. Find what the cluster uses so far.
+            nodes = (1..4)
+                .filter_map(|n| nodes.before(n).ok())
+                .find(|n| n.grows() && self.identify(key, n, &marker).is_ok())
+                .ok_or("the cluster uses other nodes or keys")?;
+        }
+        let (id, wide) = self
+            .identify(key, &nodes, &marker)
+            .map_err(|_| "the cluster uses other nodes or keys")?;
+        if wide {
+            return Ok(false);
+        }
+        let ready = nodes.disks(&id).len();
+        if ready != nodes.count() {
+            return Err(format!(
+                "only {ready} of {} shard nodes answer, nothing was changed",
+                nodes.count()
+            )
+            .into());
+        }
+        let target = self.binding(&nodes, true);
+        let wait = pace::setting("CUTIE_EXPAND_WAIT_SECONDS", 240, 0..=86_400)?;
+        let begin = Instant::now();
+        loop {
+            let others = self.strangers(&target)?;
+            if others == 0 || wait == 0 {
+                break;
+            }
+            if begin.elapsed() > Duration::from_secs(wait as u64) {
+                return Err(format!(
+                    "{others} running gateways do not know the new nodes, nothing was changed"
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let marker = seal(key, &target, id.into_bytes())?;
+        self.commit(&[("id", rev)], &[("id", Some(&marker))])?;
+        if root.join("stripe-v1").try_exists()? {
+            atomic(&root.join("stripe-v1"), &marker)?;
+        }
+        Ok(true)
+    }
+    pub(super) fn binding(&self, nodes: &network::Nodes, wide: bool) -> String {
         format!(
             "{}{}{}",
             self.prefix,
-            nodes.binding(),
+            nodes.binding(wide),
             if self.gc { "/guarded-gc-v1" } else { "" }
         )
     }

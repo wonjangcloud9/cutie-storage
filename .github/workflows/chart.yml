@@ -81,5 +81,7 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install boto3==1.45.0
       - name: Upgrade in place and scale gateways with an HPA under load
         run: .venv/bin/python -u tests/kubernetes.py --upgrade-from cutie-storage:oldest --slots --rollout --kind "$RUNNER_TEMP/kind"
+      - name: Add shard nodes under load
+        run: .venv/bin/python -u tests/kubernetes.py --grow --kind "$RUNNER_TEMP/kind"
       - name: Lose a zone, repair it and lose another one
         run: .venv/bin/python -u tests/kubernetes.py --zone-loss --kind "$RUNNER_TEMP/kind"

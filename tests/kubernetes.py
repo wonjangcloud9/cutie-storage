@@ -173,6 +173,8 @@ def main():
                         help="also restart all shard nodes and gateways in turn, with clients that never retry")
     parser.add_argument("--zone-loss", action="store_true",
                         help="then cut one zone of three off the network, bring it back and cut off another one")
+    parser.add_argument("--grow", action="store_true",
+                        help="also grow from three shard nodes to six, with clients that never retry")
     parser.add_argument("--upgrade-from", metavar="IMAGE", help="install this older image and upgrade it under load first")
     parser.add_argument("--keep", action="store_true", help="leave the cluster running for inspection")
     args = parser.parse_args()
@@ -260,6 +262,9 @@ def main():
                     },
                 },
             }
+            if args.grow:
+                # Six shard pods share three workers.
+                values["cluster"]["shards"]["antiAffinity"] = "preferred"
             (work / "values.json").write_text(json.dumps(values))
             run(args.helm, "install", "cutie", ROOT / "deploy/helm/cutie-storage", "-n", NS, "-f", work / "values.json",
                 "--wait", "--timeout", "5m")
@@ -437,6 +442,27 @@ def main():
                         kubectl("rollout", "status", target, "--timeout=400s")
 
                     step(f"every {kind} restarted in turn, {undisturbed(kind[0], restart)}")
+            if args.grow:
+                def change(**shards):
+                    values["cluster"]["shards"].update(shards)
+                    (work / "values.json").write_text(json.dumps(values))
+                    return subprocess.run([args.helm, "upgrade", "cutie", ROOT / "deploy/helm/cutie-storage", "-n", NS,
+                                           "-f", work / "values.json", "--wait", "--timeout", "4m"],
+                                          env=env, capture_output=True, text=True)
+
+                def pages(i):
+                    return int(kubectl("exec", f"cutie-cutie-storage-shard-{i}", "--", "sh", "-c",
+                                       "find /data/shards -name '*.shard' | wc -l"))
+
+                def grow():
+                    for shards in (dict(growTo=2), dict(growTo=0, perRole=2)):
+                        done = change(**shards)
+                        assert done.returncode == 0, done.stderr[-2000:]
+
+                pods = lambda: json.loads(kubectl("get", "statefulset", "cutie-cutie-storage-shard", "-o", "json"))["spec"]["replicas"]
+                begin = undisturbed("w", grow)
+                assert pods() == 6 and all(pages(i) for i in range(6)), [pages(i) for i in range(6)]
+                step(f"three shard nodes became six, {begin}")
             if args.slots:
                 kubectl("create", "secret", "generic", "cutie-metrics",
                         *files(("metrics.token", "metrics.token"), ("ca.pem", "ca.pem")))

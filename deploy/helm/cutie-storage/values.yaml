@@ -35,8 +35,10 @@ cluster:
 
   shards:
     # 3 pods per step, one for each erasure role (2 data + 1 parity). 1 to 4.
-    # Raising it needs the offline step in docs/kubernetes.md first.
+    # To raise it, set growTo to the new number in one upgrade, and perRole in
+    # the next one. The service keeps running. It cannot be lowered.
     perRole: 1
+    growTo: 0
     # How long an updated pod runs before the next one is replaced. Data written
     # meanwhile gets its missing shard in this time and stays readable.
     minReadySeconds: 30

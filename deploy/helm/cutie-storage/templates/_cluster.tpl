@@ -15,6 +15,9 @@
 {{- if or (lt (int $c.shards.perRole) 1) (gt (int $c.shards.perRole) 4) -}}
 {{- fail "cluster.shards.perRole must be 1 to 4" -}}
 {{- end -}}
+{{- if and $c.shards.growTo (or (le (int $c.shards.growTo) (int $c.shards.perRole)) (gt (int $c.shards.growTo) 4)) -}}
+{{- fail "cluster.shards.growTo must be above perRole and at most 4" -}}
+{{- end -}}
 {{- if not (has $c.shards.antiAffinity (list "required" "preferred")) -}}
 {{- fail "cluster.shards.antiAffinity must be required or preferred" -}}
 {{- end -}}
@@ -31,17 +34,30 @@
 {{- end -}}
 {{- end -}}
 
+{{/* Shard addresses of the first `count` pods of each role: (list root count) */}}
 {{- define "cutie.shardNodes" -}}
+{{- $count := int (index . 1) -}}
+{{- with index . 0 -}}
+{{- $release := .Release -}}
 {{- $name := printf "%s-shard" (include "cutie.fullname" .) -}}
 {{- $pools := list -}}
 {{- range $role := until 3 -}}
 {{- $pool := list -}}
-{{- range $step := until (int $.Values.cluster.shards.perRole) -}}
-{{- $pool = append $pool (printf "%s-%d.%s.%s.svc:9400" $name (int (add $role (mul 3 $step))) $name $.Release.Namespace) -}}
+{{- range $step := until $count -}}
+{{- $pool = append $pool (printf "%s-%d.%s.%s.svc:9400" $name (int (add $role (mul 3 $step))) $name $release.Namespace) -}}
 {{- end -}}
 {{- $pools = append $pools $pool -}}
 {{- end -}}
 {{- toJson $pools -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The shard pods to come, for the pods that follow the change. */}}
+{{- define "cutie.growEnv" -}}
+{{- with .Values.cluster.shards.growTo -}}
+- name: CUTIE_NEXT_STRIPE_NODES
+  value: {{ include "cutie.shardNodes" (list $ .) | quote }}
+{{- end }}
 {{- end -}}
 
 {{/* Environment that every process opening the cluster must share. */}}
@@ -55,7 +71,7 @@
 - name: CUTIE_NODE_KEY_FILE
   value: /run/cutie-node/nodes.key
 - name: CUTIE_STRIPE_NODES
-  value: {{ include "cutie.shardNodes" . | quote }}
+  value: {{ include "cutie.shardNodes" (list . .Values.cluster.shards.perRole) | quote }}
 - name: CUTIE_ETCD_ENDPOINTS
   value: {{ toJson .Values.cluster.etcd.endpoints | quote }}
 - name: CUTIE_ETCD_NAMESPACE
@@ -168,6 +184,9 @@ spec:
         {{- include "cutie.containerSecurity" $root | nindent 8 }}
       env:
         {{- include "cutie.clusterEnv" $root | nindent 8 }}
+        {{- with include "cutie.growEnv" $root }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- if $c.garbageCollection }}
         - name: CUTIE_STRIPE_GC_SECONDS
           value: "0"
@@ -189,6 +208,9 @@ spec:
             name: {{ include "cutie.authSecret" $root }}
       env:
         {{- include "cutie.clusterEnv" $root | nindent 8 }}
+        {{- with include "cutie.growEnv" $root }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - name: CUTIE_BIND
           value: "0.0.0.0:9000"
         - name: CUTIE_PUT_MIB

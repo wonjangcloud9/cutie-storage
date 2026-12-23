@@ -27,7 +27,7 @@ metadata:
     {{- include "cutie.labels" . | nindent 4 }}
     app.kubernetes.io/component: shard
 spec:
-  replicas: {{ mul 3 (int $s.perRole) }}
+  replicas: {{ mul 3 (max (int $s.perRole) (int $s.growTo)) }}
   serviceName: {{ $name }}
   podManagementPolicy: Parallel
   # One pod at a time. Every page stays readable from the other two roles, and
@@ -201,7 +201,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/component
                 operator: In
-                values: [gateway, maintenance]
+                values: [gateway, maintenance, grow]
       ports:
         - port: shard
           protocol: TCP

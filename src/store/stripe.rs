@@ -387,7 +387,8 @@ impl Engine {
                         return Err("etcd requires network volumes".into());
                     }
                     let key = cipher(key)?;
-                    let aad = raft.marker()?;
+                    let nodes = network::Nodes::configured()?.ok_or("network volumes required")?;
+                    let aad = raft.binding(&nodes, false);
                     let marker = if cmd != "--join-stripes" {
                         let generation = id()?;
                         let marker = seal(&key, &aad, generation.as_bytes().to_vec())?;
@@ -407,14 +408,14 @@ impl Engine {
                                     ) =>
                             {
                                 let (_, marker) = raft.read("id")?;
-                                unseal(&key, &aad, marker.clone())?;
+                                raft.identify(&key, &nodes, &marker)?;
                                 marker
                             }
                             Err(e) => return Err(e.into()),
                         }
                     } else {
                         let (_, marker) = raft.read("id")?;
-                        unseal(&key, &aad, marker.clone())?;
+                        raft.identify(&key, &nodes, &marker)?;
                         marker
                     };
                     atomic(&root.join("stripe-v1"), &marker)?;
@@ -460,13 +461,14 @@ impl Engine {
                 println!("Initialized stripe-v1 catalog and three volumes");
             }
             Some("--expand-stripes") => {
-                let engine = Self::open(dir, key, 0, 0)?;
-                let layout = &engine.layout;
-                let raft = layout.raft.as_ref().ok_or("expansion requires etcd")?;
-                layout.scrub(false)?;
-                raft.expand(layout)?;
+                let raft = consensus::Cluster::configured()?.ok_or("expansion requires etcd")?;
                 println!(
-                    "Committed new topology. Restart using the expanded pools and rejoin other gateways."
+                    "{}",
+                    if raft.expand(&cipher(key)?, &root)? {
+                        "Committed new topology. Gateways that do not know the new nodes are kept out."
+                    } else {
+                        "The cluster already uses these shard nodes"
+                    }
                 );
             }
             Some("--scrub-stripes" | "--gc-stripes" | "--rebuild-stripe") => {
@@ -505,17 +507,17 @@ impl Engine {
         disk::window()?;
         pace::Extra::check()?;
         let nodes = network::Nodes::configured()?.map(Arc::new);
-        let key = cipher(key)?;
+        let key = Arc::new(cipher(key)?);
         let mut raft = consensus::Cluster::configured()?;
         let local = read(&root.join("stripe-v1"), 128)?;
         if nodes.is_some() && std::env::var_os("CUTIE_VOLUMES").is_some() {
             return Err("choose either local or network volumes".into());
         }
         let id = if let Some(cluster) = &mut raft {
-            if nodes.is_none() || cluster.pin(&local).is_err() {
-                return Err("etcd and local generation differ".into());
-            }
-            String::from_utf8(unseal(&key, &cluster.marker()?, local)?)?
+            let nodes = nodes.as_ref().ok_or("etcd requires network volumes")?;
+            cluster
+                .attach(&key, nodes, &root.join("stripe-v1"))
+                .map_err(|_| "etcd and local generation differ")?
         } else {
             String::from_utf8(unseal(&key,marker(nodes.is_some()),local).map_err(|_|"invalid stripe key or engine mode, original local catalogs require --upgrade-stripes")?)?
         };
@@ -531,7 +533,6 @@ impl Engine {
             .map(crate::lock_directory)
             .collect::<Result<Vec<_>, _>>()?;
         table::cache_limit()?;
-        let key = Arc::new(key);
         let raft = raft.map(Arc::new);
         let leaves = raft
             .as_ref()

@@ -128,16 +128,20 @@ impl Layout {
         let mut thin = false;
         if let Some(nodes) = &self.nodes {
             let mut stored = [false; 3];
+            let mut moved = [false; 3];
             // A page keeps its name and content, so it may be sent again.
             patience.keep(|| {
                 std::thread::scope(|scope| {
-                    for ((i, shard), stored) in shards.into_iter().enumerate().zip(&mut stored) {
+                    let results = stored.iter_mut().zip(&mut moved);
+                    for ((i, shard), (stored, moved)) in shards.into_iter().enumerate().zip(results)
+                    {
                         let shard = (shard, hashes[i].as_str());
                         let id = &id;
                         if !*stored {
                             scope.spawn(move || {
-                                *stored =
-                                    nodes.exchange(i, &self.id, id, Some(shard), false).is_ok();
+                                let sent = nodes.exchange(i, &self.id, id, Some(shard), false);
+                                *moved = matches!(sent, Ok((_, true)));
+                                *stored = sent.is_ok();
                             });
                         }
                     }
@@ -152,6 +156,10 @@ impl Layout {
                 crate::telemetry::degraded();
                 thin = true;
             }
+            // Another node of the same role took it. The first one gets a copy
+            // when it is back, because roles are spread over hosts and zones
+            // only among the first nodes.
+            thin |= moved.contains(&true);
         } else {
             for (dir, shard) in self.volumes.iter().zip(shards) {
                 atomic(&dir.join(format!("{id}.shard")), shard)?
@@ -242,6 +250,13 @@ impl Layout {
             Some(key) => unseal(key, &format!("{}/page/{}", self.id, page.id), data)?,
             None => Vec::new(),
         };
+        if strict
+            && !rewrite.contains(&true)
+            && let Some(nodes) = &self.nodes
+            && nodes.tidying.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            nodes.tidy(&self.id, &page.id)?;
+        }
         let mut repaired = false;
         for (i, shard) in shards.iter().enumerate() {
             let Some(shard) = shard.as_ref().filter(|_| rewrite[i]) else {

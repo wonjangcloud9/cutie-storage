@@ -962,7 +962,8 @@ def main():
             [release, "--expand-stripes"],
             check=True,
             timeout=30,
-            env=dict(os.environ, CUTIE_DATA=str(roots[0]), CUTIE_NEXT_STRIPE_NODES=expanded),
+            env=dict(os.environ, CUTIE_DATA=str(roots[0]), CUTIE_NEXT_STRIPE_NODES=expanded,
+                     CUTIE_EXPAND_WAIT_SECONDS="0"),
         )
         try:
             clients[2].put_object(**obj, Body=b"stale")

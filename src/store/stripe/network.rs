@@ -4,6 +4,7 @@
 //! of a previous durable acknowledgement, even by a fake challenge server.
 use super::endpoint::Endpoint;
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     env,
@@ -37,6 +38,11 @@ enum Op {
 }
 pub(super) struct Nodes {
     addresses: [Vec<Endpoint>; 3],
+    // How many of them hold new pages until the cluster has grown.
+    own: [usize; 3],
+    wide: AtomicBool,
+    /// Whether the scan removes copies from the nodes that no longer need them.
+    pub(super) tidying: AtomicBool,
     key: hmac::Key,
     idle: Mutex<HashMap<Endpoint, Vec<(TcpStream, Instant)>>>,
     late: Mutex<[Option<Instant>; 3]>,
@@ -161,34 +167,59 @@ impl Peer {
     }
 }
 impl Nodes {
-    pub(super) fn binding(&self) -> String {
+    pub(super) fn binding(&self, wide: bool) -> String {
         let mut data = PREFIX.to_vec();
         data.extend_from_slice(b"/topology/");
         for (i, pool) in self.addresses.iter().enumerate() {
             data.push(i as u8);
-            for addr in pool {
+            for addr in &pool[..if wide { pool.len() } else { self.own[i] }] {
                 data.extend_from_slice(addr.to_string().as_bytes());
                 data.push(0xff);
             }
         }
         digest(hmac::sign(&self.key, &data).as_ref())
     }
+    /// The nodes of this cluster. While it grows, `CUTIE_NEXT_STRIPE_NODES` also
+    /// names the ones to come: they are searched, but get no new pages yet.
     pub(super) fn configured() -> Result<Option<Self>, Failure> {
-        Self::from_var("CUTIE_STRIPE_NODES")
-    }
-    pub(super) fn expansion(&self) -> Result<Self, Failure> {
-        let expanded =
-            Self::from_var("CUTIE_NEXT_STRIPE_NODES")?.ok_or("new node pools required")?;
-        if self.addresses == expanded.addresses
-            || !self
-                .addresses
-                .iter()
-                .zip(&expanded.addresses)
-                .all(|(old, new)| new.starts_with(old))
+        let Some(own) = Self::from_var("CUTIE_STRIPE_NODES")? else {
+            return Ok(None);
+        };
+        let Some(mut next) = Self::from_var("CUTIE_NEXT_STRIPE_NODES")? else {
+            return Ok(Some(own));
+        };
+        let known = own.addresses.iter().zip(&next.addresses);
+        if own.addresses == next.addresses || !known.clone().all(|(old, new)| new.starts_with(old))
         {
             return Err("only appending nodes to existing shard pools is supported".into());
         }
-        Ok(expanded)
+        next.own = own.own;
+        Ok(Some(next))
+    }
+    /// The same nodes, of which only the first `count` of each role are in use.
+    pub(super) fn before(&self, count: usize) -> Result<Self, Failure> {
+        Ok(Self {
+            addresses: self.addresses.clone(),
+            own: self.addresses.each_ref().map(|pool| count.min(pool.len())),
+            wide: AtomicBool::new(false),
+            tidying: AtomicBool::new(false),
+            key: key()?,
+            idle: Mutex::default(),
+            late: Mutex::default(),
+        })
+    }
+    pub(super) fn grows(&self) -> bool {
+        self.addresses
+            .iter()
+            .zip(self.own)
+            .any(|(pool, own)| pool.len() > own)
+    }
+    /// Use all nodes from now on.
+    pub(super) fn widen(&self) {
+        self.wide.store(true, Ordering::Release);
+    }
+    pub(super) fn count(&self) -> usize {
+        self.addresses.iter().map(Vec::len).sum()
     }
     fn from_var(name: &str) -> Result<Option<Self>, Failure> {
         let Some(paths) = env::var_os(name) else {
@@ -212,14 +243,39 @@ impl Nodes {
             return Err("three shard roles with 1..4 distinct node addresses each required".into());
         }
         Ok(Some(Self {
+            own: addresses.each_ref().map(Vec::len),
+            wide: AtomicBool::new(false),
+            tidying: AtomicBool::new(false),
             addresses,
             key: key()?,
             idle: Mutex::default(),
             late: Mutex::default(),
         }))
     }
-    // The page identifier is random. Rotate a role's pool by the first
-    // 32 bits. Keeping the old addresses in the pool allows online migration.
+    // The page identifier is random. Rotate a role's pool by the first 32 bits.
+    // While the cluster grows, some gateways already place pages on the new
+    // nodes. Those come last here until this gateway has heard of it.
+    fn pool(&self, i: usize, id: &str) -> io::Result<impl Iterator<Item = &Endpoint>> {
+        let pool = &self.addresses[i];
+        let used = if self.wide.load(Ordering::Acquire) {
+            pool.len()
+        } else {
+            self.own[i]
+        };
+        let start = u32::from_str_radix(id.get(..8).ok_or_else(invalid)?, 16)
+            .map_err(|_| invalid())? as usize;
+        Ok((0..pool.len()).map(move |offset| {
+            &pool[if offset < used {
+                (start + offset) % used
+            } else {
+                offset
+            }]
+        }))
+    }
+    /// Send or fetch a shard. The flag tells that a shard was found on another
+    /// node than the first of its pool, or was sent there because the first one
+    /// is away. A node that refuses it, for example because its disk is full, is
+    /// not away.
     pub(super) fn exchange(
         &self,
         i: usize,
@@ -228,18 +284,42 @@ impl Nodes {
         body: Option<Copy>,
         primary_only: bool,
     ) -> Shard {
-        let pool = &self.addresses[i];
-        let start = u32::from_str_radix(id.get(..8).ok_or_else(invalid)?, 16)
-            .map_err(|_| invalid())? as usize;
         let mut error = invalid();
-        for offset in 0..if primary_only { 1 } else { pool.len() } {
-            let addr = &pool[(start + offset) % pool.len()];
+        let (mut moved, reading) = (false, body.is_none());
+        let limit = if primary_only { 1 } else { usize::MAX };
+        for addr in self.pool(i, id)?.take(limit) {
             match self.request(addr, i, cluster, id, body, Op::Page) {
-                Ok(bytes) => return Ok((bytes, offset > 0)),
-                Err(e) => error = e,
+                Ok(bytes) => return Ok((bytes, moved)),
+                Err(e) => {
+                    moved |= reading || e.kind() != io::ErrorKind::UnexpectedEof;
+                    error = e
+                }
             }
         }
         Err(error)
+    }
+    /// Remove the copies of a page that are not where it is looked for first.
+    /// Call it only when all shards are there, and have been for a while: a
+    /// reader may have asked the first node just before it got its copy.
+    pub(super) fn tidy(&self, cluster: &str, id: &str) -> io::Result<()> {
+        for i in 0..3 {
+            for addr in self.pool(i, id)?.skip(1) {
+                self.reclaim_from(addr, i, cluster, id)?;
+            }
+        }
+        Ok(())
+    }
+    fn reclaim_from(&self, addr: &Endpoint, i: usize, cluster: &str, id: &str) -> io::Result<()> {
+        let reply = self.request(addr, i, cluster, id, None, Op::Reclaim)?;
+        if !reply.bytes.is_empty() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    /// The binding of a cluster whose roles have several nodes in use.
+    pub(super) fn spread(&self) -> Option<String> {
+        let used = self.wide.load(Ordering::Acquire) || !self.grows();
+        (used && self.addresses.iter().any(|pool| pool.len() > 1)).then(|| self.binding(true))
     }
     fn avoided(&self) -> Option<usize> {
         let late = self.late.lock().ok()?;
@@ -316,13 +396,7 @@ impl Nodes {
     pub(super) fn reclaim(&self, cluster: &str, id: &str) -> io::Result<()> {
         for (i, pool) in self.addresses.iter().enumerate() {
             for addr in pool {
-                if !self
-                    .request(addr, i, cluster, id, None, Op::Reclaim)?
-                    .bytes
-                    .is_empty()
-                {
-                    return Err(invalid());
-                }
+                self.reclaim_from(addr, i, cluster, id)?;
             }
         }
         Ok(())
