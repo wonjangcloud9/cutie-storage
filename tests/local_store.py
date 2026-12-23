@@ -1,6 +1,7 @@
 """Start an isolated release server for HTTP integration tests."""
 import base64
 from contextlib import contextmanager
+import gc
 import os
 from pathlib import Path
 import secrets
@@ -19,6 +20,16 @@ def new_client(endpoint, secret):
                         config=Config(signature_version="s3v4", retries={"max_attempts": 0}))
 
 
+def hang_up(url):
+    """Close all SDK clients of a server that is about to stop. It would wait a
+    second for each connection that was just in use."""
+    from botocore.client import BaseClient
+
+    for item in gc.get_objects():
+        if isinstance(item, BaseClient) and item.meta.endpoint_url == url:
+            item.close()
+
+
 @contextmanager
 def start(folder, executable=binary, *, secret=None, error_log=None):
     secret = secret or secrets.token_hex(32)
@@ -35,6 +46,7 @@ def start(folder, executable=binary, *, secret=None, error_log=None):
         token = base64.b64encode(f"test:{secret}".encode()).decode()
         console = Request(f"http://{address}/_cutie/", headers={"Authorization": "Basic " + token})
         yield client, proc, console
+        hang_up("http://" + address)
     finally:
         proc.terminate()
         proc.wait(timeout=12)

@@ -219,7 +219,9 @@ impl Layout {
         for (i, result) in results.into_iter().enumerate() {
             match result {
                 Some(Ok((shard, fallback))) if shard.is(n, &page.hashes[i]) => {
-                    rewrite[i] = fallback;
+                    // A client does not wait until an intact shard has been
+                    // copied to the node where it belongs. The scan does that.
+                    rewrite[i] = fallback && strict;
                     shards[i] = Some(shard.bytes)
                 }
                 Some(_) => rewrite[i] = true,
@@ -257,19 +259,30 @@ impl Layout {
         {
             nodes.tidy(&self.id, &page.id)?;
         }
+        let store = |i: usize, shard: &[u8]| match &self.nodes {
+            Some(nodes) => nodes
+                .exchange(i, &self.id, &page.id, Some((shard, &page.hashes[i])), true)
+                .map(drop),
+            None => self
+                .check_volumes()
+                .and_then(|_| atomic(&self.volumes[i].join(&name), shard)),
+        };
+        // Data that moves to other nodes needs all three. Each waits for a disk.
+        let results = std::thread::scope(|scope| {
+            let tasks: Vec<_> = shards
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| rewrite[*i])
+                .filter_map(|(i, shard)| Some((i, shard.as_deref()?)))
+                .map(|(i, shard)| (i, scope.spawn(move || store(i, shard))))
+                .collect();
+            tasks
+                .into_iter()
+                .map(|(i, task)| (i, task.join().unwrap_or_else(|_| Err(invalid()))))
+                .collect::<Vec<_>>()
+        });
         let mut repaired = false;
-        for (i, shard) in shards.iter().enumerate() {
-            let Some(shard) = shard.as_ref().filter(|_| rewrite[i]) else {
-                continue;
-            };
-            let result = match &self.nodes {
-                Some(nodes) => nodes
-                    .exchange(i, &self.id, &page.id, Some((shard, &page.hashes[i])), true)
-                    .map(drop),
-                None => self
-                    .check_volumes()
-                    .and_then(|_| atomic(&self.volumes[i].join(&name), shard)),
-            };
+        for (i, result) in results {
             match result {
                 Ok(()) => repaired = true,
                 Err(e) if strict => return Err(e),

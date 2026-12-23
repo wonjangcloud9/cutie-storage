@@ -491,8 +491,11 @@ def main():
                 with ThreadPoolExecutor(96) as pool:
                     jobs = [pool.submit(dawdle, n) for n in range(96)]
                     try:
+                        begin = time.monotonic()
                         until(lambda: ready() >= 3, 180, jobs)
                         step(f"slow downloads alone scaled gateways 2 -> {ready()} by their slots")
+                        # They last longer than the time limit for idle peers.
+                        until(lambda: time.monotonic() - begin > 100, 110, jobs)
                     finally:
                         enough.set()
                     for job in jobs:
@@ -586,6 +589,10 @@ def main():
                         ("logs", "-l", "app.kubernetes.io/component=gateway", "--all-containers", "--tail=15", "--prefix")):
                 r = subprocess.run(["kubectl", "-n", NS, *cmd], env=env, capture_output=True, text=True)
                 print(r.stdout[-6000:], r.stderr[-1000:], flush=True)
+            # Messages of the storage itself drown in the audit records.
+            r = subprocess.run(["kubectl", "-n", NS, "logs", "-l", "app.kubernetes.io/name=cutie-storage", "--tail=-1",
+                                "--prefix", "--timestamps", "--max-log-requests=30"], env=env, capture_output=True, text=True)
+            print(*[line for line in r.stdout.splitlines() if '{"event"' not in line][-60:], r.stderr[-1000:], sep="\n", flush=True)
             raise
         finally:
             if args.keep:

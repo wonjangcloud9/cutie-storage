@@ -15,6 +15,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError, ConnectionClosedError
 
+from local_store import hang_up
+
 
 @cache
 def test_binary(*, optimized=False):
@@ -83,8 +85,7 @@ def server(folder, fault=None, *, capture_errors=False, security=None, error_log
                               config=Config(signature_version="s3v4", inject_host_prefix=inject_host_prefix, read_timeout=read_timeout,
                                             retries={"max_attempts": 0}))
         yield client, proc
-        # The server waits a second for a connection that was just in use.
-        client.close()
+        hang_up(client.meta.endpoint_url)
     finally:
         if proc.poll() is None:
             proc.terminate()
